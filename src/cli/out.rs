@@ -419,12 +419,38 @@ fn jcs_options_from_cli(o: &CliOptions) -> stury::formats::json::jcs::JcsOptions
 }
 
 /// Constructs a streaming tree writer honoring CLI-only overrides (`--root`, `--canonical-jcs`,
-/// `--yaml-schema`/`--out-yaml-schema`).
+/// `--yaml-schema`/`--out-yaml-schema`, `--proto`).
 pub(crate) fn make_cli_tree_writer(
     fmt: FormatId,
     wo: WriteOptions,
     o: &CliOptions,
 ) -> Result<Box<dyn FormatWriter>, WriteError> {
+    let ro = (fmt == FormatId::Protobuf && o.proto_file.is_some())
+        .then(|| super::input::read_opts_from_cli(o))
+        .transpose()
+        .map_err(|_| WriteError::BadOption("invalid --proto schema bundle"))?;
+    make_cli_tree_writer_with_ro_inner(fmt, wo, o, ro.as_ref())
+        .map_err(|_| WriteError::BadOption("invalid --proto schema or missing --proto-message"))
+}
+
+/// Constructs a streaming tree writer reusing preloaded [`stury::ReadOptions`] protobuf state
+/// so `.proto` bundles are only read and parsed once.
+pub(crate) fn make_cli_tree_writer_with_ro(
+    fmt: FormatId,
+    wo: WriteOptions,
+    o: &CliOptions,
+    ro: &stury::ReadOptions,
+) -> Result<Box<dyn FormatWriter>, super::diag::CliError> {
+    make_cli_tree_writer_with_ro_inner(fmt, wo, o, Some(ro))
+}
+
+fn make_cli_tree_writer_with_ro_inner(
+    fmt: FormatId,
+    wo: WriteOptions,
+    o: &CliOptions,
+    ro: Option<&stury::ReadOptions>,
+) -> Result<Box<dyn FormatWriter>, super::diag::CliError> {
+    use super::diag::CliError as E;
     if fmt == FormatId::Json && o.canonical_jcs {
         return Ok(Box::new(stury::formats::json::jcs::JcsWriter::new(
             jcs_options_from_cli(o),
@@ -439,7 +465,9 @@ pub(crate) fn make_cli_tree_writer(
             schema,
             ..Default::default()
         };
-        return Ok(Box::new(YamlWriter::with_options(yopts)?));
+        return YamlWriter::with_options(yopts)
+            .map(|w| Box::new(w) as Box<dyn FormatWriter>)
+            .map_err(|err| E::usage(format!("stury: {err}")));
     }
     if fmt == FormatId::Xml
         && let Some(ref root) = o.xml_root
@@ -449,11 +477,25 @@ pub(crate) fn make_cli_tree_writer(
             root_tag: root.clone(),
             ..Default::default()
         };
-        return Ok(Box::new(stury::formats::xml::XmlWriter::with_options(
-            xopts,
-        )?));
+        return stury::formats::xml::XmlWriter::with_options(xopts)
+            .map(|w| Box::new(w) as Box<dyn FormatWriter>)
+            .map_err(|err| E::usage(format!("stury: {err}")));
     }
-    make_tree_writer(fmt, wo)
+    if fmt == FormatId::Protobuf
+        && let Some(proto) = ro.and_then(|r| r.proto.as_ref())
+    {
+        let schema = proto
+            .resolve_schema()
+            .map_err(|err| E::usage(format!("stury: --proto: {err}")))?;
+        let msg = proto
+            .message
+            .clone()
+            .ok_or_else(|| E::usage("stury: --proto requires --proto-message <NAME>"))?;
+        return Ok(Box::new(
+            stury::formats::protobuf::ProtobufWriter::with_schema((*schema).clone(), msg, wo),
+        ));
+    }
+    make_tree_writer(fmt, wo).map_err(|err| E::usage(format!("stury: {err}")))
 }
 
 struct CsvCrlfAdapter<'a> {

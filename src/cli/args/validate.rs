@@ -95,7 +95,9 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             if o.files.len() > 1
                 && let Some(OutputFormat::Format(
                     f @ (FormatId::Parquet
+                    | FormatId::Orc
                     | FormatId::ArrowIpc
+                    | FormatId::Avro
                     | FormatId::Xlsx
                     | FormatId::Ods
                     | FormatId::Sty),
@@ -111,6 +113,21 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.sheet.is_some() => "--sheet";
             o.explain || o.explain_analyze => "--explain";
         ),
+        Subcommand::Outline => {
+            ban!("'outline'":
+                o.in_place => "--in-place";
+                o.check => "--check";
+                o.diff_preview => "--diff";
+                o.explain || o.explain_analyze => "--explain";
+            );
+            if let Some(to) = o.to
+                && to != OutputFormat::Format(FormatId::Json)
+            {
+                return Err(uerr(
+                    "outline only supports '--to json' (or omit '--to' for text output)",
+                ));
+            }
+        }
         Subcommand::Db(None) => {
             return Err(uerr(
                 "db requires a subcommand (init, import, export, search, get, delete, drop, compact, verify, status, index)",
@@ -171,8 +188,9 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         },
         Subcommand::Mcp => deny! {
             o.in_place || o.check || o.diff_preview || o.follow || o.repl => "--in-place/--check/--diff/--follow/--repl not supported with 'mcp'";
-            o.serve_socket.is_some() => "--socket is not supported with 'mcp' (MCP uses stdio)";
+            o.serve_socket.is_some() => "--socket is not supported with 'mcp' (use stdio or --http ADDR)";
             o.serve_db.is_some() => "--db is not supported with 'mcp'";
+            o.serve_stdio && o.serve_http.is_some() => "--stdio and --http cannot be combined";
         },
         Subcommand::Repl => deny! {
             o.in_place || o.check || o.diff_preview || o.follow || o.mcp => "--in-place/--check/--diff/--follow/--mcp not supported with 'repl'";
@@ -185,6 +203,8 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     deny! {
         o.subcommand != Subcommand::Serve && o.serve_db.is_some()
             => "--db requires 'serve'";
+        o.subcommand != Subcommand::Mcp && o.serve_http.is_some()
+            => "--http requires 'mcp'";
         !is_serve_or_mcp && (o.serve_stdio || o.serve_socket.is_some() || o.serve_max_cache.is_some() || o.serve_max_request_bytes.is_some()
             || o.serve_conn_timeout.is_some() || o.serve_idle_timeout.is_some()
             || o.serve_request_timeout.is_some() || o.serve_max_conns.is_some())
@@ -211,6 +231,8 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--dtd is only supported with 'check'/'validate'";
         o.schema_draft.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Schema(Some(_)))
             => "--schema-draft requires 'check --schema' or 'schema'";
+        o.proto_message.is_some() && o.proto_file.is_none()
+            => "--proto-message requires --proto <FILE>";
     }
 
     if o.follow {
@@ -260,8 +282,17 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         o.schema_path.is_some() && o.subcommand != Subcommand::Validate => "--schema is only supported with 'check'/'validate'";
         !is_schema && has_sf => "schema option requires 'stury schema <subcmd>'";
         o.schema_json.is_some() && !is_schema && o.schema_path.is_none() => "--format requires 'check --schema' or 'schema'";
-        o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact))) => "--budget-bytes is only supported with 'db compact'";
+        o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)) | Subcommand::Outline) => "--budget/--budget-bytes is only supported with 'outline' or 'db compact'";
         (o.search_limit.is_some() || o.search_require_all) && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Search))) => "--limit/--require-all are only supported with 'db search'";
+        o.budget_tokens.is_some() && o.subcommand != Subcommand::Outline => "--budget-tokens is only supported with 'outline'";
+        o.outline_json && o.subcommand != Subcommand::Outline => "--json is only supported with 'outline'";
+        o.outline_path_style.is_some() && o.subcommand != Subcommand::Outline => "--path-style is only supported with 'outline'";
+        (o.atomic || o.verify_schema.is_some() || o.verify_query.is_some() || o.verify_lang.is_some())
+            && !matches!(o.subcommand, Subcommand::Edit | Subcommand::Patch)
+            => "--atomic/--verify-schema/--verify-query/--verify-lang require 'edit' or 'patch'";
+        o.verify_lang.is_some() && o.verify_query.is_none() => "--verify-lang requires --verify-query";
+        o.atomic && o.check => "--atomic and --check cannot be combined";
+        o.atomic && o.output_file.is_some() => "--atomic and --output cannot be combined";
         !is_idx_create && (!o.index_cols.is_empty() || o.index_kind.is_some() || !o.index_weights.is_empty())
             => "--cols/--unique/--secondary/--search/--weights are only supported with 'db index create'";
         !o.index_weights.is_empty() && o.index_kind != Some(DbIndexKindArg::Search) => "--weights is only supported with 'db index create --search'";

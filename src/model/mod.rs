@@ -14,6 +14,8 @@ pub mod facts;
 pub mod format;
 pub mod format_validate;
 pub mod glob;
+#[cfg(any(feature = "fmt-html", feature = "fmt-markdown"))]
+pub(crate) mod html_entities;
 pub mod pointer;
 #[cfg(feature = "__sketches")]
 pub mod sketches;
@@ -51,15 +53,13 @@ pub use facts::NsScopeTable;
 pub use sink::{DemandSink, SinkAction, ValidateSink};
 use sink::{default_close_array_run, default_close_inline_run, default_open_array_run};
 pub(crate) use tape::ChildCount;
-#[cfg(feature = "fmt-xml")]
+#[cfg(any(feature = "fmt-xml", feature = "fmt-html", feature = "fmt-markdown"))]
 pub(crate) use tape::pack_element_lo;
 pub use tape::{Node, TreeTape};
 #[allow(unused_imports)]
 pub(crate) use tape_sink::TapeSink;
-#[cfg(feature = "fmt-json")]
-pub(crate) use unescape::decode_hex4_bytes;
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) use unescape::hex_nibble;
+#[allow(unused_imports)]
+pub(crate) use unescape::{decode_hex4_bytes, hex_nibble};
 pub use unescape::{unescape_json_string, unescape_json_string_append};
 
 /// Zero-based index of a [`Node`] inside a [`TreeTape`].

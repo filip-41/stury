@@ -73,8 +73,9 @@ For static linking, define `-DSTURY_STATIC` when compiling C sources and link `l
 ### Format identifiers (`stury_format_t`, `uint32_t`)
 
 - **JSON family:** `STURY_FORMAT_JSON` (`0`), `STURY_FORMAT_JSONC` (`1`), `STURY_FORMAT_JSON5` (`2`), `STURY_FORMAT_NDJSON` (`5`), `STURY_FORMAT_RFC7464` (`6`)
-- **Config and markup:** `STURY_FORMAT_YAML` (`3`), `STURY_FORMAT_XML` (`4`), `STURY_FORMAT_TOML` (`10`), `STURY_FORMAT_HTML` (`11`), `STURY_FORMAT_INI` (`14`), `STURY_FORMAT_DOTENV` (`15`), `STURY_FORMAT_HCL` (`16`), `STURY_FORMAT_PROPERTIES` (`17`), `STURY_FORMAT_LUA` (`18`)
-- **Tabular, columnar, and spreadsheets:** `STURY_FORMAT_CSV` (`7`), `STURY_FORMAT_TSV` (`8`), `STURY_FORMAT_PARQUET` (`9`), `STURY_FORMAT_XLSX` (`19`), `STURY_FORMAT_ODS` (`20`), `STURY_FORMAT_ARROW_IPC` (`21`), `STURY_FORMAT_STY` (`22`)
+- **Config and markup:** `STURY_FORMAT_YAML` (`3`), `STURY_FORMAT_XML` (`4`), `STURY_FORMAT_TOML` (`10`), `STURY_FORMAT_HTML` (`11`), `STURY_FORMAT_INI` (`14`), `STURY_FORMAT_DOTENV` (`15`), `STURY_FORMAT_HCL` (`16`), `STURY_FORMAT_PROPERTIES` (`17`), `STURY_FORMAT_LUA` (`18`), `STURY_FORMAT_MARKDOWN` (`27`)
+- **Tabular, columnar, and spreadsheets:** `STURY_FORMAT_CSV` (`7`), `STURY_FORMAT_TSV` (`8`), `STURY_FORMAT_PARQUET` (`9`), `STURY_FORMAT_XLSX` (`19`), `STURY_FORMAT_ODS` (`20`), `STURY_FORMAT_ARROW_IPC` (`21`), `STURY_FORMAT_STY` (`22`), `STURY_FORMAT_LOGFMT` (`23`), `STURY_FORMAT_SQLITE` (`26`, read-only), `STURY_FORMAT_AVRO` (`28`), `STURY_FORMAT_ORC` (`29`)
+- **Protobuf:** `STURY_FORMAT_PROTOBUF` (`24`), `STURY_FORMAT_TEXTPROTO` (`25`)
 - **Binary:** `STURY_FORMAT_CBOR` (`12`), `STURY_FORMAT_MSGPACK` (`13`)
 - **Auto-detect:** `STURY_FORMAT_UNKNOWN` (`255`, triggers sniffing where accepted)
 

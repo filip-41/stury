@@ -542,7 +542,8 @@ impl<'a> JqSession<'a> {
                 outputs,
                 exit_code: err.exit_code,
                 halted: matches!(err.kind, JqEvalErrorKind::Halt(_)),
-                error: (!matches!(err.kind, JqEvalErrorKind::Halt(0))).then_some(err),
+                error: (!matches!(err.kind, JqEvalErrorKind::Halt(0)) || !err.message.is_empty())
+                    .then_some(err),
                 steps,
             },
         }

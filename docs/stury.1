@@ -41,6 +41,9 @@ lossless edit CLI
 .B stury inspect
 [\fIOPTIONS\fR] [\fIFILE\fR...]
 .br
+.B stury outline
+[\fIOPTIONS\fR] [\fIFILE\fR...]
+.br
 .B stury db
 \fIinit\fR|\fIimport\fR|\fIexport\fR|\fIcompact\fR|\fIverify\fR|\fIstatus\fR|\fIindex\fR
 [\fIOPTIONS\fR] ...
@@ -69,7 +72,7 @@ lossless edit CLI
 .B stury
 queries, validates, formats, converts, diffs, merges, inspects, and losslessly
 edits structured
-data across 23 formats using 7 mutually exclusive query languages: jq 1.8.2
+data across 30 formats using 7 mutually exclusive query languages: jq 1.8.2
 (\fB\-\-jq\fR,
 default), Stury Query (\fB\-\-sq\fR), stateless SQL (\fB\-\-sql\fR), RFC 9535
 JSONPath
@@ -158,19 +161,22 @@ and UTF\-16/UTF\-32/Latin\-1/Windows\-1252 inputs can be transcoded to UTF\-8.
 .B Text & document formats
 \fBjson\fR, \fBjsonc\fR, \fBjson5\fR, \fBndjson\fR (\fBjsonl\fR, \fBldjson\fR,
 \fBjsonlines\fR),
-\fBjson\-seq\fR (\fBjsonseq\fR, \fBrfc7464\fR, \fBseq\fR), \fByaml\fR
+\fBjson\-seq\fR (\fBjsonseq\fR, \fBrfc7464\fR, \fBseq\fR),
+\fBlogfmt\fR (\fBclf\fR, \fBcombined\-log\fR, \fBaccess\-log\fR), \fByaml\fR
 (\fByml\fR),
 \fBtoml\fR (\fBtoml:1.1\fR, \fBtoml1.1\fR, \fBtoml:1.0\fR, \fBtoml1.0\fR),
 \fBhcl\fR (\fBhcl2\fR, \fBtf\fR, \fBtfvars\fR), \fBxml\fR, \fBhtml\fR
-(\fBhtm\fR, \fBhtml5\fR),
+(\fBhtm\fR, \fBhtml5\fR), \fBmarkdown\fR (\fBmd\fR),
 \fBini\fR (\fBcfg\fR), \fBdotenv\fR (\fBenv\fR), \fBproperties\fR (\fBprops\fR,
 \fBjava\-properties\fR),
 \fBlua\fR (\fBlua5.4\fR, \fBlua\-config\fR).
 .TP
 .B Tabular, columnar, spreadsheet & binary formats
 \fBcsv\fR, \fBtsv\fR (\fBtab\fR), \fBcbor\fR, \fBmsgpack\fR (\fBmp\fR,
-\fBmpk\fR, \fBmsgpk\fR),
-\fBparquet\fR (\fBpq\fR, \fBparq\fR), \fBarrow\fR (\fBarrow\-ipc\fR,
+\fBmpk\fR, \fBmsgpk\fR), \fBprotobuf\fR (\fBpb\fR, \fBbinpb\fR),
+\fBtextproto\fR (\fBtxtpb\fR, \fBpbtxt\fR), \fBsqlite\fR (\fBsqlite3\fR, \fBdb\fR),
+\fBparquet\fR (\fBpq\fR, \fBparq\fR), \fBorc\fR, \fBavro\fR (\fBavro\-ocf\fR),
+\fBarrow\fR (\fBarrow\-ipc\fR,
 \fBarrow:file\fR,
 \fBarrow:stream\fR, \fBarrows\fR, \fBipc\fR, \fBfeather\fR), \fBsty\fR
 (\fBstyf\fR),
@@ -178,14 +184,12 @@ and UTF\-16/UTF\-32/Latin\-1/Windows\-1252 inputs can be transcoded to UTF\-8.
 .TP
 .B Output\-only renderers (\-\-to)
 \fBtable\fR (aligned terminal table, shorthand \fB\-\-table\fR),
-\fBmarkdown\fR (\fBmd\fR, GitHub\-Flavored Markdown table), and \fBraw\fR
+\fBmarkdown\fR (\fBmd\fR, GFM table for tabular data or full Markdown for markup), and \fBraw\fR
 (unquoted raw strings).
 .PP
-Writing binary formats (\fBcbor\fR, \fBmsgpack\fR, \fBparquet\fR, \fBarrow\fR,
-\fBsty\fR,
-\fBxlsx\fR, \fBods\fR) directly to a TTY is refused unless \fB\-\-force\fR is
-set or output
-is redirected / written via \fB\-o\fR.
+Writing binary formats (\fBcbor\fR, \fBmsgpack\fR, \fBprotobuf\fR, \fBparquet\fR, \fBorc\fR,
+\fBavro\fR, \fBarrow\fR, \fBsty\fR, \fBxlsx\fR, \fBods\fR) directly to a TTY is refused unless
+\fB\-\-force\fR is set or output is redirected / written via \fB\-o\fR.
 .SH OPTIONS
 .SS General & Output Formatting
 .TP
@@ -648,7 +652,7 @@ Format or transcode between structured formats with optional \fB\-i\fR,
 \fB\-\-check\fR, or \fB\-\-diff\fR.
 .TP
 .B edit
-Apply lossless CST edits across 12 formats (including HTML5) using
+Apply lossless CST edits across 13 formats (including HTML5 and Textproto) using
 \fB\-\-jq\fR edit syntax (\fB.a.b =
 v\fR, \fBadd\fR,
 \fBdel\fR, \fBrename\fR, JSON Patch arrays, \fB|\fR pipelines) or \fB\-\-sq\fR
@@ -675,6 +679,10 @@ Perform guarded 3\-way semantic CST merge of \fIBASE OURS THEIRS\fR.
 .TP
 .B inspect
 Zero\-scan O(1) metadata and schema inspection of footers/headers.
+.TP
+.B outline
+Budget\-bounded structural outline with exact copyable paths across tree,
+stream, and columnar formats.
 .TP
 .B db
 Manage embedded ACID/MVCC \fB.dbsty/\fR databases: \fBinit\fR, \fBimport\fR,

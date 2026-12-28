@@ -933,6 +933,99 @@ pub fn run_cli_suites(
             &cmds,
             cfg,
         )?);
+
+        // Phase 2 columnar & SQLite CLI queries
+        let orc_p = fixtures_dir.join("table.orc");
+        if orc_p.exists() {
+            let orc_len = file_len(&orc_p)?;
+            let orc_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec![
+                    "--sql".into(),
+                    "SELECT dept, SUM(score) FROM _ GROUP BY dept ORDER BY dept".into(),
+                    "--to".into(),
+                    "csv".into(),
+                    p(&orc_p),
+                ],
+                stdin_file: None,
+                parity_mode: ParityMode::SortedTableHash,
+            }];
+            cases.push(run_cli_case(
+                "cli_tabular",
+                "orc_groupby_50k",
+                "ORC v0.12 SQL GROUP BY dept SUM(score) over 50k rows",
+                orc_len,
+                &orc_cmds,
+                cfg,
+            )?);
+        }
+
+        let avro_p = fixtures_dir.join("table.avro");
+        if avro_p.exists() {
+            let avro_len = file_len(&avro_p)?;
+            let avro_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec![
+                    "--sql".into(),
+                    "SELECT dept, SUM(score) FROM _ GROUP BY dept ORDER BY dept".into(),
+                    "--to".into(),
+                    "csv".into(),
+                    p(&avro_p),
+                ],
+                stdin_file: None,
+                parity_mode: ParityMode::SortedTableHash,
+            }];
+            cases.push(run_cli_case(
+                "cli_tabular",
+                "avro_groupby_50k",
+                "Avro OCF SQL GROUP BY dept SUM(score) over 50k rows",
+                avro_len,
+                &avro_cmds,
+                cfg,
+            )?);
+        }
+
+        let sq_tbl = fixtures_dir.join("table.sqlite");
+        if sq_tbl.exists() {
+            let sq_len = file_len(&sq_tbl)?;
+            let mut sq_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec![
+                    "--sql".into(),
+                    "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept".into(),
+                    "--to".into(),
+                    "csv".into(),
+                    p(&sq_tbl),
+                ],
+                stdin_file: None,
+                parity_mode: ParityMode::SortedTableHash,
+            }];
+            if has_bin("sqlite3") {
+                sq_cmds.push(CmdSpec {
+                    tool: "sqlite3",
+                    program: "sqlite3".into(),
+                    args: vec![
+                        "-csv".into(),
+                        "-header".into(),
+                        p(&sq_tbl),
+                        "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept;".into(),
+                    ],
+                    stdin_file: None,
+                    parity_mode: ParityMode::SortedTableHash,
+                });
+            }
+            cases.push(run_cli_case(
+                "cli_tabular",
+                "sqlite_groupby_50k",
+                "SQLite 3 SQL GROUP BY dept SUM(score) over 50k rows (stury vs sqlite3)",
+                sq_len,
+                &sq_cmds,
+                cfg,
+            )?);
+        }
     }
 
     // =========================================================================
@@ -1120,6 +1213,46 @@ pub fn run_cli_suites(
             &cmds,
             cfg,
         )?);
+
+        let md_p = fixtures_dir.join("config.md");
+        if md_p.exists() {
+            let md_len = file_len(&md_p)?;
+            let md_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec!["--css".into(), "h2 text{}".into(), p(&md_p)],
+                stdin_file: None,
+                parity_mode: ParityMode::LineCount,
+            }];
+            cases.push(run_cli_case(
+                "cli_markup_config",
+                "markdown_headings_500",
+                "Markdown CSS selector `h2 text{}` extraction (500 sections)",
+                md_len,
+                &md_cmds,
+                cfg,
+            )?);
+        }
+
+        let tp_p = fixtures_dir.join("config.textproto");
+        if tp_p.exists() {
+            let tp_len = file_len(&tp_p)?;
+            let tp_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec!["--jq".into(), ".services | length".into(), p(&tp_p)],
+                stdin_file: None,
+                parity_mode: ParityMode::FirstInt,
+            }];
+            cases.push(run_cli_case(
+                "cli_markup_config",
+                "textproto_extract_1500",
+                "Textproto query `.services | length` (1,500 messages)",
+                tp_len,
+                &tp_cmds,
+                cfg,
+            )?);
+        }
     }
 
     // =========================================================================
@@ -1180,6 +1313,31 @@ pub fn run_cli_suites(
             "Structured --peg extraction of status & latency_ms across 35k access.log lines",
             log_len,
             &peg_cmds,
+            cfg,
+        )?);
+
+        // 4c. Native logfmt SQL 5xx count across 20k lines
+        let lf_p = fixtures_dir.join("app.logfmt");
+        let lf_len = file_len(&lf_p)?;
+        let lf_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec![
+                "--from".into(),
+                "logfmt".into(),
+                "--sql".into(),
+                "SELECT COUNT(*) FROM _ WHERE status >= 500".into(),
+                p(&lf_p),
+            ],
+            stdin_file: None,
+            parity_mode: ParityMode::FirstInt,
+        }];
+        cases.push(run_cli_case(
+            "cli_regex_log",
+            "logfmt_5xx_20k",
+            "Native logfmt SQL COUNT(*) WHERE status >= 500 across 20k lines",
+            lf_len,
+            &lf_cmds,
             cfg,
         )?);
     }

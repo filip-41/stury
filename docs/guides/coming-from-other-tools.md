@@ -198,6 +198,18 @@ name = "billing"
 version = "0.7.0" # bump on release
 ```
 
+## Coming from `sqlite3`, `protoc`, `avro-tools`, `orc-tools`, or `pandoc`
+
+| Task | Specialized tool | `stury` |
+| --- | --- | --- |
+| Read-only query or export from SQLite | `sqlite3 -csv app.sqlite "SELECT * FROM users"` | `stury --sql 'SELECT * FROM users' --to csv app.sqlite` |
+| Join SQLite table with Parquet or CSV | *(import first)* | `stury --sql 'SELECT * FROM users u JOIN ext e ON u.id = e.id' --with ext=ext.parquet app.sqlite` |
+| Decode protobuf wire bytes with `.proto` | `protoc --decode=pkg.Msg service.proto < msg.pb` | `stury fmt --from protobuf --proto service.proto --proto-message pkg.Msg --to textproto msg.pb` |
+| Encode textproto to protobuf wire | `protoc --encode=pkg.Msg service.proto < msg.textproto` | `stury fmt --from textproto --proto service.proto --proto-message pkg.Msg --to protobuf msg.textproto` |
+| Convert Avro OCF to JSON or inspect schema | `avro-tools tojson events.avro` / `getschema` | `stury fmt --to ndjson events.avro` / `stury inspect events.avro` |
+| Inspect or query Apache ORC v0.12 | `orc-tools meta data.orc` / `data` | `stury inspect data.orc` / `stury --sql 'SELECT * FROM _ LIMIT 10' data.orc` |
+| Convert Markdown to HTML or query headings | `pandoc README.md -t html` | `stury fmt --to html README.md` / `stury --css 'h2 text{}' README.md` |
+
 ## When you may still prefer a specialized tool
 
 One multi-format binary is convenient, not a replacement for every specialized engine. You will still want dedicated tools in several situations:

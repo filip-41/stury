@@ -19,7 +19,7 @@ The core crate (`src/`) enforces a 12-layer acyclic dependency graph verified on
           │
           ├───────────────────────────┬───────────────────────────┐
    Query Languages (`src/lang/*`)  Execution Engine (`src/engine/*`)  Formats (`src/formats/*`)
-   (sq, jq, sql, jsonpath,         (push morsel pipeline, hash        (23 FormatIds / 20 families,
+   (sq, jq, sql, jsonpath,         (push morsel pipeline, hash        (30 FormatIds / 23 groups,
     xpath, css, peg)                agg/join, window, sort, JqVm)      single `dispatch` gateway)
           │                           │                           │
           └──────────────┬────────────┘                           │
@@ -75,7 +75,7 @@ Different workloads pay very different costs, so `stury` separates four data rep
 - **Streaming sink and flat tape (`model::tape`, `model::sink`, `model::facts`):** `DemandSink` walks input bytes with zero DOM allocation and supports `SkipSubtree`, `SkipRestOfContainer`, and `Abort`. When a tree is needed, `TreeTape` stores flat 16-byte nodes referencing validated input spans. Format-specific metadata (comments, YAML tags/anchors, XML attributes/namespaces/PI/CDATA/DOCTYPE, CBOR tags, MessagePack extensions, HCL templates) lives in an optional `TreeFacts` side-table so JSON and tabular scans pay zero overhead for it.
 - **Lossless CST (`model::cst`, feature `cst`):** Contiguous `CstTree` with `SourceBuf` (UTF-8, UTF-8 BOM, UTF-16 LE/BE, CRLF) and `TriviaPiece` attachments. Built only for editing, formatting, and 3-way merging, never for read-only queries.
 - **Columnar vectors (`model::columnar`, feature `__columnar`):** Arrow-compatible 2,048-row `VectorBatch` / `OwnedBatch` with `ColumnVector`, `ValidityBitmap`, 16-byte `StringView` (inlining strings up to 12 bytes), dictionary encoding, `LogicalType` (`Decimal128`, `Date32`, `Timestamp64`, `Variant`, `Struct`, `List`), Parquet `Variant` v1 framing, and sketches (`UltraLogLog`, `FlatKll`, `DdSketch`, `Sbbf256`).
-- **Capability matrix (`model::format`):** Static `FormatId` (23 variants), `FormatCaps`, `CapFlags`, `Duplicates`, and `RecordFraming`. Higher layers check capabilities rather than hardcoding format names.
+- **Capability matrix (`model::format`):** Static `FormatId` (30 variants), `FormatCaps`, `CapFlags`, `Duplicates`, and `RecordFraming`. Higher layers check capabilities rather than hardcoding format names.
 
 ### 4. Streaming I/O (`src/io`)
 
@@ -83,19 +83,24 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 
 ### 5. Formats (`src/formats`)
 
-23 `FormatId` values across 17 format groups sit behind one dispatch gateway (`formats::dispatch`) and a non-draining sniffer (`formats::detect`):
+30 `FormatId` values across 23 format groups sit behind one dispatch gateway (`formats::dispatch`) and a non-draining sniffer (`formats::detect`):
 
 | Family | `FormatId` variants | Feature | Capabilities |
 | --- | --- | --- | --- |
 | JSON | `Json`, `Jsonc`, `Json5`, `Ndjson`, `Rfc7464` | `fmt-json` | Parallel scan, streaming, CST (`Json`/`Jsonc`/`Json5`), tabular (`Ndjson`) |
+| Logfmt / CLF | `Logfmt` | `fmt-logfmt` | Streaming, zero-DOM `DemandSink`, CLF/Combined access logs, tabular batches |
 | CSV / TSV | `Csv`, `Tsv` | `fmt-csv` | Parallel scan, multi-offset sniffer, tabular batches |
 | Apache Parquet | `Parquet` | `fmt-parquet` | Parallel `ReadAt`, Page Index, Bloom filters, VARIANT v1 |
+| Apache ORC | `Orc` | `fmt-orc` | Parallel `ReadAt`, stripe zone maps, RLEv1/RLEv2, `DICTIONARY_V2` |
 | Apache Arrow IPC | `ArrowIpc` | `fmt-arrow` | Parallel `ReadAt`, file & stream IPC, zero-copy C Data/Stream |
+| Apache Avro OCF | `Avro` | `fmt-avro` | Streaming `ReadAt` & `ByteRead`, `null`/`deflate`/`snappy`/`zstandard` codecs, logical types |
 | Native `.sty` | `Sty` | `fmt-sty` | `STYF v1.0` encoding cascades, VARIANT shredding, optional CST slab |
+| SQLite 3 | `Sqlite` | `fmt-sqlite` | Pure-Rust read-only `ReadAt` B-tree reader, `WITHOUT ROWID`, overflow chains, UTF-16 |
 | Spreadsheets | `Xlsx`, `Ods` | `fmt-sheet` | Streaming sheet reader, formula engine, cell writeback |
 | YAML | `Yaml` | `fmt-yaml` | YAML 1.2 multi-doc, anchors/aliases, CST, expansion budgets |
 | XML | `Xml` | `fmt-xml` | Iterative XML 1.0/1.1, namespaces, CST, virtual arrays |
 | HTML5 | `Html` | `fmt-html` | HTML5 tokenizer, tree builder, CST editor, streaming rewriter |
+| Markdown | `Markdown` | `fmt-markdown` | CommonMark / GFM markup tree, style facts, streaming writer & GFM batch table writer |
 | TOML | `Toml` | `fmt-config` | TOML 1.0/1.1, native temporals, CST |
 | HCL | `Hcl` | `fmt-config` | HCL2 blocks/attributes/templates, CST |
 | INI | `Ini` | `fmt-config` | Sections, key-value pairs, CST |
@@ -104,8 +109,9 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 | Lua | `Lua` | `fmt-config` | Data-only Lua tables, CST |
 | CBOR | `Cbor` | `fmt-binary` | RFC 8949 streaming multi-doc, tags, raw numerics |
 | MessagePack | `MsgPack` | `fmt-binary` | Streaming multi-doc, ext types, timestamps |
+| Protobuf / Textproto | `Protobuf`, `Textproto` | `fmt-protobuf` | Wire binary (`.pb`), `.proto` proto2/proto3 schema, schemaless fallback, lossless TextFormat CST |
 
-*(The 17 format groups above map 1-to-1 to the 17 format directories under `src/formats/` and encompass all 23 `FormatId` discriminants.)*
+*(The 23 format groups above map 1-to-1 to the 23 format directories under `src/formats/` and encompass all 30 `FormatId` discriminants.)*
 
 ### 6. IR, query frontends, and execution engine (`src/ir`, `src/lang`, `src/engine`)
 
@@ -143,8 +149,10 @@ Disable default features (`default-features = false`) for `no_std + alloc` and `
 | `fmt-json` | JSON, JSONC, JSON5, NDJSON, RFC 7464, `SturyDecode`/`SturyEncode` traits | Yes | Yes |
 | `fmt-csv` | CSV / TSV streaming & parallel scanners + sniffer | Yes | Yes |
 | `fmt-parquet` | Apache Parquet reader/writer + Page Index + Bloom + VARIANT | Yes | Yes |
+| `fmt-orc` | Apache ORC v0.12 reader/writer + stripe pruning + RLEv1/v2 | Yes | Yes |
 | `fmt-arrow` | Apache Arrow IPC file & stream reader/writer | Yes | Yes |
 | `fmt-sty` | Native `.sty` (`STYF v1.0`) container reader/writer | Yes | Yes |
+| `fmt-sqlite` | Pure-Rust read-only SQLite 3 database reader | Yes | Yes |
 | `dbsty` | Embedded `.dbsty/` ACID/MVCC database (implies `fmt-sty`) | Yes | Yes |
 | `fmt-sheet` | Excel (`.xlsx`/`.xlsm`) and OpenDocument (`.ods`) | Yes | Yes |
 | `fmt-yaml`, `fmt-xml`, `fmt-html` | YAML, XML, HTML5 | Yes | Yes |

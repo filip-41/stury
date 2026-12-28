@@ -79,7 +79,7 @@ stury mcp --baseline-root /path/to/repo --max-cache 256 --max-request-bytes 8388
 
 `stury mcp` runs over standard input and standard output (`--socket` is not supported for MCP; see the [REPL and `serve` daemon guide](./repl-and-daemon.md) if you need a Unix socket server).
 
-The server auto-detects newline-delimited JSON-RPC 2.0 and LSP-style `Content-Length: N\r\n\r\n` framing per message, replying in whichever framing the client sent. It negotiates MCP protocol versions `2025-03-26` and `2024-11-05` (falling back to `2024-11-05` on unknown versions) and implements `initialize`, `notifications/initialized` (plus any other `notifications/*`, with no reply), `ping`, `tools/list`, and `tools/call`.
+The server auto-detects newline-delimited JSON-RPC 2.0 and LSP-style `Content-Length: N\r\n\r\n` framing per message over stdio, replying in whichever framing the client sent, and also supports opt-in loopback-only Streamable HTTP (`stury mcp --http 127.0.0.1:PORT`, serving `POST /mcp` with strict `Origin` checks). It negotiates MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` (negotiating to `2025-11-25` on unknown or newer versions) and implements `initialize`, `notifications/initialized` (plus any other `notifications/*`, with no reply), `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, and `prompts/get`.
 
 You can test the server directly from your shell by piping newline-delimited JSON-RPC messages:
 
@@ -95,7 +95,7 @@ printf '%s\n' \
 The first two replies look like this (followed by the full tool list for `id: 3`):
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"stury","version":"0.6.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"stury","version":"0.6.0"}}}
 {"jsonrpc":"2.0","id":2,"result":{}}
 ```
 
@@ -131,7 +131,7 @@ Errors fall into two categories:
 
 ## Available tools
 
-`stury mcp` exposes 11 tools. Every tool that reads a document accepts either inline content (`data` or `raw`) or a workspace-jailed file path (`path`, `old_path`, `new_path`, `schema_path`, `base_path`, `ours_path`, `theirs_path`). When a file path is provided and no explicit format is given, `stury` detects the format from the filename extension or content.
+`stury mcp` exposes 13 tools. Every tool that reads a document accepts either inline content (`data` or `raw`) or a workspace-jailed file path (`path`, `old_path`, `new_path`, `schema_path`, `base_path`, `ours_path`, `theirs_path`). When a file path is provided and no explicit format is given, `stury` detects the format from the filename extension or content.
 
 ### Reading, querying, and inspecting
 
@@ -209,8 +209,8 @@ Examples of `tools/call` arguments:
 
 Format coverage:
 
-- `stury_edit` and `stury_patch` preserve comments and untouched formatting across YAML, TOML, JSON, JSONC, JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, XLSX, and ODS. On XLSX and ODS workbooks, pass `sheet` (worksheet name or 0-based index) with `filter` or `patch` (`merge_patch` is not supported on spreadsheets).
-- `stury_merge` performs lossless 3-way merges across the 11 text config and markup formats (JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua). Valid `strategy` values are `strict` (default), `ours`, `theirs`, and `conflict-markers`.
+- `stury_edit` and `stury_patch` preserve comments and untouched formatting across YAML, TOML, JSON, JSONC, JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, Textproto, XLSX, and ODS. On XLSX and ODS workbooks, pass `sheet` (worksheet name or 0-based index) with `filter` or `patch` (`merge_patch` is not supported on spreadsheets).
+- `stury_merge` performs lossless 3-way merges across the 12 text config and markup formats (JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, Textproto). Valid `strategy` values are `strict` (default), `ours`, `theirs`, and `conflict-markers`.
 
 Examples of `tools/call` arguments:
 

@@ -505,7 +505,12 @@ fn scan_number_end(b: &[u8], start: usize) -> Result<usize, EE> {
     Ok(p)
 }
 
-fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
+fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, (EE, usize)> {
+    let mut err_pos = 0usize;
+    lex_lua_inner(b, &mut err_pos).map_err(|e| (e, err_pos))
+}
+
+fn lex_lua_inner(b: &[u8], err_pos: &mut usize) -> Result<Vec<LTok>, EE> {
     let (n, mut pos, mut pending, mut toks) = (b.len(), 0usize, Vec::new(), Vec::<LTok>::new());
     if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
         pending.push(Tp::new(TrK::Other, false, 0, 3)?);
@@ -554,6 +559,7 @@ fn lex_lua(b: &[u8]) -> Result<Vec<LTok>, EE> {
             return Ok(toks);
         }
         let (start, ch) = (pos, b[pos]);
+        *err_pos = start;
         let (tk, flags, end) = match ch {
             b'{' | b'}' | b']' | b',' | b';' => (TK::PUNCT, 0, pos + 1),
             b'=' if b.get(pos + 1) != Some(&b'=') => (TK::PUNCT, 0, pos + 1),
@@ -634,241 +640,277 @@ pub fn parse_lua_cst(src: SourceBuf) -> Result<CstTree, EE> {
 
 /// Strictly iterative lossless Lua 5.4 data-table CST parser with depth & node budgets.
 pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<CstTree, EE> {
+    parse_lua_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_lua_cst_with_options_offset(
+    src: SourceBuf,
+    opts: LuaOptions,
+) -> Result<CstTree, (EE, usize)> {
     let raw = src.as_bytes().to_vec();
     let (b, toks) = (raw.as_slice(), lex_lua(raw.as_slice())?);
+    let mut err_ti = 0usize;
+    parse_lua_tokens(src, b, &toks, &mut err_ti, opts).map_err(|e| {
+        let off = toks.get(err_ti).map_or(b.len(), |t| t.start);
+        (e, off)
+    })
+}
+
+fn parse_lua_tokens(
+    src: SourceBuf,
+    b: &[u8],
+    toks: &[LTok],
+    err_ti: &mut usize,
+    opts: LuaOptions,
+) -> Result<CstTree, EE> {
     let mut builder = CstBuilder::new(FormatId::Lua, src);
     builder.start_node(SK::ROOT, 0, 0)?;
     let (mut ti, mut used, mut depth) = (0usize, 0usize, 0usize);
-    let (mut bound, mut pending_bind): (BTreeSet<&[u8]>, Option<&[u8]>) = (BTreeSet::new(), None);
-    let is_p = |idx: usize, ch: u8| {
-        toks.get(idx)
-            .is_some_and(|t| t.tk == TK::PUNCT && b[t.start] == ch)
-    };
-    macro_rules! emit {
-        ($tk:expr) => {{
-            push_ltok(&mut builder, &toks[ti], $tk)?;
-            ti += 1;
-        }};
-        () => {{
-            let tk = toks[ti].tk;
-            emit!(tk);
-        }};
-    }
-    macro_rules! bump {
-        () => {{
-            if opts.max_nodes != 0 {
-                used += 1;
-                if used > opts.max_nodes {
-                    return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
-                }
-            }
-        }};
-    }
-    macro_rules! word {
-        () => {
-            &b[toks[ti].start..toks[ti].end]
+    let mut body = || -> Result<(), EE> {
+        let (mut bound, mut pending_bind): (BTreeSet<&[u8]>, Option<&[u8]>) =
+            (BTreeSet::new(), None);
+        let is_p = |idx: usize, ch: u8| {
+            toks.get(idx)
+                .is_some_and(|t| t.tk == TK::PUNCT && b[t.start] == ch)
         };
-    }
-
-    if toks[ti].tk == TK::EOF {
-        builder.start_node(SK::OBJECT, 0, 0)?;
-        builder.finish_node()?;
-        push_ltok(&mut builder, &toks[ti], TK::EOF)?;
-        builder.finish_node()?;
-        return Ok(builder.finish()?);
-    }
-    let has_return = {
-        let mut d = 0usize;
-        toks.iter().any(|t| match t.tk {
-            TK::PUNCT if b[t.start] == b'{' => {
-                d += 1;
-                false
-            }
-            TK::PUNCT if b[t.start] == b'}' => {
-                d = d.saturating_sub(1);
-                false
-            }
-            TK::IDENT if d == 0 && &b[t.start..t.end] == b"return" => true,
-            _ => false,
-        })
-    };
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum FKind {
-        Table,
-        TopAssigns,
-        Preamble,
-    }
-    let (mut frames, mut want_val): (Vec<(FKind, bool, bool)>, bool) = (Vec::new(), false);
-    macro_rules! next_preamble {
-        () => {{
-            while is_p(ti, b';') {
-                emit!(TK::PUNCT);
-            }
-            if toks[ti].tk == TK::IDENT && word!() == b"return" {
-                emit!(TK::DIRECTIVE);
-                want_val = true;
-            } else {
-                builder.start_node(SK::ENTRY, 0, 0)?;
-                if toks[ti].tk == TK::IDENT && word!() == b"local" {
-                    emit!(TK::DIRECTIVE);
-                }
-                if toks[ti].tk != TK::IDENT || is_lua_keyword(word!()) {
-                    return Err(EE::SyntaxError);
-                }
-                pending_bind = Some(word!());
-                emit!(TK::IDENT);
-                if !is_p(ti, b'=') {
-                    return Err(EE::SyntaxError);
-                }
-                emit!(TK::PUNCT);
-                frames.push((FKind::Preamble, false, true));
-                want_val = true;
-            }
-        }};
-    }
-    if has_return {
-        next_preamble!();
-    } else if is_p(ti, b'{') {
-        want_val = true;
-    } else if toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) {
-        depth = 1;
-        if opts.max_depth != 0 && depth > opts.max_depth {
-            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        macro_rules! fail {
+            ($e:expr) => {{
+                *err_ti = ti;
+                return Err($e);
+            }};
         }
-        builder.start_node(SK::OBJECT, 0, 0)?;
-        frames.push((FKind::TopAssigns, false, false));
-    } else {
-        return Err(EE::SyntaxError);
-    }
-
-    loop {
-        if want_val {
-            want_val = false;
-            bump!();
-            if is_p(ti, b'{') {
-                depth += 1;
-                if opts.max_depth != 0 && depth > opts.max_depth {
-                    return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
-                }
-                builder.start_node(SK::OBJECT, NF::FLOW, 0)?;
-                emit!(TK::PUNCT);
-                frames.push((FKind::Table, false, false));
-            } else if matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL | TK::NULL)
-                || (toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) && bound.contains(word!()))
-            {
-                builder.start_node(SK::SCALAR, 0, 0)?;
-                emit!();
-                builder.finish_node()?;
-            } else {
-                return Err(EE::SyntaxError);
-            }
-            continue;
+        macro_rules! emit {
+            ($tk:expr) => {{
+                *err_ti = ti;
+                push_ltok(&mut builder, &toks[ti], $tk)?;
+                ti += 1;
+            }};
+            () => {{
+                let tk = toks[ti].tk;
+                emit!(tk);
+            }};
         }
-        let Some(&mut (kind, ref mut saw, ref mut in_e)) = frames.last_mut() else {
-            while is_p(ti, b';') {
-                emit!(TK::PUNCT);
-            }
-            if toks[ti].tk != TK::EOF {
-                return Err(EE::SyntaxError);
-            }
-            break;
+        macro_rules! bump {
+            () => {{
+                if opts.max_nodes != 0 {
+                    used += 1;
+                    if used > opts.max_nodes {
+                        fail!(EE::Limit(CstLimitError::NodeLimitExceeded));
+                    }
+                }
+            }};
+        }
+        macro_rules! word {
+            () => {
+                &b[toks[ti].start..toks[ti].end]
+            };
+        }
+
+        if toks[ti].tk == TK::EOF {
+            builder.start_node(SK::OBJECT, 0, 0)?;
+            builder.finish_node()?;
+            push_ltok(&mut builder, &toks[ti], TK::EOF)?;
+            return Ok(());
+        }
+        let has_return = {
+            let mut d = 0usize;
+            toks.iter().any(|t| match t.tk {
+                TK::PUNCT if b[t.start] == b'{' => {
+                    d += 1;
+                    false
+                }
+                TK::PUNCT if b[t.start] == b'}' => {
+                    d = d.saturating_sub(1);
+                    false
+                }
+                TK::IDENT if d == 0 && &b[t.start..t.end] == b"return" => true,
+                _ => false,
+            })
         };
-        match kind {
-            FKind::Preamble => {
-                if is_p(ti, b';') {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FKind {
+            Table,
+            TopAssigns,
+            Preamble,
+        }
+        let (mut frames, mut want_val): (Vec<(FKind, bool, bool)>, bool) = (Vec::new(), false);
+        macro_rules! next_preamble {
+            () => {{
+                while is_p(ti, b';') {
                     emit!(TK::PUNCT);
                 }
-                builder.finish_node()?;
-                frames.pop();
-                if let Some(name) = pending_bind.take() {
-                    bound.insert(name);
+                if toks[ti].tk == TK::IDENT && word!() == b"return" {
+                    emit!(TK::DIRECTIVE);
+                    want_val = true;
+                } else {
+                    builder.start_node(SK::ENTRY, 0, 0)?;
+                    if toks[ti].tk == TK::IDENT && word!() == b"local" {
+                        emit!(TK::DIRECTIVE);
+                    }
+                    if toks[ti].tk != TK::IDENT || is_lua_keyword(word!()) {
+                        fail!(EE::SyntaxError);
+                    }
+                    pending_bind = Some(word!());
+                    emit!(TK::IDENT);
+                    if !is_p(ti, b'=') {
+                        fail!(EE::SyntaxError);
+                    }
+                    emit!(TK::PUNCT);
+                    frames.push((FKind::Preamble, false, true));
+                    want_val = true;
                 }
-                next_preamble!();
+            }};
+        }
+        if has_return {
+            next_preamble!();
+        } else if is_p(ti, b'{') {
+            want_val = true;
+        } else if toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) {
+            depth = 1;
+            if opts.max_depth != 0 && depth > opts.max_depth {
+                fail!(EE::Limit(CstLimitError::DepthExceeded));
             }
-            FKind::TopAssigns => {
-                if *in_e {
+            builder.start_node(SK::OBJECT, 0, 0)?;
+            frames.push((FKind::TopAssigns, false, false));
+        } else {
+            fail!(EE::SyntaxError);
+        }
+
+        loop {
+            if want_val {
+                want_val = false;
+                bump!();
+                if is_p(ti, b'{') {
+                    depth += 1;
+                    if opts.max_depth != 0 && depth > opts.max_depth {
+                        fail!(EE::Limit(CstLimitError::DepthExceeded));
+                    }
+                    builder.start_node(SK::OBJECT, NF::FLOW, 0)?;
+                    emit!(TK::PUNCT);
+                    frames.push((FKind::Table, false, false));
+                } else if matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL | TK::NULL)
+                    || (toks[ti].tk == TK::IDENT
+                        && !is_lua_keyword(word!())
+                        && bound.contains(word!()))
+                {
+                    builder.start_node(SK::SCALAR, 0, 0)?;
+                    emit!();
+                    builder.finish_node()?;
+                } else {
+                    fail!(EE::SyntaxError);
+                }
+                continue;
+            }
+            let Some(&mut (kind, ref mut saw, ref mut in_e)) = frames.last_mut() else {
+                while is_p(ti, b';') {
+                    emit!(TK::PUNCT);
+                }
+                if toks[ti].tk != TK::EOF {
+                    fail!(EE::SyntaxError);
+                }
+                break;
+            };
+            match kind {
+                FKind::Preamble => {
                     if is_p(ti, b';') {
                         emit!(TK::PUNCT);
                     }
                     builder.finish_node()?;
-                    *in_e = false;
-                }
-                while is_p(ti, b';') {
-                    emit!(TK::PUNCT);
-                }
-                if toks[ti].tk == TK::EOF {
-                    builder.finish_node()?;
                     frames.pop();
-                    break;
+                    if let Some(name) = pending_bind.take() {
+                        bound.insert(name);
+                    }
+                    next_preamble!();
                 }
-                if toks[ti].tk != TK::IDENT || is_lua_keyword(word!()) {
-                    return Err(EE::SyntaxError);
-                }
-                bump!();
-                builder.start_node(SK::MEMBER, 0, 0)?;
-                emit!(TK::IDENT);
-                if !is_p(ti, b'=') {
-                    return Err(EE::SyntaxError);
-                }
-                emit!(TK::PUNCT);
-                (*in_e, want_val) = (true, true);
-            }
-            FKind::Table => {
-                if *in_e {
-                    if is_p(ti, b',') || is_p(ti, b';') {
+                FKind::TopAssigns => {
+                    if *in_e {
+                        if is_p(ti, b';') {
+                            emit!(TK::PUNCT);
+                        }
+                        builder.finish_node()?;
+                        *in_e = false;
+                    }
+                    while is_p(ti, b';') {
                         emit!(TK::PUNCT);
+                    }
+                    if toks[ti].tk == TK::EOF {
                         builder.finish_node()?;
-                        (*in_e, *saw) = (false, false);
-                    } else if is_p(ti, b'}') {
-                        builder.finish_node()?;
+                        frames.pop();
+                        break;
+                    }
+                    if toks[ti].tk != TK::IDENT || is_lua_keyword(word!()) {
+                        fail!(EE::SyntaxError);
+                    }
+                    bump!();
+                    builder.start_node(SK::MEMBER, 0, 0)?;
+                    emit!(TK::IDENT);
+                    if !is_p(ti, b'=') {
+                        fail!(EE::SyntaxError);
+                    }
+                    emit!(TK::PUNCT);
+                    (*in_e, want_val) = (true, true);
+                }
+                FKind::Table => {
+                    if *in_e {
+                        if is_p(ti, b',') || is_p(ti, b';') {
+                            emit!(TK::PUNCT);
+                            builder.finish_node()?;
+                            (*in_e, *saw) = (false, false);
+                        } else if is_p(ti, b'}') {
+                            builder.finish_node()?;
+                            emit!(TK::PUNCT);
+                            builder.finish_node()?;
+                            frames.pop();
+                            depth -= 1;
+                            continue;
+                        } else {
+                            fail!(EE::SyntaxError);
+                        }
+                    }
+                    if is_p(ti, b'}') {
                         emit!(TK::PUNCT);
                         builder.finish_node()?;
                         frames.pop();
                         depth -= 1;
                         continue;
+                    }
+                    if *saw {
+                        fail!(EE::SyntaxError);
+                    }
+                    bump!();
+                    if is_p(ti, b'[') {
+                        builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
+                        emit!(TK::PUNCT);
+                        if !matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL) {
+                            fail!(EE::SyntaxError);
+                        }
+                        emit!();
+                        if !is_p(ti, b']') {
+                            fail!(EE::SyntaxError);
+                        }
+                        emit!(TK::PUNCT);
+                        if !is_p(ti, b'=') {
+                            fail!(EE::SyntaxError);
+                        }
+                        emit!(TK::PUNCT);
+                    } else if toks[ti].tk == TK::IDENT
+                        && !is_lua_keyword(word!())
+                        && is_p(ti + 1, b'=')
+                    {
+                        builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
+                        emit!(TK::IDENT);
+                        emit!(TK::PUNCT);
                     } else {
-                        return Err(EE::SyntaxError);
+                        builder.start_node(SK::ITEM, NF::FLOW, 0)?;
                     }
+                    (*in_e, *saw, want_val) = (true, true, true);
                 }
-                if is_p(ti, b'}') {
-                    emit!(TK::PUNCT);
-                    builder.finish_node()?;
-                    frames.pop();
-                    depth -= 1;
-                    continue;
-                }
-                if *saw {
-                    return Err(EE::SyntaxError);
-                }
-                bump!();
-                if is_p(ti, b'[') {
-                    builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
-                    emit!(TK::PUNCT);
-                    if !matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL) {
-                        return Err(EE::SyntaxError);
-                    }
-                    emit!();
-                    if !is_p(ti, b']') {
-                        return Err(EE::SyntaxError);
-                    }
-                    emit!(TK::PUNCT);
-                    if !is_p(ti, b'=') {
-                        return Err(EE::SyntaxError);
-                    }
-                    emit!(TK::PUNCT);
-                } else if toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) && is_p(ti + 1, b'=')
-                {
-                    builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
-                    emit!(TK::IDENT);
-                    emit!(TK::PUNCT);
-                } else {
-                    builder.start_node(SK::ITEM, NF::FLOW, 0)?;
-                }
-                (*in_e, *saw, want_val) = (true, true, true);
             }
         }
-    }
-    push_ltok(&mut builder, &toks[ti], TK::EOF)?;
+        push_ltok(&mut builder, &toks[ti], TK::EOF)?;
+        Ok(())
+    };
+    body()?;
     builder.finish_node()?;
     Ok(builder.finish()?)
 }

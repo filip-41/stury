@@ -622,21 +622,19 @@ fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> Op
         if let Some(ref e) = o.error
             && !e.message.is_empty()
         {
-            let _ = writeln!(io::stderr().lock(), "{e}");
+            let _ = io::stderr().lock().write_all(e.message.as_bytes());
         }
         let _ = out.flush_final();
-        return Ok(Some(RunExit::Code(o.exit_code as u8)));
+        return Ok(Some(RunExit::Code(o.exit_code.max(0) as u8)));
     }
     if let Some(ref e) = o.error {
         let _ = out.flush_final();
         if cancel::is_cancelled() {
             return Err(cancel::cancelled_error());
         }
-        let mut cli_err = E::with_code(e.exit_code as u8, format!("{e}"));
+        let mut cli_err = E::with_code(e.exit_code.max(0) as u8, format!("{e}"));
         if e.kind == JqEvalErrorKind::Memory || e.message.contains("memory limit exceeded") {
-            cli_err = cli_err.with_hint(
-                "pass --max-memory <bytes> to raise the VM memory cap (or --max-memory 0 for unlimited)",
-            );
+            cli_err = cli_err.with_hint("pass --max-memory <bytes> to raise the VM memory cap");
         }
         return Err(cli_err);
     }
@@ -1053,6 +1051,7 @@ pub(super) struct CliLazyInputStream<'a> {
     cur_name: String,
     cur_fidx: i64,
     cur_ln: i64,
+    rewindable: bool,
     fatal_err: Option<E>,
 }
 
@@ -1088,8 +1087,19 @@ impl<'a> CliLazyInputStream<'a> {
             cur_name,
             cur_fidx: 0,
             cur_ln: 1,
+            rewindable: false,
             fatal_err: None,
         })
+    }
+
+    pub(super) fn enable_rewind(&mut self) -> bool {
+        self.rewindable = self.qg.is_none()
+            && !self.files.is_empty()
+            && self.files.iter().all(|f| {
+                f.as_deref()
+                    .is_some_and(|p| p != "-" && std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            });
+        self.rewindable
     }
 
     fn current_doc_ctx_owned(&self) -> (String, i64, i64) {
@@ -1263,7 +1273,7 @@ impl<'a> CliLazyInputStream<'a> {
             f => {
                 let raw =
                     maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, f, &eff)?;
-                let ro = read_opts_from_cli(&eff);
+                let ro = read_opts_from_cli(&eff)?;
                 let items = if eff.dups != CliDupsPolicy::Default {
                     VecDeque::from(parse_docs_with_dups(&raw, f, &name, &ro, eff.dups)?)
                 } else {
@@ -1284,6 +1294,26 @@ impl<'a> CliLazyInputStream<'a> {
 impl JqInputSource for CliLazyInputStream<'_> {
     fn current_location(&self) -> Option<(&str, i64)> {
         Some((self.cur_name.as_str(), self.cur_ln))
+    }
+
+    fn supports_rewind(&self) -> bool {
+        self.rewindable
+    }
+
+    fn rewind(&mut self) -> Result<bool, String> {
+        if !self.rewindable {
+            return Ok(false);
+        }
+        self.active = None;
+        self.next_file = 0;
+        self.raw_slurp_done = false;
+        self.cur_fidx = 0;
+        self.cur_ln = 1;
+        if let Some(first) = self.files.first().and_then(|f| f.as_deref()) {
+            self.cur_name.clear();
+            self.cur_name.push_str(first);
+        }
+        Ok(true)
     }
 
     fn next_input(&mut self, store: &mut VmStore<'_>) -> Result<Option<ValueHandle>, String> {
@@ -2236,7 +2266,7 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
         Item::Doc(raw, f) => {
             let mut idx = 0i64;
             let eff = resolve_opt_for_file(o, project_cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
-            let ro = read_opts_from_cli(&eff);
+            let ro = read_opts_from_cli(&eff)?;
             let bypass_cst =
                 (f == F::Dotenv && eff.expand_env) || (f == F::Toml && eff.toml_spec == Some(0));
             if uses_facts && !bypass_cst && f.caps().flags.contains(C::HAS_CST) {

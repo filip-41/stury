@@ -36,7 +36,14 @@ use crate::model::facts::FactMask;
 use crate::model::{SourceError, SourceErrorKind as SK, write::WriteError};
 
 pub use crate::formats::detect::{CompressionKind, SniffConfidence, SniffResult, TextEncoding};
+#[cfg(feature = "fmt-protobuf")]
+pub use crate::formats::dispatch::ProtoReadOptions;
 pub use crate::formats::dispatch::ReadOptions;
+#[cfg(feature = "fmt-sheet")]
+pub use crate::formats::sheet::{
+    CellCoord, CellEdit, CellValue, PatchOptions as SheetPatchOptions, SheetError, SheetTarget,
+    parse_a1, patch_workbook,
+};
 pub use crate::host::{ByteRead, ByteWrite};
 #[cfg(feature = "__columnar")]
 pub use crate::model::columnar::ScalarValue;
@@ -52,6 +59,14 @@ pub use crate::ops::edit::{
     CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position,
     ValueSpec,
 };
+#[cfg(feature = "__columnar")]
+pub use crate::ops::outline::outline_batches;
+#[cfg(feature = "query-core")]
+pub use crate::ops::outline::outline_table_source;
+pub use crate::ops::outline::{
+    OutlineColumn, OutlineEntry, OutlineError, OutlineKind, OutlineOptions, OutlineReport,
+    PathStyle, outline_bytes, outline_tape, outline_tapes,
+};
 #[cfg(feature = "query-core")]
 pub use crate::ops::query::{QueryEngine, TableSource};
 #[cfg(feature = "schema-validate")]
@@ -61,7 +76,7 @@ pub use crate::ops::schema::{
     load_ddl_schema, load_json_schema, load_schema, validate_json_bytes, validate_tape,
 };
 #[cfg(all(feature = "schema-validate", feature = "fmt-xml"))]
-pub use crate::ops::schema::{load_xsd_schema, validate_xml_bytes};
+pub use crate::ops::schema::{load_dtd_schema, load_xsd_schema, validate_xml_bytes};
 
 /// Coarse error classification returned by top-level [`crate`] facade functions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -236,9 +251,10 @@ impl From<StreamConvertError> for Error {
             StreamConvertError::Source(s) => Error::from(s),
             #[cfg(any(
                 feature = "fmt-json",
+                feature = "fmt-logfmt",
                 all(
                     feature = "__columnar",
-                    any(feature = "fmt-csv", feature = "fmt-arrow")
+                    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
                 )
             ))]
             StreamConvertError::Write(fmt, w) => Error::from(w).tag(fmt),
@@ -304,6 +320,18 @@ const fn sty_kind(e: &crate::formats::sty::StyError) -> ErrorKind {
     }
 }
 
+#[cfg(feature = "fmt-sqlite")]
+const fn sqlite_kind(e: &crate::formats::sqlite::SqliteError) -> ErrorKind {
+    use crate::formats::sqlite::SqliteError as S;
+    match e {
+        S::Io(_) => ErrorKind::Io,
+        S::Unsupported(_) => ErrorKind::UnsupportedFormat,
+        S::OutOfMemory => ErrorKind::LimitExceeded,
+        S::Cancelled => ErrorKind::Cancelled,
+        _ => ErrorKind::Syntax,
+    }
+}
+
 #[cfg(feature = "dbsty")]
 const fn db_kind(e: &crate::ops::store::DbError) -> ErrorKind {
     use crate::ops::store::DbError as D;
@@ -348,6 +376,8 @@ err_from! {
     crate::ops::query::QueryError => |_e| ErrorKind::Query;
     #[cfg(feature = "fmt-sty")]
     crate::formats::sty::StyError => |e| sty_kind(&e), format Some(FormatId::Sty);
+    #[cfg(feature = "fmt-sqlite")]
+    crate::formats::sqlite::SqliteError => |e| sqlite_kind(&e), format Some(FormatId::Sqlite);
     #[cfg(feature = "dbsty")]
     crate::ops::store::DbError => |e| db_kind(&e);
     #[cfg(feature = "dbsty")]
@@ -555,9 +585,10 @@ pub fn convert_stream_with_read_options<R: ByteRead, W: ByteWrite>(
     )? {
         #[cfg(any(
             feature = "fmt-json",
+            feature = "fmt-logfmt",
             all(
                 feature = "__columnar",
-                any(feature = "fmt-csv", feature = "fmt-arrow")
+                any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
             )
         ))]
         StreamConvertOutcome::Done => Ok(()),

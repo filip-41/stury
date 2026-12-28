@@ -16,7 +16,9 @@ use stury::model::write::BinaryFormat as BF;
 use stury::ops::diff::MergeFavor;
 use stury::ops::schema::{PythonStyle as PS, SchemaDialect};
 
-use super::help::{HELP_TOPICS, HelpTopic, parse_help_topic};
+use super::help::{
+    HELP_TOPICS, HelpTopic, parse_db_help_topic, parse_help_topic, parse_schema_help_topic,
+};
 use super::{
     ArgBinding, CONFIG_SUBCMDS, CliDupsPolicy as DP, CliFactsPolicy as FP, CliOptions,
     ColorMode as CM, ConfigSubcmd, DB_INDEX_SUBCMDS, DB_SUBCMDS, DbIndexKindArg, DbIndexSubcmd,
@@ -249,16 +251,79 @@ fn handle_positional(
         && amode == ArgsMode::None
     {
         if s == "help" {
-            let topic =
-                match p.next().map_err(uerr)? {
-                    Some(Value(v)) => {
-                        let t = os_str(v, "help")?;
-                        Some(parse_help_topic(&t).ok_or_else(|| {
-                            unknown_err("unknown help topic", &t, HELP_TOPICS, "")
-                        })?)
+            let reject_extra = |extra: lexopt::Arg| -> Result<(), CliError> {
+                match extra {
+                    Short('h') | Long("help") => Ok(()),
+                    Value(v) => {
+                        let txt = os_str(v, "help")?;
+                        Err(uerr(format!("unexpected argument '{txt}' in help command")))
                     }
-                    _ => None,
-                };
+                    Short(c) => Err(uerr(format!("invalid option '-{c}' in help command"))),
+                    Long(l) => Err(uerr(format!("invalid option '--{l}' in help command"))),
+                }
+            };
+            let topic = match p.next().map_err(uerr)? {
+                Some(Value(v)) => {
+                    let t = os_str(v, "help")?;
+                    let first = parse_help_topic(&t)
+                        .ok_or_else(|| unknown_err("unknown help topic", &t, HELP_TOPICS, ""))?;
+                    let resolved = if let Some(arg2) = p.next().map_err(uerr)? {
+                        if matches!(first, HelpTopic::Db | HelpTopic::Schema)
+                            && let Value(sub_v) = arg2
+                        {
+                            let st = os_str(sub_v, "help")?;
+                            let sub = match first {
+                                HelpTopic::Db => parse_db_help_topic(&st).ok_or_else(|| {
+                                    unknown_err("unknown db subcommand", &st, DB_SUBCMDS, "")
+                                })?,
+                                HelpTopic::Schema => {
+                                    parse_schema_help_topic(&st).ok_or_else(|| {
+                                        unknown_err(
+                                            "unknown schema subcommand",
+                                            &st,
+                                            SCHEMA_SUBCMDS,
+                                            "",
+                                        )
+                                    })?
+                                }
+                                _ => unreachable!(),
+                            };
+                            if let Some(arg3) = p.next().map_err(uerr)? {
+                                if sub == HelpTopic::DbIndex
+                                    && let Value(idx_v) = arg3
+                                {
+                                    let idx_s = os_str(idx_v, "help")?;
+                                    if !DB_INDEX_SUBCMDS.contains(&idx_s.as_str()) {
+                                        return Err(unknown_err(
+                                            "unknown db index subcommand",
+                                            &idx_s,
+                                            DB_INDEX_SUBCMDS,
+                                            "",
+                                        ));
+                                    }
+                                    if let Some(extra) = p.next().map_err(uerr)? {
+                                        reject_extra(extra)?;
+                                    }
+                                } else {
+                                    reject_extra(arg3)?;
+                                }
+                            }
+                            sub
+                        } else {
+                            reject_extra(arg2)?;
+                            first
+                        }
+                    } else {
+                        first
+                    };
+                    Some(resolved)
+                }
+                Some(other) => {
+                    reject_extra(other)?;
+                    None
+                }
+                None => None,
+            };
             o.subcommand = Subcommand::Help(topic);
             return Ok(PosFlow::Return);
         }
@@ -271,6 +336,7 @@ fn handle_positional(
             "diff" => Some(Subcommand::Diff),
             "merge" => Some(Subcommand::Merge),
             "inspect" => Some(Subcommand::Inspect),
+            "outline" => Some(Subcommand::Outline),
             "config" => Some(Subcommand::Config(ConfigSubcmd::Show)),
             "db" => Some(Subcommand::Db(None)),
             "schema" => Some(Subcommand::Schema(None)),
@@ -379,7 +445,8 @@ fn handle_positional(
         | Subcommand::Fmt
         | Subcommand::Diff
         | Subcommand::Merge
-        | Subcommand::Inspect => o.files.push(s),
+        | Subcommand::Inspect
+        | Subcommand::Outline => o.files.push(s),
         Subcommand::Query | Subcommand::Edit | Subcommand::Patch => {
             if o.subcommand == Subcommand::Query && o.repl {
                 o.files.push(s);
@@ -585,7 +652,16 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 match raw.to_ascii_lowercase().as_str() {
                     "toml:1.0" | "toml1.0" => o.toml_spec = Some(0),
                     "toml:1.1" | "toml1.1" => o.toml_spec = Some(1),
-                    _ => {}
+                    "clf" | "combined-log" | "access-log" | "logfmt:clf" => {
+                        o.logfmt_mode = Some(stury::formats::logfmt::LogfmtMode::Clf);
+                    }
+                    "logfmt:logfmt" => {
+                        o.logfmt_mode = Some(stury::formats::logfmt::LogfmtMode::Logfmt);
+                    }
+                    "logfmt:auto" => {
+                        o.logfmt_mode = Some(stury::formats::logfmt::LogfmtMode::Auto);
+                    }
+                    _ => o.logfmt_mode = None,
                 }
                 o.from = Some(parse_fmt(
                     &raw,
@@ -723,6 +799,17 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("diff") => o.diff_preview = true,
             Long("create") | Long("upsert") => o.create = true,
             Long("verify") => o.verify = true,
+            Long("verify-schema") => set_str!(verify_schema, "--verify-schema"),
+            Long("verify-query") => set_str!(verify_query, "--verify-query"),
+            Long("verify-lang") => {
+                let raw = next_val(&mut p, "--verify-lang")?;
+                o.verify_lang = Some(lang_from_name(&raw.to_ascii_lowercase()).ok_or_else(|| {
+                    uerr(format!(
+                        "--verify-lang: unsupported language '{raw}' (expected jq, sq, sql, jsonpath, xpath, or css)"
+                    ))
+                })?);
+            }
+            Long("atomic") => o.atomic = true,
             Long("edit-anchors") => o.edit_anchors = true,
             Long("with") => {
                 let spec = parse_with(&next_val(&mut p, "--with")?)?;
@@ -823,6 +910,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("stdio") => o.serve_stdio = true,
             Long("socket") => set_str!(serve_socket, "--socket"),
             Long("db") => set_str!(serve_db, "--db"),
+            Long("http") => set_str!(serve_http, "--http"),
             Long("max-cache") => o.serve_max_cache = Some(parse_nonneg(&mut p, "--max-cache")?),
             Long("max-request-bytes") => set_pos!(serve_max_request_bytes, "--max-request-bytes"),
             Long("conn-timeout") => set_pos!(serve_conn_timeout, "--conn-timeout"),
@@ -951,6 +1039,8 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 o.out_yaml_schema =
                     Some(parse_yaml_schema(&next_val(&mut p, "--out-yaml-schema")?)?);
             }
+            Long("proto") => set_str!(proto_file, "--proto"),
+            Long("proto-message") => set_str!(proto_message, "--proto-message"),
             Long("all-sheets") => o.all_sheets = true,
             Long("header-row") => o.header_row = Some(parse_nonneg(&mut p, "--header-row")?),
             Long("values-only") => o.values_only = true,
@@ -987,9 +1077,28 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 o.merge_favor = Some(next);
             }
             Long("git") => o.merge_git = true,
-            Long("budget-bytes") => set_pos!(budget_bytes, "--budget-bytes"),
+            Long(f @ ("budget-bytes" | "budget")) => {
+                let flag = if f == "budget" {
+                    "--budget"
+                } else {
+                    "--budget-bytes"
+                };
+                o.budget_bytes = Some(parse_pos(&mut p, flag)?);
+            }
             Long("limit") => set_pos!(search_limit, "--limit"),
             Long("require-all") => o.search_require_all = true,
+            Long("budget-tokens") => set_pos!(budget_tokens, "--budget-tokens"),
+            Long("json") => o.outline_json = true,
+            Long("path-style") => {
+                let raw = next_val(&mut p, "--path-style")?;
+                o.outline_path_style = Some(
+                    stury::ops::outline::PathStyle::from_name(&raw).ok_or_else(|| {
+                        uerr(format!(
+                            "--path-style: expected jq, sq, or json-pointer, got '{raw}'"
+                        ))
+                    })?,
+                );
+            }
             Long("cols") => parse_csv_cols(&mut p, "--cols", &mut o.index_cols)?,
             Long(k @ ("unique" | "secondary" | "search")) => {
                 let next = match k {
@@ -1027,7 +1136,16 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long(unknown) => {
                 let hint = if matches!(
                     unknown,
-                    "json" | "jsn" | "yaml" | "yml" | "toml" | "xml" | "csv" | "tsv" | "parquet"
+                    "json"
+                        | "jsn"
+                        | "yaml"
+                        | "yml"
+                        | "toml"
+                        | "xml"
+                        | "csv"
+                        | "tsv"
+                        | "parquet"
+                        | "orc"
                 ) {
                     " (use --from/--to to specify a format)".to_owned()
                 } else {

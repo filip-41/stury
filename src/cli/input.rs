@@ -603,7 +603,7 @@ fn for_each_rs_stream_dyn(
 }
 
 pub(crate) fn is_table(f: F) -> bool {
-    f.caps().flags.contains(C::READ_TABLE) && f != F::Ndjson
+    f.caps().flags.contains(C::READ_TABLE) && !matches!(f, F::Ndjson | F::Rfc7464 | F::Logfmt)
 }
 
 fn dsv_delim(o: &CliOptions, fmt: F) -> u8 {
@@ -709,8 +709,232 @@ pub(crate) fn parse_custom_doc_scalar(
     Ok(None)
 }
 
-pub(crate) fn read_opts_from_cli(o: &CliOptions) -> ReadOptions {
-    ReadOptions {
+pub(crate) fn load_proto_bundle(
+    proto_file: &str,
+    max_memory: Option<usize>,
+) -> Result<(String, Vec<(String, String)>), E> {
+    use super::io::{RegularReadErr, has_uri_scheme, read_regular_file_capped};
+    use std::collections::BTreeSet;
+    use std::path::{Component, Path};
+
+    const MAX_PROTO_IMPORTS: usize = 64;
+    const MAX_PROTO_QUEUE: usize = 256;
+    const MAX_PROTO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+    let root_path = Path::new(proto_file);
+    let cap = max_memory
+        .unwrap_or(MAX_PROTO_TOTAL_BYTES)
+        .min(MAX_PROTO_TOTAL_BYTES);
+    let read_capped = |p: &Path, limit: usize| -> Result<String, E> {
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|err| E::usage(format!("stury: --proto '{}': stat: {err}", p.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(E::usage(format!(
+                "stury: --proto '{}': refusing symlink inside jailed load",
+                p.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(E::usage(format!(
+                "stury: --proto '{}': not a regular file",
+                p.display()
+            )));
+        }
+        let bytes = read_regular_file_capped(p, limit as u64).map_err(|e| match e {
+            RegularReadErr::Io(op, err) => {
+                E::usage(format!("stury: --proto '{}': {op}: {err}", p.display()))
+            }
+            RegularReadErr::NotRegular => E::usage(format!(
+                "stury: --proto '{}': not a regular file",
+                p.display()
+            )),
+            RegularReadErr::TooLarge => E::runtime(format!(
+                "stury: --proto '{}': exceeds size limit",
+                p.display()
+            )),
+        })?;
+        String::from_utf8(bytes)
+            .map_err(|_| E::usage(format!("stury: --proto '{}': invalid UTF-8", p.display())))
+    };
+
+    let root_meta = std::fs::symlink_metadata(root_path).map_err(|err| {
+        E::usage(format!(
+            "stury: --proto '{}': stat: {err}",
+            root_path.display()
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(E::usage(format!(
+            "stury: --proto '{}': refusing symlink inside jailed load",
+            root_path.display()
+        )));
+    }
+    if !root_meta.file_type().is_file() {
+        return Err(E::usage(format!(
+            "stury: --proto '{}': not a regular file",
+            root_path.display()
+        )));
+    }
+    let root_canon = std::fs::canonicalize(root_path)
+        .map_err(|err| E::usage(format!("stury: --proto '{}': {err}", root_path.display())))?;
+    let root_src = read_capped(&root_canon, cap)?;
+    let base_dir = root_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_canon = std::fs::canonicalize(base_dir).map_err(|err| {
+        E::usage(format!(
+            "stury: --proto '{}': failed to canonicalize base directory '{}': {err}",
+            root_path.display(),
+            base_dir.display()
+        ))
+    })?;
+    if !root_canon.starts_with(&base_canon) {
+        return Err(E::usage(format!(
+            "stury: --proto '{}': escapes parent directory",
+            root_path.display()
+        )));
+    }
+
+    let mut total = root_src.len();
+    let mut visited_canon = BTreeSet::new();
+    visited_canon.insert(root_canon);
+    let mut seen_raw = BTreeSet::new();
+    let mut imports = Vec::new();
+    let mut queue = Vec::new();
+    extract_proto_imports(&root_src, &mut queue, MAX_PROTO_QUEUE)?;
+
+    while let Some(imp) = queue.pop() {
+        if !seen_raw.insert(imp.clone()) {
+            continue;
+        }
+        if imp.is_empty()
+            || imp.contains('\0')
+            || has_uri_scheme(&imp)
+            || imp.starts_with('/')
+            || imp.starts_with('\\')
+        {
+            return Err(E::usage(format!(
+                "stury: --proto '{}': disallowed import path '{imp}'",
+                root_path.display()
+            )));
+        }
+        let imp_path = Path::new(&imp);
+        if imp_path.is_absolute()
+            || imp_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                )
+            })
+        {
+            return Err(E::usage(format!(
+                "stury: --proto '{}': import path '{imp}' escapes base directory",
+                root_path.display()
+            )));
+        }
+        // Reject symlinks on every uncanonicalized component relative to `base_canon`
+        // before calling `canonicalize`, so intra-jail symlinks are also refused.
+        let mut walk = base_canon.clone();
+        for comp in imp_path.components() {
+            if let Component::Normal(seg) = comp {
+                walk.push(seg);
+                let meta = std::fs::symlink_metadata(&walk).map_err(|_| {
+                    E::usage(format!(
+                        "stury: --proto '{}': cannot resolve import '{imp}'",
+                        root_path.display()
+                    ))
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(E::usage(format!(
+                        "stury: --proto '{}': refusing symlink import '{imp}'",
+                        root_path.display()
+                    )));
+                }
+            }
+        }
+        let candidate = base_canon.join(imp_path);
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            return Err(E::usage(format!(
+                "stury: --proto '{}': cannot resolve import '{imp}'",
+                root_path.display()
+            )));
+        };
+        if !canon.starts_with(&base_canon) {
+            return Err(E::usage(format!(
+                "stury: --proto '{}': import '{imp}' escapes base directory via symlink",
+                root_path.display()
+            )));
+        }
+        // Store each unique canonical file exactly once under its normalized relative key so
+        // repeated alias spellings (`./a.proto`, `././a.proto`) cannot multiply memory usage;
+        // `MapProtoResolver` normalizes keys on insert and resolve.
+        if !visited_canon.insert(canon.clone()) {
+            continue;
+        }
+        if imports.len() >= MAX_PROTO_IMPORTS {
+            return Err(E::runtime("stury: --proto: too many imported files"));
+        }
+        let rem = cap.saturating_sub(total);
+        let src = read_capped(&canon, rem)?;
+        total = total.saturating_add(src.len());
+        extract_proto_imports(&src, &mut queue, MAX_PROTO_QUEUE)?;
+        let norm_key = canon
+            .strip_prefix(&base_canon)
+            .ok()
+            .and_then(|rel| {
+                let mut parts = Vec::new();
+                for c in rel.components() {
+                    if let Component::Normal(seg) = c {
+                        parts.push(seg.to_str()?);
+                    }
+                }
+                Some(parts.join("/"))
+            })
+            .unwrap_or(imp);
+        imports.push((norm_key, src));
+    }
+
+    Ok((root_src, imports))
+}
+
+fn extract_proto_imports(src: &str, out: &mut Vec<String>, max_queue: usize) -> Result<(), E> {
+    let found =
+        stury::formats::protobuf::extract_proto_imports(src, max_queue.saturating_sub(out.len()))
+            .map_err(|err| E::runtime(format!("stury: --proto: {err}")))?;
+    out.extend(found);
+    Ok(())
+}
+
+pub(crate) fn read_opts_from_cli(o: &CliOptions) -> Result<ReadOptions, E> {
+    let proto = match o.proto_file.as_deref() {
+        Some(path) => {
+            let (schema, imports) = load_proto_bundle(path, o.max_memory)?;
+            let mut resolver = stury::formats::protobuf::MapProtoResolver::new();
+            for (k, v) in &imports {
+                resolver.insert(k.clone(), v.clone());
+            }
+            let root_key = std::path::Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            let parsed = stury::formats::protobuf::parse_proto_named_with_resolver(
+                root_key,
+                &schema,
+                &mut resolver,
+            )
+            .ok()
+            .map(|s| stury::formats::dispatch::CachedProtoSchema(Arc::new(s)));
+            Some(Box::new(stury::ProtoReadOptions {
+                schema,
+                message: o.proto_message.clone(),
+                imports,
+                parsed,
+            }))
+        }
+        None => None,
+    };
+    Ok(ReadOptions {
         preserve_facts: false,
         delimiter: o.delimiter,
         max_depth: o.max_depth,
@@ -724,8 +948,10 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> ReadOptions {
         csv_comment: o.comment,
         toml_spec: o.toml_spec,
         yaml_schema: o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8),
-        yaml_dups: Some(super::parity::yaml_dup_u8(o.dups)),
-    }
+        duplicates: Some(super::parity::yaml_dup_u8(o.dups)),
+        logfmt_mode: o.logfmt_mode,
+        proto,
+    })
 }
 
 pub(crate) fn with_tape<R>(
@@ -782,6 +1008,118 @@ pub(crate) enum Item<'a> {
     Doc(&'a [u8], F),
 }
 
+fn mem_limit_err(used: usize, limit: usize) -> E {
+    E::runtime(format!(
+        "stury: memory limit exceeded while buffering inputs ({used} > {limit} bytes)"
+    ))
+    .with_hint("pass --max-memory <bytes> to raise the cap")
+}
+
+fn estimate_scalar_bytes<'a>(root: &'a ScalarValue, stack: &mut Vec<&'a ScalarValue>) -> usize {
+    let mut total = core::mem::size_of::<ScalarValue>();
+    stack.clear();
+    stack.push(root);
+    while let Some(v) = stack.pop() {
+        match v {
+            ScalarValue::Utf8(s) => total = total.saturating_add(s.len()),
+            ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
+                total = total.saturating_add(b.len())
+            }
+            ScalarValue::List(items) => {
+                total = total.saturating_add(
+                    items
+                        .len()
+                        .saturating_mul(core::mem::size_of::<ScalarValue>()),
+                );
+                stack.extend(items.iter());
+            }
+            ScalarValue::Struct(fields) => {
+                let entry_sz = core::mem::size_of::<(Box<str>, ScalarValue)>();
+                for (k, fv) in fields {
+                    total = total.saturating_add(k.len().saturating_add(entry_sz));
+                    stack.push(fv);
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn push_bounded_scalar(
+    out: &mut Vec<ScalarValue>,
+    used: &mut usize,
+    cap: Option<usize>,
+    sv: ScalarValue,
+) -> Result<(), E> {
+    if let Some(limit) = cap {
+        let mut stack = Vec::new();
+        *used = used.saturating_add(estimate_scalar_bytes(&sv, &mut stack));
+        if *used > limit {
+            return Err(mem_limit_err(*used, limit));
+        }
+    }
+    out.push(sv);
+    Ok(())
+}
+
+fn check_pushed_range(rows: &[ScalarValue], used: &mut usize, cap: Option<usize>) -> Result<(), E> {
+    let Some(limit) = cap else { return Ok(()) };
+    let mut stack = Vec::new();
+    for sv in rows {
+        *used = used.saturating_add(estimate_scalar_bytes(sv, &mut stack));
+        if *used > limit {
+            return Err(mem_limit_err(*used, limit));
+        }
+    }
+    Ok(())
+}
+
+fn scan_table_bounded(
+    tbl: &dyn TableSource,
+    ex: &dyn Executor,
+    lbl: &str,
+    out: &mut Vec<ScalarValue>,
+    used: &mut usize,
+    cap: Option<usize>,
+) -> Result<(), E> {
+    let names: Vec<String> = tbl
+        .table_schema()
+        .columns
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let ms = tbl
+        .open_source(None, &[], None, None, ex, cancel::token())
+        .map_err(|e| map_engine_err(lbl, e))?;
+    let schema = ms.schema().to_vec();
+    if let Some(mut cursor) = ms.into_cursor() {
+        let mut batch = OwnedBatch::new_with_schema(&schema, stury::model::columnar::BATCH_SIZE);
+        while cursor
+            .next_batch(&mut batch, cancel::token())
+            .map_err(|e| map_engine_err(lbl, EngineError::Source(e)))?
+        {
+            let start = out.len();
+            for r in 0..batch.len() {
+                out.push(batch_row_struct(&batch, r, &names));
+            }
+            check_pushed_range(&out[start..], used, cap)?;
+        }
+        return Ok(());
+    }
+    let bs = tbl
+        .scan(None, &[], ex, cancel::token())
+        .map_err(|e| map_engine_err(lbl, e))?;
+    for b in &bs {
+        let start = out.len();
+        for r in 0..b.len() {
+            out.push(batch_row_struct(b, r, &names));
+        }
+        check_pushed_range(&out[start..], used, cap)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn collect_inputs(
     o: &CliOptions,
     ex: &LazyExecutor,
@@ -789,22 +1127,25 @@ pub(crate) fn collect_inputs(
     cfg: Option<&ProjectConfig>,
 ) -> Result<Vec<ScalarValue>, E> {
     let (mut out, mut u) = (Vec::new(), o.clone());
+    let (mut used, cap) = (0usize, o.max_memory);
     u.slurp = false;
     let _ = drive_inputs(&u, ex, pt, false, cfg, |it, ctx| {
         match it {
-            Item::Raw(s) => out.push(ScalarValue::Utf8(s.to_owned())),
-            Item::Json(_, t) => out.push(t.to_scalar(0)),
-            Item::Scalar(s) => out.push(s),
+            Item::Raw(s) => {
+                push_bounded_scalar(&mut out, &mut used, cap, ScalarValue::Utf8(s.to_owned()))?
+            }
+            Item::Json(_, t) => push_bounded_scalar(&mut out, &mut used, cap, t.to_scalar(0))?,
+            Item::Scalar(s) => push_bounded_scalar(&mut out, &mut used, cap, s)?,
             Item::Table(t) => {
-                scan_table_to_scalar_rows(t.as_ref(), ex.select(None), ctx.0, &mut out)?
+                scan_table_bounded(t.as_ref(), ex.select(None), ctx.0, &mut out, &mut used, cap)?
             }
             Item::Doc(raw, f) => {
                 let eff = resolve_opt_for_file(o, cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
                 if let Some(sc) = parse_custom_doc_scalar(raw, f, ctx.0, &eff)? {
-                    out.push(sc);
+                    push_bounded_scalar(&mut out, &mut used, cap, sc)?;
                 } else {
-                    for_each_doc(raw, f, ctx.0, &read_opts_from_cli(&eff), |t| {
-                        out.push(t.to_scalar(0));
+                    for_each_doc(raw, f, ctx.0, &read_opts_from_cli(&eff)?, |t| {
+                        push_bounded_scalar(&mut out, &mut used, cap, t.to_scalar(0))?;
                         Ok(None)
                     })?;
                 }
@@ -1049,7 +1390,7 @@ fn drive_inputs_dyn(
                     visit(Item::Scalar(sc), DocCtx(&nm, fidx, 1))?
                 } else if eff.dups != CliDupsPolicy::Default {
                     let docs =
-                        parse_docs_with_dups(&raw, f, &nm, &read_opts_from_cli(&eff), eff.dups)?;
+                        parse_docs_with_dups(&raw, f, &nm, &read_opts_from_cli(&eff)?, eff.dups)?;
                     let mut exit = None;
                     for (di, sc) in docs.into_iter().enumerate() {
                         if let Some(ex) = visit(Item::Scalar(sc), DocCtx(&nm, fidx, di as i64 + 1))?
@@ -1276,11 +1617,43 @@ pub(crate) fn table_source_from_input_ex(
         F::Parquet => Ok(Arc::new(
             stury::ops::query::ParquetTableSource::from_read_at(ra(src)?).map_err(rt)?,
         )),
+        F::Orc => Ok(Arc::new(
+            stury::ops::query::OrcTableSource::from_read_at(ra(src)?).map_err(rt)?,
+        )),
         F::ArrowIpc => Ok(Arc::new(
             stury::ops::query::ArrowTableSource::from_read_at(ra(src)?).map_err(rt)?,
         )),
+        F::Avro => Ok(Arc::new(
+            stury::ops::query::AvroTableSource::from_read_at(ra(src)?).map_err(rt)?,
+        )),
         F::Sty => Ok(Arc::new(
             stury::ops::query::StyTableSource::from_read_at(ra(src)?).map_err(rt)?,
+        )),
+        F::Logfmt => {
+            let duplicates = match super::parity::yaml_dup_u8(o.dups) {
+                1 => stury::model::format::Duplicates::First,
+                2 => stury::model::format::Duplicates::Refuse,
+                3 => stury::model::format::Duplicates::All,
+                _ => stury::model::format::Duplicates::Last,
+            };
+            let lopts = stury::formats::logfmt::LogfmtOptions {
+                mode: o.logfmt_mode.unwrap_or_default(),
+                duplicates,
+                max_depth: o.max_depth.unwrap_or(stury::model::DEFAULT_MAX_DEPTH),
+                max_nodes: o.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            Ok(Arc::new(
+                stury::ops::query::LogfmtTableSource::from_read_at_with_options(ra(src)?, lopts)
+                    .map_err(rt)?,
+            ))
+        }
+        F::Sqlite => Ok(Arc::new(
+            stury::ops::query::SqliteTableSource::from_read_at_with_table(
+                ra(src)?,
+                o.sheet.as_deref(),
+            )
+            .map_err(rt)?,
         )),
         F::Xlsx | F::Ods => {
             let bytes = src.read_all_bounded(o.max_memory)?;
@@ -1342,7 +1715,7 @@ pub(crate) fn table_source_from_input_ex(
                 other,
                 o,
             )?;
-            with_tape(&raw, other, &nm, None, &read_opts_from_cli(o), |t| {
+            with_tape(&raw, other, &nm, None, &read_opts_from_cli(o)?, |t| {
                 Ok(Arc::new(BatchTableSource::from_tree_tape(t).map_err(rt)?)
                     as Arc<dyn TableSource>)
             })
@@ -1435,6 +1808,54 @@ pub(crate) fn attach_dbsty_files(
         remaining_files,
         attached_any: true,
     })
+}
+
+pub(crate) fn attach_sqlite_tables(o: &CliOptions, mut eng: QueryEngine) -> Result<QueryEngine, E> {
+    if o.sheet.is_some() || o.files.len() != 1 || o.from.is_some_and(|f| f != F::Sqlite) {
+        return Ok(eng);
+    }
+    let fp = &o.files[0];
+    if super::db::is_dbsty_dir(fp) {
+        return Ok(eng);
+    }
+    let file = match std::fs::File::open(fp) {
+        Ok(f) => f,
+        Err(_) => return Ok(eng),
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(eng);
+    }
+    let ra: Arc<dyn ReadAt> = match stury::host::FileReadAt::from_file(file) {
+        Ok(r) => Arc::new(r),
+        Err(_) => return Ok(eng),
+    };
+    let mut magic = [0u8; 16];
+    if ra.read_exact_at(0, &mut magic).is_err() || &magic != stury::formats::sqlite::SQLITE_MAGIC {
+        return Ok(eng);
+    }
+    let db =
+        stury::formats::sqlite::SqliteReader::open(Arc::clone(&ra)).map_err(|e| E::rt_at(fp, e))?;
+    let header = *db.header();
+    let max_pages = db.page_count();
+    let existing: std::collections::BTreeSet<String> = o
+        .with_tables
+        .iter()
+        .map(|w| w.name.to_ascii_lowercase())
+        .collect();
+    for tbl in db.tables().iter().filter(|t| !t.is_internal) {
+        if existing.contains(&tbl.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let tbl_src: Arc<dyn TableSource> =
+            Arc::new(stury::ops::query::SqliteTableSource::from_parts(
+                Arc::clone(&ra),
+                header,
+                max_pages,
+                tbl.clone(),
+            ));
+        eng = eng.with_table(&tbl.name, tbl_src);
+    }
+    Ok(eng)
 }
 
 fn wrap_union(
@@ -1699,7 +2120,7 @@ pub(crate) fn run_validate(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             sess.report.add_target(target);
         }
         if let Err(mut e) =
-            validate_one_file(&eff, fp, &pool, &read_opts_from_cli(&eff), qg.as_mut())
+            validate_one_file(&eff, fp, &pool, &read_opts_from_cli(&eff)?, qg.as_mut())
         {
             if single_direct || is_fatal_batch_err(&e) {
                 return Err(e);
@@ -1769,5 +2190,100 @@ mod tests {
         assert!(
             for_each_rs_stream(&mut r_strict, "<test>", None, false, |_, _, _| Ok(None)).is_err()
         );
+    }
+
+    #[test]
+    fn proto_bundle_import_jail_comments_and_canonical_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "stury_proto_jail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let common = dir.join("common.proto");
+        std::fs::write(
+            &common,
+            "syntax = \"proto3\";\nmessage Common { int32 id = 1; }\n",
+        )
+        .unwrap();
+        let main = dir.join("main.proto");
+        // Block comment hides fake import; tab/no-space & duplicate canonical spelling dedup cleanly.
+        std::fs::write(
+            &main,
+            "syntax = \"proto3\";\n/* import \"../evil.proto\"; */\nimport\t\"./common.proto\"; import\"common.proto\";\nmessage Main { Common c = 1; }\n",
+        )
+        .unwrap();
+        let (main_src, imports) = load_proto_bundle(main.to_str().unwrap(), None).unwrap();
+        assert_eq!(
+            imports.len(),
+            1,
+            "expected unique canonical file stored once: {imports:?}"
+        );
+        let mut resolver = stury::formats::protobuf::MapProtoResolver::new();
+        for (k, v) in imports {
+            resolver.insert(k, v);
+        }
+        assert!(
+            stury::formats::protobuf::parse_proto_with_resolver(&main_src, &mut resolver).is_ok()
+        );
+
+        // Flooding 120+ distinct alias spellings must still store only 1 copy of the file.
+        let mut flood = String::from("syntax = \"proto3\";\n");
+        for i in 0..120usize {
+            let dots = "./".repeat(i + 1);
+            flood.push_str(&format!("import \"{dots}common.proto\";\n"));
+        }
+        flood.push_str("message Flood { Common c = 1; }\n");
+        let flood_path = dir.join("flood.proto");
+        std::fs::write(&flood_path, &flood).unwrap();
+        let (flood_src, flood_imports) =
+            load_proto_bundle(flood_path.to_str().unwrap(), Some(32_768)).unwrap();
+        assert_eq!(flood_imports.len(), 1, "alias flood must not duplicate src");
+        let mut flood_resolver = stury::formats::protobuf::MapProtoResolver::new();
+        for (k, v) in flood_imports {
+            flood_resolver.insert(k, v);
+        }
+        assert!(
+            stury::formats::protobuf::parse_proto_with_resolver(&flood_src, &mut flood_resolver)
+                .is_ok()
+        );
+
+        // Intra-jail symlink inside base_canon must be rejected before canonicalize().
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link_common.proto");
+            std::os::unix::fs::symlink(&common, &link_path).unwrap();
+            let sym_main = dir.join("sym_main.proto");
+            std::fs::write(
+                &sym_main,
+                "syntax = \"proto3\";\nimport \"link_common.proto\";\nmessage M { Common c = 1; }\n",
+            )
+            .unwrap();
+            assert!(
+                load_proto_bundle(sym_main.to_str().unwrap(), None).is_err(),
+                "expected intra-jail symlink import to be rejected"
+            );
+            assert!(
+                load_proto_bundle(link_path.to_str().unwrap(), None).is_err(),
+                "expected symlink root --proto to be rejected"
+            );
+        }
+
+        // Parent traversal import must be rejected explicitly.
+        let bad = dir.join("bad.proto");
+        std::fs::write(&bad, "syntax = \"proto3\";\nimport \"../escape.proto\";\n").unwrap();
+        assert!(load_proto_bundle(bad.to_str().unwrap(), None).is_err());
+
+        // Missing root --proto must error in read_opts_from_cli (never silently fall back).
+        let o = CliOptions {
+            proto_file: Some(dir.join("missing.proto").to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(read_opts_from_cli(&o).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

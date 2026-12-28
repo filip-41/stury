@@ -1814,7 +1814,7 @@ pub(crate) fn find_first_elem(tape: &TreeTape<'_>, doc_idx: usize) -> Option<usi
 
 /// Emits all `FactKind::Comment` facts attached to `idx` as indented line comments (`inline = false`)
 /// or trailing inline comments (`inline = true`). Returns `true` if at least one line was written.
-#[cfg(feature = "fmt-config")]
+#[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_comments_with(
     tape: &TreeTape<'_>,

@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
+#[cfg(feature = "fmt-sqlite")]
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -477,7 +479,7 @@ fn open_owned_batches_source(
     ))
 }
 
-#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-orc", feature = "fmt-sty"))]
 fn try_row_count_source(
     format: &'static str,
     row_count: u64,
@@ -573,14 +575,14 @@ impl MorselSource<'static> for OwnedBatchMorselSource {
     }
 }
 
-#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-orc", feature = "fmt-sty"))]
 pub(crate) struct RowCountMorselSource {
     format: &'static str,
     row_count: u64,
     next_chunk: core::sync::atomic::AtomicU64,
 }
 
-#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-orc", feature = "fmt-sty"))]
 impl RowCountMorselSource {
     #[inline]
     pub(crate) const fn new(format: &'static str, row_count: u64) -> Self {
@@ -592,7 +594,7 @@ impl RowCountMorselSource {
     }
 }
 
-#[cfg(any(feature = "fmt-parquet", feature = "fmt-sty"))]
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-orc", feature = "fmt-sty"))]
 impl MorselSource<'static> for RowCountMorselSource {
     type Morsel = Option<(usize, u64)>;
     type WorkerState = ();
@@ -645,14 +647,17 @@ fn const_utf8_col(s: String, len: usize) -> ColumnVector<'static> {
     feature = "fmt-csv",
     feature = "fmt-json",
     feature = "fmt-arrow",
-    feature = "fmt-sty"
+    feature = "fmt-avro",
+    feature = "fmt-sty",
+    feature = "fmt-logfmt",
+    feature = "fmt-sqlite"
 ))]
 #[inline]
 fn read_at_vec(bytes: Vec<u8>) -> Arc<dyn crate::host::ReadAt> {
     Arc::new(crate::host::OwnedReadAt::from_vec(bytes))
 }
 
-#[cfg(any(feature = "fmt-csv", feature = "fmt-json"))]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-json", feature = "fmt-logfmt"))]
 fn estimate_line_row_count(reader: &dyn crate::host::ReadAt, data_start: usize) -> Option<usize> {
     let (total_len, start) = (reader.len(), data_start as u64);
     if total_len <= start {
@@ -1497,6 +1502,83 @@ pub struct ParquetTableSource {
     row_count: u64,
 }
 
+/// Apache ORC v0.12 [`TableSource`] backed by a [`crate::host::ReadAt`] reader with zero-I/O
+/// `COUNT(*)`, exact column projection pushdown, and stripe-level zone-map pruning.
+#[cfg(feature = "fmt-orc")]
+pub struct OrcTableSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    file_meta: Arc<crate::formats::orc::OrcFileMeta>,
+    table_schema: TableSchema,
+    row_count: u64,
+}
+
+#[cfg(feature = "fmt-orc")]
+impl OrcTableSource {
+    /// Opens an ORC reader by inspecting its tail/footer once and building an [`OrcTableSource`].
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        let probe =
+            crate::formats::orc::OrcSource::new(Arc::clone(&reader), None, Vec::new(), None)
+                .map_err(SourceError::from)?;
+        let table_schema = TableSchema::from_pairs(
+            probe
+                .file_schema()
+                .iter()
+                .zip(probe.logical_schema())
+                .map(|(m, ty)| (m.name.clone(), ty)),
+        );
+        Ok(Self {
+            reader,
+            file_meta: probe.file_meta(),
+            table_schema,
+            row_count: probe.num_rows(),
+        })
+    }
+}
+
+#[cfg(feature = "fmt-orc")]
+impl TableSource for OrcTableSource {
+    impl_table_source_meta!(
+        table_schema,
+        |s: &Self| usize::try_from(s.row_count).ok(),
+        |s: &Self| Some(s.row_count)
+    );
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        check_cancel(cancel)?;
+        if let Some(rc) = try_row_count_source(
+            "orc",
+            self.row_count,
+            projection,
+            predicates,
+            &dynamic_filter,
+        ) {
+            return Ok(rc);
+        }
+        let opts = crate::formats::orc::OrcReadOptions {
+            projection: projection.map(<[usize]>::to_vec),
+            predicates: predicates.to_vec(),
+            budget,
+            target_parallelism: exec.parallelism().max(1),
+            dynamic_filter,
+            ..Default::default()
+        };
+        let src = crate::formats::orc::OrcSource::with_file_meta(
+            Arc::clone(&self.reader),
+            Arc::clone(&self.file_meta),
+            opts,
+        )
+        .map_err(SourceError::from)?;
+        Ok(Box::new(crate::formats::orc::OrcMorselSource::new(src)))
+    }
+}
+
 #[cfg(feature = "fmt-parquet")]
 impl ParquetTableSource {
     /// Opens a Parquet reader by inspecting its footer once and building a [`ParquetTableSource`].
@@ -1576,6 +1658,7 @@ impl TableSource for ParquetTableSource {
 pub struct NdjsonTableSource {
     reader: Arc<dyn crate::host::ReadAt>,
     table_schema: TableSchema,
+    framing: crate::formats::json::Framing,
     estimated_rows: Option<usize>,
 }
 
@@ -1593,10 +1676,27 @@ impl NdjsonTableSource {
         reader: Arc<dyn crate::host::ReadAt>,
         table_schema: TableSchema,
     ) -> Self {
-        let estimated_rows = estimate_line_row_count(reader.as_ref(), 0);
+        Self::from_read_at_with_schema_and_framing(
+            reader,
+            table_schema,
+            crate::formats::json::Framing::Ndjson,
+        )
+    }
+
+    /// Constructs an [`NdjsonTableSource`] from `reader` with an explicit [`TableSchema`] and framing.
+    #[must_use]
+    pub fn from_read_at_with_schema_and_framing(
+        reader: Arc<dyn crate::host::ReadAt>,
+        table_schema: TableSchema,
+        framing: crate::formats::json::Framing,
+    ) -> Self {
+        let estimated_rows = (framing == crate::formats::json::Framing::Ndjson)
+            .then(|| estimate_line_row_count(reader.as_ref(), 0))
+            .flatten();
         Self {
             reader,
             table_schema,
+            framing,
             estimated_rows,
         }
     }
@@ -1606,10 +1706,31 @@ impl NdjsonTableSource {
         Self::from_read_at(read_at_vec(bytes))
     }
 
+    /// Infers a [`TableSchema`] from up to 64 leading records in `bytes` using `framing`.
+    pub fn from_bytes_with_framing(
+        bytes: Vec<u8>,
+        framing: crate::formats::json::Framing,
+    ) -> Result<Self, EngineError> {
+        Self::from_read_at_with_framing(read_at_vec(bytes), framing)
+    }
+
     /// Infers a [`TableSchema`] by sampling up to 64 non-empty JSON lines in `reader`.
     pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        Self::from_read_at_with_framing(reader, crate::formats::json::Framing::Ndjson)
+    }
+
+    /// Infers a [`TableSchema`] by sampling up to 64 non-empty JSON records in `reader` using `framing`.
+    pub fn from_read_at_with_framing(
+        reader: Arc<dyn crate::host::ReadAt>,
+        framing: crate::formats::json::Framing,
+    ) -> Result<Self, EngineError> {
+        let delim = if framing == crate::formats::json::Framing::Rfc7464 {
+            0x1E
+        } else {
+            b'\n'
+        };
         let schema = if let Some(bytes) = reader.as_slice() {
-            sniff_ndjson_schema(bytes, 64)?
+            sniff_json_stream_schema(bytes, delim, 64)?
         } else {
             let total = reader.len();
             if total == 0 {
@@ -1622,14 +1743,14 @@ impl NdjsonTableSource {
                     let at_end = (buf.len() as u64) >= total || buf.len() >= 16 * 1024 * 1024;
                     let slice = if at_end {
                         &buf[..]
-                    } else if let Some(nl) = buf.iter().rposition(|&b| b == b'\n') {
+                    } else if let Some(nl) = buf.iter().rposition(|&b| b == delim) {
                         &buf[..nl]
                     } else {
                         &[]
                     };
-                    let has_line = slice.split(|&b| b == b'\n').any(|l| !is_blank_line(l));
-                    if has_line || at_end {
-                        break sniff_ndjson_schema(slice, 64)?;
+                    let has_rec = slice.split(|&b| b == delim).any(|l| !is_blank_line(l));
+                    if has_rec || at_end {
+                        break sniff_json_stream_schema(slice, delim, 64)?;
                     }
                     let old = buf.len();
                     cap = cap
@@ -1640,7 +1761,43 @@ impl NdjsonTableSource {
                 }
             }
         };
-        Ok(Self::from_read_at_with_schema(reader, schema))
+        Ok(Self::from_read_at_with_schema_and_framing(
+            reader, schema, framing,
+        ))
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+fn read_at_line_prefix(
+    reader: &dyn crate::host::ReadAt,
+    mut has_content: impl FnMut(&[u8]) -> bool,
+) -> Result<Vec<u8>, EngineError> {
+    let total = reader.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cap = total.min(64 * 1024) as usize;
+    let mut buf = vec![0u8; cap];
+    reader.read_exact_at(0, &mut buf)?;
+    loop {
+        let at_end = (buf.len() as u64) >= total || buf.len() >= 16 * 1024 * 1024;
+        let sl = if at_end {
+            &buf[..]
+        } else if let Some(nl) = buf.iter().rposition(|&b| b == b'\n') {
+            &buf[..nl]
+        } else {
+            &[]
+        };
+        if has_content(sl) || at_end {
+            buf.truncate(sl.len());
+            return Ok(buf);
+        }
+        let old = buf.len();
+        cap = cap
+            .saturating_mul(2)
+            .min(total.min(16 * 1024 * 1024) as usize);
+        buf.resize(cap, 0);
+        reader.read_exact_at(old as u64, &mut buf[old..])?;
     }
 }
 
@@ -1812,7 +1969,11 @@ impl crate::model::DemandSink for NdjsonSniffSink<'_> {
 }
 
 #[cfg(feature = "fmt-json")]
-fn sniff_ndjson_schema(bytes: &[u8], max_lines: usize) -> Result<TableSchema, EngineError> {
+fn sniff_json_stream_schema(
+    bytes: &[u8],
+    delim: u8,
+    max_lines: usize,
+) -> Result<TableSchema, EngineError> {
     let opts = crate::formats::json::ParseOptions::default();
     let mut gaps = crate::formats::json::MemberGaps::new();
     let mut col_names: Vec<String> = Vec::new();
@@ -1821,11 +1982,35 @@ fn sniff_ndjson_schema(bytes: &[u8], max_lines: usize) -> Result<TableSchema, En
     let mut key_buf: Vec<u8> = Vec::new();
     let gap_slice = &bytes[..bytes.len().min(u32::MAX as usize)];
     let (mut pos, mut line_idx) = (0usize, 0usize);
+    if delim == 0x1E {
+        let raw = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        pos = bytes.len() - raw.len();
+        let ws = raw
+            .iter()
+            .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .unwrap_or(raw.len());
+        pos += ws;
+        if pos < bytes.len() && bytes[pos] != 0x1E {
+            return Err(EngineError::Source(SourceError::new(
+                "json-seq",
+                SourceErrorKind::Corrupt,
+                "RFC 7464 stream must start with 0x1E record separator",
+            )));
+        }
+    }
 
     while pos < bytes.len() && line_idx < max_lines {
-        let (rec_lo, rec_hi, next_pos) = match memchr::memchr(b'\n', &bytes[pos..]) {
-            Some(rel) => (pos, pos + rel, pos + rel + 1),
-            None => (pos, bytes.len(), bytes.len()),
+        let (rec_lo, rec_hi, next_pos) = if delim == 0x1E {
+            let s = pos + 1;
+            match memchr::memchr(delim, &bytes[s..]) {
+                Some(rel) => (s, s + rel, s + rel),
+                None => (s, bytes.len(), bytes.len()),
+            }
+        } else {
+            match memchr::memchr(delim, &bytes[pos..]) {
+                Some(rel) => (pos, pos + rel, pos + rel + 1),
+                None => (pos, bytes.len(), bytes.len()),
+            }
         };
         pos = next_pos;
         let line = &bytes[rec_lo..rec_hi];
@@ -1968,6 +2153,7 @@ impl TableSource for NdjsonTableSource {
             .map_err(|_| EngineError::InvalidPlan("failed to compile NDJSON projection plan"))?;
         let needles = derive_ndjson_prefilter_needles(predicates);
         let opts = crate::formats::json::NdjsonScanOptions {
+            framing: self.framing,
             prefilter: needles
                 .as_deref()
                 .map_or(crate::formats::json::PrefilterMode::Strict, |ns| {
@@ -2090,6 +2276,74 @@ impl TableSource for ArrowTableSource {
                 dynamic_filter,
             ),
         }
+    }
+}
+
+/// Apache Avro 1.11.1 OCF [`TableSource`] backed by a [`crate::host::ReadAt`] reader.
+#[cfg(feature = "fmt-avro")]
+pub struct AvroTableSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    meta: Arc<crate::formats::avro::AvroFileMeta>,
+    table_schema: TableSchema,
+}
+
+#[cfg(feature = "fmt-avro")]
+impl AvroTableSource {
+    /// Opens an Avro OCF file from owned `bytes`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
+        Self::from_read_at(read_at_vec(bytes))
+    }
+
+    /// Opens an Avro OCF file from a [`crate::host::ReadAt`] reader, reading only the header up
+    /// front.
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        let meta = Arc::new(
+            crate::formats::avro::read_avro_header(reader.as_ref(), &Default::default())
+                .map_err(SourceError::from)?,
+        );
+        let cols = meta.schema.columns();
+        let table_schema =
+            TableSchema::from_pairs(cols.into_iter().map(|(n, ty)| (n, ty.logical_type())));
+        Ok(Self {
+            reader,
+            meta,
+            table_schema,
+        })
+    }
+
+    /// Returns parsed Avro container metadata.
+    #[inline]
+    #[must_use]
+    pub fn meta(&self) -> &crate::formats::avro::AvroFileMeta {
+        &self.meta
+    }
+}
+
+#[cfg(feature = "fmt-avro")]
+impl TableSource for AvroTableSource {
+    impl_table_source_meta!(table_schema, |_s: &Self| None);
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        _: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        check_cancel(cancel)?;
+        let opts = crate::formats::avro::AvroReadOptions {
+            projection: projection.map(<[usize]>::to_vec),
+            budget,
+            ..Default::default()
+        };
+        let src = crate::formats::avro::AvroFileSource::from_meta(
+            Arc::clone(&self.reader),
+            Arc::clone(&self.meta),
+            opts,
+        )
+        .map_err(SourceError::from)?;
+        Ok(wrap_filtered(src, predicates, dynamic_filter))
     }
 }
 
@@ -2298,11 +2552,1477 @@ impl TableSource for SheetTableSource {
     }
 }
 
+/// Streaming `logfmt` / CLF [`TableSource`] backed by a [`crate::host::ReadAt`] reader.
+///
+/// Infers the schema from up to 64 leading non-blank, non-comment lines without reading the full
+/// file, then streams 2,048-row [`OwnedBatch`]es sequentially on demand.
+#[cfg(feature = "fmt-logfmt")]
+pub struct LogfmtTableSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    table_schema: TableSchema,
+    opts: crate::formats::logfmt::LogfmtOptions,
+    estimated_rows: Option<usize>,
+    max_rows: Option<usize>,
+}
+
+#[cfg(feature = "fmt-logfmt")]
+impl LogfmtTableSource {
+    /// Infers schema from owned `bytes` and constructs a [`LogfmtTableSource`].
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
+        Self::from_read_at(read_at_vec(bytes))
+    }
+
+    /// Infers schema from up to 64 leading records in `reader` using default options.
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        Self::from_read_at_with_options(reader, crate::formats::logfmt::LogfmtOptions::default())
+    }
+
+    /// Infers schema from up to 64 leading records in `reader` using explicit `opts`.
+    pub fn from_read_at_with_options(
+        reader: Arc<dyn crate::host::ReadAt>,
+        opts: crate::formats::logfmt::LogfmtOptions,
+    ) -> Result<Self, EngineError> {
+        let schema = sniff_logfmt_schema(reader.as_ref(), opts)?;
+        let estimated_rows = estimate_line_row_count(reader.as_ref(), 0);
+        Ok(Self {
+            reader,
+            table_schema: schema,
+            opts,
+            estimated_rows,
+            max_rows: None,
+        })
+    }
+
+    /// Constructs a [`LogfmtTableSource`] with an explicit [`TableSchema`].
+    #[must_use]
+    pub fn from_read_at_with_schema(
+        reader: Arc<dyn crate::host::ReadAt>,
+        table_schema: TableSchema,
+        opts: crate::formats::logfmt::LogfmtOptions,
+    ) -> Self {
+        let estimated_rows = estimate_line_row_count(reader.as_ref(), 0);
+        Self {
+            reader,
+            table_schema,
+            opts,
+            estimated_rows,
+            max_rows: None,
+        }
+    }
+
+    /// Caps the maximum number of rows emitted by scans over this source.
+    #[must_use]
+    pub fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = Some(max_rows);
+        self
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+const MAX_LOGFMT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "fmt-logfmt")]
+fn logfmt_val_to_typed_scalar(
+    v: crate::formats::logfmt::LogfmtValue,
+) -> (LogicalType, ScalarValue) {
+    use crate::formats::logfmt::LogfmtValue as LV;
+    match v {
+        LV::Null => (LogicalType::Null, ScalarValue::Null),
+        LV::Bool(b) => (LogicalType::Bool, ScalarValue::Bool(b)),
+        LV::Number(s) => {
+            let has_frac_or_exp = s.contains(['.', 'e', 'E']);
+            crate::formats::logfmt::parse::classify_logfmt_number(&s, has_frac_or_exp)
+        }
+        LV::String(s) => (LogicalType::Utf8, ScalarValue::Utf8(s)),
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+fn sniff_logfmt_schema(
+    reader: &dyn crate::host::ReadAt,
+    opts: crate::formats::logfmt::LogfmtOptions,
+) -> Result<TableSchema, EngineError> {
+    let owned_buf;
+    let slice = if let Some(bytes) = reader.as_slice() {
+        bytes
+    } else {
+        owned_buf = read_at_line_prefix(reader, |sl| {
+            sl.split(|&b| b == b'\n').any(|l| {
+                let l = l.strip_suffix(b"\r").unwrap_or(l);
+                l.iter()
+                    .copied()
+                    .find(|&b| !matches!(b, b' ' | b'\t'))
+                    .is_some_and(|c| !(opts.allow_comments && c == b'#'))
+            })
+        })?;
+        &owned_buf
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut tys: Vec<LogicalType> = Vec::new();
+    let mut pos = if slice.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let mut sampled = 0usize;
+    let mut has_gt_2p53: Vec<bool> = Vec::new();
+    while pos < slice.len() && sampled < 64 {
+        let nl = memchr::memchr(b'\n', &slice[pos..]).map_or(slice.len(), |r| pos + r);
+        let line = &slice[pos..nl];
+        let pairs = crate::formats::logfmt::parse_logfmt_record_pairs(line, pos, opts)
+            .map_err(EngineError::Source)?;
+        if !pairs.is_empty() {
+            sampled += 1;
+            for p in pairs {
+                let (ty, sv) = logfmt_val_to_typed_scalar(p.value);
+                let gt_2p53 = matches!(sv, ScalarValue::Int64(v) if v.unsigned_abs() > (1u64 << 53))
+                    || matches!(sv, ScalarValue::UInt64(v) if v > (1u64 << 53));
+                if let Some(idx) = names.iter().position(|n| n == &p.key) {
+                    if gt_2p53 {
+                        has_gt_2p53[idx] = true;
+                    }
+                    let widened = widen_logical_type(&tys[idx], &ty);
+                    tys[idx] = if widened == LogicalType::Float64 && has_gt_2p53[idx] {
+                        LogicalType::Variant
+                    } else {
+                        widened
+                    };
+                } else {
+                    names.push(p.key);
+                    tys.push(ty);
+                    has_gt_2p53.push(gt_2p53);
+                }
+            }
+        }
+        pos = if nl < slice.len() {
+            nl + 1
+        } else {
+            slice.len()
+        };
+    }
+    for t in &mut tys {
+        if *t == LogicalType::Null {
+            *t = LogicalType::Utf8;
+        }
+    }
+    Ok(TableSchema::from_pairs(names.into_iter().zip(tys)))
+}
+
+#[cfg(feature = "fmt-logfmt")]
+struct LogfmtMorselSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    opts: crate::formats::logfmt::LogfmtOptions,
+    proj_names: Vec<String>,
+    proj_map: alloc::collections::BTreeMap<String, usize>,
+    proj_schema: Vec<LogicalType>,
+    max_rows: Option<usize>,
+}
+
+#[cfg(feature = "fmt-logfmt")]
+struct LogfmtMorselCursor<'a> {
+    src: &'a LogfmtMorselSource,
+    offset: u64,
+    total: u64,
+    carry: Vec<u8>,
+    carry_pos: usize,
+    rows_emitted: usize,
+    batch_seq: u64,
+    started: bool,
+}
+
+#[cfg(feature = "fmt-logfmt")]
+fn is_compatible_for_schema(target: &LogicalType, actual: &LogicalType, sv: &ScalarValue) -> bool {
+    if *actual == LogicalType::Null || target == actual {
+        return true;
+    }
+    match (target, actual) {
+        (LogicalType::Variant, _) => true,
+        // Logfmt scalars stringify losslessly when the sampled column type is Utf8.
+        (
+            LogicalType::Utf8,
+            LogicalType::Bool | LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Float64,
+        ) => true,
+        (
+            LogicalType::Decimal {
+                precision,
+                scale: 0,
+            },
+            LogicalType::Int64,
+        ) => *precision >= 19,
+        (
+            LogicalType::Decimal {
+                precision,
+                scale: 0,
+            },
+            LogicalType::UInt64,
+        ) => *precision >= 20,
+        (LogicalType::Float64, LogicalType::Int64) => {
+            matches!(sv, ScalarValue::Int64(v) if v.unsigned_abs() <= (1u64 << 53))
+        }
+        (LogicalType::Float64, LogicalType::UInt64) => {
+            matches!(sv, ScalarValue::UInt64(v) if *v <= (1u64 << 53))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+enum LogfmtColBuilder {
+    I64 {
+        vals: Vec<i64>,
+        valid: crate::model::columnar::ValidityBitmap,
+    },
+    U64 {
+        vals: Vec<u64>,
+        valid: crate::model::columnar::ValidityBitmap,
+    },
+    F64 {
+        vals: Vec<f64>,
+        valid: crate::model::columnar::ValidityBitmap,
+    },
+    Bool {
+        vals: Vec<u8>,
+        valid: crate::model::columnar::ValidityBitmap,
+    },
+    Utf8 {
+        views: Vec<crate::model::columnar::StringView>,
+        valid: crate::model::columnar::ValidityBitmap,
+        buf: Vec<u8>,
+        buf_idx: u32,
+    },
+    Other {
+        ty: LogicalType,
+        vals: Vec<ScalarValue>,
+    },
+}
+
+#[cfg(feature = "fmt-logfmt")]
+impl LogfmtColBuilder {
+    fn new(ty: &LogicalType, cap: usize, buf_idx: u32) -> Self {
+        use crate::model::columnar::ValidityBitmap;
+        match ty {
+            LogicalType::Int64 => Self::I64 {
+                vals: Vec::with_capacity(cap),
+                valid: ValidityBitmap::with_capacity(cap),
+            },
+            LogicalType::UInt64 => Self::U64 {
+                vals: Vec::with_capacity(cap),
+                valid: ValidityBitmap::with_capacity(cap),
+            },
+            LogicalType::Float64 => Self::F64 {
+                vals: Vec::with_capacity(cap),
+                valid: ValidityBitmap::with_capacity(cap),
+            },
+            LogicalType::Bool => Self::Bool {
+                vals: Vec::with_capacity(cap),
+                valid: ValidityBitmap::with_capacity(cap),
+            },
+            LogicalType::Utf8 => Self::Utf8 {
+                views: Vec::with_capacity(cap),
+                valid: ValidityBitmap::with_capacity(cap),
+                buf: Vec::new(),
+                buf_idx,
+            },
+            other => Self::Other {
+                ty: other.clone(),
+                vals: Vec::with_capacity(cap),
+            },
+        }
+    }
+
+    #[inline]
+    fn push_null(&mut self) {
+        match self {
+            Self::I64 { vals, valid } => {
+                vals.push(0);
+                valid.push(false);
+            }
+            Self::U64 { vals, valid } => {
+                vals.push(0);
+                valid.push(false);
+            }
+            Self::F64 { vals, valid } => {
+                vals.push(0.0);
+                valid.push(false);
+            }
+            Self::Bool { vals, valid } => {
+                vals.push(0);
+                valid.push(false);
+            }
+            Self::Utf8 { views, valid, .. } => {
+                views.push(crate::model::columnar::StringView::EMPTY);
+                valid.push(false);
+            }
+            Self::Other { vals, .. } => vals.push(ScalarValue::Null),
+        }
+    }
+
+    fn finish(self) -> Result<ColumnVector<'static>, SourceError> {
+        use crate::model::columnar::{BufferBacking, ColumnData};
+        match self {
+            Self::I64 { vals, valid } => {
+                let validity = (!valid.all_are_valid()).then_some(valid);
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vals),
+                    validity,
+                ))
+            }
+            Self::U64 { vals, valid } => {
+                let validity = (!valid.all_are_valid()).then_some(valid);
+                Ok(ColumnVector::with_validity(
+                    LogicalType::UInt64,
+                    ColumnData::FlatU64(vals),
+                    validity,
+                ))
+            }
+            Self::F64 { vals, valid } => {
+                let validity = (!valid.all_are_valid()).then_some(valid);
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vals),
+                    validity,
+                ))
+            }
+            Self::Bool { vals, valid } => {
+                let validity = (!valid.all_are_valid()).then_some(valid);
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Bool,
+                    ColumnData::FlatBool(vals),
+                    validity,
+                ))
+            }
+            Self::Utf8 {
+                views, valid, buf, ..
+            } => {
+                use crate::model::columnar::BufferBackingList;
+                let validity = (!valid.all_are_valid()).then_some(valid);
+                let buffers = if buf.is_empty() {
+                    BufferBackingList::Empty
+                } else {
+                    BufferBackingList::One(BufferBacking::from_vec(buf))
+                };
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView { views, buffers },
+                    validity,
+                ))
+            }
+            Self::Other { ty, vals } => ColumnVector::try_from_scalars(ty, &vals)
+                .ok_or_else(|| SourceError::new("logfmt", SourceErrorKind::OutOfMemory, "oom")),
+        }
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+impl LogfmtMorselCursor<'_> {
+    #[inline]
+    fn find_col(&self, key: &[u8]) -> Option<usize> {
+        if self.src.proj_names.len() <= 16 {
+            self.src.proj_names.iter().position(|n| n.as_bytes() == key)
+        } else {
+            let ks = core::str::from_utf8(key).ok()?;
+            self.src.proj_map.get(ks).copied()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_chunk_into_batch(
+        &mut self,
+        slice: &[u8],
+        base_file_off: usize,
+        strip_bom: bool,
+        builders: &mut [LogfmtColBuilder],
+        nrows: &mut usize,
+        max_batch: usize,
+        cancel: &dyn CancelToken,
+    ) -> Result<usize, SourceError> {
+        use crate::model::columnar::StringView;
+        use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
+        use crate::model::{DemandSink, NodeKind as NK, NodeRole, SinkAction, node_flags};
+
+        struct ProjSink<'a, 'b> {
+            cursor: &'a LogfmtMorselCursor<'b>,
+            src: &'a [u8],
+            base_file_off: usize,
+            builders: &'a mut [LogfmtColBuilder],
+            nrows: &'a mut usize,
+            max_batch: usize,
+            cancel: &'a dyn CancelToken,
+            pending_col: Option<usize>,
+            row_start_off: u64,
+            err: Option<SourceError>,
+        }
+
+        impl ProjSink<'_, '_> {
+            fn set_err(&mut self, e: SourceError) -> SinkAction {
+                self.err = Some(e);
+                SinkAction::Abort
+            }
+
+            fn drift_err(&mut self, ci: usize, actual: &str) -> SinkAction {
+                let target = &self.cursor.src.proj_schema[ci];
+                let name = &self.cursor.src.proj_names[ci];
+                let foff = self.base_file_off as u64 + self.row_start_off;
+                self.set_err(
+                    SourceError::new(
+                        "logfmt",
+                        SourceErrorKind::TypeMismatch,
+                        alloc::format!(
+                            "column '{name}' drifted from {target:?} to {actual} at byte {foff}"
+                        ),
+                    )
+                    .with_offset(foff),
+                )
+            }
+
+            #[inline]
+            fn write_val(&mut self, kind: NK, raw: &[u8], flags: u16) -> SinkAction {
+                let Some(ci) = self.pending_col.take() else {
+                    return SinkAction::Continue;
+                };
+                if kind == NK::Null {
+                    return SinkAction::Continue;
+                }
+                let ri = *self.nrows - 1;
+                match &mut self.builders[ci] {
+                    LogfmtColBuilder::I64 { vals, valid } => {
+                        if kind == NK::Number
+                            && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
+                            && let Some(v) = parse_i64_fast(raw)
+                        {
+                            vals[ri] = v;
+                            valid.set_valid(ri);
+                            return SinkAction::Continue;
+                        }
+                        self.drift_err(
+                            ci,
+                            if kind == NK::Number {
+                                "number"
+                            } else {
+                                "non-int64"
+                            },
+                        )
+                    }
+                    LogfmtColBuilder::U64 { vals, valid } => {
+                        if kind == NK::Number
+                            && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
+                            && let Ok(s) = core::str::from_utf8(raw)
+                            && let Ok(v) = s.parse::<u64>()
+                        {
+                            vals[ri] = v;
+                            valid.set_valid(ri);
+                            return SinkAction::Continue;
+                        }
+                        self.drift_err(
+                            ci,
+                            if kind == NK::Number {
+                                "number"
+                            } else {
+                                "non-uint64"
+                            },
+                        )
+                    }
+                    LogfmtColBuilder::F64 { vals, valid } => {
+                        if kind == NK::Number {
+                            if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
+                                if let Some(v) = parse_i64_fast(raw) {
+                                    if v.unsigned_abs() <= (1u64 << 53) {
+                                        vals[ri] = v as f64;
+                                        valid.set_valid(ri);
+                                        return SinkAction::Continue;
+                                    }
+                                    return self.drift_err(ci, "Int64(>2^53)");
+                                }
+                                if let Ok(s) = core::str::from_utf8(raw)
+                                    && let Ok(v) = s.parse::<u64>()
+                                {
+                                    if v <= (1u64 << 53) {
+                                        vals[ri] = v as f64;
+                                        valid.set_valid(ri);
+                                        return SinkAction::Continue;
+                                    }
+                                    return self.drift_err(ci, "UInt64(>2^53)");
+                                }
+                            } else if let Some(v) = parse_f64_fast(raw)
+                                && v.is_finite()
+                            {
+                                vals[ri] = v;
+                                valid.set_valid(ri);
+                                return SinkAction::Continue;
+                            }
+                        }
+                        self.drift_err(
+                            ci,
+                            if kind == NK::Number {
+                                "overflow"
+                            } else {
+                                "non-float64"
+                            },
+                        )
+                    }
+                    LogfmtColBuilder::Bool { vals, valid } => match kind {
+                        NK::True => {
+                            vals[ri] = 1;
+                            valid.set_valid(ri);
+                            SinkAction::Continue
+                        }
+                        NK::False => {
+                            vals[ri] = 0;
+                            valid.set_valid(ri);
+                            SinkAction::Continue
+                        }
+                        _ => self.drift_err(ci, "non-bool"),
+                    },
+                    LogfmtColBuilder::Utf8 {
+                        views,
+                        valid,
+                        buf,
+                        buf_idx,
+                    } => {
+                        let bytes: &[u8] = match kind {
+                            NK::True => b"true",
+                            NK::False => b"false",
+                            _ => raw,
+                        };
+                        let view = if bytes.len() <= 12 {
+                            StringView::new_inline(bytes)
+                        } else {
+                            let offset = match u32::try_from(buf.len()) {
+                                Ok(o) if o <= i32::MAX as u32 => o,
+                                _ => {
+                                    return self.set_err(SourceError::new(
+                                        "logfmt",
+                                        SourceErrorKind::OutOfMemory,
+                                        "string batch buffer exceeded 2 GiB",
+                                    ));
+                                }
+                            };
+                            buf.extend_from_slice(bytes);
+                            match StringView::try_new_outline(bytes, *buf_idx, offset) {
+                                Some(v) => v,
+                                None => {
+                                    return self.set_err(SourceError::new(
+                                        "logfmt",
+                                        SourceErrorKind::OutOfMemory,
+                                        "string view overflow",
+                                    ));
+                                }
+                            }
+                        };
+                        views[ri] = view;
+                        valid.set_valid(ri);
+                        SinkAction::Continue
+                    }
+                    LogfmtColBuilder::Other { ty, vals } => {
+                        let (vty, sv) = match kind {
+                            NK::True => (LogicalType::Bool, ScalarValue::Bool(true)),
+                            NK::False => (LogicalType::Bool, ScalarValue::Bool(false)),
+                            NK::Number => {
+                                let s = core::str::from_utf8(raw).unwrap_or("0");
+                                crate::formats::logfmt::parse::classify_logfmt_number(
+                                    s,
+                                    (flags & node_flags::HAS_FRAC_OR_EXP) != 0,
+                                )
+                            }
+                            _ => (
+                                LogicalType::Utf8,
+                                ScalarValue::Utf8(core::str::from_utf8(raw).unwrap_or("").into()),
+                            ),
+                        };
+                        if !is_compatible_for_schema(ty, &vty, &sv) {
+                            return self.drift_err(ci, alloc::format!("{vty:?}").as_str());
+                        }
+                        vals[ri] = coerce_scalar_to_type(ty, sv);
+                        SinkAction::Continue
+                    }
+                }
+            }
+        }
+
+        impl DemandSink for ProjSink<'_, '_> {
+            type Regs = ();
+            fn init_regs(&mut self) {}
+            fn finish_regs(&mut self, (): ()) {}
+            fn on_open(&mut self, (): (), lo: u64, _: NK, _: NodeRole) -> ((), SinkAction) {
+                if *self.nrows >= self.max_batch {
+                    return ((), SinkAction::Stop);
+                }
+                if self.cancel.is_cancelled() {
+                    return (
+                        (),
+                        self.set_err(SourceError::new(
+                            "logfmt",
+                            SourceErrorKind::Cancelled,
+                            "cancelled",
+                        )),
+                    );
+                }
+                self.row_start_off = lo;
+                for b in self.builders.iter_mut() {
+                    b.push_null();
+                }
+                *self.nrows += 1;
+                ((), SinkAction::Continue)
+            }
+            fn on_close(&mut self, (): (), _: u64, _: NK) -> ((), SinkAction) {
+                ((), SinkAction::Continue)
+            }
+            fn on_scalar(
+                &mut self,
+                (): (),
+                lo: u64,
+                len: u32,
+                kind: NK,
+                role: NodeRole,
+                flags: u16,
+            ) -> ((), SinkAction) {
+                let s = lo as usize;
+                let raw = self.src.get(s..s + len as usize).unwrap_or(&[]);
+                if role == NodeRole::Key {
+                    if let Some(ci) = self.cursor.find_col(raw) {
+                        self.pending_col = Some(ci);
+                        ((), SinkAction::Continue)
+                    } else {
+                        ((), SinkAction::SkipSubtree)
+                    }
+                } else {
+                    ((), self.write_val(kind, raw, flags))
+                }
+            }
+            fn on_scalar_bytes(
+                &mut self,
+                (): (),
+                bytes: &[u8],
+                kind: NK,
+                role: NodeRole,
+                flags: u16,
+            ) -> ((), SinkAction) {
+                if role == NodeRole::Key {
+                    if let Some(ci) = self.cursor.find_col(bytes) {
+                        self.pending_col = Some(ci);
+                        ((), SinkAction::Continue)
+                    } else {
+                        ((), SinkAction::SkipSubtree)
+                    }
+                } else {
+                    ((), self.write_val(kind, bytes, flags))
+                }
+            }
+        }
+
+        let mut sink = ProjSink {
+            cursor: self,
+            src: slice,
+            base_file_off,
+            builders,
+            nrows,
+            max_batch,
+            cancel,
+            pending_col: None,
+            row_start_off: 0,
+            err: None,
+        };
+        let res = crate::formats::logfmt::stream_logfmt_zero_dom_with_bom(
+            slice,
+            self.src.opts,
+            strip_bom,
+            &mut sink,
+        );
+        if let Some(e) = sink.err {
+            return Err(e);
+        }
+        res.map_err(|mut e| {
+            e.offset = e.offset.saturating_add(base_file_off as u64);
+            let mut s = SourceError::from(e);
+            s.format = "logfmt";
+            s
+        })
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+impl DynMorselCursor<'static> for LogfmtMorselCursor<'_> {
+    fn next_batch(
+        &mut self,
+        out: &mut OwnedBatch,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        use crate::model::columnar::BATCH_SIZE;
+        if self.src.max_rows.is_some_and(|m| self.rows_emitted >= m) {
+            return Ok(false);
+        }
+        let max_batch = self
+            .src
+            .max_rows
+            .map_or(BATCH_SIZE, |m| (m - self.rows_emitted).min(BATCH_SIZE));
+        let mut builders: Vec<LogfmtColBuilder> = self
+            .src
+            .proj_schema
+            .iter()
+            .map(|ty| LogfmtColBuilder::new(ty, max_batch, 0))
+            .collect();
+        let mut nrows = 0usize;
+
+        // Zero-copy fast path when `reader.as_slice()` is available.
+        if let Some(full) = self.src.reader.as_slice() {
+            let start = self.offset as usize;
+            if start < full.len() {
+                let strip_bom = !self.started;
+                self.started = true;
+                let consumed = self.drain_chunk_into_batch(
+                    &full[start..],
+                    start,
+                    strip_bom,
+                    &mut builders,
+                    &mut nrows,
+                    max_batch,
+                    cancel,
+                )?;
+                self.offset = (start + consumed) as u64;
+            }
+        } else {
+            let mut chunk = [0u8; 64 * 1024];
+            while nrows < max_batch {
+                if cancel.is_cancelled() {
+                    return Err(SourceError::new(
+                        "logfmt",
+                        SourceErrorKind::Cancelled,
+                        "cancelled",
+                    ));
+                }
+                let unread = &self.carry[self.carry_pos..];
+                if let Some(rel_nl) = memchr::memrchr(b'\n', unread) {
+                    let base_off = self.offset.saturating_sub(unread.len() as u64) as usize;
+                    let end = self.carry_pos + rel_nl + 1;
+                    let slice = self.carry[self.carry_pos..end].to_vec();
+                    let consumed = self.drain_chunk_into_batch(
+                        &slice,
+                        base_off,
+                        false,
+                        &mut builders,
+                        &mut nrows,
+                        max_batch,
+                        cancel,
+                    )?;
+                    self.carry_pos += consumed;
+                    continue;
+                }
+                if self.offset >= self.total {
+                    if !unread.is_empty() {
+                        let base_off = self.offset.saturating_sub(unread.len() as u64) as usize;
+                        let slice = unread.to_vec();
+                        let consumed = self.drain_chunk_into_batch(
+                            &slice,
+                            base_off,
+                            false,
+                            &mut builders,
+                            &mut nrows,
+                            max_batch,
+                            cancel,
+                        )?;
+                        self.carry_pos += consumed;
+                    }
+                    break;
+                }
+                if self.carry_pos > 0 {
+                    let rem = self.carry.len() - self.carry_pos;
+                    self.carry.copy_within(self.carry_pos.., 0);
+                    self.carry.truncate(rem);
+                    self.carry_pos = 0;
+                }
+                if self.carry.len() > MAX_LOGFMT_LINE_BYTES {
+                    return Err(SourceError::new(
+                        "logfmt",
+                        SourceErrorKind::OutOfMemory,
+                        "logfmt line exceeds maximum buffered length",
+                    )
+                    .with_offset(self.offset.saturating_sub(self.carry.len() as u64)));
+                }
+                let want = (self.total - self.offset).min(chunk.len() as u64) as usize;
+                self.src
+                    .reader
+                    .read_exact_at(self.offset, &mut chunk[..want])
+                    .map_err(|e| {
+                        SourceError::new("logfmt", SourceErrorKind::Io(e), "read failed")
+                    })?;
+                self.offset += want as u64;
+                let slice = if !self.started && chunk[..want].starts_with(b"\xEF\xBB\xBF") {
+                    &chunk[3..want]
+                } else {
+                    &chunk[..want]
+                };
+                self.started = true;
+                self.carry.extend_from_slice(slice);
+            }
+        }
+
+        if nrows == 0 {
+            return Ok(false);
+        }
+        let mut columns = Vec::with_capacity(builders.len());
+        for b in builders {
+            columns.push(b.finish()?);
+        }
+        *out = OwnedBatch {
+            columns,
+            sel: None,
+            raw_len: nrows,
+            batch_seq: self.batch_seq,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        self.batch_seq += 1;
+        self.rows_emitted += nrows;
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+impl DynMorselSource<'static> for LogfmtMorselSource {
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.proj_schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        1
+    }
+    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
+    where
+        'static: 'a,
+    {
+        Box::new(LogfmtMorselCursor {
+            src: self,
+            offset: 0,
+            total: self.reader.len(),
+            carry: Vec::new(),
+            carry_pos: 0,
+            rows_emitted: 0,
+            batch_seq: 0,
+            started: false,
+        })
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+impl TableSource for LogfmtTableSource {
+    impl_table_source_meta!(table_schema, |s: &Self| s.estimated_rows);
+    fn may_drift_schema(&self) -> bool {
+        true
+    }
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        _budget: Option<Arc<dyn BudgetAccount>>,
+        _exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        check_cancel(cancel)?;
+        let proj_schema = projected_logical_schema(&self.table_schema, projection)?;
+        let cols: Vec<usize> = projection.map_or_else(
+            || (0..self.table_schema.columns.len()).collect(),
+            <[usize]>::to_vec,
+        );
+        let mut proj_names = Vec::with_capacity(cols.len());
+        let mut proj_map = alloc::collections::BTreeMap::new();
+        for (dst, c) in cols.into_iter().enumerate() {
+            let name = self.table_schema.columns[c].name.clone();
+            proj_map.insert(name.clone(), dst);
+            proj_names.push(name);
+        }
+        let src: Box<dyn DynMorselSource<'static>> = Box::new(LogfmtMorselSource {
+            reader: Arc::clone(&self.reader),
+            opts: self.opts,
+            proj_names,
+            proj_map,
+            proj_schema,
+            max_rows: self.max_rows,
+        });
+        let slots: Vec<_> = dynamic_filter.into_iter().collect();
+        if predicates.is_empty() && slots.is_empty() {
+            Ok(src)
+        } else {
+            Ok(Box::new(FilteredDynSource {
+                inner: src,
+                predicates: predicates.to_vec(),
+                slots,
+            }))
+        }
+    }
+}
+
+/// Pure-Rust read-only SQLite 3 [`TableSource`] backed by [`crate::host::ReadAt`].
+///
+/// Streams rows lazily in `BATCH_SIZE` chunks with projection pushdown. Rowid alias columns and
+/// `STRICT` non-`ANY` columns keep their guaranteed primitive type; non-`STRICT` tables and
+/// `STRICT ANY` columns are exposed as [`LogicalType::Variant`] so runtime type drift across
+/// batches is never silently coerced to `0`.
+#[cfg(feature = "fmt-sqlite")]
+pub struct SqliteTableSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    header: crate::formats::sqlite::SqliteHeader,
+    max_pages: u32,
+    table: crate::formats::sqlite::SqliteTableInfo,
+    table_schema: TableSchema,
+}
+
+#[cfg(feature = "fmt-sqlite")]
+impl SqliteTableSource {
+    /// Opens the first user table of a SQLite 3 database from owned `bytes`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
+        Self::from_read_at_with_table(read_at_vec(bytes), None)
+    }
+
+    /// Opens an optional named table of a SQLite 3 database from owned `bytes`.
+    pub fn from_bytes_with_table(
+        bytes: Vec<u8>,
+        table_name: Option<&str>,
+    ) -> Result<Self, EngineError> {
+        Self::from_read_at_with_table(read_at_vec(bytes), table_name)
+    }
+
+    /// Opens the first user table of a SQLite 3 database from a [`crate::host::ReadAt`] reader.
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        Self::from_read_at_with_table(reader, None)
+    }
+
+    /// Builds a [`SqliteTableSource`] from an already-opened database handle and table metadata
+    /// without re-reading the header or `sqlite_schema`.
+    ///
+    /// When `table.columns` is empty (e.g. `sqlite_schema.sql == NULL`) and the table is non-empty,
+    /// peeks the first cell to synthesize `col_0..col_N` with `Variant` types.
+    #[must_use]
+    pub fn from_parts(
+        reader: Arc<dyn crate::host::ReadAt>,
+        header: crate::formats::sqlite::SqliteHeader,
+        max_pages: u32,
+        table: crate::formats::sqlite::SqliteTableInfo,
+    ) -> Self {
+        let (names, types) =
+            if table.columns.is_empty() && table.root_page != 0 && !table.is_virtual {
+                let mut synthesized = 0usize;
+                if let Ok(mut btree) = crate::formats::sqlite::BtreeCursor::open(
+                    reader.as_ref(),
+                    header,
+                    max_pages,
+                    table.root_page,
+                    table.without_rowid,
+                ) && let Ok(Some(cell)) = btree.next_cell_ref()
+                    && let Ok(n) = crate::formats::sqlite::record::record_column_count(cell.payload)
+                {
+                    synthesized = n;
+                }
+                let names = (0..synthesized)
+                    .map(|i| format!("col_{i}"))
+                    .collect::<Vec<_>>();
+                let types = vec![LogicalType::Variant; synthesized];
+                (names, types)
+            } else {
+                crate::formats::sqlite::table_stream_schema(&table)
+            };
+        let table_schema = TableSchema::from_pairs(names.into_iter().zip(types));
+        Self {
+            reader,
+            header,
+            max_pages,
+            table,
+            table_schema,
+        }
+    }
+
+    /// Opens an optional named table of a SQLite 3 database from a [`crate::host::ReadAt`] reader.
+    pub fn from_read_at_with_table(
+        reader: Arc<dyn crate::host::ReadAt>,
+        table_name: Option<&str>,
+    ) -> Result<Self, EngineError> {
+        let db = crate::formats::sqlite::SqliteReader::open(Arc::clone(&reader))
+            .map_err(SourceError::from)?;
+        let header = *db.header();
+        let max_pages = db.page_count();
+        let table = db
+            .resolve_table(table_name)
+            .map_err(SourceError::from)?
+            .clone();
+        Ok(Self::from_parts(reader, header, max_pages, table))
+    }
+
+    /// Returns metadata for the selected SQLite table.
+    #[must_use]
+    pub const fn table_info(&self) -> &crate::formats::sqlite::SqliteTableInfo {
+        &self.table
+    }
+}
+
+#[cfg(feature = "fmt-sqlite")]
+struct SqliteMorselSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    header: crate::formats::sqlite::SqliteHeader,
+    max_pages: u32,
+    table: crate::formats::sqlite::SqliteTableInfo,
+    projection: Option<Vec<usize>>,
+    schema: Vec<LogicalType>,
+    budget: Option<Arc<dyn BudgetAccount>>,
+    claimed: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "fmt-sqlite")]
+struct SqliteMorselState {
+    cursor: Option<crate::formats::sqlite::OwnedSqliteRowCursor<Arc<dyn crate::host::ReadAt>>>,
+    budget: Option<Arc<dyn BudgetAccount>>,
+    reserved_bytes: usize,
+    seq: u64,
+    done: bool,
+}
+
+#[cfg(feature = "fmt-sqlite")]
+impl Drop for SqliteMorselState {
+    fn drop(&mut self) {
+        self.cursor = None;
+        if let Some(ref acct) = self.budget
+            && self.reserved_bytes > 0
+        {
+            acct.release(self.reserved_bytes);
+            self.reserved_bytes = 0;
+        }
+    }
+}
+
+#[cfg(feature = "fmt-sqlite")]
+impl MorselSource<'static> for SqliteMorselSource {
+    type Morsel = Option<()>;
+    type WorkerState = SqliteMorselState;
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        1
+    }
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        (!self.claimed.swap(true, Ordering::Relaxed)).then_some(Some(()))
+    }
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        SqliteMorselState {
+            cursor: None,
+            budget: self.budget.clone(),
+            reserved_bytes: 0,
+            seq: 0,
+            done: false,
+        }
+    }
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        state: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        check_src_cancel(cancel, "sqlite")?;
+        if morsel.is_none() || state.done {
+            state.cursor = None;
+            if let Some(ref acct) = self.budget
+                && state.reserved_bytes > 0
+            {
+                acct.release(state.reserved_bytes);
+                state.reserved_bytes = 0;
+            }
+            return Ok(false);
+        }
+        if state.cursor.is_none() {
+            if self.table.is_virtual {
+                state.done = true;
+                *morsel = None;
+                return Err(SourceError::from(
+                    crate::formats::sqlite::SqliteError::Unsupported(format!(
+                        "SQLite virtual table '{}' is not supported",
+                        self.table.name
+                    )),
+                ));
+            }
+            if self.table.root_page == 0 {
+                state.done = true;
+                *morsel = None;
+                return Ok(false);
+            }
+            let cur = crate::formats::sqlite::OwnedSqliteRowCursor::open(
+                Arc::clone(&self.reader),
+                self.header,
+                self.max_pages,
+                self.table.clone(),
+                self.projection.as_deref(),
+            )
+            .map_err(SourceError::from)?;
+            state.cursor = Some(cur);
+        }
+        let cur = state.cursor.as_mut().unwrap();
+        let mut builder = crate::formats::sqlite::SqliteBatchBuilder::new(
+            &self.schema,
+            crate::model::columnar::BATCH_SIZE,
+            self.budget.clone(),
+        );
+        let filled = cur
+            .fill_batch(&mut builder, crate::model::columnar::BATCH_SIZE, cancel)
+            .map_err(SourceError::from)?;
+        if let Some(ref acct) = self.budget {
+            let now = cur.retained_bytes();
+            if now > state.reserved_bytes {
+                let delta = now - state.reserved_bytes;
+                if !acct.try_reserve(delta) {
+                    return Err(SourceError::new(
+                        "sqlite",
+                        SourceErrorKind::OutOfMemory,
+                        "SQLite cursor memory budget exceeded",
+                    ));
+                }
+                state.reserved_bytes = now;
+            }
+        }
+        if filled < crate::model::columnar::BATCH_SIZE {
+            state.done = true;
+            state.cursor = None;
+            *morsel = None;
+            if let Some(ref acct) = self.budget
+                && state.reserved_bytes > 0
+            {
+                acct.release(state.reserved_bytes);
+                state.reserved_bytes = 0;
+            }
+        }
+        if filled == 0 {
+            return Ok(false);
+        }
+        let seq = state.seq;
+        state.seq += 1;
+        *out = builder.finish(seq).map_err(SourceError::from)?;
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "fmt-sqlite")]
+impl TableSource for SqliteTableSource {
+    fn table_schema(&self) -> TableSchema {
+        self.table_schema.clone()
+    }
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        _: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        check_cancel(cancel)?;
+        let out_schema = match projection {
+            Some(proj) => proj
+                .iter()
+                .map(|&i| {
+                    self.table_schema
+                        .columns
+                        .get(i)
+                        .map(|c| c.logical_type.clone())
+                        .ok_or(EngineError::ColumnOutOfBounds {
+                            index: i,
+                            num_columns: self.table_schema.columns.len(),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            None => self
+                .table_schema
+                .columns
+                .iter()
+                .map(|c| c.logical_type.clone())
+                .collect(),
+        };
+        let src = SqliteMorselSource {
+            reader: Arc::clone(&self.reader),
+            header: self.header,
+            max_pages: self.max_pages,
+            table: self.table.clone(),
+            projection: projection.map(<[usize]>::to_vec),
+            schema: out_schema,
+            budget,
+            claimed: core::sync::atomic::AtomicBool::new(false),
+        };
+        Ok(wrap_filtered(src, predicates, dynamic_filter))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::{InlineExecutor, NeverCancel};
     use crate::ops::query::QueryEngine;
+
+    #[cfg(feature = "fmt-logfmt")]
+    #[test]
+    fn logfmt_table_source_sql_and_clf_and_max_rows() {
+        let data = b"\
+level=info status=200 ms=12.5 msg=\"ok\"
+level=error status=500 ms=99.0 msg=\"boom\"
+level=info status=200 ms=5.0 msg=\"fast\"
+"
+        .to_vec();
+        let src = Arc::new(LogfmtTableSource::from_bytes(data.clone()).unwrap());
+        let eng = QueryEngine::new().with_primary(src);
+        let res = eng
+            .query_sql_serial(
+                "SELECT level, COUNT(*) AS n, MAX(status) AS max_st FROM input GROUP BY level ORDER BY level",
+            )
+            .unwrap()
+            .batches;
+        assert_eq!(res.len(), 1);
+        let b = &res[0];
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            b.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("error"))
+        );
+        assert_eq!(
+            b.columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Int64(1)
+        );
+        assert_eq!(
+            b.columns[2].slice_row_typed_scalar(0),
+            ScalarValue::Int64(500)
+        );
+        assert_eq!(
+            b.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Utf8(String::from("info"))
+        );
+        assert_eq!(
+            b.columns[1].slice_row_typed_scalar(1),
+            ScalarValue::Int64(2)
+        );
+
+        // max_rows cap
+        let capped = Arc::new(
+            LogfmtTableSource::from_bytes(data)
+                .unwrap()
+                .with_max_rows(2),
+        );
+        let c_res = QueryEngine::new()
+            .with_primary(capped)
+            .query_sql_serial("SELECT COUNT(*) FROM input")
+            .unwrap()
+            .batches;
+        assert_eq!(
+            c_res[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(2)
+        );
+
+        // CLF access log query
+        let clf = br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100
+10.0.0.2 - - [10/Oct/2000:13:55:37 -0700] "POST /b HTTP/1.1" 404 - "https://ex.com" "curl/8"
+"#
+        .to_vec();
+        let clf_src = Arc::new(LogfmtTableSource::from_bytes(clf).unwrap());
+        let clf_res = QueryEngine::new()
+            .with_primary(clf_src)
+            .query_sql_serial("SELECT method, status FROM input WHERE status >= 400")
+            .unwrap()
+            .batches;
+        assert_eq!(clf_res[0].len(), 1);
+        assert_eq!(
+            clf_res[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("POST"))
+        );
+        assert_eq!(
+            clf_res[0].columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Int64(404)
+        );
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    #[test]
+    fn logfmt_table_source_multi_batch_sql_and_drift_rejected() {
+        // 1. Multi-batch (> 2,048 rows) SQL GROUP BY / SUM / ORDER BY with schema match.
+        let mut multi = Vec::new();
+        for i in 0..2100usize {
+            let grp = if i % 2 == 0 { "even" } else { "odd" };
+            multi.extend_from_slice(alloc::format!("grp={grp} val=1\n").as_bytes());
+        }
+        let m_src = Arc::new(LogfmtTableSource::from_bytes(multi).unwrap());
+        assert_eq!(
+            m_src.table_schema().columns[1].logical_type,
+            LogicalType::Int64
+        );
+        let m_res = QueryEngine::new()
+            .with_primary(m_src)
+            .query_sql_serial("SELECT grp, SUM(val) AS total FROM input GROUP BY grp ORDER BY grp")
+            .unwrap()
+            .batches;
+        assert_eq!(m_res[0].len(), 2);
+        assert_eq!(
+            m_res[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("even"))
+        );
+        assert_eq!(
+            m_res[0].columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 1050,
+                precision: 38,
+                scale: 0,
+            }
+        );
+        assert_eq!(
+            m_res[0].columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Utf8(String::from("odd"))
+        );
+        assert_eq!(
+            m_res[0].columns[1].slice_row_typed_scalar(1),
+            ScalarValue::Decimal128 {
+                value: 1050,
+                precision: 38,
+                scale: 0,
+            }
+        );
+
+        // 2. Post-sample drift in batch 2 (> 2,048 rows) returns explicit TypeMismatch instead of
+        //    folding "oops" into group key 0 or silent NULL.
+        let mut drifted = Vec::new();
+        for i in 0..2050usize {
+            drifted.extend_from_slice(alloc::format!("id={i} val=10\n").as_bytes());
+        }
+        drifted.extend_from_slice(b"id=2050 val=oops\n");
+        let d_src = Arc::new(LogfmtTableSource::from_bytes(drifted).unwrap());
+        assert_eq!(
+            d_src.table_schema().columns[1].logical_type,
+            LogicalType::Int64
+        );
+        let err = QueryEngine::new()
+            .with_primary(d_src)
+            .query_sql_serial("SELECT val, COUNT(*) FROM input GROUP BY val ORDER BY val")
+            .unwrap_err();
+        let msg = alloc::format!("{err}");
+        assert!(msg.contains("drifted"), "expected drift error, got: {msg}");
+
+        // 3. Overflowing numeric literal `1e999` during sample inference stays Utf8 (never `inf`).
+        let ovf_src = LogfmtTableSource::from_bytes(b"id=1 val=1e999\n".to_vec()).unwrap();
+        assert_eq!(
+            ovf_src.table_schema().columns[1].logical_type,
+            LogicalType::Utf8
+        );
+        let ovf_batches = ovf_src
+            .scan(None, &[], &InlineExecutor, &NeverCancel)
+            .unwrap();
+        assert_eq!(
+            ovf_batches[0].columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("1e999"))
+        );
+
+        // 4. Utf8 target stringifies post-sample drifted numbers/bools cleanly instead of "".
+        let mut utf8_drift = Vec::new();
+        for i in 0..65 {
+            utf8_drift.extend_from_slice(alloc::format!("id={i} v=hello\n").as_bytes());
+        }
+        utf8_drift.extend_from_slice(b"id=65 v=123\n");
+        utf8_drift.extend_from_slice(b"id=66 v=true\n");
+        utf8_drift.extend_from_slice(b"id=67 v=1.5\n");
+        let u_src = LogfmtTableSource::from_bytes(utf8_drift).unwrap();
+        assert_eq!(
+            u_src.table_schema().columns[1].logical_type,
+            LogicalType::Utf8
+        );
+        let u_batches = u_src
+            .scan(None, &[], &InlineExecutor, &NeverCancel)
+            .unwrap();
+        assert_eq!(
+            u_batches[0].columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("hello"))
+        );
+        assert_eq!(
+            u_batches[0].columns[1].slice_row_typed_scalar(65),
+            ScalarValue::Utf8(String::from("123"))
+        );
+        assert_eq!(
+            u_batches[0].columns[1].slice_row_typed_scalar(66),
+            ScalarValue::Utf8(String::from("true"))
+        );
+        assert_eq!(
+            u_batches[0].columns[1].slice_row_typed_scalar(67),
+            ScalarValue::Utf8(String::from("1.5"))
+        );
+
+        // 5. Int64 + UInt64 mixed in first 64 lines widens to Decimal(20, 0) and accepts own rows.
+        let dec_src =
+            LogfmtTableSource::from_bytes(b"x=-1\nx=18446744073709551615\n".to_vec()).unwrap();
+        assert_eq!(
+            dec_src.table_schema().columns[0].logical_type,
+            LogicalType::Decimal {
+                precision: 20,
+                scale: 0
+            }
+        );
+        let dec_b = dec_src
+            .scan(None, &[], &InlineExecutor, &NeverCancel)
+            .unwrap();
+        assert_eq!(dec_b[0].len(), 2);
+        assert_eq!(
+            dec_b[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: -1,
+                precision: 20,
+                scale: 0
+            }
+        );
+        assert_eq!(
+            dec_b[0].columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Decimal128 {
+                value: 18_446_744_073_709_551_615,
+                precision: 20,
+                scale: 0
+            }
+        );
+
+        // 6. has_gt_2p53 guard: sample mixing Int64(>2^53) + Float64 infers Variant; post-sample
+        //    Int64(>2^53) drifting into Float64 returns TypeMismatch.
+        let sample_big =
+            LogfmtTableSource::from_bytes(b"v=9007199254740993\nv=1.5\n".to_vec()).unwrap();
+        assert_eq!(
+            sample_big.table_schema().columns[0].logical_type,
+            LogicalType::Variant
+        );
+        let mut drift_big = Vec::new();
+        for _ in 0..65 {
+            drift_big.extend_from_slice(b"v=1.5\n");
+        }
+        drift_big.extend_from_slice(b"v=9007199254740993\n");
+        let drift_big_src = LogfmtTableSource::from_bytes(drift_big).unwrap();
+        assert_eq!(
+            drift_big_src.table_schema().columns[0].logical_type,
+            LogicalType::Float64
+        );
+        let big_err = drift_big_src
+            .scan(None, &[], &InlineExecutor, &NeverCancel)
+            .unwrap_err();
+        assert!(alloc::format!("{big_err}").contains("drifted"));
+
+        // 7. BOM-prefixed file preserves exact byte offset on drift/syntax error.
+        let mut bom_err_buf = b"\xEF\xBB\xBF".to_vec();
+        bom_err_buf.extend_from_slice(b"v=1\n");
+        for _ in 0..64 {
+            bom_err_buf.extend_from_slice(b"v=1\n");
+        }
+        let err_off = bom_err_buf.len();
+        bom_err_buf.extend_from_slice(b"v=oops\n");
+        let bom_src = LogfmtTableSource::from_bytes(bom_err_buf).unwrap();
+        let bom_err = bom_src
+            .scan(None, &[], &InlineExecutor, &NeverCancel)
+            .unwrap_err();
+        match bom_err {
+            EngineError::Source(s) => assert_eq!(s.offset, Some(err_off as u64)),
+            other => panic!("expected Source error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn union_table_source_widening_filename_exact_count_and_mismatch() {
@@ -2470,5 +4190,95 @@ mod tests {
             matches!(out_b.columns[0].data, ColumnData::Dictionary { .. }),
             "dictionary encoding must be preserved through UnionTableSource"
         );
+    }
+
+    #[cfg(all(feature = "fmt-orc", feature = "std"))]
+    #[test]
+    fn orc_table_source_sql_groupby_orderby_and_file_read_at() {
+        use crate::formats::orc::{OrcBatchWriter, OrcCodec, OrcWriteOptions};
+        use crate::host::FileReadAt;
+        use crate::model::write::FormatBatchWriter;
+        use crate::ops::query::QueryEngine;
+
+        let n = 3_000usize;
+        let groups: Vec<String> = (0..n)
+            .map(|i| {
+                String::from(match i % 3 {
+                    0 => "a",
+                    1 => "b",
+                    _ => "c",
+                })
+            })
+            .collect();
+        let vals: Vec<i64> = (0..n).map(|i| (i % 10) as i64).collect();
+        let grp_col = crate::engine::stdlib::scalars_to_column(
+            LogicalType::Utf8,
+            &groups
+                .into_iter()
+                .map(ScalarValue::Utf8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let batch = VectorBatch::dense(
+            vec![
+                grp_col,
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
+            ],
+            n,
+            0,
+        );
+        let mut w = OrcBatchWriter::with_options(OrcWriteOptions {
+            codec: OrcCodec::Snappy,
+            stripe_rows: 1_200,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        w.begin(
+            &["grp", "val"],
+            &[LogicalType::Utf8, LogicalType::Int64],
+            &mut bytes,
+        )
+        .unwrap();
+        w.write_batch(&batch, &mut bytes).unwrap();
+        w.finish(&mut bytes).unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "stury_orc_sql_test_{}_{}.orc",
+            std::process::id(),
+            n
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let file_ra: Arc<dyn crate::host::ReadAt> = Arc::new(FileReadAt::open(&path).unwrap());
+        let src = Arc::new(OrcTableSource::from_read_at(file_ra).unwrap());
+        assert_eq!(src.exact_row_count(), Some(n as u64));
+
+        let res = QueryEngine::new()
+            .with_table("t", src)
+            .query_sql_serial(
+                "SELECT grp, COUNT(*) AS cnt, SUM(val) AS total FROM t GROUP BY grp ORDER BY grp",
+            )
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let rows = res.rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0], ScalarValue::Utf8(String::from("a")));
+        assert_eq!(rows[0][1], ScalarValue::Int64(1000));
+        assert_eq!(rows[1][0], ScalarValue::Utf8(String::from("b")));
+        assert_eq!(rows[1][1], ScalarValue::Int64(1000));
+        assert_eq!(rows[2][0], ScalarValue::Utf8(String::from("c")));
+        assert_eq!(rows[2][1], ScalarValue::Int64(1000));
+        let grand_total: i64 = rows
+            .iter()
+            .map(|r| match &r[2] {
+                ScalarValue::Int64(v) => *v,
+                ScalarValue::Int128(v) => *v as i64,
+                ScalarValue::Decimal128 {
+                    value, scale: 0, ..
+                } => *value as i64,
+                other => panic!("unexpected sum scalar: {other:?}"),
+            })
+            .sum();
+        assert_eq!(grand_total, 13_500);
     }
 }

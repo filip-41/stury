@@ -102,6 +102,18 @@ pub trait JqInputSource {
     fn current_location(&self) -> Option<(&str, i64)> {
         None
     }
+
+    /// Returns `true` when this source can rewind to the start of the stream for multi-pass
+    /// `sq` `inputs` evaluation without buffering all records in memory.
+    fn supports_rewind(&self) -> bool {
+        false
+    }
+
+    /// Rewinds the stream back to its first record, returning `Ok(true)` if rewound or
+    /// `Ok(false)` when unsupported.
+    fn rewind(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 impl<T: JqInputSource + ?Sized> JqInputSource for &mut T {
@@ -187,6 +199,8 @@ pub enum JqEvalErrorKind {
     Depth,
     /// Clean or error termination triggered by `halt` / `halt_error(n)`.
     Halt(i32),
+    /// Nested `sq` `inputs` attempted while a streaming source is active.
+    NestedSqInputs,
 }
 
 /// Runtime error produced by [`eval_jq_program`].
@@ -215,6 +229,9 @@ impl JqEvalError {
             K::Memory => EngineError::OutOfMemory,
             K::Budget | K::Depth | K::Halt(_) => {
                 EngineError::InvalidPlan("VM execution limit exceeded")
+            }
+            K::NestedSqInputs => {
+                EngineError::InvalidPlan("nested sq inputs requires buffered execution")
             }
             K::Runtime if self.message.contains("overflow") => EngineError::Overflow,
             K::Runtime

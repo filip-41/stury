@@ -2633,7 +2633,7 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
             },
         )
         .unwrap_err(),
-        EditError::Limit(CstLimitError::NodeLimitExceeded)
+        EditError::Limit(CstLimitError::DepthExceeded)
     );
 
     // 4. Nested rollback-to-expr and nested heredoc rescans are capped by rescan budget.

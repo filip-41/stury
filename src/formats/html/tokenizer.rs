@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::SpecMode;
 use super::arena::NameIndex;
 use super::atoms::TagAtom;
-use super::entities::decode_char_ref;
+use crate::model::html_entities::decode_char_ref;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextMode {

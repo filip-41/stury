@@ -11,6 +11,16 @@ mod common;
 
 #[cfg(all(
     feature = "std",
+    feature = "fmt-avro",
+    feature = "fmt-parquet",
+    feature = "fmt-csv",
+    feature = "query-core",
+    feature = "cli"
+))]
+mod avro_conformance;
+
+#[cfg(all(
+    feature = "std",
     feature = "fmt-binary",
     feature = "fmt-arrow",
     feature = "query-core"
@@ -98,6 +108,9 @@ mod jq_conformance;
 #[cfg(feature = "std")]
 mod layers;
 
+#[cfg(all(feature = "std", feature = "fmt-logfmt"))]
+mod logfmt_conformance;
+
 #[cfg(all(
     feature = "cst",
     feature = "fmt-json",
@@ -124,11 +137,25 @@ mod nav_conformance;
 ))]
 mod odin_regressions;
 
+#[cfg(all(
+    feature = "std",
+    feature = "fmt-orc",
+    feature = "fmt-parquet",
+    feature = "fmt-avro",
+    feature = "fmt-csv",
+    feature = "query-core",
+    feature = "cli"
+))]
+mod orc_conformance;
+
 #[cfg(all(feature = "std", feature = "fmt-parquet"))]
 mod parquet_conformance;
 
 #[cfg(feature = "query-peg")]
 mod peg_conformance;
+
+#[cfg(all(feature = "std", feature = "fmt-protobuf"))]
+mod protobuf_conformance;
 
 #[cfg(feature = "fmt-sheet")]
 mod sheet_conformance;
@@ -156,8 +183,19 @@ mod sq_conformance;
 #[cfg(all(feature = "std", feature = "query-core"))]
 mod sql_conformance;
 
+#[cfg(all(
+    feature = "std",
+    feature = "fmt-sqlite",
+    feature = "fmt-csv",
+    feature = "query-core"
+))]
+mod sqlite_conformance;
+
 #[cfg(all(feature = "std", feature = "fmt-sty"))]
 mod sty_conformance;
+
+#[cfg(all(feature = "std", feature = "fmt-markdown"))]
+mod markdown_conformance;
 
 #[cfg(all(
     feature = "std",

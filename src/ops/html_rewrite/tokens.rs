@@ -7,8 +7,8 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::formats::html::entities::decode_attr_entities;
 use crate::formats::html::tokenizer::{is_html_ws, is_tag_delimiter};
+use crate::model::html_entities::decode_attr_entities;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TagScanState {

@@ -641,6 +641,154 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
+    // 10. Apache Avro 1.11.1 OCF scan & score sum (50k rows)
+    {
+        let avro_bytes = fs::read(fixtures_dir.join("table.avro"))
+            .map_err(|e| format!("read table.avro: {e}"))?;
+        let avro_len = avro_bytes.len() as u64;
+        let avro_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(avro_bytes));
+        let entries = vec![measure_lib("stury", Some(stury_ver), avro_len, cfg, || {
+            let (_meta, batches) = stury::formats::avro::read_avro_file(
+                Arc::clone(&avro_reader),
+                stury::formats::avro::AvroReadOptions {
+                    projection: Some(vec![3]),
+                    ..Default::default()
+                },
+                &NeverCancel,
+            )
+            .expect("stury avro read");
+            let (rows, sum) = sum_i64_col(&batches, 0);
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        })];
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "avro_scan_50k".into(),
+            description: "Apache Avro OCF projected scan + score sum over 50,000 rows".into(),
+            input_bytes: avro_len,
+            parity: "ok".into(),
+            extra_note: None,
+            entries,
+        });
+    }
+
+    // 11. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows)
+    {
+        let orc_bytes =
+            fs::read(fixtures_dir.join("table.orc")).map_err(|e| format!("read table.orc: {e}"))?;
+        let orc_len = orc_bytes.len() as u64;
+        let orc_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(orc_bytes));
+        let entries = vec![
+            measure_lib("stury-1t", Some(stury_ver), orc_len, cfg, || {
+                let batches = stury::formats::orc::read_orc_batches(
+                    Arc::clone(&orc_reader),
+                    Some(vec![3]),
+                    Vec::new(),
+                    &InlineExecutor,
+                    &NeverCancel,
+                )
+                .expect("stury orc 1t");
+                let (rows, sum) = sum_i64_col(&batches, 0);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+            measure_lib("stury", Some(stury_ver), orc_len, cfg, || {
+                let batches = stury::formats::orc::read_orc_batches(
+                    Arc::clone(&orc_reader),
+                    Some(vec![3]),
+                    Vec::new(),
+                    &pool,
+                    &NeverCancel,
+                )
+                .expect("stury orc mt");
+                let (rows, sum) = sum_i64_col(&batches, 0);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+        ];
+        let parity = check_case_parity(&entries);
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "orc_scan_50k".into(),
+            description: "Apache ORC v0.12 projected scan + score sum over 50,000 rows (1t/mt)"
+                .into(),
+            input_bytes: orc_len,
+            parity,
+            extra_note: None,
+            entries,
+        });
+    }
+
+    // 12. SQLite 3 table scan & score sum (50k rows): stury pure-Rust vs rusqlite
+    {
+        let sq_path = fixtures_dir.join("table.sqlite");
+        let sq_bytes = fs::read(&sq_path).map_err(|e| format!("read table.sqlite: {e}"))?;
+        let sq_len = sq_bytes.len() as u64;
+        let sq_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(sq_bytes));
+        let conn = rusqlite::Connection::open_with_flags(
+            &sq_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| format!("open table.sqlite: {e}"))?;
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), sq_len, cfg, || {
+                let (_names, _schema, batches) = stury::formats::sqlite::read_sqlite_batches(
+                    Arc::clone(&sq_reader),
+                    Some("t"),
+                    &NeverCancel,
+                )
+                .expect("stury sqlite read");
+                let (rows, sum) = sum_i64_col(&batches, 3);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+            measure_lib("rusqlite", Some("0.44"), sq_len, cfg, || {
+                let mut stmt = conn.prepare_cached("SELECT score FROM t").expect("prepare");
+                let mut q = stmt.query([]).expect("query");
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                while let Some(r) = q.next().expect("row") {
+                    rows += 1;
+                    sum = sum.wrapping_add(r.get::<_, i64>(0).expect("score"));
+                }
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+        ];
+        let parity = check_case_parity(&entries);
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "sqlite_scan_50k".into(),
+            description: "SQLite 3 table scan + score sum over 50,000 rows (stury vs rusqlite)"
+                .into(),
+            input_bytes: sq_len,
+            parity,
+            extra_note: None,
+            entries,
+        });
+    }
+
+    // 13. Logfmt columnar batch scan (20k lines)
+    {
+        let lf_bytes = fs::read(fixtures_dir.join("app.logfmt"))
+            .map_err(|e| format!("read app.logfmt: {e}"))?;
+        let lf_len = lf_bytes.len() as u64;
+        let entries = vec![measure_lib("stury", Some(stury_ver), lf_len, cfg, || {
+            let res = stury::formats::logfmt::read_logfmt_table_batches(
+                &lf_bytes,
+                stury::formats::logfmt::LogfmtOptions::default(),
+                &NeverCancel,
+            )
+            .expect("stury logfmt batches");
+            let rows: u64 = res.batches.iter().map(|b| b.len() as u64).sum();
+            ProbeOutcome::count(rows)
+        })];
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "logfmt_table_20k".into(),
+            description: "Structured logfmt columnar batch decode over 20,000 log lines".into(),
+            input_bytes: lf_len,
+            parity: "ok".into(),
+            extra_note: None,
+            entries,
+        });
+    }
+
     Ok(cases)
 }
 

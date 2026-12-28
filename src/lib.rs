@@ -170,13 +170,6 @@ pub mod kern;
 #[doc(hidden)]
 pub mod lang;
 pub mod model;
-#[cfg(any(
-    feature = "cst",
-    feature = "query-core",
-    feature = "dbsty",
-    feature = "schema-validate",
-    all(feature = "fmt-html", feature = "query-nav")
-))]
 pub mod ops;
 #[cfg(feature = "serde")]
 pub mod serde_bridge;

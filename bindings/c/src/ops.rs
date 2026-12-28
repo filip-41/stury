@@ -21,8 +21,9 @@ use stury::lang::{CompileErrorKind, css, jsonpath, peg, xpath};
 use stury::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimezoneTable};
 use stury::model::write::{FactsPolicy, WriteOptions};
 use stury::ops::query::{
-    ArrowTableSource, BatchTableSource, CsvTableSource, NdjsonTableSource, ParquetTableSource,
-    QueryEngine, SheetTableSource, SqRunOptions, StyTableSource, TableSource,
+    ArrowTableSource, AvroTableSource, BatchTableSource, CsvTableSource, LogfmtTableSource,
+    NdjsonTableSource, OrcTableSource, ParquetTableSource, QueryEngine, SheetTableSource,
+    SqRunOptions, StyTableSource, TableSource,
 };
 use stury::{CapFlags, DiffOptions, FormatId};
 
@@ -120,11 +121,28 @@ pub fn table_source_from_bytes(
 ) -> Result<Arc<dyn TableSource>, FfiError> {
     let syn = |e: &dyn std::fmt::Display| FfiError::new(STURY_ERR_SYNTAX, e.to_string());
     match fmt {
-        FormatId::Csv | FormatId::Tsv => Ok(Arc::new(
-            CsvTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
-        )),
+        FormatId::Csv | FormatId::Tsv => {
+            let mut opts = stury::formats::csv::CsvOptions::default();
+            if fmt == FormatId::Tsv {
+                opts.delimiter = Some(b'\t');
+            }
+            let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
+            Ok(Arc::new(
+                CsvTableSource::from_read_at_with_options(r, opts).map_err(|e| syn(&e))?,
+            ))
+        }
         FormatId::Ndjson => Ok(Arc::new(
             NdjsonTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
+        )),
+        FormatId::Rfc7464 => Ok(Arc::new(
+            NdjsonTableSource::from_bytes_with_framing(
+                bytes.to_vec(),
+                stury::formats::json::Framing::Rfc7464,
+            )
+            .map_err(|e| syn(&e))?,
+        )),
+        FormatId::Logfmt => Ok(Arc::new(
+            LogfmtTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
         )),
         FormatId::Parquet => Ok(Arc::new(
             ParquetTableSource::from_read_at(Arc::new(stury::host::OwnedReadAt::new(Arc::from(
@@ -132,11 +150,22 @@ pub fn table_source_from_bytes(
             ))))
             .map_err(|e| syn(&e))?,
         )),
+        FormatId::Orc => Ok(Arc::new(
+            OrcTableSource::from_read_at(Arc::new(stury::host::OwnedReadAt::new(Arc::from(bytes))))
+                .map_err(|e| syn(&e))?,
+        )),
         FormatId::ArrowIpc => Ok(Arc::new(
             ArrowTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
         )),
+        FormatId::Avro => Ok(Arc::new(
+            AvroTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
+        )),
         FormatId::Sty => Ok(Arc::new(
             StyTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
+        )),
+        FormatId::Sqlite => Ok(Arc::new(
+            stury::ops::query::SqliteTableSource::from_bytes(bytes.to_vec())
+                .map_err(|e| syn(&e))?,
         )),
         FormatId::Xlsx | FormatId::Ods => Ok(Arc::new(
             SheetTableSource::from_bytes(bytes, Some(fmt), true).map_err(|e| syn(&e))?,
@@ -158,11 +187,16 @@ pub fn is_tabular_format(fmt: FormatId) -> bool {
         FormatId::Csv
             | FormatId::Tsv
             | FormatId::Parquet
+            | FormatId::Orc
             | FormatId::ArrowIpc
+            | FormatId::Avro
             | FormatId::Sty
+            | FormatId::Sqlite
             | FormatId::Xlsx
             | FormatId::Ods
             | FormatId::Ndjson
+            | FormatId::Rfc7464
+            | FormatId::Logfmt
     )
 }
 
@@ -173,7 +207,7 @@ fn eval_nav_plan(
 ) -> Result<Vec<ScalarValue>, FfiError> {
     let owned = OwnedTape::parse(bytes, fmt)?;
     let opts = NavOptions {
-        html_mode: fmt == FormatId::Html,
+        html_mode: matches!(fmt, FormatId::Html | FormatId::Markdown),
         ..NavOptions::default()
     };
     Ok(

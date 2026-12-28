@@ -26,11 +26,11 @@ use super::diag::{
 };
 use super::edit::run_cst_edit_loop;
 use super::input::{
-    Item, OptExit, PrimaryTable, Res, attach_dbsty_files, collect_inputs, drive_inputs,
-    emit_analyze, emit_scalar_report, existing_file_filter_hint, finish_out, for_each_doc,
-    for_each_json, for_each_line, for_each_rs_stream, input_files, into_br, map_write_err,
-    prepare_engine, probe_primary, read_opts_from_cli, resolve_filter, scan_table_to_scalar_rows,
-    ss, su,
+    Item, OptExit, PrimaryTable, Res, attach_dbsty_files, attach_sqlite_tables, collect_inputs,
+    drive_inputs, emit_analyze, emit_scalar_report, existing_file_filter_hint, finish_out,
+    for_each_doc, for_each_json, for_each_line, for_each_rs_stream, input_files, into_br,
+    map_write_err, prepare_engine, probe_primary, read_opts_from_cli, resolve_filter,
+    scan_table_to_scalar_rows, ss, su,
 };
 use super::io::{
     FsModuleLoader as SqLoader, LazyExecutor, open_input_cli, read_text_file, resolve_library_paths,
@@ -93,9 +93,7 @@ fn map_sq_err(o: &CliOptions, err: QueryError, src: &str) -> Res {
         other => {
             let mut cli_err = E::rt(other);
             if cli_err.message.contains("memory limit exceeded") {
-                cli_err = cli_err.with_hint(
-                    "pass --max-memory <bytes> to raise the VM memory cap (or --max-memory 0 for unlimited)",
-                );
+                cli_err = cli_err.with_hint("pass --max-memory <bytes> to raise the VM memory cap");
             }
             Err(cli_err)
         }
@@ -150,6 +148,7 @@ impl SqPrep {
             (eng0, false, None)
         } else {
             let db = attach_dbsty_files(o, eng0)?;
+            let eng = attach_sqlite_tables(o, db.eng)?;
             let pt = match (db.attached_any, db.remaining_files.is_empty()) {
                 (true, true) => db.single_primary.map(|table| PrimaryTable {
                     table,
@@ -164,7 +163,7 @@ impl SqPrep {
                 }
                 (false, _) => probe_primary(o, true, cfg)?,
             };
-            (db.eng, db.attached_any, pt)
+            (eng, db.attached_any, pt)
         };
         if let Some(ref p) = pt {
             eng = eng.with_primary(Arc::clone(&p.table));
@@ -254,6 +253,41 @@ struct SqSessionRunner {
     sess: JqSession<'static>,
     vm_store: ReusableVmStore,
     host: Box<dyn SqHostHook>,
+}
+
+fn eval_buffered_sq_inputs(
+    eng: &QueryEngine,
+    compiled: &CompiledSq,
+    runner: &mut Option<SqSessionRunner>,
+    all: Vec<ScalarValue>,
+    uses_load_input: bool,
+    ro: &SqRunOptions<'_>,
+) -> Result<Vec<ScalarValue>, QueryError> {
+    if let Some(rn) = runner.as_mut() {
+        return rn.eval_owned(
+            eng,
+            |st| {
+                let ex: Vec<ValueHandle> = all.iter().map(|sv| st.from_scalar(sv)).collect();
+                let h = if uses_load_input {
+                    st.alloc_array(ex.clone())
+                } else {
+                    ValueHandle::NULL
+                };
+                (h, ex)
+            },
+            ro,
+        );
+    }
+    let mut r2 = ro.clone();
+    let root = if uses_load_input {
+        r2.extra_inputs = all.clone();
+        ScalarValue::List(all)
+    } else {
+        r2.extra_inputs = all;
+        ScalarValue::Null
+    };
+    eng.eval_compiled_sq_value(compiled, root, &r2)
+        .map(|x| x.values)
 }
 
 impl SqSessionRunner {
@@ -420,60 +454,78 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             return Ok(ex);
         }
     } else if uses_in && !(o.raw_input && o.slurp) {
-        if inputs_uses == 1 && !uses_load_input {
+        let mut fallback_nested = true;
+        if !uses_load_input {
             let mut stream = CliLazyInputStream::new(o, &prep.exec, cfg)?;
-            let mut stream_ro = ro.clone();
-            if o.max_steps.is_none() {
-                stream_ro.max_steps = stream_ro.max_steps.max(1_000_000_000);
-            }
-            let mut stop_exit: Option<RunExit> = None;
-            let mut io_err: Option<E> = None;
-            let mut emit_stream =
-                |sv: ScalarValue| match sink.emit_values(&[sv], &mut out, &mut em, &mut tr) {
-                    Ok(()) => Ok(()),
-                    Err(we) => {
-                        match map_write_err(we) {
-                            Ok(ex) => stop_exit = Some(ex),
-                            Err(ce) => io_err = Some(ce),
+            let can_rewind = stream.enable_rewind();
+            if inputs_uses == 1 || (can_rewind && sq_runner.is_some()) {
+                fallback_nested = false;
+                let mut stream_ro = ro.clone();
+                if o.max_steps.is_none() {
+                    stream_ro.max_steps = stream_ro.max_steps.max(1_000_000_000);
+                }
+                let mut stop_exit: Option<RunExit> = None;
+                let mut io_err: Option<E> = None;
+                let mut emit_stream =
+                    |sv: ScalarValue| match sink.emit_values(&[sv], &mut out, &mut em, &mut tr) {
+                        Ok(()) => Ok(()),
+                        Err(we) => {
+                            match map_write_err(we) {
+                                Ok(ex) => stop_exit = Some(ex),
+                                Err(ce) => io_err = Some(ce),
+                            }
+                            Err(QueryError::SqRuntime(String::from("sq output stop")))
                         }
-                        Err(QueryError::SqRuntime(String::from("sq output stop")))
-                    }
+                    };
+                let res = if let Some(rn) = sq_runner.as_mut() {
+                    rn.eval_stream_inputs(&prep.eng, &mut stream, &stream_ro, &mut emit_stream)
+                } else {
+                    prep.eng.eval_compiled_sq_stream_with_inputs(
+                        &prep.c,
+                        &mut stream,
+                        &stream_ro,
+                        &mut emit_stream,
+                    )
                 };
-            let res = if let Some(rn) = sq_runner.as_mut() {
-                rn.eval_stream_inputs(&prep.eng, &mut stream, &stream_ro, &mut emit_stream)
-            } else {
-                prep.eng.eval_compiled_sq_stream_with_inputs(
-                    &prep.c,
-                    &mut stream,
-                    &stream_ro,
-                    &mut emit_stream,
-                )
-            };
-            stream.finish_quarantine()?;
-            if let Some(ex) = stop_exit {
-                return Ok(ex);
-            }
-            if let Some(ce) = io_err {
-                return Err(ce);
-            }
-            match res {
-                Ok(n) => docs = n,
-                Err(e) => {
-                    if let Some(fe) = stream.take_fatal_err() {
-                        return Err(fe);
+                stream.finish_quarantine()?;
+                if let Some(ex) = stop_exit {
+                    return Ok(ex);
+                }
+                if let Some(ce) = io_err {
+                    return Err(ce);
+                }
+                match res {
+                    Ok(n) => docs = n,
+                    Err(QueryError::NestedSqInputs) if em == 0 => {
+                        fallback_nested = true;
                     }
-                    return map_sq_err(o, e, &flt);
+                    Err(e) => {
+                        if let Some(fe) = stream.take_fatal_err() {
+                            return Err(fe);
+                        }
+                        return map_sq_err(o, e, &flt);
+                    }
                 }
             }
-        } else {
+        }
+        if fallback_nested {
             let all = collect_inputs(o, &prep.exec, prep.pt.as_ref(), cfg)?;
             docs = all.len() as u64;
-            if let Some(ex) = emit_v(eval_sc(
+            let res = eval_buffered_sq_inputs(
+                &prep.eng,
+                &prep.c,
                 &mut sq_runner,
-                ScalarValue::List(all.clone()),
-                &all,
+                all,
+                uses_load_input,
                 &ro,
-            ))? {
+            );
+            if let Some(ex) = match res {
+                Ok(vs) => sink
+                    .emit_values(&vs, &mut out, &mut em, &mut tr)
+                    .map(|()| None)
+                    .or_else(|we| map_write_err(we).map(Some))?,
+                Err(e) => return map_sq_err(o, e, &flt),
+            } {
                 return Ok(ex);
             }
         }
@@ -520,7 +572,7 @@ pub(crate) fn run_sq(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                 }
                 Item::Doc(raw, f) => {
                     let eff = resolve_opt_for_file(o, cfg, (ctx.0 != "<stdin>").then_some(ctx.0));
-                    let ro = read_opts_from_cli(&eff);
+                    let ro = read_opts_from_cli(&eff)?;
                     let bypass_cst = (f == F::Dotenv && eff.expand_env)
                         || (f == F::Toml && eff.toml_spec == Some(0))
                         || (f == F::Yaml && eff.yaml_schema.is_some());
@@ -793,7 +845,7 @@ fn run_sq_check_body(
                 } else if (f == F::Dotenv && eff.expand_env)
                     || (f == F::Yaml && eff.yaml_schema.is_some())
                 {
-                    for_each_doc(&raw, f, &nm, &read_opts_from_cli(&eff), |t| {
+                    for_each_doc(&raw, f, &nm, &read_opts_from_cli(&eff)?, |t| {
                         Ok(chk(
                             compact_json_scalar(&t.to_scalar(0)).as_bytes(),
                             F::Json,
@@ -808,7 +860,7 @@ fn run_sq_check_body(
                         || eff.max_nodes.is_some()
                         || (f == F::Toml && eff.toml_spec == Some(0))
                     {
-                        for_each_doc(&raw, f, &nm, &read_opts_from_cli(&eff), |_| Ok(None))?;
+                        for_each_doc(&raw, f, &nm, &read_opts_from_cli(&eff)?, |_| Ok(None))?;
                     }
                     chk(&raw, f, &nm, 0, false)?.unwrap_or(None)
                 }

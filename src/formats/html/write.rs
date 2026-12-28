@@ -11,10 +11,10 @@ use crate::host::{ByteWrite, IoError};
 use crate::model::facts::{FactKind, FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    BufferedWriteSink, FormatWriter, WriteError, WriteOptions, WriteReport, collect_obj_pairs,
-    decode_tape_str_bytes, emit_writer_doc, escape_html, finish_report, for_each_ns_decl,
-    present_facts, validate_indent, write_f64_display_bytes, write_single_doc, write_tape_num_bool,
-    write_tape_temporal,
+    BufferedWriteSink, FormatWriter, WriteError, WriteOptions, WriteReport,
+    collect_obj_pairs_sorted, decode_tape_str_bytes, emit_writer_doc, escape_html, finish_report,
+    for_each_ns_decl, present_facts, validate_indent, write_f64_display_bytes, write_single_doc,
+    write_tape_num_bool, write_tape_temporal,
 };
 use crate::model::{NodeKind, NodeRole, TreeTape, node_ns};
 
@@ -112,13 +112,14 @@ impl FormatWriter for HtmlWriter {
             dropped.insert(FactMask::XML_CDATA);
         }
         let opts = &self.opts;
+        let sort_keys = opts.sort_keys;
         emit_writer_doc(
             out,
             opts,
             &mut self.bytes_written,
             4096,
             FLUSH_THRESHOLD,
-            |sink| Ok(dropped | serialize_tape(tape, facts, sink)?),
+            |sink| Ok(dropped | serialize_tape(tape, facts, sort_keys, sink)?),
         )
     }
 
@@ -313,6 +314,7 @@ fn emit_element_ns_decls(
 fn serialize_tape(
     tape: &TreeTape<'_>,
     facts: Option<&TreeFacts>,
+    sort_keys: bool,
     sink: &mut BufferedWriteSink<'_>,
 ) -> Result<FactMask, WriteError> {
     let nodes = tape.nodes();
@@ -330,6 +332,7 @@ fn serialize_tape(
     });
     let mut emitted_fact_comments = 0usize;
     let mut stack: Vec<WriteFrame<'_>> = Vec::with_capacity(32);
+    let mut attrs_buf: Vec<(&[u8], usize)> = Vec::new();
     match first.kind() {
         Some(NodeKind::Document | NodeKind::Element) => {
             let is_doc = first.kind() == Some(NodeKind::Document);
@@ -372,7 +375,7 @@ fn serialize_tape(
             });
         }
         _ => {
-            serialize_data_tape(tape, facts, sink, &mut emitted_fact_comments)?;
+            serialize_data_tape(tape, facts, sort_keys, sink, &mut emitted_fact_comments)?;
             let mut extra = FactMask::NONE;
             if emitted_fact_comments < total_fact_comments {
                 extra.insert(FactMask::COMMENT);
@@ -518,24 +521,53 @@ fn serialize_tape(
                 let fc = tape.first_content(idx as u32).min(elem_end);
                 let mut seen_xmlns: Vec<&[u8]> = Vec::new();
                 let mut acur = idx + 2;
-                while acur + 1 < fc {
-                    if let Some(k) = tape.raw_bytes(nodes[acur]) {
-                        if !is_valid_html_attr_name(k) {
-                            return Err(WriteError::UnsupportedValue(
-                                "invalid HTML attribute name",
-                            ));
+                if sort_keys {
+                    attrs_buf.clear();
+                    while acur + 1 < fc {
+                        if let Some(k) = tape.raw_bytes(nodes[acur]) {
+                            if !is_valid_html_attr_name(k) {
+                                return Err(WriteError::UnsupportedValue(
+                                    "invalid HTML attribute name",
+                                ));
+                            }
+                            if k == b"xmlns" || k.starts_with(b"xmlns:") {
+                                seen_xmlns.push(k);
+                            }
+                            attrs_buf.push((k, acur + 1));
                         }
-                        if k == b"xmlns" || k.starts_with(b"xmlns:") {
-                            seen_xmlns.push(k);
-                        }
+                        acur += 2;
+                    }
+                    if attrs_buf.len() > 1 {
+                        attrs_buf.sort_by_key(|&(k, _)| k);
+                    }
+                    for &(k, vi) in &attrs_buf {
                         sink.push_wrapped(b" ", k, b"=\"")?;
                         push_html_attr_val(
                             sink,
-                            tape.raw_bytes(nodes[acur + 1]).unwrap_or(&[]),
+                            tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
                             child_in_noscript,
                         )?;
                     }
-                    acur += 2;
+                } else {
+                    while acur + 1 < fc {
+                        if let Some(k) = tape.raw_bytes(nodes[acur]) {
+                            if !is_valid_html_attr_name(k) {
+                                return Err(WriteError::UnsupportedValue(
+                                    "invalid HTML attribute name",
+                                ));
+                            }
+                            if k == b"xmlns" || k.starts_with(b"xmlns:") {
+                                seen_xmlns.push(k);
+                            }
+                            sink.push_wrapped(b" ", k, b"=\"")?;
+                            push_html_attr_val(
+                                sink,
+                                tape.raw_bytes(nodes[acur + 1]).unwrap_or(&[]),
+                                child_in_noscript,
+                            )?;
+                        }
+                        acur += 2;
+                    }
                 }
                 emit_element_ns_decls(
                     tape,
@@ -859,6 +891,7 @@ fn emit_doctype_raw(raw: &[u8], sink: &mut BufferedWriteSink<'_>) -> Result<(), 
 fn serialize_data_tape(
     tape: &TreeTape<'_>,
     facts: Option<&TreeFacts>,
+    sort_keys: bool,
     sink: &mut BufferedWriteSink<'_>,
     emitted_fact_comments: &mut usize,
 ) -> Result<(), WriteError> {
@@ -868,7 +901,7 @@ fn serialize_data_tape(
     }
     let nodes = tape.nodes();
     let mut stack = alloc::vec![Act::Node(0, 0)];
-    let mut scratch = Vec::new();
+    let (mut scratch, mut s1, mut s2) = (Vec::new(), Vec::new(), Vec::new());
     while let Some(act) = stack.pop() {
         match act {
             Act::Tag(tag) => sink.push_bytes(tag)?,
@@ -898,7 +931,8 @@ fn serialize_data_tape(
                 }
                 match node.kind() {
                     Some(NodeKind::Object) => {
-                        let pairs = collect_obj_pairs(tape, idx);
+                        let pairs =
+                            collect_obj_pairs_sorted(tape, idx, sort_keys, &mut s1, &mut s2);
                         sink.push_bytes(b"<dl>")?;
                         stack.push(Act::Tag(b"</dl>"));
                         for (ki, vi) in pairs.into_iter().rev() {
@@ -1021,5 +1055,50 @@ mod tests {
                 Err(WriteError::UnsupportedValue(_))
             ));
         }
+    }
+
+    #[test]
+    fn html_writer_sort_keys_orders_attributes_and_object_keys() {
+        let (tape, facts) =
+            super::super::parse_html(br#"<div z="3" a="1" m="2">ok</div>"#).unwrap();
+        let out = write_html(
+            &tape,
+            facts.as_ref(),
+            &WriteOptions {
+                compact: true,
+                sort_keys: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            br#"<html><head></head><body><div a="1" m="2" z="3">ok</div></body></html>"#
+        );
+
+        let mut sink = TapeSink::new(b"");
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
+        for (k, v) in [(b"z", b"1"), (b"a", b"2"), (b"m", b"3")] {
+            (regs, _) = sink.on_scalar_bytes(regs, k, NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_scalar_bytes(regs, v, NodeKind::Number, NodeRole::Value, 0);
+        }
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Object);
+        sink.finish_regs(regs);
+        let data_tape = sink.finish(0).expect("data tape");
+        let data_out = write_html(
+            &data_tape,
+            None,
+            &WriteOptions {
+                compact: true,
+                sort_keys: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            data_out,
+            b"<dl><dt>a</dt><dd>2</dd><dt>m</dt><dd>3</dd><dt>z</dt><dd>1</dd></dl>"
+        );
     }
 }

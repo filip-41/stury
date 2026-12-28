@@ -408,8 +408,13 @@ impl QueryEngine {
         if let Some(err) = stop_err {
             return Err(err);
         }
-        oc.error
-            .map_or(Ok(()), |e| Err(QueryError::SqRuntime(e.message)))
+        oc.error.map_or(Ok(()), |e| {
+            if e.kind == crate::engine::vm::JqEvalErrorKind::NestedSqInputs {
+                Err(QueryError::NestedSqInputs)
+            } else {
+                Err(QueryError::SqRuntime(e.message))
+            }
+        })
     }
 
     /// Evaluates one `sq` input inside a caller-reused [`JqSession`], [`VmStore`], and
@@ -709,6 +714,25 @@ impl QueryEngine {
             let tape = crate::formats::json::build(src.as_ref())
                 .map_err(|e| sq_rt_err("document parse error", e))?;
             return eval(src.as_ref(), &tape, None, 0);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if format == FormatId::Markdown {
+            let ro = crate::formats::dispatch::ReadOptions {
+                preserve_facts: true,
+                ..Default::default()
+            };
+            let mut out = None;
+            crate::formats::dispatch::with_doc_tape::<(), crate::model::SourceError>(
+                bytes,
+                format,
+                &ro,
+                |tape, facts| {
+                    out = Some(eval(bytes, tape, facts, 0));
+                    Ok(())
+                },
+            )
+            .map_err(|e| sq_rt_err("document parse error", e))?;
+            return out.unwrap();
         }
         let session = EditSession::parse_encoded(bytes, None, format)
             .map_err(|e| sq_rt_err("document parse error", e))?;

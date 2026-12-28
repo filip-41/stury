@@ -136,10 +136,28 @@ pub fn parse_ini_cst(src: SourceBuf) -> Result<CstTree, EE> {
 
 /// Parses `src` into a lossless INI [`CstTree`] under `opts`.
 pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<CstTree, EE> {
+    parse_ini_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_ini_cst_with_options_offset(
+    src: SourceBuf,
+    opts: IniOptions,
+) -> Result<CstTree, (EE, usize)> {
+    let mut err_pos = 0usize;
+    parse_ini_cst_inner(src, opts, &mut err_pos).map_err(|e| (e, err_pos))
+}
+
+fn parse_ini_cst_inner(
+    src: SourceBuf,
+    opts: IniOptions,
+    err_pos: &mut usize,
+) -> Result<CstTree, EE> {
     let (mut builder, n, mut pos) = start_root_object_cst(FormatId::Ini, src)?;
     let (mut in_sec, mut count, mut l0) = (false, 0usize, 0u32);
     let (l0, l1) = loop {
+        *err_pos = pos;
         pos = skip_blank_and_comment_lines(&mut builder, pos, b";#")?;
+        *err_pos = pos;
         let l1 = builder.mark_trivia();
         if pos >= n {
             break (l0, l1);
@@ -155,10 +173,12 @@ pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<Cs
             let name_lo = push_hws_trivia(&mut builder, pos + 1)?;
             let o1 = builder.mark_trivia();
             push_src_tok(&mut builder, TK::PUNCT, 0, pos, pos + 1, (l0, l1, o1))?;
+            *err_pos = name_lo;
             let (name_hi, p) = scan_name(builder.source_bytes(), name_lo, |c| c == b']')?;
             push_hws_trivia(&mut builder, name_hi)?;
             let n1 = builder.mark_trivia();
             push_src_tok(&mut builder, TK::SCALAR, 0, name_lo, name_hi, (o1, o1, n1))?;
+            *err_pos = p + 1;
             pos = scan_line_tail(&mut builder, p + 1, b";#")?;
             l0 = builder.mark_trivia();
             push_src_tok(&mut builder, TK::PUNCT, 0, p, p + 1, (n1, n1, l0))?;
@@ -167,10 +187,12 @@ pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<Cs
         if ch < 0x20 || ch == 0x7F {
             return Err(EE::SyntaxError);
         }
+        *err_pos = pos;
         let (key_hi, p) = scan_name(builder.source_bytes(), pos, |c| matches!(c, b'=' | b':'))?;
         push_hws_trivia(&mut builder, key_hi)?;
         let k1 = builder.mark_trivia();
         let val_lo = push_hws_trivia(&mut builder, p + 1)?;
+        *err_pos = val_lo;
         let s1 = builder.mark_trivia();
         builder.start_node(SK::MEMBER, 0, 0)?;
         push_src_tok(&mut builder, TK::SCALAR, 0, pos, key_hi, (l0, l1, k1))?;

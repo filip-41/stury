@@ -454,6 +454,26 @@ Because XInclude can otherwise become an SSRF or file-read vector, `stury` sandb
 - Only regular UTF-8 files are read, with hard caps of nesting depth `32`, `256` total includes, and `16 MiB` combined live/output bytes (or `--max-memory` if lower).
 - `--xinclude` works on query, `fmt`, `validate`/`check`, and `diff`, and is disallowed on `edit`, `patch`, `inspect`, and `config`.
 
+## Querying and converting Markdown (`MARKUP_TREE`)
+
+`stury` parses CommonMark and GitHub-Flavored Markdown (`.md`, `.markdown`) into the same ordered `MARKUP_TREE` model used for HTML and XML, preserving raw YAML/TOML frontmatter (`<frontmatter lang="...">`), headings, links, code fences, and tables:
+
+```sh
+# Query Markdown headings and links with CSS selectors or XPath 1.0
+stury --css 'h2 text{}' README.md
+stury --css 'a attr{href}' docs/guide.md
+stury --xpath '//h1/text()' README.md
+
+# Convert Markdown <-> HTML
+stury fmt --to html README.md -o README.html
+stury fmt --to markdown page.html -o page.md
+
+# Inspect frontmatter and heading counts without re-rendering
+stury inspect README.md
+```
+
+When converting tabular data (`csv`, `parquet`, SQL results), `--to markdown` renders a GFM pipe table (respecting `--max-width`). When converting markup trees (`html`, `markdown`) without `--max-width`, `--to markdown` emits full Markdown. The Markdown parser defaults to `max_nodes = 1M`.
+
 ## Lossless XML and HTML editing
 
 When you need to update an XML or HTML element or attribute without reformatting untouched whitespace, comments, or sibling order, use `stury edit` instead of `fmt` or `rewrite`:

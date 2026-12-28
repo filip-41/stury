@@ -413,7 +413,9 @@ impl EditSession {
         if ops.is_empty() {
             return Ok(None);
         }
-        let mut session = Self::parse_encoded(raw, None, FormatId::Html)?;
+        let enc = SourceBuf::detect_encoding(raw);
+        let buf = SourceBuf::from_encoded(raw, enc)?;
+        let mut session = Self::from_html_source_buf(buf, false)?;
         session.apply_batch(ops)?;
         session.commit(opts).map(Some)
     }
@@ -428,29 +430,38 @@ impl EditSession {
         Self::from_source_buf(SourceBuf::from_encoded(raw, enc)?, format)
     }
 
-    fn from_source_buf(buf: SourceBuf, format: FormatId) -> Result<Self, EditError> {
-        #[cfg(feature = "fmt-html")]
-        if format == FormatId::Html {
-            let encoding = buf.encoding();
-            let editor =
-                crate::formats::html::edit::HtmlEditor::from_utf8_vec(buf.as_bytes().to_vec())
-                    .map_err(map_html_edit_err)?;
+    #[cfg(feature = "fmt-html")]
+    fn from_html_source_buf(buf: SourceBuf, build_cst: bool) -> Result<Self, EditError> {
+        let encoding = buf.encoding();
+        let editor = crate::formats::html::edit::HtmlEditor::from_utf8_vec(buf.as_bytes().to_vec())
+            .map_err(map_html_edit_err)?;
+        let tree = if build_cst {
+            crate::formats::html::cst::build_html_cst_from_editor(&editor, buf)?
+        } else {
             let mut b = crate::model::cst::tree::CstBuilder::new(
                 FormatId::Html,
                 SourceBuf::from_utf8(Vec::new())?,
             );
             let _ = b.start_node(crate::model::cst::SyntaxKind::ROOT, 0, 0)?;
             let _ = b.finish_node()?;
-            return Ok(Self {
-                format,
-                driver: None,
-                tree: b.finish()?,
-                html: Some(HtmlSessionState { editor, encoding }),
-                comment_policy: CommentPolicy::PreserveDetached,
-                edit_anchors: false,
-                pending_unshared: Vec::new(),
-                hoisted_detached: Vec::new(),
-            });
+            b.finish()?
+        };
+        Ok(Self {
+            format: FormatId::Html,
+            driver: Some(crate::formats::html::cst::html_driver()),
+            tree,
+            html: Some(HtmlSessionState { editor, encoding }),
+            comment_policy: CommentPolicy::PreserveDetached,
+            edit_anchors: false,
+            pending_unshared: Vec::new(),
+            hoisted_detached: Vec::new(),
+        })
+    }
+
+    fn from_source_buf(buf: SourceBuf, format: FormatId) -> Result<Self, EditError> {
+        #[cfg(feature = "fmt-html")]
+        if format == FormatId::Html {
+            return Self::from_html_source_buf(buf, true);
         }
         let driver = driver_for_format(format)?;
         Ok(Self {
@@ -511,7 +522,7 @@ impl EditSession {
     pub fn resolve(&mut self, target: EditTarget<'_>) -> Result<ChildId, EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref hs) = self.html {
-            return html_resolve_child_id(&hs.editor, target);
+            return html_resolve_child_id(&hs.editor, &self.tree, target);
         }
         let driver = self.driver.ok_or(EditError::InvalidTarget)?;
         path::resolve_target_with_driver(&mut self.tree, driver, target, path::ResolveMode::Read)
@@ -525,7 +536,7 @@ impl EditSession {
     ) -> Result<ChildId, EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref hs) = self.html {
-            return html_resolve_child_id(&hs.editor, target);
+            return html_resolve_child_id(&hs.editor, &self.tree, target);
         }
         self.with_unshare_rollback(|s| {
             let driver = s.driver.ok_or(EditError::InvalidTarget)?;
@@ -549,7 +560,8 @@ impl EditSession {
         if let Some(ref hs) = self.html {
             let (tape, facts) = crate::formats::html::parse_html(hs.editor.source())
                 .map_err(|_| EditError::SyntaxError)?;
-            return Ok((tape, facts, Vec::new()));
+            let prov = crate::formats::html::cst::build_html_tape_provenance(&tape, &self.tree);
+            return Ok((tape, facts, prov));
         }
         let driver = self.driver.ok_or(EditError::InvalidTarget)?;
         driver.project_tape(&self.tree)
@@ -653,7 +665,7 @@ impl EditSession {
     pub fn set(&mut self, target: EditTarget<'_>, value: ValueSpec) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_set_target(&mut hs.editor, target, value, false);
+            return html_set_target(&mut hs.editor, &self.tree, target, value, false);
         }
         self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
             d.set(t, c, value)
@@ -669,7 +681,7 @@ impl EditSession {
     ) -> Result<NodeId, EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_insert_target(&mut hs.editor, container, pos, spec);
+            return html_insert_target(&mut hs.editor, &self.tree, container, pos, spec);
         }
         self.mutate_target(container, MutationKind::ContainerMutate, |d, t, c| {
             d.insert(t, c, pos, spec)
@@ -680,7 +692,7 @@ impl EditSession {
     pub fn rename(&mut self, target: EditTarget<'_>, new_key: &str) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_rename_target(&mut hs.editor, target, new_key);
+            return html_rename_target(&mut hs.editor, &self.tree, target, new_key);
         }
         self.mutate_target(target, MutationKind::RenameKey, |d, t, c| {
             d.rename(t, c, new_key)
@@ -691,7 +703,7 @@ impl EditSession {
     pub fn replace_raw(&mut self, target: EditTarget<'_>, raw: &str) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_replace_raw_target(&mut hs.editor, target, raw);
+            return html_replace_raw_target(&mut hs.editor, &self.tree, target, raw);
         }
         self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
             d.replace_raw(t, c, raw)
@@ -702,7 +714,7 @@ impl EditSession {
     pub fn set_fact(&mut self, target: EditTarget<'_>, fact: FactEdit) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_set_fact_target(&mut hs.editor, target, fact);
+            return html_set_fact_target(&mut hs.editor, &self.tree, target, fact);
         }
         let kind = MutationKind::FactMutate {
             is_yaml_anchor: matches!(fact, FactEdit::YamlAnchor(_)),
@@ -718,7 +730,7 @@ impl EditSession {
     ) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_delete_fact_target(&mut hs.editor, target, selector);
+            return html_delete_fact_target(&mut hs.editor, &self.tree, target, selector);
         }
         let kind = MutationKind::FactMutate {
             is_yaml_anchor: matches!(selector, FactSelector::YamlAnchor),
@@ -726,10 +738,22 @@ impl EditSession {
         self.mutate_target(target, kind, |d, t, c| d.delete_fact(t, c, selector))
     }
 
+    /// Reorders direct members/items of `container` according to the permutation `new_order`.
+    pub fn reorder(
+        &mut self,
+        container: EditTarget<'_>,
+        new_order: &[usize],
+    ) -> Result<(), EditError> {
+        #[cfg(feature = "fmt-html")]
+        if let Some(ref mut hs) = self.html {
+            return html_reorder_target(&mut hs.editor, &self.tree, container, new_order);
+        }
+        self.mutate_target(container, MutationKind::ContainerMutate, |d, t, c| {
+            d.reorder(t, c, new_order)
+        })
+    }
+
     delegate_edit_ops! {
-        /// Reorders direct members/items of `container` according to the permutation `new_order`.
-        pub fn reorder(&mut self, container: EditTarget<'_>, new_order: &[usize]) -> Result<(), EditError>
-            => MutationKind::ContainerMutate;
         /// Formats a flow container subtree into pretty-printed multiline block layout.
         pub fn flow_to_block(&mut self, target: EditTarget<'_>, indent: usize, tab: bool) -> Result<(), EditError>
             => MutationKind::LayoutConvert;
@@ -772,7 +796,7 @@ impl EditSession {
     ) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_delete_target(&mut hs.editor, target);
+            return html_delete_target(&mut hs.editor, &self.tree, target);
         }
         let outcome = self.mutate_target(target, MutationKind::DeleteEntry, |d, t, c| {
             d.delete(t, c, policy)
@@ -811,6 +835,10 @@ impl EditSession {
         dst_container: EditTarget<'_>,
         pos: Position,
     ) -> Result<(), EditError> {
+        #[cfg(feature = "fmt-html")]
+        if self.html.is_some() {
+            return Err(EditError::LayoutConflict);
+        }
         let pol = self.comment_policy;
         let outcome = self.with_unshare_rollback(|s| {
             let driver = s.driver.ok_or(EditError::LayoutConflict)?;
@@ -907,7 +935,12 @@ impl EditSession {
     fn apply_batch_inner(&mut self, ops: &[BatchEditOp<'_>]) -> Result<(), EditError> {
         let mut i = 0usize;
         while i < ops.len() {
-            if let Some(driver) = self.driver
+            #[cfg(feature = "fmt-html")]
+            let has_html = self.html.is_some();
+            #[cfg(not(feature = "fmt-html"))]
+            let has_html = false;
+            if !has_html
+                && let Some(driver) = self.driver
                 && let Some(p0) = batch_value_path(&ops[i])
             {
                 let mut end = i + 1;
@@ -1260,17 +1293,16 @@ mod html_bridge {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use crate::formats::html::edit::{
-        HtmlChildSpec, HtmlEditError, HtmlEditor, HtmlInsertPos, HtmlNodeId,
-    };
+    use crate::formats::html::edit::{HtmlChildSpec, HtmlEditor, HtmlInsertPos, HtmlNodeId};
     use crate::model::cst::CstLimitError;
     use crate::model::cst::FormatId;
+    use crate::model::cst::SyntaxKind as SK;
     use crate::model::cst::driver::{
         EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
     };
     use crate::model::cst::editor::TextEdit;
     use crate::model::cst::layout::EditError;
-    use crate::model::cst::tree::{ChildId, NodeId};
+    use crate::model::cst::tree::{ChildId, CstTree, NodeId};
     use crate::model::facts::FactMask;
 
     use super::{CommitResult, EditOptions, EditTarget, HtmlSessionState};
@@ -1282,21 +1314,7 @@ mod html_bridge {
         Text(HtmlNodeId),
     }
 
-    pub(super) fn map_html_edit_err(err: HtmlEditError) -> EditError {
-        match err {
-            HtmlEditError::InvalidUtf8 => EditError::Limit(CstLimitError::InvalidUtf8),
-            HtmlEditError::NodeNotFound | HtmlEditError::AttributeNotFound => EditError::NotFound,
-            HtmlEditError::InvalidTagName | HtmlEditError::InvalidAttributeName => {
-                EditError::BadName
-            }
-            HtmlEditError::VoidElement | HtmlEditError::InvalidTarget => EditError::InvalidTarget,
-            HtmlEditError::UnsafeRawText => EditError::UnspellableValue,
-            HtmlEditError::DepthExceeded
-            | HtmlEditError::NodeLimitExceeded
-            | HtmlEditError::OutOfMemory => EditError::Limit(CstLimitError::NodeLimitExceeded),
-            HtmlEditError::VerificationFailed => EditError::InvalidResult,
-        }
-    }
+    pub(super) use crate::formats::html::cst::map_html_edit_err;
 
     fn value_spec_to_attr_string(value: &ValueSpec) -> Result<String, EditError> {
         match value {
@@ -1319,14 +1337,47 @@ mod html_bridge {
         }
     }
 
+    const SYNTH_HTML_TAG: u32 = 1 << 30;
+
+    fn decode_html_id(tree: &CstTree, nid: NodeId) -> Result<HtmlNodeId, EditError> {
+        if (nid.0 & SYNTH_HTML_TAG) != 0 {
+            return Ok(HtmlNodeId(nid.0 & !SYNTH_HTML_TAG));
+        }
+        let meta = tree.node(nid).ok_or(EditError::NotFound)?.meta;
+        Ok(HtmlNodeId(meta))
+    }
+
+    fn encode_html_id(tree: &CstTree, id: HtmlNodeId) -> Result<NodeId, EditError> {
+        if id.is_document() {
+            return Ok(tree
+                .children_of(tree.root())
+                .iter()
+                .find_map(|c| {
+                    c.as_node()
+                        .filter(|&n| tree.kind_of(n) == Some(SK::XML_DOCUMENT))
+                })
+                .unwrap_or_else(|| tree.root()));
+        }
+        for (idx, n) in tree.nodes().iter().enumerate() {
+            if n.syntax_kind() == SK::XML_ELEMENT && n.meta == id.0 {
+                return Ok(NodeId(idx as u32));
+            }
+        }
+        if (id.0 & SYNTH_HTML_TAG) != 0 {
+            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        Ok(NodeId(id.0 | SYNTH_HTML_TAG))
+    }
+
     fn resolve_target(
         editor: &HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
     ) -> Result<HtmlTarget, EditError> {
         match target {
             EditTarget::Node(cid) => {
                 let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
-                let id = HtmlNodeId(nid.0);
+                let id = decode_html_id(tree, nid)?;
                 if id.is_document() || editor.tag_name(id).is_some() {
                     Ok(HtmlTarget::Element(id))
                 } else {
@@ -1396,13 +1447,16 @@ mod html_bridge {
 
     pub(super) fn html_resolve_child_id(
         editor: &HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
     ) -> Result<ChildId, EditError> {
-        match resolve_target(editor, target)? {
-            HtmlTarget::Element(id) | HtmlTarget::Text(id) => Ok(ChildId::node(NodeId(id.0))?),
+        match resolve_target(editor, tree, target)? {
+            HtmlTarget::Element(id) | HtmlTarget::Text(id) => {
+                Ok(ChildId::node(encode_html_id(tree, id)?)?)
+            }
             HtmlTarget::Attr { elem, name } => {
                 if editor.has_attribute(elem, &name) {
-                    Ok(ChildId::node(NodeId(elem.0))?)
+                    Ok(ChildId::node(encode_html_id(tree, elem)?)?)
                 } else {
                     Err(EditError::NotFound)
                 }
@@ -1412,6 +1466,7 @@ mod html_bridge {
 
     fn apply_object_members(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         elem: HtmlNodeId,
         members: &[(String, ValueSpec)],
     ) -> Result<(), EditError> {
@@ -1432,7 +1487,7 @@ mod html_bridge {
         if !child_members.is_empty() || members.is_empty() {
             editor.set_text(elem, "").map_err(map_html_edit_err)?;
             for (k, v) in child_members {
-                insert_member_into(editor, elem, HtmlInsertPos::Last, k, v.clone())?;
+                insert_member_into(editor, tree, elem, HtmlInsertPos::Last, k, v.clone())?;
             }
         }
         Ok(())
@@ -1440,6 +1495,7 @@ mod html_bridge {
 
     fn insert_member_into(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         parent: HtmlNodeId,
         pos: HtmlInsertPos,
         key: &str,
@@ -1450,7 +1506,7 @@ mod html_bridge {
             editor
                 .set_attribute(parent, attr, &val)
                 .map_err(map_html_edit_err)?;
-            return Ok(NodeId(parent.0));
+            return encode_html_id(tree, parent);
         }
         if key == "#text" {
             let Some(txt) = value_spec_to_text_string(&value)? else {
@@ -1459,7 +1515,7 @@ mod html_bridge {
             let id = editor
                 .insert_child(parent, pos, HtmlChildSpec::Text(txt))
                 .map_err(map_html_edit_err)?;
-            return Ok(NodeId(id.0));
+            return encode_html_id(tree, id);
         }
         if let ValueSpec::Array(items) = value {
             if items.is_empty() {
@@ -1467,7 +1523,7 @@ mod html_bridge {
             }
             let mut last = NodeId::NONE;
             for item in items {
-                last = insert_member_into(editor, parent, pos, key, item)?;
+                last = insert_member_into(editor, tree, parent, pos, key, item)?;
             }
             return Ok(last);
         }
@@ -1483,7 +1539,7 @@ mod html_bridge {
                     },
                 )
                 .map_err(map_html_edit_err)?;
-            return Ok(NodeId(id.0));
+            return encode_html_id(tree, id);
         }
         match value {
             ValueSpec::Object(members) => {
@@ -1499,9 +1555,9 @@ mod html_bridge {
                     )
                     .map_err(map_html_edit_err)?;
                 for (mk, mv) in members {
-                    insert_member_into(editor, id, HtmlInsertPos::Last, &mk, mv)?;
+                    insert_member_into(editor, tree, id, HtmlInsertPos::Last, &mk, mv)?;
                 }
-                Ok(NodeId(id.0))
+                encode_html_id(tree, id)
             }
             ValueSpec::Raw(raw) => {
                 let id = editor
@@ -1516,7 +1572,7 @@ mod html_bridge {
                     )
                     .map_err(map_html_edit_err)?;
                 editor.set_inner_html(id, &raw).map_err(map_html_edit_err)?;
-                Ok(NodeId(id.0))
+                encode_html_id(tree, id)
             }
             _ => Err(EditError::UnspellableValue),
         }
@@ -1524,11 +1580,12 @@ mod html_bridge {
 
     pub(super) fn html_set_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
         value: ValueSpec,
         upsert_attr: bool,
     ) -> Result<(), EditError> {
-        match resolve_target(editor, target)? {
+        match resolve_target(editor, tree, target)? {
             HtmlTarget::Attr { elem, name } => {
                 if !upsert_attr && !editor.has_attribute(elem, &name) {
                     return Err(EditError::NotFound);
@@ -1554,7 +1611,7 @@ mod html_bridge {
                     return editor.set_text(elem, &txt).map_err(map_html_edit_err);
                 }
                 if let ValueSpec::Object(members) = value {
-                    return apply_object_members(editor, elem, &members);
+                    return apply_object_members(editor, tree, elem, &members);
                 }
                 Err(EditError::UnspellableValue)
             }
@@ -1563,11 +1620,12 @@ mod html_bridge {
 
     pub(super) fn html_insert_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         container: EditTarget<'_>,
         pos: Position,
         spec: InsertSpec,
     ) -> Result<NodeId, EditError> {
-        let HtmlTarget::Element(parent) = resolve_target(editor, container)? else {
+        let HtmlTarget::Element(parent) = resolve_target(editor, tree, container)? else {
             return Err(EditError::InvalidTarget);
         };
         let hpos = match pos {
@@ -1575,43 +1633,48 @@ mod html_bridge {
             Position::Last => HtmlInsertPos::Last,
             Position::At(i) => HtmlInsertPos::At(i),
             Position::Before(cid) => {
-                HtmlInsertPos::Before(HtmlNodeId(cid.as_node().ok_or(EditError::InvalidTarget)?.0))
+                let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
+                HtmlInsertPos::Before(decode_html_id(tree, nid)?)
             }
             Position::After(cid) => {
-                HtmlInsertPos::After(HtmlNodeId(cid.as_node().ok_or(EditError::InvalidTarget)?.0))
+                let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
+                HtmlInsertPos::After(decode_html_id(tree, nid)?)
             }
         };
         match spec {
             InsertSpec::Member { key, value } => {
-                insert_member_into(editor, parent, hpos, &key, value)
+                insert_member_into(editor, tree, parent, hpos, &key, value)
             }
-            InsertSpec::Raw(raw) => editor
-                .insert_child(parent, hpos, HtmlChildSpec::RawHtml(raw))
-                .map(|id| NodeId(id.0))
-                .map_err(map_html_edit_err),
+            InsertSpec::Raw(raw) => {
+                let id = editor
+                    .insert_child(parent, hpos, HtmlChildSpec::RawHtml(raw))
+                    .map_err(map_html_edit_err)?;
+                encode_html_id(tree, id)
+            }
             InsertSpec::Item(value) => {
                 if let ValueSpec::Raw(raw) = value {
-                    return editor
+                    let id = editor
                         .insert_child(parent, hpos, HtmlChildSpec::RawHtml(raw))
-                        .map(|id| NodeId(id.0))
-                        .map_err(map_html_edit_err);
+                        .map_err(map_html_edit_err)?;
+                    return encode_html_id(tree, id);
                 }
                 let Some(txt) = value_spec_to_text_string(&value)? else {
                     return Err(EditError::UnspellableValue);
                 };
-                editor
+                let id = editor
                     .insert_child(parent, hpos, HtmlChildSpec::Text(txt))
-                    .map(|id| NodeId(id.0))
-                    .map_err(map_html_edit_err)
+                    .map_err(map_html_edit_err)?;
+                encode_html_id(tree, id)
             }
         }
     }
 
     pub(super) fn html_delete_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
     ) -> Result<(), EditError> {
-        match resolve_target(editor, target)? {
+        match resolve_target(editor, tree, target)? {
             HtmlTarget::Attr { elem, name } => editor
                 .remove_attribute(elem, &name)
                 .map_err(map_html_edit_err),
@@ -1622,10 +1685,11 @@ mod html_bridge {
 
     pub(super) fn html_rename_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
         new_key: &str,
     ) -> Result<(), EditError> {
-        match resolve_target(editor, target)? {
+        match resolve_target(editor, tree, target)? {
             HtmlTarget::Attr { elem, name } => editor
                 .rename_attribute(elem, &name, new_key)
                 .map_err(map_html_edit_err),
@@ -1636,12 +1700,27 @@ mod html_bridge {
         }
     }
 
+    pub(super) fn html_reorder_target(
+        editor: &mut HtmlEditor,
+        tree: &CstTree,
+        container: EditTarget<'_>,
+        new_order: &[usize],
+    ) -> Result<(), EditError> {
+        let HtmlTarget::Element(elem) = resolve_target(editor, tree, container)? else {
+            return Err(EditError::InvalidTarget);
+        };
+        editor
+            .reorder_children(elem, new_order)
+            .map_err(map_html_edit_err)
+    }
+
     pub(super) fn html_replace_raw_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
         raw: &str,
     ) -> Result<(), EditError> {
-        match resolve_target(editor, target)? {
+        match resolve_target(editor, tree, target)? {
             HtmlTarget::Element(elem) => editor
                 .replace_element(elem, HtmlChildSpec::RawHtml(String::from(raw)))
                 .map_err(map_html_edit_err),
@@ -1652,10 +1731,11 @@ mod html_bridge {
 
     pub(super) fn html_set_fact_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
         fact: FactEdit,
     ) -> Result<(), EditError> {
-        let HtmlTarget::Element(elem) = resolve_target(editor, target)? else {
+        let HtmlTarget::Element(elem) = resolve_target(editor, tree, target)? else {
             return Err(EditError::InvalidTarget);
         };
         match fact {
@@ -1668,10 +1748,11 @@ mod html_bridge {
 
     pub(super) fn html_delete_fact_target(
         editor: &mut HtmlEditor,
+        tree: &CstTree,
         target: EditTarget<'_>,
         selector: FactSelector,
     ) -> Result<(), EditError> {
-        let HtmlTarget::Element(elem) = resolve_target(editor, target)? else {
+        let HtmlTarget::Element(elem) = resolve_target(editor, tree, target)? else {
             return Err(EditError::InvalidTarget);
         };
         match selector {
@@ -1755,8 +1836,8 @@ mod html_bridge {
 #[cfg(feature = "fmt-html")]
 use html_bridge::{
     html_commit_session, html_delete_fact_target, html_delete_target, html_insert_target,
-    html_rename_target, html_replace_raw_target, html_resolve_child_id, html_set_fact_target,
-    html_set_target, map_html_edit_err,
+    html_rename_target, html_reorder_target, html_replace_raw_target, html_resolve_child_id,
+    html_set_fact_target, html_set_target, map_html_edit_err,
 };
 
 #[cfg(all(test, feature = "fmt-html"))]
@@ -1965,6 +2046,319 @@ mod html_tests {
         assert_eq!(
             core::str::from_utf8(&res.bytes).unwrap(),
             r#"<main><a target="_blank">go</a></main>"#
+        );
+    }
+
+    #[test]
+    fn edit_session_html_provenance_reorder_and_layout_errors() {
+        let html = b"<ul>\n  <li>a</li>\n  <li>b</li>\n  <li>c</li>\n</ul>";
+        let mut s = EditSession::parse(html, FormatId::Html).unwrap();
+
+        let (tape, _, prov) = s.project_tape().unwrap();
+        assert_eq!(prov.len(), tape.nodes().len());
+        assert!(!prov.is_empty());
+
+        // Layout reflow between flow/block is explicitly rejected for HTML markup.
+        assert_eq!(
+            s.flow_to_block(EditTarget::Path(&[EditStep::Key("ul")]), 2, false),
+            Err(EditError::LayoutConflict)
+        );
+        assert_eq!(
+            s.block_to_flow(EditTarget::Path(&[EditStep::Key("ul")])),
+            Err(EditError::LayoutConflict)
+        );
+
+        s.reorder(EditTarget::Path(&[EditStep::Key("ul")]), &[2, 0, 1])
+            .unwrap();
+        let res = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            core::str::from_utf8(&res.bytes).unwrap(),
+            "<ul>\n  <li>c</li>\n  <li>a</li>\n  <li>b</li>\n</ul>"
+        );
+
+        // Edit a child AFTER reordering in the same session (live handles preserved) + second reorder.
+        s.set(
+            EditTarget::Path(&[EditStep::Key("ul"), EditStep::Key("li"), EditStep::Index(0)]),
+            ValueSpec::String(String::from("C!")),
+        )
+        .unwrap();
+        s.reorder(EditTarget::Path(&[EditStep::Key("ul")]), &[1, 0, 2])
+            .unwrap();
+        let res2 = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            core::str::from_utf8(&res2.bytes).unwrap(),
+            "<ul>\n  <li>a</li>\n  <li>C!</li>\n  <li>b</li>\n</ul>"
+        );
+
+        // Deleting a middle sibling BEFORE reordering must never resurrect it.
+        let mut s_del =
+            EditSession::parse(b"<ul><li>1</li><li>2</li><li>3</li></ul>", FormatId::Html).unwrap();
+        s_del
+            .delete(EditTarget::Path(&[
+                EditStep::Key("ul"),
+                EditStep::Key("li"),
+                EditStep::Index(1),
+            ]))
+            .unwrap();
+        s_del
+            .reorder(EditTarget::Path(&[EditStep::Key("ul")]), &[1, 0])
+            .unwrap();
+        let res_del = s_del
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            core::str::from_utf8(&res_del.bytes).unwrap(),
+            "<ul><li>3</li><li>1</li></ul>"
+        );
+
+        // Bare fragment provenance skips implicit html/head/body wrappers and aligns div/a/b.
+        let frag = EditSession::parse(b"<div><a>1</a><b>2</b></div>", FormatId::Html).unwrap();
+        let (ftape, _, fprov) = frag.project_tape().unwrap();
+        let mut elem_tags = Vec::new();
+        for (idx, n) in ftape.nodes().iter().enumerate() {
+            if n.kind() == Some(crate::model::NodeKind::Element) {
+                let tag = ftape
+                    .raw_bytes(ftape.nodes()[idx + 1])
+                    .and_then(|b| core::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                if matches!(tag, "div" | "a" | "b") {
+                    let TapeProvenance::Direct(cid) = fprov[idx] else {
+                        panic!("expected Direct provenance");
+                    };
+                    elem_tags.push((tag, cid.as_node().unwrap()));
+                }
+            }
+        }
+        assert_eq!(elem_tags.len(), 3);
+        assert_ne!(elem_tags[0].1, elem_tags[1].1);
+        assert_ne!(elem_tags[1].1, elem_tags[2].1);
+
+        // Trailing text after `<a>1</a>` inherits parent `<div>`, NOT `<a>`.
+        let mut frag_t = EditSession::parse(b"<div><a>1</a>tail</div>", FormatId::Html).unwrap();
+        let (tt, _, tp) = frag_t.project_tape().unwrap();
+        let (mut div_cid, mut a_cid, mut tail_cid) = (None, None, None);
+        for (idx, n) in tt.nodes().iter().enumerate() {
+            let TapeProvenance::Direct(cid) = tp[idx] else {
+                continue;
+            };
+            if n.kind() == Some(crate::model::NodeKind::Element) {
+                match tt.raw_bytes(tt.nodes()[idx + 1]).unwrap_or(b"") {
+                    b"div" => div_cid = Some(cid),
+                    b"a" => a_cid = Some(cid),
+                    _ => {}
+                }
+            } else if n.kind() == Some(crate::model::NodeKind::Text)
+                && tt.raw_bytes(*n) == Some(b"tail")
+            {
+                tail_cid = Some(cid);
+            }
+        }
+        assert_eq!(tail_cid, div_cid, "trailing text must map to parent <div>");
+        assert_ne!(tail_cid, a_cid);
+
+        // Mutating via `TapeProvenance::Direct(cid)` maps through `CstTree` meta to the exact
+        // `HtmlNodeId` (not a raw `NodeId.0` cast!).
+        let a_target = EditTarget::Node(a_cid.unwrap());
+        frag_t
+            .set(a_target, ValueSpec::String(String::from("ONE")))
+            .unwrap();
+        let out_set = frag_t
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out_set.bytes, b"<div><a>ONE</a>tail</div>");
+        frag_t.delete(a_target).unwrap();
+        let out_del = frag_t
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out_del.bytes, b"<div>tail</div>");
+    }
+
+    #[test]
+    fn html_unified_api_edit_patch_merge_and_cst_driver() {
+        assert!(
+            FormatId::Html
+                .caps()
+                .flags
+                .contains(crate::model::format::CapFlags::HAS_CST)
+        );
+        assert!(
+            FormatId::Html
+                .caps()
+                .flags
+                .contains(crate::model::format::CapFlags::WRITE_SORT_KEYS)
+        );
+        let html = b"<div id='x'><p>hello</p></div>";
+        let mut s = crate::edit(html, FormatId::Html).unwrap();
+        s.set(
+            EditTarget::Path(&[EditStep::Key("div"), EditStep::Key("p")]),
+            ValueSpec::String(String::from("world")),
+        )
+        .unwrap();
+        let committed = s.commit(EditOptions::default()).unwrap();
+        assert_eq!(committed.bytes, b"<div id='x'><p>world</p></div>");
+
+        let base = b"<html><body><div><a>1</a><b>2</b></div></body></html>";
+        let ours = b"<html><body><div><a>10</a><b>2</b></div></body></html>";
+        let theirs = b"<html><body><div><a>1</a><b>20</b></div></body></html>";
+        let merged = crate::merge(
+            base,
+            ours,
+            theirs,
+            FormatId::Html,
+            &crate::MergeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged,
+            crate::MergeResult::Clean(
+                b"<html><body><div><a>10</a><b>20</b></div></body></html>".to_vec()
+            )
+        );
+
+        let patch_ops = [crate::DiffOp::Replace {
+            path: String::from("/html/body/div/a"),
+            old_value: None,
+            value: crate::DiffValue::String(String::from("99")),
+        }];
+        let patched =
+            crate::patch(base, FormatId::Html, &patch_ops, EditOptions::default()).unwrap();
+        assert_eq!(
+            patched.bytes,
+            b"<html><body><div><a>99</a><b>2</b></div></body></html>"
+        );
+    }
+
+    #[test]
+    fn html_batch_consecutive_sets_id_roundtrip_and_move_node_guard() {
+        let html = b"<div><a href='/1'>one</a><b id='x'>two</b></div>";
+        let ops = [
+            BatchEditOp::Set {
+                path: &[EditStep::Key("div"), EditStep::Key("a")],
+                value: ValueSpec::String(String::from("ONE")),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("div"), EditStep::Key("b")],
+                value: ValueSpec::String(String::from("TWO")),
+            },
+        ];
+
+        // 2+ consecutive same-depth Set ops via EditSession::parse AND try_fast_html_commit.
+        let mut s = EditSession::parse(html, FormatId::Html).unwrap();
+        s.apply_batch(&ops).unwrap();
+        let res = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            res.bytes,
+            b"<div><a href='/1'>ONE</a><b id='x'>TWO</b></div>"
+        );
+
+        let fast = EditSession::try_fast_html_commit(
+            html,
+            &ops,
+            EditOptions {
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("fast html batch commit");
+        assert_eq!(
+            fast.bytes,
+            b"<div><a href='/1'>ONE</a><b id='x'>TWO</b></div>"
+        );
+
+        // move_node returns LayoutConflict cleanly for HTML.
+        assert_eq!(
+            s.move_node(
+                EditTarget::Path(&[EditStep::Key("div"), EditStep::Key("a")]),
+                EditTarget::Path(&[EditStep::Key("div")]),
+                Position::Last,
+            ),
+            Err(EditError::LayoutConflict)
+        );
+
+        // resolve() ChildId -> EditTarget::Node(cid) matches project_tape() provenance.
+        let mut s2 = EditSession::parse(b"<div><a>1</a><b>2</b></div>", FormatId::Html).unwrap();
+        let a_resolved = s2
+            .resolve(EditTarget::Path(&[
+                EditStep::Key("div"),
+                EditStep::Key("a"),
+            ]))
+            .unwrap();
+        let (tape, _, prov) = s2.project_tape().unwrap();
+        let a_prov = tape
+            .nodes()
+            .iter()
+            .enumerate()
+            .find_map(|(idx, n)| {
+                (n.kind() == Some(crate::model::NodeKind::Element)
+                    && tape.raw_bytes(tape.nodes()[idx + 1]) == Some(b"a"))
+                .then_some(prov[idx])
+            })
+            .unwrap();
+        assert_eq!(a_prov, TapeProvenance::Direct(a_resolved));
+
+        // Position::Before / Position::After using TapeProvenance::Direct(cid).
+        let ins_id = s2
+            .insert(
+                EditTarget::Path(&[EditStep::Key("div")]),
+                Position::After(a_resolved),
+                InsertSpec::Member {
+                    key: String::from("span"),
+                    value: ValueSpec::String(String::from("mid")),
+                },
+            )
+            .unwrap();
+        let ins_cid = ChildId::node(ins_id).unwrap();
+        s2.set(
+            EditTarget::Node(ins_cid),
+            ValueSpec::String(String::from("MID")),
+        )
+        .unwrap();
+        assert_eq!(
+            s2.commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .bytes,
+            b"<div><a>1</a><span>MID</span><b>2</b></div>"
+        );
+        // Deleting via returned NodeId removes the newly inserted element cleanly.
+        s2.delete(EditTarget::Node(ins_cid)).unwrap();
+        // Deleting resolved source ChildId removes <a> cleanly.
+        s2.delete(EditTarget::Node(a_resolved)).unwrap();
+        assert_eq!(
+            s2.commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .bytes,
+            b"<div><b>2</b></div>"
         );
     }
 }

@@ -113,6 +113,26 @@ with stury.query_arrow(csv_bytes, "SELECT k, v, label FROM input", format="csv")
 
 Call `stream.read_all()` if you want to materialize every batch into a `stury.Table` (`num_rows`, `num_columns`, `num_batches`, `column_names`, `to_batches()`, `to_pydict()`, `to_pylist()`). Note that once a consumer calls `__arrow_c_stream__()` (such as `pl.DataFrame(stream)` or `pa.table(stream)`), ownership transfers to that capsule, and exiting a `with` block afterward leaves the exported capsule intact.
 
+### Reading Avro, ORC, SQLite, and logfmt straight into Polars or DuckDB
+
+`stury.query_arrow()` supports the same 30 formats as the CLI, so you can stream Avro OCF, Apache ORC v0.12, SQLite 3 tables, and structured `logfmt`/CLF logs directly into Polars or DuckDB over Arrow PyCapsule with zero intermediate files:
+
+```python
+import duckdb
+import polars as pl
+import stury
+
+# Avro / ORC / logfmt -> Polars DataFrame
+avro_df = pl.DataFrame(stury.query_arrow(open("events.avro", "rb").read(), "SELECT * FROM _", format="avro"))
+orc_df  = pl.DataFrame(stury.query_arrow(open("sales.orc", "rb").read(), "SELECT region, SUM(amount) FROM _ GROUP BY region", format="orc"))
+log_df  = pl.DataFrame(stury.query_arrow(b"level=info status=200 ms=12\n", "SELECT level, status, ms FROM _", format="logfmt"))
+
+# SQLite table (first user table) -> DuckDB relation
+rel = duckdb.from_arrow(
+    stury.query_arrow(open("app.sqlite", "rb").read(), "SELECT * FROM _ WHERE active = 1", format="sqlite")
+)
+```
+
 ## Importing Arrow data into `stury` (`from_arrow`)
 
 Going the other direction is just as direct. `stury.from_arrow(obj)` imports any Python object that implements `__arrow_c_stream__` or `__arrow_c_array__` (Polars `DataFrame`, DuckDB relations, PyArrow `Table` or `RecordBatch`, and Pandas DataFrames with Arrow stream support) into a `stury.Table`.

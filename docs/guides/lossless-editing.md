@@ -28,12 +28,12 @@ Both the header comment and the inline comment on `replicas` remain untouched, a
 
 ## Supported formats
 
-Lossless syntax-tree editing works on 12 text, config, and markup formats:
+Lossless syntax-tree editing works on 13 text, config, and markup formats:
 
 | Category | Formats |
 | --- | --- |
 | JSON family | `json`, `jsonc`, `json5` |
-| Config files | `yaml`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua` |
+| Config files | `yaml`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `textproto` |
 | Markup | `xml`, `html` |
 
 In addition, `stury edit` and `stury patch` support direct writeback on Excel (`.xlsx`, `.xlsm`) and OpenDocument (`.ods`) spreadsheets, keeping untouched sheets, styles, and formulas intact.
@@ -444,6 +444,16 @@ Notice that `D2` updated from `6` to `30` and `D4` updated from `26` to `50` whi
 - Writing raw binary workbook bytes directly to an interactive terminal is blocked unless you redirect stdout, pass `-o` or `-i`, or explicitly pass `--force`.
 - `stury patch` also works on spreadsheets with `add`, `replace`, and `remove` operations using `/SheetName/A1` JSON Pointers (for example, `[{"op":"replace","path":"/Sheet1/B2","value":7}]`).
 - `rename()` and `--merge-patch` are not supported on spreadsheets.
+
+### Editing Textproto configs
+
+Protocol Buffers TextFormat (`.textproto`, `.txtpb`, `.pbtxt`) uses the same span-indexed CST editor, preserving `#` comments, `{}` vs `<>` message delimiters, field ordering, and adjacent string literals:
+
+```sh
+stury edit '.server.port = 9090' service.textproto
+```
+
+To decode or encode binary protobuf wire files (`.pb`, `.binpb`), pass `--proto FILE --proto-message NAME`. Without `--proto`, binary wire decoding falls back to numeric string field keys (`"1"`, `"2"`, ...) and serializes `bytes` as base64.
 
 ## See also
 

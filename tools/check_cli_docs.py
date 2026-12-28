@@ -96,9 +96,11 @@ def main() -> int:
         "fmt",
         "edit",
         "patch",
+        "rewrite",
         "diff",
         "merge",
         "inspect",
+        "outline",
         "schema",
         "config",
         "db",
@@ -109,9 +111,142 @@ def main() -> int:
         "help",
     )
     help_out = run_cmd(bin_path, "help", ["--help"])
+    if len(help_out.splitlines()) > 55:
+        raise AssertionError(
+            f"--help exceeded 55 lines ({len(help_out.splitlines())}):\n{help_out}"
+        )
     for verb in all_verbs:
         if not re.search(rf"(?m)(?:^\s*|\|\s*){re.escape(verb)}\b", help_out):
             raise AssertionError(f"--help missing documented verb {verb!r}:\n{help_out}")
+
+    def parse_str_slice(src: str, const_name: str) -> list[str]:
+        m = re.search(
+            rf"pub\(crate\)\s+const\s+{const_name}:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+            src,
+            re.S,
+        )
+        if not m:
+            raise AssertionError(f"could not locate {const_name}")
+        return re.findall(r'"([^"]+)"', m.group(1))
+
+    # 1b. Verify every HELP_TOPICS entry is advertised in MORE HELP: and docs/cli.md help table.
+    help_rs = (REPO_ROOT / "src" / "cli" / "args" / "help.rs").read_text(encoding="utf-8")
+    mod_rs = (REPO_ROOT / "src" / "cli" / "args" / "mod.rs").read_text(encoding="utf-8")
+    help_topics = parse_str_slice(help_rs, "HELP_TOPICS")
+    if "MORE HELP:" not in help_out:
+        raise AssertionError(f"--help missing 'MORE HELP:' block:\n{help_out}")
+    more_help_block = help_out.split("MORE HELP:", 1)[1]
+    cli_md = (REPO_ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    m_help_row = re.search(r"(?m)^\| `help` \|.*$", cli_md)
+    if not m_help_row:
+        raise AssertionError("docs/cli.md missing | `help` | table row")
+    m_help_syn = re.search(r"(?m)^stury help \[.*$", cli_md)
+    if not m_help_syn:
+        raise AssertionError("docs/cli.md missing `stury help [...]` synopsis line")
+    cli_md_help_scope = m_help_syn.group(0) + "\n" + m_help_row.group(0)
+    for topic in help_topics:
+        if not re.search(rf"(?<![\w-]){re.escape(topic)}(?![\w-])", more_help_block):
+            raise AssertionError(
+                f"--help MORE HELP: block missing HELP_TOPICS entry {topic!r}:\n{more_help_block}"
+            )
+        if not re.search(rf"(?<![\w-]){re.escape(topic)}(?![\w-])", cli_md_help_scope):
+            raise AssertionError(
+                f"docs/cli.md help synopsis/row missing HELP_TOPICS entry {topic!r}"
+            )
+
+    # 1c. Verify every subcommand help page includes USAGE:, EXAMPLES:, and EXIT CODES:.
+    subcmd_help_pages = (
+        "validate",
+        "check",
+        "fmt",
+        "edit",
+        "patch",
+        "diff",
+        "merge",
+        "inspect",
+        "outline",
+        "db",
+        "rewrite",
+        "schema",
+        "config",
+        "repl",
+        "serve",
+        "mcp",
+        "completions",
+        "follow",
+    )
+    for page in subcmd_help_pages:
+        page_out = run_cmd(bin_path, f"help {page}", ["help", page])
+        for section in ("USAGE:", "EXAMPLES:", "EXIT CODES:"):
+            if section not in page_out:
+                raise AssertionError(
+                    f"'stury help {page}' missing {section!r}:\n{page_out}"
+                )
+        if page == "follow":
+            dash_out = run_cmd(bin_path, "--follow --help", ["--follow", "--help"])
+        else:
+            dash_out = run_cmd(bin_path, f"{page} --help", [page, "--help"])
+        if dash_out != page_out:
+            raise AssertionError(f"'{page} --help' diverged from 'stury help {page}'")
+
+    # 1d. Verify all non-subcommand topics (languages, guides, formats, exit-codes, all).
+    non_subcmd_topics = [t for t in help_topics if t not in subcmd_help_pages]
+    for topic in non_subcmd_topics:
+        tout = run_cmd(bin_path, f"help {topic}", ["help", topic])
+        if not tout.strip():
+            raise AssertionError(f"'stury help {topic}' produced empty output")
+        if topic in ("ci", "streaming", "joins"):
+            for section in ("EXAMPLES:", "EXIT CODES:", "SEE ALSO:"):
+                if section not in tout:
+                    raise AssertionError(
+                        f"'stury help {topic}' missing {section!r}:\n{tout}"
+                    )
+
+    # 1e. Verify sub-subcommand help for db and schema in both CLI forms (plus negative routing).
+    sub_groups = (
+        ("db", parse_str_slice(mod_rs, "DB_SUBCMDS")),
+        ("schema", parse_str_slice(mod_rs, "SCHEMA_SUBCMDS")),
+    )
+    for parent, subs in sub_groups:
+        parent_out = run_cmd(bin_path, f"help {parent}", ["help", parent])
+        for sub in subs:
+            expected_hdr = f"stury {parent} {sub} - "
+            for label, cmd in (
+                (f"{parent} {sub} --help", [parent, sub, "--help"]),
+                (f"help {parent} {sub}", ["help", parent, sub]),
+            ):
+                out = run_cmd(bin_path, label, cmd)
+                if not out.startswith(expected_hdr):
+                    raise AssertionError(
+                        f"'{label}' did not start with {expected_hdr!r}:\n{out}"
+                    )
+                if out == parent_out:
+                    raise AssertionError(f"'{label}' returned parent help unchanged")
+                for section in ("USAGE:", "EXAMPLES:", "EXIT CODES:"):
+                    if section not in out:
+                        raise AssertionError(f"'{label}' missing {section!r}:\n{out}")
+
+    idx_create_out = run_cmd(
+        bin_path, "db index create --help", ["db", "index", "create", "--help"]
+    )
+    if not idx_create_out.startswith("stury db index - "):
+        raise AssertionError(f"unexpected db index create --help:\n{idx_create_out}")
+    help_idx_create_out = run_cmd(
+        bin_path, "help db index create", ["help", "db", "index", "create"]
+    )
+    if help_idx_create_out != idx_create_out:
+        raise AssertionError("'help db index create' diverged from 'db index create --help'")
+
+    for label, cmd, want_err in (
+        ("db unknown --help", ["db", "unknown", "--help"], "unknown db subcommand"),
+        ("schema unknown --help", ["schema", "unknown", "--help"], "unknown schema subcommand"),
+        ("help db unknown", ["help", "db", "unknown"], "unknown db subcommand"),
+        ("help schema unknown", ["help", "schema", "unknown"], "unknown schema subcommand"),
+        ("help db index bogus", ["help", "db", "index", "bogus"], "unknown db index subcommand"),
+        ("help ci bogus", ["help", "ci", "bogus"], "unexpected argument 'bogus' in help command"),
+        ("help --bogus", ["help", "--bogus"], "invalid option '--bogus' in help command"),
+    ):
+        run_cmd(bin_path, label, cmd, expect_rc=2, expect_stderr_substr=want_err)
 
     doc_verbs = {
         "docs/cli.md": all_verbs,

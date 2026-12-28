@@ -1,6 +1,6 @@
 # Lossless document updates (`update` / `doc update`) and semantic facts
 
-`sq` supports lossless, snapshot-based editing across all 12 CST-backed text and config formats (`json`, `jsonc`, `json5`, `yaml`, `xml`, `html`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`), plus in-memory `doc update { ... }` expressions inside regular queries. Comments, key order, quote styles, indentation, CRLF line endings, UTF-8 BOM, and UTF-16 encodings stay intact on every untouched part of the file.
+`sq` supports lossless, snapshot-based editing across all 13 CST-backed text and config formats (`json`, `jsonc`, `json5`, `yaml`, `xml`, `html`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `textproto`), plus in-memory `doc update { ... }` expressions inside regular queries. Comments, key order, quote styles, indentation, CRLF line endings, UTF-8 BOM, and UTF-16 encodings stay intact on every untouched part of the file.
 
 For CLI workflows (including `stury edit --diff`, `--check`, `-i`, and `.xlsx`/`.ods` editing), see the [Lossless editing guide](../guides/lossless-editing.md).
 

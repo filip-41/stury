@@ -423,3 +423,34 @@ Measured by [`.github/workflows/bench-peer.yml`](../.github/workflows/bench-peer
 | `edit_yaml_scalar` | **2.91 ms** (7.06× `yq`) | **2.98 ms** (5.62× `yq`) | **6.80 ms** (5.66× `yq`) | **6.23 ms** (7.54× `yq`) |
 | `edit_json_scalar` | **1.35 ms** (2.73× `jq`) | **1.70 ms** (2.03× `jq`) | **5.71 ms** (2.02× `jq`) | **5.07 ms** (14.34× `jq`) |
 | `db_cli_sql_sum_5k` | **1.82 ms** (1.32× `sqlite3`) | **2.27 ms** (1.13× `sqlite3`) | **7.09 ms** (3.23× `sqlite3`) | **5.36 ms** (5.52× `sqlite3`) |
+
+---
+
+## New format families (Logfmt/CLF, SQLite, Markdown, Protobuf/Textproto, Avro, ORC)
+
+Measured on Apple M5 Max (`--profile release-cli`, 5 interleaved rounds, exact per-child peak RSS via `wait4`, output parity verified on warmup).
+
+| Workload | Input | Before | After | Throughput / RSS | vs Peer | Parity |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| `clf_groupby_100k` | 17.35 MiB | 82.69 ms | **18.36 ms** | 944.9 MiB/s · 6.2 MiB | **4.50× faster** than baseline | ok |
+| `logfmt_groupby_100k` | 16.71 MiB | 103.26 ms | **30.75 ms** | 543.6 MiB/s · 6.4 MiB | **3.36× faster** than baseline | ok |
+| `clf_validate_100k` | 17.35 MiB | 30.03 ms | **13.56 ms** | 1,280.0 MiB/s · 20.4 MiB | **2.21× faster** than baseline | ok |
+| `logfmt_validate_100k` | 16.71 MiB | 49.03 ms | **26.39 ms** | 633.2 MiB/s · 19.8 MiB | **1.86× faster** than baseline | ok |
+| `sqlite_kv_without_rowid_200k` | 21.16 MiB | 31.95 ms | **21.19 ms** | 998.6 MiB/s · 6.0 MiB | **1.74× faster** than `sqlite3` (3.2× less RSS) | ok |
+| `sqlite_events_groupby_200k` | 21.16 MiB | 36.50 ms | **23.70 ms** | 892.9 MiB/s · 6.1 MiB | **1.52× faster** than `sqlite3` (3.2× less RSS) | ok |
+| `sqlite_validate` | 21.16 MiB | 25.14 ms | **24.03 ms** | 880.9 MiB/s · 24.4 MiB | **1.46× faster** than `sqlite3 integrity_check` | ok |
+| `markdown_to_html_6mb` *(`--max-nodes 5M`)* | 5.72 MiB | 86.20 ms | **52.86 ms** | 108.3 MiB/s · 39.1 MiB | **148.01× faster** than `pandoc` (32.7× less RSS) | ok (`<h2>`) |
+| `markdown_validate_6mb` *(`--max-nodes 5M`)* | 5.72 MiB | 63.64 ms | **35.67 ms** | 160.4 MiB/s · 33.1 MiB | **1.78× faster** than baseline | ok |
+| `markdown_xpath_h2_6mb` *(`--max-nodes 5M`)* | 5.72 MiB | 67.30 ms | **37.60 ms** | 152.2 MiB/s · 33.7 MiB | **1.79× faster** than baseline | ok |
+| `markdown_css_h2_6mb` *(`--max-nodes 5M`)* | 5.72 MiB | 70.12 ms | **39.55 ms** | 144.7 MiB/s · 33.9 MiB | **1.77× faster** than baseline | ok |
+| `textproto_validate_5mb` | 5.65 MiB | 38.29 ms | **19.88 ms** | 284.3 MiB/s · 41.9 MiB | **1.93× faster** than baseline | ok |
+| `textproto_to_json_5mb` | 5.65 MiB | 48.56 ms | **30.70 ms** | 184.1 MiB/s · 49.1 MiB | **1.58× faster** than baseline | ok |
+| `protobuf_typed_encode_40k` | 5.65 MiB | 68.42 ms | **54.15 ms** | 104.4 MiB/s · 69.1 MiB | **2.37× faster** than `protoc` (byte-identical) | ok (2,749,486 B) |
+| `protobuf_typed_decode_40k` | 2.62 MiB | 43.66 ms | **36.71 ms** | 71.4 MiB/s · 72.4 MiB | **1.88× faster** than `protoc` | ok |
+| `orc_where_id500_200k` *(none)* | 3.98 MiB | 4.61 ms *(unfiltered)* | **4.37 ms** | 910.5 MiB/s · 7.7 MiB | **5.52× faster** than `duckdb` Parquet | ok (`1,8500`) |
+| `orc_groupby_200k` *(none / zstd / zlib)* | 3.98 MiB | 4.87 / 8.38 / 9.46 ms | **5.24 / 7.50 / 9.56 ms** | 759 / 530 / 416 MiB/s | **4.92× faster** than `duckdb` Parquet (none) | ok |
+| `orc_1col_sum_200k` *(none / zstd)* | 3.98 MiB | 4.57 / 6.93 ms | **4.81 / 7.18 ms** | 827 / 554 MiB/s | **5.11× faster** than `duckdb` Parquet (none) | ok |
+| `avro_groupby_200k` *(none / zstd / deflate)* | 3.98 MiB | 15.42 / 21.79 / 25.29 ms | **15.00 / 22.79 / 25.66 ms** | 265 / 175 / 155 MiB/s | **1.72× faster** than `duckdb` Parquet (none) | ok |
+| `write_200k_from_parquet` *(ORC / Avro)* | 3.98 MiB | 70.01 / 39.43 ms | **24.51 / 18.01 ms** | 162 / 221 MiB/s | **2.86× / 2.19× faster** than baseline | ok |
+
+*(The synthetic 5.72 MiB GFM fixture contains ~1.17M `MARKUP_TREE` nodes, exceeding `DEFAULT_MARKDOWN_MAX_NODES = 1_000_000`; pass `--max-nodes` for multi-megabyte documents. New deterministic fixtures are also wired into `bench/` (`stury-bench`) for cross-platform `Peer Benchmarks` runs.)*

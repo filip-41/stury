@@ -8,6 +8,7 @@ pub mod diff;
 pub mod edit;
 #[cfg(all(feature = "fmt-html", feature = "query-nav"))]
 pub mod html_rewrite;
+pub mod outline;
 #[cfg(feature = "query-core")]
 pub mod query;
 #[cfg(feature = "schema-validate")]

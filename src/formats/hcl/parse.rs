@@ -47,11 +47,21 @@ fwd! {
     pub fn parse_hcl_cst(src: SourceBuf) -> Result<CstTree, EditError> { parse_hcl_cst_with_limits(src, HclLimits::default()) }
     /// Validates raw UTF-8 bytes as HCL2 without allocating a CST.
     pub fn validate(src: &[u8]) -> Result<(), EditError> {
+        validate_with_limits_offset(src, HclLimits::default()).map_err(|(e, _)| e)
+    }
+    pub(crate) fn validate_with_limits_offset(src: &[u8], limits: HclLimits) -> Result<(), (EditError, usize)> {
         if src.len() > SpanRef::MAX_LEN {
-            return parse_hcl_cst(SourceBuf::from_utf8(src.to_vec())?).map(|_| ());
+            return parse_hcl_cst_with_limits_offset(
+                SourceBuf::from_utf8(src.to_vec()).map_err(|e| (EditError::from(e), 0))?,
+                limits,
+            )
+            .map(|_| ());
         }
-        core::str::from_utf8(src).map_err(|_| EditError::Limit(CstLimitError::InvalidUtf8))?;
-        HclParser::new(ValidateOrSpanSink::new(src, &[]), HclLimits::default()).parse_root()
+        if let Err(e) = core::str::from_utf8(src) {
+            return Err((EditError::Limit(CstLimitError::InvalidUtf8), e.valid_up_to()));
+        }
+        let mut p = HclParser::new(ValidateOrSpanSink::new(src, &[]), limits);
+        p.parse_root().map_err(|e| (e, p.st.pos))
     }
     #[derive(Clone, Copy)] struct KeyEntry(u32, u32, u32, u8, bool);
     impl KeyEntry {
@@ -749,14 +759,24 @@ impl HclParseSink for ValidateOrSpanSink<'_> {
 
 /// Parses an HCL2 document into a lossless [`CstTree`] enforcing `limits`.
 pub fn parse_hcl_cst_with_limits(src: SourceBuf, limits: HclLimits) -> Result<CstTree, EditError> {
+    parse_hcl_cst_with_limits_offset(src, limits).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_hcl_cst_with_limits_offset(
+    src: SourceBuf,
+    limits: HclLimits,
+) -> Result<CstTree, (EditError, usize)> {
     let mut p = HclParser::new(
         CstSink {
             builder: CstBuilder::new(FormatId::Hcl, src),
         },
         limits,
     );
-    p.parse_root()?;
-    Ok(p.sink.builder.finish()?)
+    p.parse_root().map_err(|e| (e, p.st.pos))?;
+    p.sink
+        .builder
+        .finish()
+        .map_err(|e| (EditError::from(e), p.st.pos))
 }
 
 enum ParseFrame<S: HclParseSink> {
@@ -797,7 +817,7 @@ impl HclState {
     }
     fwd! {
         #[inline] fn bump(&mut self) -> Result<(), EditError> { self.node_count += 1; if self.limits.max_nodes > 0 && self.node_count > self.limits.max_nodes { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } Ok(()) }
-        #[inline] fn check_depth(&self, d: usize) -> Result<(), EditError> { if d > self.limits.max_depth { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } Ok(()) }
+        #[inline] fn check_depth(&self, d: usize) -> Result<(), EditError> { if d > self.limits.max_depth { return Err(EditError::Limit(CstLimitError::DepthExceeded)); } Ok(()) }
         #[inline] fn charge_rescan(&mut self, bytes: usize) -> Result<(), EditError> { if bytes > self.rescan_budget { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } self.rescan_budget -= bytes; Ok(()) }
         #[inline] fn scan_quoted_at(&mut self, src: &[u8], s: usize, d: usize) -> Result<(usize, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_quoted_budgeted(src, s, max_d, &mut self.rescan_budget) }
     }

@@ -35,7 +35,8 @@ use super::io::{
 use super::out::{
     OutWriter, build_write_options_for, check_binary_stdout_tty, compact_json_scalar,
     has_sheet_write_opts, is_batch_only, is_table_output, make_cli_batch_writer,
-    make_cli_tree_writer, resolve_diff_color, resolve_stdout_color, table_style,
+    make_cli_tree_writer, make_cli_tree_writer_with_ro, resolve_diff_color, resolve_stdout_color,
+    table_style,
 };
 use super::parity::{
     REDACTED, any_pointer_matches, apply_dups_to_diff_value, compile_redact_pointers,
@@ -333,6 +334,8 @@ fn format_one(
         || (out_f == F::Json && o.canonical_jcs)
         || (out_f == F::Yaml && o.out_yaml_schema.or(o.yaml_schema).is_some())
         || (in_f == F::Xml && has_xml_opts(o))
+        || (in_f == F::Protobuf && o.proto_file.is_some())
+        || (out_f == F::Protobuf && o.proto_file.is_some())
         || (matches!(in_f, F::Xlsx | F::Ods) && has_sheet_read_opts(o))
         || (matches!(out_f, F::Xlsx | F::Ods) && has_sheet_write_opts(o));
     let table_to_batch = ff.contains(C::READ_TABLE)
@@ -369,7 +372,7 @@ fn format_one(
             None
         };
         if need_custom_tree || (o.crlf && matches!(out_f, F::Csv | F::Tsv)) {
-            let ro = read_opts_from_cli(o);
+            let ro = read_opts_from_cli(o)?;
             let redact_ptrs = compile_redact_pointers(&o.redact);
             let mut docs = if let Some(sc) = parse_custom_doc_scalar(&raw, in_f, &nm, o)? {
                 vec![sc]
@@ -386,7 +389,7 @@ fn format_one(
             if is_batch_only(out_f) {
                 write_scalars_as_table(out_f, wo, docs, o, &mut out).map_err(|e| at(&e))?;
             } else {
-                let mut w = make_cli_tree_writer(out_f, wo, o).map_err(|e| at(&e))?;
+                let mut w = super::out::make_cli_tree_writer_with_ro(out_f, wo, o, &ro)?;
                 for d in &docs {
                     w.write_scalar(d, &mut out).map_err(|e| at(&e))?;
                 }
@@ -401,7 +404,7 @@ fn format_one(
             return Ok((out, orig_for_cmp.or(Some(raw)), FactMask::NONE));
         }
         let (fc, tc) = (in_f.caps(), out_f.caps());
-        let mut ro = read_opts_from_cli(o);
+        let mut ro = read_opts_from_cli(o)?;
         ro.preserve_facts = o.facts_policy != FP::Drop
             && !fc.native_facts.is_empty()
             && (matches!(o.facts_policy, FP::Strict | FP::Warn) || !tc.native_facts.is_empty());
@@ -480,20 +483,27 @@ pub(crate) fn run_fmt(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         }
 
         let mut src = open_input_cli(fp, &eff)?;
+        if o.files.is_empty() && src.is_empty_input()? {
+            return Err(E::usage("stury: fmt requires input file(s) or piped stdin"));
+        }
         refuse_compressed_in_place(&src, &eff)?;
         let nm = src.name().to_owned();
         let in_f = src.detect_format(eff.from, fp);
-        if is_table_output(&eff) {
+        let markup_to_markdown = eff.to == Some(OutputFormat::Markdown)
+            && eff.max_width.is_none()
+            && in_f.caps().flags.contains(C::MARKUP_TREE);
+        if is_table_output(&eff) && !markup_to_markdown {
             let mut rows = Vec::new();
             if in_f.caps().flags.contains(C::READ_TABLE)
-                && (in_f != F::Ndjson || eff.dups == CliDupsPolicy::Default)
+                && (!matches!(in_f, F::Ndjson | F::Rfc7464 | F::Logfmt)
+                    || eff.dups == CliDupsPolicy::Default)
             {
                 let tbl = table_source_from_input(src, in_f, &eff, qg.as_mut())?;
                 scan_table_to_scalar_rows(tbl.as_ref(), ex.select(None), &nm, &mut rows)?;
             } else {
                 let raw =
                     maybe_expand_xinclude(src.read_all_bounded(eff.max_memory)?, fp, in_f, &eff)?;
-                rows = parse_docs_with_dups(&raw, in_f, &nm, &read_opts_from_cli(&eff), eff.dups)?;
+                rows = parse_docs_with_dups(&raw, in_f, &nm, &read_opts_from_cli(&eff)?, eff.dups)?;
             }
             let redact_ptrs = compile_redact_pointers(&eff.redact);
             if !redact_ptrs.is_empty() {
@@ -525,6 +535,7 @@ pub(crate) fn run_fmt(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         }
         let out_f = match eff.to {
             Some(OutputFormat::Format(f)) => f,
+            Some(OutputFormat::Markdown) if markup_to_markdown => F::Markdown,
             Some(OutputFormat::Raw) => {
                 return Err(E::usage("stury: fmt does not support '--to raw'"));
             }
@@ -959,7 +970,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         ignore_paths: o.ignore_paths.clone(),
         ..Default::default()
     };
-    let ro = read_opts_from_cli(o);
+    let ro = read_opts_from_cli(o)?;
     let load_dv = |src: InputSource, fmt: F, p: &str| -> Result<DV, E> {
         let fl = fmt.caps().flags;
         if fl.contains(C::READ_TREE) {
@@ -1296,7 +1307,7 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         };
     }
     if fmt.caps().flags.contains(C::READ_TREE | C::WRITE_TREE) {
-        let ro = read_opts_from_cli(o);
+        let ro = read_opts_from_cli(o)?;
         let (vb, vo, vt) = (
             parse_dv(&base, fmt, pb, &ro)?,
             parse_dv(&ours, fmt, po, &ro)?,
@@ -1308,8 +1319,7 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
             return Ok(RunExit::Code(EXIT_FALSE_OR_DIRTY));
         }
         let mut buf = Vec::new();
-        let mut w =
-            make_cli_tree_writer(fmt, build_write_options_for(o, fmt), o).map_err(E::use_err)?;
+        let mut w = make_cli_tree_writer_with_ro(fmt, build_write_options_for(o, fmt), o, &ro)?;
         w.write_scalar(&m.to_scalar(), &mut buf)
             .and_then(|_| w.finish(&mut buf))
             .map_err(E::rt)?;

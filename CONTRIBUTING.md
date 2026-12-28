@@ -49,7 +49,7 @@ All contributions must uphold the invariants enforced by CI:
    - No ambient OS I/O (`std::fs`, `std::net`, `std::env`, `std::process`, `std::thread`, `std::time`, stdio macros) outside `host`, `cli`, and `main.rs`.
    - Zero global or thread-local mutable state (`static mut`, `thread_local!`, `OnceLock`, `LazyLock`, `Mutex`, `Atomic*`, `RefCell`, `UnsafeCell`) anywhere in library modules.
 2. **`#![forbid(unsafe_code)]` core policy:**
-   - All of `ops/`, `lang/`, `ir/`, `api`, `serde_bridge`, and 18 of 20 format families enforce `#![forbid(unsafe_code)]`.
+   - All of `ops/`, `lang/`, `ir/`, `api`, `serde_bridge`, and 20 of 23 format modules enforce `#![forbid(unsafe_code)]` (`formats/parquet` contains no `unsafe` code; only `formats/json` and `formats/csv/scan.rs` contain `unsafe`).
    - `unsafe` is isolated to SIMD intrinsics (`src/kern`), hot JSON/columnar/compression internals, low-level host concurrency primitives, and the C/Python FFI boundaries (`bindings/`), where `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"` are enforced workspace-wide.
    - Any change touching `unsafe` code must pass `make miri` (including `-Zmiri-strict-provenance -Zmiri-tree-borrows`) and `make asan`.
 3. **`no_std + alloc` & Opt-In `serde`:**

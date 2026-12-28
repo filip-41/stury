@@ -136,6 +136,10 @@ pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWrit
         F::Xml => bx!(fmts::xml::write::XmlWriter::new(opts)),
         #[cfg(feature = "fmt-html")]
         F::Html => bx!(fmts::html::write::HtmlWriter::new(opts)),
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => bx!(fmts::logfmt::write::LogfmtWriter::new(opts)),
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => bx!(fmts::markdown::write::MarkdownWriter::new(opts)),
         #[cfg(feature = "fmt-config")]
         F::Ini => bx!(fmts::ini::write::IniWriter::new(opts)),
         #[cfg(feature = "fmt-config")]
@@ -148,6 +152,10 @@ pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWrit
         F::Cbor => bx!(fmts::cbor::CborWriter::from_write_options(opts)),
         #[cfg(feature = "fmt-binary")]
         F::MsgPack => bx!(fmts::msgpack::MsgPackWriter::from_write_options(opts)),
+        #[cfg(feature = "fmt-protobuf")]
+        F::Protobuf => Ok(Box::new(fmts::protobuf::ProtobufWriter::new(opts))),
+        #[cfg(feature = "fmt-protobuf")]
+        F::Textproto => Ok(Box::new(fmts::protobuf::TextprotoWriter::new(opts))),
         _ => Err(WriteError::BadOption("feature not enabled: tree writer")),
     };
     let writer = writer?;
@@ -172,16 +180,24 @@ pub fn make_batch_writer(
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json | F::Ndjson | F::Rfc7464 => bx!(fmts::json::write::JsonBatchWriter::new(fmt, opts)),
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => bx!(fmts::logfmt::write::LogfmtBatchWriter::new(opts)),
         #[cfg(feature = "fmt-csv")]
         F::Csv | F::Tsv => bx!(fmts::csv::write::CsvBatchWriter::new(fmt, opts)),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml => bx!(fmts::yaml::write::YamlBatchWriter::new(opts)),
         #[cfg(feature = "fmt-xml")]
         F::Xml => bx!(fmts::xml::write::XmlBatchWriter::new(opts)),
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => bx!(fmts::markdown::write::MarkdownBatchWriter::new(opts)),
         #[cfg(feature = "fmt-parquet")]
         F::Parquet => bx!(fmts::parquet::write::ParquetBatchWriter::new(opts)),
+        #[cfg(feature = "fmt-orc")]
+        F::Orc => bx!(fmts::orc::write::OrcBatchWriter::new(opts)),
         #[cfg(feature = "fmt-arrow")]
         F::ArrowIpc => bx!(fmts::arrow::ArrowBatchWriter::from_write_options(opts)),
+        #[cfg(feature = "fmt-avro")]
+        F::Avro => bx!(fmts::avro::AvroBatchWriter::from_write_options(opts)),
         #[cfg(feature = "fmt-sty")]
         F::Sty => bx!(fmts::sty::StyWriter::from_write_options(opts)),
         #[cfg(feature = "fmt-sheet")]

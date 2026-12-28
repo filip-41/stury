@@ -84,6 +84,15 @@ impl<T: ?Sized> Drop for RawBoxGuard<T> {
 }
 
 impl OwnedTape {
+    fn from_owned_tape(tape: TreeTape<'static>, facts_mask: u32) -> Self {
+        let empty: Box<[u8]> = Vec::new().into_boxed_slice();
+        Self {
+            tape: ManuallyDrop::new(tape),
+            backing: TapeBacking::Bytes(Box::into_raw(empty)),
+            facts_mask,
+        }
+    }
+
     fn from_bytes<F>(bytes: Vec<u8>, parse_fn: F) -> Result<Self, FfiError>
     where
         F: FnOnce(&'static [u8]) -> Result<(TreeTape<'static>, u32), FfiError>,
@@ -151,6 +160,8 @@ impl OwnedTape {
                 .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
             FormatId::Html => bytes_tape!(|s| stury::formats::html::parse_html(s)
                 .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
+            FormatId::Markdown => bytes_tape!(|s| stury::formats::markdown::parse_markdown(s)
+                .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
             FormatId::Cbor => bytes_tape!(
                 |s| stury::formats::cbor::parse(s).map(|d| (d.tape, d.facts.mask().bits()))
             ),
@@ -184,6 +195,33 @@ impl OwnedTape {
             FormatId::Lua => cst_tape!(
                 stury::formats::lua::parse_lua_cst,
                 stury::formats::lua::project_lua_tape
+            ),
+            FormatId::Xlsx | FormatId::Ods => {
+                let r = stury::formats::sheet::SheetReader::open(input).map_err(|e| syn(&e))?;
+                let is_xlsx = r.format() == stury::formats::sheet::SheetFormat::Xlsx;
+                if (fmt == FormatId::Xlsx) != is_xlsx {
+                    return Err(syn(&"spreadsheet container mismatch"));
+                }
+                let tape = r
+                    .to_tree_tape(&stury::formats::sheet::SheetReadOptions::default())
+                    .map_err(|e| syn(&e))?;
+                Ok(Self::from_owned_tape(tape, 0))
+            }
+            FormatId::Ndjson | FormatId::Rfc7464 => {
+                let tape = stury::formats::dispatch::parse_json_stream_tape(
+                    input,
+                    fmt,
+                    &stury::formats::dispatch::ReadOptions::default(),
+                )
+                .map_err(|e| syn(&e))?;
+                Ok(Self::from_owned_tape(tape, 0))
+            }
+            FormatId::Protobuf => {
+                bytes_tape!(|s| stury::formats::protobuf::parse_wire(s).map(|t| (t, 0)))
+            }
+            FormatId::Textproto => cst_tape!(
+                stury::formats::protobuf::parse_textproto_cst,
+                stury::formats::protobuf::project_textproto_tape
             ),
             other => {
                 let json = stury::convert(

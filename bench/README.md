@@ -1,6 +1,6 @@
 # stury Benchmark Harness (`stury-bench`)
 
-Standalone, reproducible multi-format library and CLI benchmark harness comparing `stury` against real external libraries and CLI tools across 17 format groups (22 of 23 `FormatId` variants; RFC 7464 JSON-seq is not separately benchmarked), embedded storage, schemas, regex/PEG extraction, and lossless CST editing.
+Standalone, reproducible multi-format library and CLI benchmark harness comparing `stury` against real external libraries and CLI tools across 23 format groups (30 `FormatId` variants), embedded storage, schemas, regex/PEG extraction, and lossless CST editing.
 
 `bench/Cargo.toml` defines an isolated `[workspace]` so peer benchmark dependencies never affect the root `stury` workspace or `Cargo.lock`.
 
@@ -35,8 +35,8 @@ bench/target/release/stury-bench report --in bench/results/lib.json --md bench/r
 | Suite | Workloads | External Peers |
 | --- | --- | --- |
 | `json` | Strict validate, tape/DOM build, `#[derive(SturyDecode)]`, zero-DOM serde bridge, NDJSON stream validate (1t & mt), columnar NDJSON aggregation | `yyjson`, `simd-json`, `sonic-rs`, `serde_json` |
-| `tabular` | CSV/TSV scan (1t & mt), Parquet decode (1t & mt), Arrow IPC decode, SQL Group-By, Hash Join, Window `ROW_NUMBER()` | `csv`, `parquet`, `arrow-ipc` (+ `bench/py_bench.py` for Polars/PyArrow) |
-| `markup_config` | YAML, TOML, XML, HTML5 (parse + streaming rewrite), HCL, INI, Dotenv, `.properties`, Lua, JSONC, JSON5 | `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml`, `lol_html` |
+| `tabular` | CSV/TSV scan (1t & mt), Parquet/ORC/Avro/SQLite/logfmt decode, Arrow IPC decode, SQL Group-By, Hash Join, Window `ROW_NUMBER()` | `csv`, `parquet`, `arrow-ipc`, `rusqlite` (+ `bench/py_bench.py` for Polars/PyArrow) |
+| `markup_config` | YAML, TOML, XML, HTML5 (parse + streaming rewrite), Markdown, Textproto, Protobuf wire, HCL, INI, Dotenv, `.properties`, Lua, JSONC, JSON5 | `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml`, `lol_html` |
 | `binary_sheet` | CBOR, MessagePack, OOXML `.xlsx`, OpenDocument `.ods` | `ciborium`, `rmp-serde`, `calamine` |
 | `regex_schema` | Log extraction (`~peg` vs regex), JSON Schema Draft 2020-12 Tier 1 & Tier 2 + Draft-06 validation | `regex`, `boon`, `jsonschema` |
 | `storage` | `.dbsty/` batch insert, PK point lookups, SQL scan, `.sidx` BM25F search; `.sty` vs Parquet vs Arrow IPC write, size, scan, and selective predicate pruning | `rusqlite` (SQLite WAL + FTS5), `parquet` |
@@ -45,9 +45,9 @@ bench/target/release/stury-bench report --in bench/results/lib.json --md bench/r
 ### CLI Suites (`stury-bench cli`)
 
 - `cli_json`: JSON filter count, field extract, NDJSON filtered sum vs `jq`, `jaq`, `duckdb`, `dasel`, `mlr`, `yq`
-- `cli_tabular`: CSV count/Group-By, Parquet Group-By/Join/Window, TSV filter count (1t & multi-thread) vs `duckdb`, `qsv`, `mlr`
-- `cli_markup_config`: YAML query, TOML validate/extract, XML XPath count, HTML CSS selector vs `yq`, `dasel`, `taplo`, `xmlstarlet`, `xmllint`, `htmlq`
-- `cli_regex_log`: Access log 5xx count vs `rg` (ripgrep)
+- `cli_tabular`: CSV count/Group-By, Parquet/ORC/Avro/SQLite Group-By/Join/Window, TSV filter count (1t & multi-thread) vs `duckdb`, `qsv`, `mlr`, `sqlite3`
+- `cli_markup_config`: YAML query, TOML validate/extract, XML XPath count, HTML/Markdown CSS selector, Textproto query vs `yq`, `dasel`, `taplo`, `xmlstarlet`, `xmllint`, `htmlq`
+- `cli_regex_log`: Access log 5xx count & native logfmt SQL count vs `rg` (ripgrep)
 - `cli_edit_diff`: Lossless YAML/JSON scalar edit vs `yq`, `jq`
 - `cli_db`: Embedded `.dbsty/` SQL aggregation vs `sqlite3`
 

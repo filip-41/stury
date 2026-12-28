@@ -172,7 +172,7 @@ pub(crate) fn parse_docs_with_dups(
         match fmt {
             F::Yaml => {
                 let mut yro = ro.clone();
-                yro.yaml_dups = Some(yaml_dup_u8(dups));
+                yro.duplicates = Some(yaml_dup_u8(dups));
                 let mut docs = Vec::new();
                 for_each_doc_tape::<SourceError>(raw, F::Yaml, &yro, |t, _| {
                     docs.push(t.to_scalar(0));

@@ -34,6 +34,7 @@ fn _stury(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Lossless CST editing
     m.add_function(wrap_pyfunction!(edit::open_edit, m)?)?;
+    m.add_function(wrap_pyfunction!(edit::patch_workbook, m)?)?;
     m.add_class::<edit::EditSession>()?;
 
     // Schema engine

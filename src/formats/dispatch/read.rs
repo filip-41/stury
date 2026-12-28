@@ -2,18 +2,21 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(
-    feature = "fmt-html",
-    feature = "fmt-json",
-    feature = "cst",
-    feature = "fmt-xml",
-    feature = "fmt-yaml",
-    feature = "fmt-config"
-))]
+#[allow(unused_imports)]
 use alloc::format;
-#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
+#[cfg(all(
+    feature = "__columnar",
+    any(feature = "fmt-json", feature = "fmt-logfmt")
+))]
 use alloc::string::String;
-#[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow", feature = "fmt-sty"))]
+#[cfg(any(
+    feature = "fmt-parquet",
+    feature = "fmt-orc",
+    feature = "fmt-arrow",
+    feature = "fmt-avro",
+    feature = "fmt-sty",
+    feature = "fmt-sqlite"
+))]
 use alloc::sync::Arc;
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
@@ -22,7 +25,10 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use crate::formats as fmts;
 use crate::host::{CancelToken, Executor};
-#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
+#[cfg(all(
+    feature = "__columnar",
+    any(feature = "fmt-json", feature = "fmt-logfmt")
+))]
 use crate::model::columnar::{LogicalType, OwnedBatch};
 use crate::model::facts::TreeFacts;
 use crate::model::format::{CapFlags as C, FormatId as F};
@@ -44,7 +50,10 @@ use super::{ReadOptions, check_tape_limits, se};
 ))]
 pub(super) fn ed(fmt: F, e: crate::model::diag::EditError) -> SourceError {
     use crate::model::diag::{CstLimitError, EditError};
-    let k = if matches!(e, EditError::Limit(l) if l != CstLimitError::InvalidUtf8) {
+    let k = if matches!(
+        e,
+        EditError::Limit(l) if !matches!(l, CstLimitError::InvalidUtf8 | CstLimitError::DepthExceeded)
+    ) {
         K::OutOfMemory
     } else {
         K::Corrupt
@@ -64,7 +73,7 @@ fn ed_at(fmt: F, e: crate::model::diag::EditError, offset: usize) -> SourceError
 
 #[cfg(feature = "fmt-yaml")]
 fn yaml_dup_policy(opts: &ReadOptions) -> fmts::yaml::cst::DuplicateKeyPolicy {
-    opts.yaml_dups
+    opts.duplicates
         .map(fmts::yaml::cst::DuplicateKeyPolicy::from_u8)
         .unwrap_or_default()
 }
@@ -75,6 +84,23 @@ fn yaml_err(fmt: F, info: fmts::yaml::cst::YamlErrorInfo) -> SourceError {
         se(fmt, K::Corrupt, "duplicate key in YAML mapping").with_offset(info.offset as u64)
     } else {
         ed_at(fmt, info.err, info.offset)
+    }
+}
+
+#[cfg(feature = "fmt-logfmt")]
+fn logfmt_options(opts: &ReadOptions) -> fmts::logfmt::LogfmtOptions {
+    let duplicates = match opts.duplicates {
+        Some(1) => crate::model::format::Duplicates::First,
+        Some(2) => crate::model::format::Duplicates::Refuse,
+        Some(3) => crate::model::format::Duplicates::All,
+        _ => crate::model::format::Duplicates::Last,
+    };
+    fmts::logfmt::LogfmtOptions {
+        mode: opts.logfmt_mode.unwrap_or_default(),
+        duplicates,
+        max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+        max_nodes: opts.max_nodes.unwrap_or(0),
+        ..Default::default()
     }
 }
 
@@ -226,8 +252,39 @@ fn with_doc_tape_dyn(
         }
         #[cfg(feature = "fmt-html")]
         F::Html => {
-            let (t, fa) = fmts::html::parse_html(bytes)
-                .map_err(|e| se(fmt, K::OutOfMemory, &format!("{e}")))?;
+            let mut ho = fmts::html::HtmlParseOptions::default();
+            if let Some(d) = opts.max_depth {
+                ho.max_depth = d;
+            }
+            if let Some(n) = opts.max_nodes {
+                ho.max_nodes = n;
+            }
+            let doc = fmts::html::parse_html_with_options(bytes, &ho).map_err(|e| {
+                let k = match e {
+                    fmts::html::HtmlError::DepthExceeded => K::Corrupt,
+                    fmts::html::HtmlError::NodeLimitExceeded
+                    | fmts::html::HtmlError::OutOfMemory => K::OutOfMemory,
+                    fmts::html::HtmlError::InvalidOption(_) => K::Unsupported,
+                    _ => K::Corrupt,
+                };
+                se(fmt, k, &format!("{e}"))
+            })?;
+            invoke(&doc.tape, doc.facts.as_ref())
+        }
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => {
+            let mo = fmts::markdown::MarkdownOptions {
+                max_depth: opts
+                    .max_depth
+                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
+                max_nodes: opts
+                    .max_nodes
+                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
+                ..Default::default()
+            };
+            let (t, fa) =
+                fmts::markdown::parse_markdown_with_options(bytes, &mo, &crate::host::NeverCancel)
+                    .map_err(SourceError::from)?;
             invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-config")]
@@ -269,28 +326,134 @@ fn with_doc_tape_dyn(
             invoke(&t, fa.as_ref())
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
-        F::Dotenv if opts.dotenv_expand => {
+        F::Dotenv => {
             let do_opts = fmts::dotenv::DotenvOptions {
-                expand: true,
+                expand: opts.dotenv_expand,
                 max_nodes: opts.max_nodes.unwrap_or(0),
                 ..Default::default()
             };
-            let tree =
-                fmts::dotenv::parse_dotenv_cst_with_options(source_buf(fmt, bytes)?, do_opts)
-                    .map_err(|e| ed(fmt, e))?;
+            let tree = fmts::dotenv::parse_dotenv_cst_with_options_offset(
+                source_buf(fmt, bytes)?,
+                do_opts,
+            )
+            .map_err(|(e, off)| ed_at(fmt, e, off))?;
             let (t, fa, _) = fmts::dotenv::project_dotenv_tape_with_options(&tree, do_opts)
                 .map_err(|e| ed(fmt, e))?;
             invoke(&t, fa.as_ref())
         }
+        #[cfg(all(feature = "fmt-config", feature = "cst"))]
+        F::Ini => {
+            let io = fmts::ini::IniOptions {
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let tree = fmts::ini::parse_ini_cst_with_options_offset(source_buf(fmt, bytes)?, io)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let (t, fa, _) =
+                fmts::ini::project_ini_tape_with_options(&tree, io).map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
+        }
+        #[cfg(all(feature = "fmt-config", feature = "cst"))]
+        F::Hcl => {
+            let limits = fmts::hcl::HclLimits {
+                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+            };
+            let tree = fmts::hcl::parse_hcl_cst_with_limits_offset(source_buf(fmt, bytes)?, limits)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let (t, fa, _) = fmts::hcl::project_hcl_tape(&tree).map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
+        }
+        #[cfg(all(feature = "fmt-config", feature = "cst"))]
+        F::Properties => {
+            let po = fmts::properties::PropertiesOptions {
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let tree = fmts::properties::parse_properties_cst_with_options_offset(
+                source_buf(fmt, bytes)?,
+                po,
+            )
+            .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let (t, fa, _) = fmts::properties::project_properties_tape_with_options(&tree, po)
+                .map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
+        }
+        #[cfg(all(feature = "fmt-config", feature = "cst"))]
+        F::Lua => {
+            let lo = fmts::lua::LuaOptions {
+                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let tree = fmts::lua::parse_lua_cst_with_options_offset(source_buf(fmt, bytes)?, lo)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let (t, fa, _) =
+                fmts::lua::project_lua_tape_with_options(&tree, lo).map_err(|e| ed(fmt, e))?;
+            invoke(&t, fa.as_ref())
+        }
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => {
+            let t = fmts::logfmt::parse_logfmt_tape(bytes, logfmt_options(opts))?;
+            invoke(&t, None)
+        }
         #[cfg(feature = "fmt-binary")]
         F::Cbor => {
-            let d = fmts::cbor::parse(bytes)?;
+            let mut co = fmts::cbor::CborOptions::default();
+            co.max_depth = opts.max_depth.unwrap_or(co.max_depth);
+            let d = fmts::cbor::parse_with_options(bytes, co)?;
             invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
         #[cfg(feature = "fmt-binary")]
         F::MsgPack => {
-            let d = fmts::msgpack::parse(bytes)?;
+            let mut mo = fmts::msgpack::MsgPackOptions::default();
+            mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
+            let d = fmts::msgpack::parse_with_options(bytes, mo)?;
             invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
+        }
+        #[cfg(feature = "fmt-protobuf")]
+        F::Protobuf => {
+            let po = fmts::protobuf::ProtobufOptions {
+                max_depth: opts.max_depth.unwrap_or(fmts::protobuf::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let t = if let Some(ref proto) = opts.proto {
+                let schema = proto.resolve_schema()?;
+                let msg = proto.message.as_deref().ok_or_else(|| {
+                    se(
+                        fmt,
+                        K::Unsupported,
+                        "--proto requires --proto-message <NAME>",
+                    )
+                })?;
+                fmts::protobuf::parse_wire_typed_with_options(bytes, &schema, msg, po)?
+            } else {
+                fmts::protobuf::parse_wire_with_options(bytes, po)?
+            };
+            invoke(&t, None)
+        }
+        #[cfg(feature = "fmt-protobuf")]
+        F::Textproto => {
+            let po = fmts::protobuf::ProtobufOptions {
+                max_depth: opts.max_depth.unwrap_or(fmts::protobuf::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            #[cfg(feature = "cst")]
+            if opts.preserve_facts {
+                let tree = fmts::protobuf::cst::parse_textproto_cst_with_options(
+                    source_buf(fmt, bytes)?,
+                    po,
+                )
+                .map_err(|e| ed(fmt, e))?;
+                let (t, fa, _) =
+                    fmts::protobuf::cst::project_textproto_tape_with_options(&tree, po)
+                        .map_err(|e| ed(fmt, e))?;
+                return invoke(&t, fa.as_ref());
+            }
+            let t = fmts::protobuf::parse_textproto_with_options(bytes, po)?;
+            invoke(&t, None)
         }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
@@ -300,6 +463,16 @@ fn with_doc_tape_dyn(
                 so.has_header = h;
             }
             let t = r.to_tree_tape(&so).map_err(|e| retag_src(fmt, e))?;
+            invoke(&t, None)
+        }
+        #[cfg(feature = "fmt-sqlite")]
+        F::Sqlite => {
+            let t = fmts::sqlite::parse_sqlite_tape(
+                bytes,
+                opts.sheet.as_deref(),
+                &crate::host::NeverCancel,
+            )
+            .map_err(|e| retag_src(fmt, e))?;
             invoke(&t, None)
         }
         _ => {
@@ -339,6 +512,132 @@ fn with_doc_tape_dyn(
             Err(se(fmt, K::Unsupported, "feature not enabled: tree reader"))
         }
     }
+}
+
+/// Parses an `Ndjson` or `Rfc7464` stream into a self-owning `Array` [`TreeTape<'static>`]
+/// preserving native scalar kinds and flags without JSON re-serialization.
+#[doc(hidden)]
+pub fn parse_json_stream_tape(
+    bytes: &[u8],
+    fmt: F,
+    opts: &ReadOptions,
+) -> Result<TreeTape<'static>, SourceError> {
+    use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, node_flags};
+    if !matches!(fmt, F::Ndjson | F::Rfc7464) {
+        return Err(se(
+            fmt,
+            K::Unsupported,
+            "expected ndjson or json-seq format",
+        ));
+    }
+    let mut sink = TapeSink::new(b"");
+    let mut regs = sink.init_regs();
+    let act;
+    (regs, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+    if act == SinkAction::Abort {
+        sink.finish_regs(regs);
+        return Err(se(fmt, K::OutOfMemory, "sink aborted"));
+    }
+    let mut stack: alloc::vec::Vec<(usize, NodeKind)> = alloc::vec::Vec::new();
+    let mut decode_buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut stream_err: Option<SourceError> = None;
+    let scan_res = for_each_doc_tape_dyn(bytes, fmt, opts, &mut |tape, _| {
+        stack.clear();
+        let nodes = tape.nodes();
+        let mut i = 0usize;
+        while i < nodes.len() {
+            while let Some(&(end, k)) = stack.last() {
+                if i >= end {
+                    stack.pop();
+                    let a;
+                    (regs, a) = sink.on_close(regs, 0, k);
+                    if a == SinkAction::Abort {
+                        stream_err = Some(se(fmt, K::OutOfMemory, "sink aborted"));
+                        return false;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let n = nodes[i];
+            let Some(kind) = n.kind() else {
+                stream_err = Some(se(fmt, K::Corrupt, "invalid tape node in JSON stream"));
+                return false;
+            };
+            let role = n.role().unwrap_or(NodeRole::Value);
+            let a = if n.is_container() {
+                let end = i.saturating_add(n.n().max(1) as usize).min(nodes.len());
+                let (nr, act) = sink.on_open(regs, 0, kind, role);
+                regs = nr;
+                stack.push((end, kind));
+                act
+            } else if kind.is_inline_typed() {
+                let (nr, act) = sink.on_typed_scalar(regs, n.lo(), n.n(), kind, role, n.flags());
+                regs = nr;
+                act
+            } else if kind == NodeKind::String && (n.flags() & node_flags::NEEDS_DECODE) != 0 {
+                decode_buf.clear();
+                match tape.decode_string(n, &mut decode_buf) {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        stream_err = Some(se(
+                            fmt,
+                            K::Corrupt,
+                            &format!("invalid string escape: {e:?}"),
+                        ));
+                        return false;
+                    }
+                    None => {
+                        stream_err = Some(se(fmt, K::Corrupt, "non-string node decode failed"));
+                        return false;
+                    }
+                }
+                let fl = (n.flags() & !(node_flags::NEEDS_DECODE | node_flags::PURE_ASCII))
+                    | if decode_buf.is_ascii() {
+                        node_flags::PURE_ASCII
+                    } else {
+                        0
+                    };
+                let (nr, act) = sink.on_scalar_bytes(regs, &decode_buf, kind, role, fl);
+                regs = nr;
+                act
+            } else {
+                let raw = tape.raw_bytes(n).unwrap_or(&[]);
+                let (nr, act) = sink.on_scalar_bytes(regs, raw, kind, role, n.flags());
+                regs = nr;
+                act
+            };
+            if a == SinkAction::Abort {
+                stream_err = Some(se(fmt, K::OutOfMemory, "sink aborted"));
+                return false;
+            }
+            i += 1;
+        }
+        while let Some((_, k)) = stack.pop() {
+            let a;
+            (regs, a) = sink.on_close(regs, 0, k);
+            if a == SinkAction::Abort {
+                stream_err = Some(se(fmt, K::OutOfMemory, "sink aborted"));
+                return false;
+            }
+        }
+        true
+    });
+    if let Err(e) = scan_res {
+        sink.finish_regs(regs);
+        return Err(e);
+    }
+    if let Some(e) = stream_err {
+        sink.finish_regs(regs);
+        return Err(e);
+    }
+    let act;
+    (regs, act) = sink.on_close(regs, 0, NodeKind::Array);
+    sink.finish_regs(regs);
+    if act == SinkAction::Abort {
+        return Err(se(fmt, K::OutOfMemory, "sink aborted"));
+    }
+    sink.finish(0).map_err(|e| retag_src(fmt, e))
 }
 
 /// Parses a single document in `fmt` into a zero-copy [`TreeTape`] (and optional [`TreeFacts`]).
@@ -388,7 +687,7 @@ fn for_each_doc_tape_dyn(
     opts: &ReadOptions,
     cb: &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> bool,
 ) -> Result<(), SourceError> {
-    #[cfg(any(feature = "fmt-binary", feature = "fmt-yaml"))]
+    #[cfg(any(feature = "fmt-binary", feature = "fmt-yaml", feature = "fmt-logfmt"))]
     macro_rules! stream_tapes {
         ($err:ty, $map_err:expr, |$emit:ident| $run:expr) => {{
             enum Se {
@@ -457,14 +756,26 @@ fn for_each_doc_tape_dyn(
             }
             Ok(())
         }
-        #[cfg(feature = "fmt-binary")]
-        F::Cbor => stream_tapes!(fmts::cbor::CborError, SourceError::from, |emit| {
-            fmts::cbor::parse_stream_each(bytes, emit)
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => stream_tapes!(SourceError, |e| e, |emit| {
+            fmts::logfmt::for_each_logfmt_tape(bytes, logfmt_options(opts), |t| emit(t, None))
         }),
         #[cfg(feature = "fmt-binary")]
-        F::MsgPack => stream_tapes!(fmts::msgpack::MsgPackError, SourceError::from, |emit| {
-            fmts::msgpack::parse_stream_each(bytes, emit)
-        }),
+        F::Cbor => {
+            let mut co = fmts::cbor::CborOptions::default();
+            co.max_depth = opts.max_depth.unwrap_or(co.max_depth);
+            stream_tapes!(fmts::cbor::CborError, SourceError::from, |emit| {
+                fmts::cbor::parse_stream_each_with_options(bytes, co, emit)
+            })
+        }
+        #[cfg(feature = "fmt-binary")]
+        F::MsgPack => {
+            let mut mo = fmts::msgpack::MsgPackOptions::default();
+            mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
+            stream_tapes!(fmts::msgpack::MsgPackError, SourceError::from, |emit| {
+                fmts::msgpack::parse_stream_each_with_options(bytes, mo, emit)
+            })
+        }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !opts.preserve_facts => {
             use fmts::yaml::cst as yc;
@@ -608,18 +919,30 @@ pub fn validate_bytes(
                 .map_err(|e| retag_src(fmt, e))
         }
         #[cfg(feature = "fmt-config")]
-        F::Toml if opts.max_depth.is_none() && !has_node_cap => {
+        F::Toml if !has_node_cap => {
             let spec = if opts.toml_spec == Some(0) {
                 fmts::toml::TomlSpec::V1_0
             } else {
                 fmts::toml::TomlSpec::V1_1
             };
-            fmts::toml::validate_with_spec_offset(bytes, spec)
+            let to = fmts::toml::TomlParseOptions {
+                spec,
+                limits: fmts::toml::TomlLimits {
+                    max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                    max_nodes: 0,
+                },
+            };
+            fmts::toml::validate_with_options_offset(bytes, &to)
                 .map_err(|(e, off)| ed_at(fmt, e, off))
         }
         #[cfg(feature = "fmt-config")]
-        F::Hcl if opts.max_depth.is_none() && !has_node_cap => {
-            fmts::hcl::validate(bytes).map_err(|e| ed(fmt, e))
+        F::Hcl => {
+            let limits = fmts::hcl::HclLimits {
+                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+            };
+            fmts::hcl::validate_with_limits_offset(bytes, limits)
+                .map_err(|(e, off)| ed_at(fmt, e, off))
         }
         #[cfg(feature = "fmt-xml")]
         F::Xml if !has_node_cap => fmts::xml::validate_xml_with_depth_offset(
@@ -627,6 +950,19 @@ pub fn validate_bytes(
             opts.max_depth.unwrap_or(fmts::xml::cst::MAX_XML_DEPTH),
         )
         .map_err(|(e, off)| ed_at(fmt, e, off)),
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => {
+            let mo = fmts::markdown::MarkdownOptions {
+                max_depth: opts
+                    .max_depth
+                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
+                max_nodes: opts
+                    .max_nodes
+                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
+                ..Default::default()
+            };
+            fmts::markdown::validate_markdown(bytes, &mo, cancel).map_err(SourceError::from)
+        }
         #[cfg(feature = "fmt-yaml")]
         F::Yaml if !has_node_cap => {
             let schema = opts
@@ -641,6 +977,8 @@ pub fn validate_bytes(
             )
             .map_err(|e| yaml_err(fmt, e))
         }
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => fmts::logfmt::validate_logfmt_with_options(bytes, logfmt_options(opts)),
         #[cfg(feature = "fmt-binary")]
         F::Cbor if !has_node_cap => {
             let mut co = fmts::cbor::CborOptions::default();
@@ -652,6 +990,26 @@ pub fn validate_bytes(
             let mut mo = fmts::msgpack::MsgPackOptions::default();
             mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
             fmts::msgpack::validate_stream_with_options(bytes, mo).map_err(SourceError::from)
+        }
+        #[cfg(feature = "fmt-protobuf")]
+        F::Protobuf if opts.proto.is_none() => {
+            let po = fmts::protobuf::ProtobufOptions {
+                max_depth: opts.max_depth.unwrap_or(fmts::protobuf::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            fmts::protobuf::validate_wire_with_options(bytes, po).map_err(SourceError::from)
+        }
+        #[cfg(feature = "fmt-protobuf")]
+        F::Textproto => {
+            let po = fmts::protobuf::ProtobufOptions {
+                max_depth: opts.max_depth.unwrap_or(fmts::protobuf::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            fmts::protobuf::parse_textproto_with_options(bytes, po)
+                .map(|_| ())
+                .map_err(|e| e.into_source_error(fmt.name()))
         }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
@@ -672,6 +1030,9 @@ pub fn validate_bytes(
                 .map(|_| ())
                 .map_err(Into::into)
         }
+        #[cfg(feature = "fmt-sqlite")]
+        F::Sqlite => fmts::sqlite::validate_sqlite_bytes(bytes, opts.sheet.as_deref(), cancel)
+            .map_err(|e| retag_src(fmt, e)),
         #[cfg(feature = "__columnar")]
         f if f.caps().flags.contains(C::READ_TABLE) && !f.caps().flags.contains(C::READ_TREE) => {
             read_table_batches(bytes, fmt, opts, exec, cancel).map(|_| ())
@@ -708,14 +1069,21 @@ pub(crate) fn read_table_batches(
         return Err(se(fmt, K::Unsupported, "format has no table reader"));
     }
     let _ = (bytes, opts, exec, cancel);
-    #[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow", feature = "fmt-sty"))]
+    #[cfg(any(
+        feature = "fmt-parquet",
+        feature = "fmt-orc",
+        feature = "fmt-arrow",
+        feature = "fmt-avro",
+        feature = "fmt-sty",
+        feature = "fmt-sqlite"
+    ))]
     let rd = || -> Arc<dyn crate::host::ReadAt> {
         Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec()))
     };
     match fmt {
         #[cfg(feature = "fmt-json")]
-        F::Ndjson => {
-            let (names, schema) = infer_ndjson_schema(bytes, opts)?;
+        F::Ndjson | F::Rfc7464 => {
+            let (names, schema) = infer_json_stream_schema(bytes, fmt, opts)?;
             if names.is_empty() {
                 return Ok(TableBatches {
                     names,
@@ -724,13 +1092,15 @@ pub(crate) fn read_table_batches(
                 });
             }
             let plan = compile_ndjson_plan(&names, &schema)?;
-            let (schema, batches) = scan_ndjson_with_plan(bytes, plan, exec, cancel)?;
+            let (schema, batches) = scan_json_stream_with_plan(bytes, fmt, plan, exec, cancel)?;
             Ok(TableBatches {
                 names,
                 schema,
                 batches,
             })
         }
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => read_logfmt_table_batches(bytes, opts, cancel),
         #[cfg(feature = "fmt-csv")]
         F::Csv | F::Tsv => {
             let (sh, bs) = fmts::csv::read_csv_batches(
@@ -765,6 +1135,19 @@ pub(crate) fn read_table_batches(
                 batches,
             })
         }
+        #[cfg(feature = "fmt-orc")]
+        F::Orc => {
+            let r = rd();
+            let p = fmts::orc::OrcSource::new(Arc::clone(&r), None, Vec::new(), None)?;
+            let names = p.file_schema().iter().map(|m| m.name.clone()).collect();
+            let schema = p.logical_schema();
+            let batches = fmts::orc::read_orc_source_batches(&p, exec, cancel)?;
+            Ok(TableBatches {
+                names,
+                schema,
+                batches,
+            })
+        }
         #[cfg(feature = "fmt-arrow")]
         F::ArrowIpc => {
             if cancel.is_cancelled() {
@@ -781,6 +1164,18 @@ pub(crate) fn read_table_batches(
             Ok(TableBatches {
                 names: sh.fields.iter().map(|f| f.name.clone()).collect(),
                 schema: sh.logical_types(),
+                batches,
+            })
+        }
+        #[cfg(feature = "fmt-avro")]
+        F::Avro => {
+            if cancel.is_cancelled() {
+                return Err(se(fmt, K::Cancelled, "cancelled"));
+            }
+            let (meta, batches) = fmts::avro::read_avro_file(rd(), Default::default(), cancel)?;
+            Ok(TableBatches {
+                names: meta.schema.column_names(),
+                schema: meta.schema.logical_types(),
                 batches,
             })
         }
@@ -811,25 +1206,37 @@ pub(crate) fn read_table_batches(
                 batches,
             })
         }
+        #[cfg(feature = "fmt-sqlite")]
+        F::Sqlite => {
+            let (names, schema, batches) =
+                fmts::sqlite::read_sqlite_batches(rd(), opts.sheet.as_deref(), cancel)
+                    .map_err(|e| retag_src(fmt, e))?;
+            Ok(TableBatches {
+                names,
+                schema,
+                batches,
+            })
+        }
         _ => Err(se(fmt, K::Unsupported, "feature not enabled: table reader")),
     }
 }
 
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
-pub(super) fn infer_ndjson_schema(
+pub(super) fn infer_json_stream_schema(
     bytes: &[u8],
+    fmt: F,
     opts: &ReadOptions,
 ) -> Result<(Vec<String>, Vec<LogicalType>), SourceError> {
     use crate::model::columnar::widen_logical_type;
     use crate::model::{NodeKind as NK, node_flags};
     let (mut names, mut schema, mut sc) = (Vec::new(), Vec::new(), Vec::new());
-    for_each_doc_tape::<SourceError>(bytes, F::Ndjson, opts, |tape, _| {
+    for_each_doc_tape::<SourceError>(bytes, fmt, opts, |tape, _| {
         let nodes = tape.nodes();
         if nodes.first().and_then(|n| n.kind()) != Some(NK::Object) {
             return Err(se(
-                F::Ndjson,
+                fmt,
                 K::TypeMismatch,
-                "NDJSON table reader requires top-level JSON objects",
+                "JSON stream table reader requires top-level JSON objects",
             ));
         }
         let (end, mut ki) = ((nodes[0].n() as usize).min(nodes.len()), 1usize);
@@ -918,14 +1325,24 @@ pub(super) fn compile_ndjson_plan(
 }
 
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
-pub(super) fn scan_ndjson_with_plan(
+pub(super) fn scan_json_stream_with_plan(
     bytes: &[u8],
+    fmt: F,
     plan: crate::model::columnar::ProjectionPlan,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<(Vec<LogicalType>, Vec<OwnedBatch>), SourceError> {
     use crate::model::columnar::DynMorselSource;
-    let src = fmts::json::NdjsonSource::new(bytes, plan, fmts::json::NdjsonScanOptions::default())?;
+    let framing = if fmt == F::Rfc7464 {
+        fmts::json::Framing::Rfc7464
+    } else {
+        fmts::json::Framing::Ndjson
+    };
+    let scan_opts = fmts::json::NdjsonScanOptions {
+        framing,
+        ..fmts::json::NdjsonScanOptions::default()
+    };
+    let src = fmts::json::NdjsonSource::new(bytes, plan, scan_opts)?;
     let out_schema = src.projected_types().to_vec();
     let next_idx = core::sync::atomic::AtomicUsize::new(0);
     let mut batches = <dyn DynMorselSource<'static>>::drain_parallel(
@@ -933,7 +1350,7 @@ pub(super) fn scan_ndjson_with_plan(
         src.num_morsels().max(1),
         exec,
         cancel,
-        || se(F::Ndjson, K::Cancelled, "cancelled"),
+        || se(fmt, K::Cancelled, "cancelled"),
         || src.new_worker_state(),
         || {
             src.claim_morsel().map(|m| {
@@ -946,7 +1363,7 @@ pub(super) fn scan_ndjson_with_plan(
         |m, st, out| {
             src.next_batch(m, st, out, cancel).map_err(|e| {
                 let s = SourceError::from(e);
-                se(F::Ndjson, s.kind, &s.message)
+                se(fmt, s.kind, &s.message)
             })
         },
     )?;
@@ -955,4 +1372,18 @@ pub(super) fn scan_ndjson_with_plan(
         out_schema,
         batches.into_iter().map(|b| b.into_owned()).collect(),
     ))
+}
+
+#[cfg(all(feature = "fmt-logfmt", feature = "__columnar"))]
+fn read_logfmt_table_batches(
+    bytes: &[u8],
+    opts: &ReadOptions,
+    cancel: &dyn CancelToken,
+) -> Result<TableBatches, SourceError> {
+    let res = fmts::logfmt::table::read_logfmt_table_batches(bytes, logfmt_options(opts), cancel)?;
+    Ok(TableBatches {
+        names: res.names,
+        schema: res.schema,
+        batches: res.batches,
+    })
 }

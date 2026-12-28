@@ -1,0 +1,27 @@
+# stury
+
+> `stury` (0.6.0, MIT) is a single-binary, offline-by-default Rust CLI and library for querying, validating, converting, diffing, merging, and losslessly editing structured data across 30 format IDs (23 format groups).
+
+## Key capabilities
+
+- Query languages: `--jq` (jq 1.8.2 compatible, default), `--sq` (pipelines, joins, declarative checks, lossless updates), `--sql` (stateless vectorized SQL), `--jsonpath` (RFC 9535), `--xpath` (XPath 1.0), `--css` (CSS selectors), `--peg` (PEG extraction).
+- Formats: JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON-seq, logfmt/CLF, YAML, TOML, HCL2, XML, HTML5, Markdown, INI, dotenv, `.properties`, Lua 5.4 tables, CSV/TSV, CBOR, MessagePack, Protobuf/Textproto, SQLite 3, Arrow IPC, Avro OCF, ORC, Apache Parquet, XLSX/ODS, plus experimental `.sty` and `.dbsty/`.
+- Lossless CST editing: `stury edit`, `stury patch` (RFC 6902 / RFC 7396), and `stury merge` (3-way semantic CST merge) preserve comments, key order, and untouched formatting.
+- Schema tooling: `stury check --schema` (JSON Schema, SQL DDL, XSD 1.0, DTD), `stury schema infer`, `stury schema impact`, `stury schema migrate`, and `stury schema codegen` (Rust, TypeScript, Python, SQL, JSON Schema).
+- Automation & MCP: `stury repl`, `stury --follow`, `stury serve` (`--stdio` / `--socket`), and `stury mcp` (stdio default; opt-in loopback-only `--http <ADDR>` on `POST /mcp`).
+
+## MCP server
+
+- Command: `stury mcp --baseline-root <DIR>` (or `stury mcp --http 127.0.0.1:<PORT>` for loopback Streamable HTTP).
+- Protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`.
+- Tools (13): `stury_query`, `stury_validate`, `stury_convert`, `stury_diff`, `stury_edit`, `stury_edit_batch`, `stury_patch`, `stury_merge`, `stury_inspect`, `stury_outline`, `stury_schema_check`, `stury_schema_infer`, `stury_schema_impact`.
+- Resources: `stury://formats`, `stury://languages`, `stury://help/<topic>`, and workspace-jailed `file://<path>`.
+- Prompts: `inspect_and_query`, `safe_edit`, `schema_validate_and_check`, `diff_and_merge`.
+
+## Documentation
+
+- [CLI reference](docs/cli.md): complete flags, subcommands, formats, exit codes, and resource limits.
+- [Agent skill guide](docs/agent-skill.md): recommended workflows for AI coding agents.
+- [MCP guide](docs/guides/mcp.md): client configuration and workspace-jail details.
+- [Security policy](SECURITY.md): safety model, `unsafe` isolation, and filesystem jailing.
+- [Stability contract](STABILITY.md): compatibility guarantees and experimental format notice.

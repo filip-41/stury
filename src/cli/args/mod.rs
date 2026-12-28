@@ -19,7 +19,7 @@ use stury::ops::schema::SchemaDialect;
 use super::completions::Shell;
 use super::diag::CliError;
 
-pub(crate) use help::{HELP_TEXT, HELP_TOPICS, HelpTopic, subcommand_help};
+pub(crate) use help::{HELP_TEXT, HELP_TOPICS, HelpTopic, parse_help_topic, subcommand_help};
 #[cfg(test)]
 pub(crate) use parse::parse_args_from;
 pub(crate) use parse::parse_args_raw;
@@ -180,6 +180,7 @@ pub(crate) enum Subcommand {
     Diff,
     Merge,
     Inspect,
+    Outline,
     Config(ConfigSubcmd),
     Db(Option<DbSubcmd>),
     Schema(Option<SchemaSubcmd>),
@@ -201,9 +202,25 @@ impl Subcommand {
             Self::Diff => Some(HelpTopic::Diff),
             Self::Merge => Some(HelpTopic::Merge),
             Self::Inspect => Some(HelpTopic::Inspect),
+            Self::Outline => Some(HelpTopic::Outline),
             Self::Config(_) => Some(HelpTopic::Config),
-            Self::Db(_) => Some(HelpTopic::Db),
-            Self::Schema(_) => Some(HelpTopic::Schema),
+            Self::Db(None) => Some(HelpTopic::Db),
+            Self::Db(Some(DbSubcmd::Search)) => Some(HelpTopic::DbSearch),
+            Self::Db(Some(DbSubcmd::Get)) => Some(HelpTopic::DbGet),
+            Self::Db(Some(DbSubcmd::Delete)) => Some(HelpTopic::DbDelete),
+            Self::Db(Some(DbSubcmd::Drop)) => Some(HelpTopic::DbDrop),
+            Self::Db(Some(DbSubcmd::Init)) => Some(HelpTopic::DbInit),
+            Self::Db(Some(DbSubcmd::Import)) => Some(HelpTopic::DbImport),
+            Self::Db(Some(DbSubcmd::Export)) => Some(HelpTopic::DbExport),
+            Self::Db(Some(DbSubcmd::Compact)) => Some(HelpTopic::DbCompact),
+            Self::Db(Some(DbSubcmd::Verify)) => Some(HelpTopic::DbVerify),
+            Self::Db(Some(DbSubcmd::Status)) => Some(HelpTopic::DbStatus),
+            Self::Db(Some(DbSubcmd::Index(_))) => Some(HelpTopic::DbIndex),
+            Self::Schema(None) => Some(HelpTopic::Schema),
+            Self::Schema(Some(SchemaSubcmd::Infer)) => Some(HelpTopic::SchemaInfer),
+            Self::Schema(Some(SchemaSubcmd::Impact)) => Some(HelpTopic::SchemaImpact),
+            Self::Schema(Some(SchemaSubcmd::Migrate)) => Some(HelpTopic::SchemaMigrate),
+            Self::Schema(Some(SchemaSubcmd::Codegen)) => Some(HelpTopic::SchemaCodegen),
             Self::Repl => Some(HelpTopic::Repl),
             Self::Serve => Some(HelpTopic::Serve),
             Self::Mcp => Some(HelpTopic::Mcp),
@@ -322,6 +339,7 @@ pub(crate) struct CliOptions {
     pub(crate) files: Vec<String>,
     pub(crate) from: Option<FormatId>,
     pub(crate) toml_spec: Option<u8>,
+    pub(crate) logfmt_mode: Option<stury::formats::logfmt::LogfmtMode>,
     pub(crate) to: Option<OutputFormat>,
     pub(crate) max_width: Option<usize>,
     pub(crate) dups: CliDupsPolicy,
@@ -401,6 +419,13 @@ pub(crate) struct CliOptions {
     pub(crate) budget_bytes: Option<usize>,
     pub(crate) search_limit: Option<usize>,
     pub(crate) search_require_all: bool,
+    pub(crate) budget_tokens: Option<usize>,
+    pub(crate) outline_json: bool,
+    pub(crate) outline_path_style: Option<stury::ops::outline::PathStyle>,
+    pub(crate) atomic: bool,
+    pub(crate) verify_schema: Option<String>,
+    pub(crate) verify_query: Option<String>,
+    pub(crate) verify_lang: Option<QueryLang>,
     pub(crate) index_cols: Vec<String>,
     pub(crate) index_kind: Option<DbIndexKindArg>,
     pub(crate) index_weights: Vec<f64>,
@@ -443,6 +468,7 @@ pub(crate) struct CliOptions {
     pub(crate) serve_stdio: bool,
     pub(crate) serve_socket: Option<String>,
     pub(crate) serve_db: Option<String>,
+    pub(crate) serve_http: Option<String>,
     pub(crate) serve_max_cache: Option<usize>,
     pub(crate) serve_max_request_bytes: Option<usize>,
     pub(crate) serve_conn_timeout: Option<u64>,
@@ -465,6 +491,8 @@ pub(crate) struct CliOptions {
     pub(crate) xml_with_attrs: bool,
     pub(crate) yaml_schema: Option<YamlSchema>,
     pub(crate) out_yaml_schema: Option<YamlSchema>,
+    pub(crate) proto_file: Option<String>,
+    pub(crate) proto_message: Option<String>,
     pub(crate) all_sheets: bool,
     pub(crate) header_row: Option<u32>,
     pub(crate) values_only: bool,
@@ -562,6 +590,10 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "create",
     "upsert",
     "verify",
+    "verify-schema",
+    "verify-query",
+    "verify-lang",
+    "atomic",
     "edit-anchors",
     "with",
     "with-filename",
@@ -585,6 +617,10 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "budget-bytes",
     "limit",
     "require-all",
+    "budget",
+    "budget-tokens",
+    "json",
+    "path-style",
     "cols",
     "unique",
     "secondary",
@@ -632,6 +668,7 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "follow-max-events",
     "stdio",
     "socket",
+    "http",
     "max-cache",
     "max-request-bytes",
     "conn-timeout",
@@ -664,6 +701,8 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "with-attrs",
     "yaml-schema",
     "out-yaml-schema",
+    "proto",
+    "proto-message",
     "all-sheets",
     "header-row",
     "values-only",
@@ -711,11 +750,32 @@ pub(crate) const KNOWN_FORMATS: &[&str] = &[
     "lua",
     "cbor",
     "msgpack",
+    "protobuf",
+    "pb",
+    "proto-wire",
+    "binpb",
+    "textproto",
+    "txtpb",
+    "pbtxt",
+    "ascii-proto",
     "parquet",
+    "orc",
     "arrow",
     "arrow:stream",
     "arrow:file",
+    "avro",
     "sty",
+    "logfmt",
+    "clf",
+    "combined-log",
+    "access-log",
+    "logfmt:clf",
+    "logfmt:logfmt",
+    "logfmt:auto",
+    "sqlite",
+    "sqlite3",
+    "sqlite-db",
+    "db",
     "xlsx",
     "ods",
     "raw",
@@ -764,12 +824,113 @@ mod tests {
             Subcommand::Help(Some(HelpTopic::Db))
         );
         assert_eq!(
+            parse(&["help", "db", "index"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::DbIndex))
+        );
+        assert_eq!(
+            parse(&["db", "index", "--help"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::DbIndex))
+        );
+        assert_eq!(
+            parse(&["db", "index", "create", "--help"])
+                .unwrap()
+                .subcommand,
+            Subcommand::Help(Some(HelpTopic::DbIndex))
+        );
+        assert_eq!(
             parse(&["help", "schema"]).unwrap().subcommand,
             Subcommand::Help(Some(HelpTopic::Schema))
+        );
+        assert_eq!(
+            parse(&["help", "schema", "infer"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::SchemaInfer))
+        );
+        assert_eq!(
+            parse(&["schema", "infer", "--help"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::SchemaInfer))
+        );
+        assert_eq!(
+            parse(&["help", "ci"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Ci))
+        );
+        assert_eq!(
+            parse(&["help", "streaming"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Streaming))
+        );
+        assert_eq!(
+            parse(&["help", "joins"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Joins))
         );
         for t in HELP_TOPICS {
             assert!(parse_help_topic(t).is_some(), "{t}");
         }
+        for sub in DB_SUBCMDS {
+            assert!(
+                parse(&["help", "db", sub]).unwrap().subcommand
+                    != Subcommand::Help(Some(HelpTopic::Db)),
+                "help db {sub}"
+            );
+            assert!(
+                parse(&["db", sub, "--help"]).unwrap().subcommand
+                    != Subcommand::Help(Some(HelpTopic::Db)),
+                "db {sub} --help"
+            );
+        }
+        for sub in SCHEMA_SUBCMDS {
+            assert!(
+                parse(&["help", "schema", sub]).unwrap().subcommand
+                    != Subcommand::Help(Some(HelpTopic::Schema)),
+                "help schema {sub}"
+            );
+            assert!(
+                parse(&["schema", sub, "--help"]).unwrap().subcommand
+                    != Subcommand::Help(Some(HelpTopic::Schema)),
+                "schema {sub} --help"
+            );
+        }
+    }
+
+    #[test]
+    fn help_unknown_sub_topic_is_usage_error() {
+        let m = usage_err(&["help", "db", "stauts"]);
+        assert!(m.contains("unknown db subcommand 'stauts'"), "{m}");
+        assert!(m.contains("did you mean 'status'?"), "{m}");
+        let m = usage_err(&["help", "schema", "infr"]);
+        assert!(m.contains("unknown schema subcommand 'infr'"), "{m}");
+        assert!(m.contains("did you mean 'infer'?"), "{m}");
+        let m = usage_err(&["help", "db", "index", "bogus"]);
+        assert!(m.contains("unknown db index subcommand 'bogus'"), "{m}");
+        assert_eq!(
+            parse(&["help", "db", "index", "create"])
+                .unwrap()
+                .subcommand,
+            Subcommand::Help(Some(HelpTopic::DbIndex))
+        );
+        let m = usage_err(&["help", "db", "index", "create", "extra"]);
+        assert!(
+            m.contains("unexpected argument 'extra' in help command"),
+            "{m}"
+        );
+        let m = usage_err(&["help", "ci", "bogus"]);
+        assert!(
+            m.contains("unexpected argument 'bogus' in help command"),
+            "{m}"
+        );
+        let m = usage_err(&["help", "--bogus"]);
+        assert!(
+            m.contains("invalid option '--bogus' in help command"),
+            "{m}"
+        );
+        assert_eq!(
+            parse(&["help", "db", "--help"]).unwrap().subcommand,
+            Subcommand::Help(Some(HelpTopic::Db))
+        );
+        assert_eq!(
+            parse(&["help", "db", "index", "--help"])
+                .unwrap()
+                .subcommand,
+            Subcommand::Help(Some(HelpTopic::DbIndex))
+        );
     }
 
     #[test]
@@ -1046,6 +1207,26 @@ mod tests {
         let o7 = parse(&["fmt", "--to", "xml", "--root", "items", "a.json"]).unwrap();
         assert_eq!(o7.xml_root.as_deref(), Some("items"));
 
+        let o8 = parse(&[
+            "fmt",
+            "--from",
+            "protobuf",
+            "--to",
+            "json",
+            "--proto",
+            "schema.proto",
+            "--proto-message",
+            "User",
+            "user.pb",
+        ])
+        .unwrap();
+        assert_eq!(o8.proto_file.as_deref(), Some("schema.proto"));
+        assert_eq!(o8.proto_message.as_deref(), Some("User"));
+        assert!(
+            usage_err(&["--proto-message", "User", "a.pb"])
+                .contains("--proto-message requires --proto")
+        );
+
         assert!(usage_err(&["--dups", "bogus", "."]).contains("--dups"));
         assert!(usage_err(&["--redact", "noslash", "."]).contains("--redact"));
         assert!(usage_err(&["--max-width", "0", "."]).contains("--max-width"));
@@ -1057,5 +1238,9 @@ mod tests {
             usage_err(&["diff", "--emit-patch", "--emit-merge-patch", "a", "b"])
                 .contains("cannot be combined")
         );
+        assert!(
+            usage_err(&["outline", "--to", "yaml", "a.json"]).contains("only supports '--to json'")
+        );
+        assert!(usage_err(&["outline", "--budget", "0", "a.json"]).contains("--budget"));
     }
 }

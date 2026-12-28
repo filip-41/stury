@@ -4,14 +4,14 @@
 
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-csv", feature = "fmt-arrow")
+    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
 ))]
 use alloc::boxed::Box;
-#[cfg(any(feature = "fmt-csv", feature = "fmt-arrow"))]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro"))]
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(any(feature = "fmt-csv", feature = "fmt-arrow"))]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro"))]
 use crate::formats as fmts;
 use crate::formats::detect::{CompressionKind, sniff_bytes};
 use crate::host::{ByteRead, ByteWrite, CancelToken, Executor, IoError};
@@ -20,24 +20,46 @@ use crate::io::compress::{
 };
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-arrow")
+    any(
+        feature = "fmt-json",
+        feature = "fmt-csv",
+        feature = "fmt-arrow",
+        feature = "fmt-avro"
+    )
 ))]
 use crate::model::columnar::{LogicalType, VectorBatch};
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-arrow"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-csv",
+    feature = "fmt-arrow",
+    feature = "fmt-logfmt",
+    feature = "fmt-avro"
+))]
 use crate::model::format::CapFlags as C;
 use crate::model::format::FormatId as F;
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-arrow")
+    any(
+        feature = "fmt-json",
+        feature = "fmt-csv",
+        feature = "fmt-arrow",
+        feature = "fmt-avro"
+    )
 ))]
 use crate::model::write::FormatBatchWriter;
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-arrow"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-csv",
+    feature = "fmt-arrow",
+    feature = "fmt-avro"
+))]
 use crate::model::write::FormatWriter;
 #[cfg(any(
     feature = "fmt-json",
+    feature = "fmt-logfmt",
     all(
         feature = "__columnar",
-        any(feature = "fmt-csv", feature = "fmt-arrow")
+        any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
     )
 ))]
 use crate::model::write::WriteError;
@@ -47,30 +69,42 @@ use crate::model::{SourceError, SourceErrorKind as K};
 #[cfg(feature = "fmt-csv")]
 use super::read::csv_options_for;
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
-use super::read::{compile_ndjson_plan, infer_ndjson_schema, scan_ndjson_with_plan};
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-arrow"))]
+use super::read::{compile_ndjson_plan, infer_json_stream_schema, scan_json_stream_with_plan};
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-csv",
+    feature = "fmt-arrow",
+    feature = "fmt-logfmt",
+    feature = "fmt-avro"
+))]
 use super::write::make_tree_writer;
 #[cfg(feature = "fmt-json")]
 use super::write::{json_indent_step, write_json_array_elem};
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-arrow")
+    any(
+        feature = "fmt-json",
+        feature = "fmt-csv",
+        feature = "fmt-arrow",
+        feature = "fmt-avro"
+    )
 ))]
 use super::write::{make_batch_writer, write_batches_to_tree};
 use super::{ReadOptions, se, validate_bytes};
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-logfmt"))]
 const STREAM_CHUNK_TARGET: usize = 64 * 1024;
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-logfmt"))]
 const STREAM_READ_STEP: usize = 16 * 1024;
 
 /// Outcome of [`try_convert_stream`].
 pub(crate) enum StreamConvertOutcome {
     #[cfg(any(
         feature = "fmt-json",
+        feature = "fmt-logfmt",
         all(
             feature = "__columnar",
-            any(feature = "fmt-csv", feature = "fmt-arrow")
+            any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
         )
     ))]
     Done,
@@ -82,9 +116,10 @@ pub(crate) enum StreamConvertError {
     Source(SourceError),
     #[cfg(any(
         feature = "fmt-json",
+        feature = "fmt-logfmt",
         all(
             feature = "__columnar",
-            any(feature = "fmt-csv", feature = "fmt-arrow")
+            any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
         )
     ))]
     Write(F, WriteError),
@@ -177,7 +212,17 @@ fn with_decompressed<T, E>(
 ) -> Result<T, E> {
     if matches!(
         fmt,
-        F::Cbor | F::MsgPack | F::Parquet | F::ArrowIpc | F::Sty | F::Xlsx | F::Ods
+        F::Cbor
+            | F::MsgPack
+            | F::Parquet
+            | F::Orc
+            | F::ArrowIpc
+            | F::Avro
+            | F::Sty
+            | F::Sqlite
+            | F::Xlsx
+            | F::Ods
+            | F::Protobuf
     ) {
         return f(reader);
     }
@@ -212,7 +257,7 @@ fn with_decompressed<T, E>(
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-logfmt"))]
 #[allow(clippy::too_many_arguments)]
 fn for_each_framed_chunk<E>(
     reader: &mut dyn ByteRead,
@@ -439,7 +484,7 @@ fn stream_csv_batches<E>(
     )
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-csv"))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-logfmt"))]
 fn shift_off(mut err: SourceError, base: u64) -> SourceError {
     if let Some(off) = err.offset {
         err.offset = Some(off.saturating_add(base));
@@ -457,7 +502,7 @@ fn shift_conv(err: StreamConvertError, base: u64) -> StreamConvertError {
 
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-csv", feature = "fmt-arrow")
+    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
 ))]
 enum TableStreamSink {
     Batch(Box<dyn FormatBatchWriter>),
@@ -466,7 +511,7 @@ enum TableStreamSink {
 
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-csv", feature = "fmt-arrow")
+    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
 ))]
 impl TableStreamSink {
     fn open(to: F, opts: &WriteOptions) -> Result<Option<Self>, StreamConvertError> {
@@ -544,7 +589,41 @@ pub(crate) fn validate_stream_dyn(
                     max_bytes,
                     |e| e,
                     |chunk, base| {
+                        if cancel.is_cancelled() {
+                            return Err(se(fmt, K::Cancelled, "cancelled"));
+                        }
                         validate_bytes(chunk, fmt, opts, exec, cancel)
+                            .map_err(|e| shift_off(e, base))
+                    },
+                );
+            }
+            #[cfg(feature = "fmt-logfmt")]
+            if fmt == F::Logfmt {
+                return for_each_framed_chunk(
+                    r,
+                    fmt,
+                    max_bytes,
+                    false,
+                    |e| e,
+                    |_, _, _| Ok(true),
+                    |buf| memchr::memrchr(b'\n', buf).map(|i| i + 1),
+                    |chunk, base| {
+                        if cancel.is_cancelled() {
+                            return Err(se(fmt, K::Cancelled, "cancelled"));
+                        }
+                        let lo = crate::formats::logfmt::LogfmtOptions {
+                            mode: opts.logfmt_mode.unwrap_or_default(),
+                            duplicates: match opts.duplicates {
+                                Some(1) => crate::model::format::Duplicates::First,
+                                Some(2) => crate::model::format::Duplicates::Refuse,
+                                Some(3) => crate::model::format::Duplicates::All,
+                                _ => crate::model::format::Duplicates::Last,
+                            },
+                            max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                            max_nodes: opts.max_nodes.unwrap_or(0),
+                            ..Default::default()
+                        };
+                        crate::formats::logfmt::validate_logfmt_with_bom(chunk, lo, base == 0)
                             .map_err(|e| shift_off(e, base))
                     },
                 );
@@ -583,6 +662,12 @@ pub(crate) fn validate_stream_dyn(
                     cancel,
                 );
             }
+            #[cfg(feature = "fmt-avro")]
+            if fmt == F::Avro {
+                let mut ar = fmts::avro::AvroStreamReader::try_new(r, Default::default())?;
+                while ar.next_batch_with_cancel(cancel)?.is_some() {}
+                return Ok(());
+            }
             validate_bytes(&read_bounded(r, fmt, max_bytes)?, fmt, opts, exec, cancel)
         },
     )
@@ -609,6 +694,59 @@ pub(crate) fn try_convert_stream(
                 try_stream_json_records(r, from, writer, to, ro, opts, max_bytes, exec, cancel)?
         {
             return Ok(done);
+        }
+        #[cfg(feature = "fmt-logfmt")]
+        if from == F::Logfmt
+            && to.caps().flags.contains(C::WRITE_TREE)
+            && to.caps().flags.contains(C::MULTI_DOC)
+        {
+            let werr = |e| StreamConvertError::Write(to, e);
+            let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
+            for_each_framed_chunk(
+                r,
+                from,
+                max_bytes,
+                false,
+                StreamConvertError::Source,
+                |_, _, _| Ok(true),
+                |buf| memchr::memrchr(b'\n', buf).map(|i| i + 1),
+                |chunk, base| {
+                    if cancel.is_cancelled() {
+                        return Err(StreamConvertError::Source(se(
+                            from,
+                            K::Cancelled,
+                            "cancelled",
+                        )));
+                    }
+                    let lo = crate::formats::logfmt::LogfmtOptions {
+                        mode: ro.logfmt_mode.unwrap_or_default(),
+                        duplicates: match ro.duplicates {
+                            Some(1) => crate::model::format::Duplicates::First,
+                            Some(2) => crate::model::format::Duplicates::Refuse,
+                            Some(3) => crate::model::format::Duplicates::All,
+                            _ => crate::model::format::Duplicates::Last,
+                        },
+                        max_depth: ro.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                        max_nodes: ro.max_nodes.unwrap_or(0),
+                        ..Default::default()
+                    };
+                    crate::formats::logfmt::for_each_logfmt_tape_with_bom::<StreamConvertError>(
+                        chunk,
+                        lo,
+                        base == 0,
+                        |t| w.write_tree(t, None, writer).map(|_| ()).map_err(werr),
+                    )
+                    .map_err(|e| match e {
+                        StreamConvertError::Source(s) => {
+                            StreamConvertError::Source(shift_off(s, base))
+                        }
+                        other => other,
+                    })
+                },
+            )?;
+            w.finish(writer).map_err(werr)?;
+            writer.flush()?;
+            return Ok(StreamConvertOutcome::Done);
         }
         #[cfg(feature = "fmt-csv")]
         if matches!(from, F::Csv | F::Tsv)
@@ -655,6 +793,28 @@ pub(crate) fn try_convert_stream(
             return Ok(StreamConvertOutcome::Buffered(read_bounded(
                 &mut pre, from, max_bytes,
             )?));
+        }
+        #[cfg(feature = "fmt-avro")]
+        if from == F::Avro
+            && let Some(mut sink) = TableStreamSink::open(to, opts)?
+        {
+            let mut ar = fmts::avro::AvroStreamReader::try_new(r, Default::default())
+                .map_err(|e| StreamConvertError::Source(e.into()))?;
+            let names = ar.meta().schema.column_names();
+            let ltypes = ar.logical_schema().to_vec();
+            let mut first = true;
+            while let Some(b) = ar
+                .next_batch_with_cancel(cancel)
+                .map_err(|e| StreamConvertError::Source(e.into()))?
+            {
+                sink.push(to, &names, &ltypes, &[b], first, writer)?;
+                first = false;
+            }
+            if first {
+                sink.push(to, &names, &ltypes, &[], true, writer)?;
+            }
+            sink.finish(to, writer)?;
+            return Ok(StreamConvertOutcome::Done);
         }
         Ok(StreamConvertOutcome::Buffered(read_bounded(
             r, from, max_bytes,
@@ -735,7 +895,7 @@ fn try_stream_json_records(
         return Ok(Some(StreamConvertOutcome::Done));
     }
     #[cfg(feature = "__columnar")]
-    if from == F::Ndjson && tf.contains(C::WRITE_BATCH) && to != F::Json {
+    if matches!(from, F::Ndjson | F::Rfc7464) && tf.contains(C::WRITE_BATCH) && to != F::Json {
         let mut w = make_batch_writer(to, opts.clone()).map_err(werr)?;
         let mut plan = None::<crate::model::columnar::ProjectionPlan>;
         for_each_json_chunk(
@@ -745,18 +905,19 @@ fn try_stream_json_records(
             StreamConvertError::Source,
             |chunk, base| {
                 let batches = if let Some(p) = &plan {
-                    scan_ndjson_with_plan(chunk, p.clone(), exec, cancel)
+                    scan_json_stream_with_plan(chunk, from, p.clone(), exec, cancel)
                         .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?
                         .1
                 } else {
-                    let (names, schema) = infer_ndjson_schema(chunk, ro)
+                    let (names, schema) = infer_json_stream_schema(chunk, from, ro)
                         .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
                     if names.is_empty() {
                         return Ok(());
                     }
                     let p = compile_ndjson_plan(&names, &schema)?;
-                    let (out_schema, bs) = scan_ndjson_with_plan(chunk, p.clone(), exec, cancel)
-                        .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
+                    let (out_schema, bs) =
+                        scan_json_stream_with_plan(chunk, from, p.clone(), exec, cancel)
+                            .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
                     let refs: Vec<&str> = names.iter().map(alloc::string::String::as_str).collect();
                     w.begin(&refs, &out_schema, writer).map_err(werr)?;
                     plan = Some(p);

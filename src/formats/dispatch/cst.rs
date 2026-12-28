@@ -45,6 +45,8 @@ pub(crate) fn cst_driver(fmt: F) -> Option<&'static dyn CstEditDriver> {
         F::Yaml => Some(fmts::yaml::cst::yaml_driver()),
         #[cfg(feature = "fmt-xml")]
         F::Xml => Some(fmts::xml::cst::xml_driver()),
+        #[cfg(feature = "fmt-html")]
+        F::Html => Some(fmts::html::cst::html_driver()),
         #[cfg(feature = "fmt-config")]
         F::Toml => Some(fmts::toml::toml_driver()),
         #[cfg(feature = "fmt-config")]
@@ -57,6 +59,8 @@ pub(crate) fn cst_driver(fmt: F) -> Option<&'static dyn CstEditDriver> {
         F::Properties => Some(fmts::properties::properties_driver()),
         #[cfg(feature = "fmt-config")]
         F::Lua => Some(fmts::lua::lua_driver()),
+        #[cfg(feature = "fmt-protobuf")]
+        F::Textproto => Some(fmts::protobuf::cst::textproto_driver()),
         _ => None,
     }
 }

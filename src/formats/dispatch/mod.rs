@@ -9,6 +9,8 @@ mod read;
 mod stream;
 mod write;
 
+#[cfg(feature = "fmt-protobuf")]
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -21,7 +23,10 @@ use crate::model::{SourceError, SourceErrorKind as K, TreeTape};
 pub(crate) use cst::{CstFormatError, cst_driver, try_format_json_cst};
 #[cfg(feature = "__columnar")]
 pub(crate) use read::read_table_batches;
-pub use read::{for_each_doc_tape, is_truncated_rs_number, validate_bytes, with_doc_tape};
+pub use read::{
+    for_each_doc_tape, is_truncated_rs_number, parse_json_stream_tape, validate_bytes,
+    with_doc_tape,
+};
 pub(crate) use stream::{
     StreamConvertError, StreamConvertOutcome, try_convert_stream, validate_stream_dyn,
 };
@@ -33,6 +38,58 @@ pub(crate) use write::table_batches_to_scalar_list;
 pub(crate) use write::wrap_json_docs_array;
 #[cfg(feature = "__columnar")]
 pub(crate) use write::{emit_batches_to, write_batches_to_tree};
+
+/// Cached parsed [`crate::formats::protobuf::ProtoSchema`] stored on [`ProtoReadOptions`]
+/// so per-file/per-message dispatch never re-parses `.proto` source text.
+#[cfg(feature = "fmt-protobuf")]
+#[derive(Debug, Clone)]
+pub struct CachedProtoSchema(pub alloc::sync::Arc<crate::formats::protobuf::ProtoSchema>);
+
+#[cfg(feature = "fmt-protobuf")]
+impl PartialEq for CachedProtoSchema {
+    fn eq(&self, other: &Self) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+#[cfg(feature = "fmt-protobuf")]
+impl Eq for CachedProtoSchema {}
+
+/// Schema options for typed [`crate::model::format::FormatId::Protobuf`] wire decoding.
+#[cfg(feature = "fmt-protobuf")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtoReadOptions {
+    /// `.proto` schema source text.
+    pub schema: String,
+    /// Root message name inside [`Self::schema`] (e.g. `"pkg.Person"`).
+    pub message: Option<String>,
+    /// Preloaded `(import_path, source_text)` entries resolved offline during `.proto` parsing.
+    pub imports: Vec<(String, String)>,
+    /// Optional pre-parsed [`crate::formats::protobuf::ProtoSchema`] cache.
+    pub parsed: Option<CachedProtoSchema>,
+}
+
+#[cfg(feature = "fmt-protobuf")]
+impl ProtoReadOptions {
+    /// Returns the cached parsed schema or parses [`Self::schema`] with [`Self::imports`].
+    pub fn resolve_schema(
+        &self,
+    ) -> Result<
+        alloc::sync::Arc<crate::formats::protobuf::ProtoSchema>,
+        crate::formats::protobuf::ProtobufError,
+    > {
+        if let Some(ref cached) = self.parsed {
+            return Ok(alloc::sync::Arc::clone(&cached.0));
+        }
+        let mut resolver = crate::formats::protobuf::MapProtoResolver::new();
+        for (k, v) in &self.imports {
+            resolver.insert(k.clone(), v.clone());
+        }
+        let schema =
+            crate::formats::protobuf::parse_proto_with_resolver(&self.schema, &mut resolver)?;
+        Ok(alloc::sync::Arc::new(schema))
+    }
+}
 
 /// Format-agnostic options passed to dispatch readers and validators.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -66,9 +123,15 @@ pub struct ReadOptions {
     /// Optional YAML tag-resolution schema (`0` = Core, `1` = Json, `2` = Failsafe, `3` = Yaml11;
     /// `None` = Core).
     pub yaml_schema: Option<u8>,
-    /// Optional YAML duplicate-key policy (`0` = Last, `1` = First, `2` = Refuse, `3` = All;
+    /// Optional duplicate-key policy (`0` = Last, `1` = First, `2` = Refuse, `3` = All;
     /// `None` = Last).
-    pub yaml_dups: Option<u8>,
+    pub duplicates: Option<u8>,
+    /// Optional dialect mode override for [`crate::model::format::FormatId::Logfmt`].
+    #[cfg(feature = "fmt-logfmt")]
+    pub logfmt_mode: Option<crate::formats::logfmt::LogfmtMode>,
+    /// Optional schema options for typed [`crate::model::format::FormatId::Protobuf`] decoding.
+    #[cfg(feature = "fmt-protobuf")]
+    pub proto: Option<Box<ProtoReadOptions>>,
 }
 
 /// Columnar tabular scan output returned by [`read_table_batches`].
@@ -143,12 +206,18 @@ pub(super) fn check_tape_limits(
     feature = "fmt-yaml",
     feature = "fmt-xml",
     feature = "fmt-html",
+    feature = "fmt-markdown",
     feature = "fmt-config",
     feature = "fmt-binary",
     feature = "fmt-parquet",
+    feature = "fmt-orc",
     feature = "fmt-arrow",
+    feature = "fmt-avro",
     feature = "fmt-sheet",
-    feature = "fmt-sty"
+    feature = "fmt-sty",
+    feature = "fmt-logfmt",
+    feature = "fmt-protobuf",
+    feature = "fmt-sqlite"
 ))]
 mod tests {
     #[allow(unused_imports)]
@@ -158,7 +227,7 @@ mod tests {
     use crate::model::write::WriteOptions;
     use alloc::vec;
 
-    const ALL_FORMATS: [F; 23] = [
+    const ALL_FORMATS: [F; 30] = [
         F::Json,
         F::Jsonc,
         F::Json5,
@@ -182,6 +251,13 @@ mod tests {
         F::Ods,
         F::ArrowIpc,
         F::Sty,
+        F::Logfmt,
+        F::Protobuf,
+        F::Textproto,
+        F::Sqlite,
+        F::Markdown,
+        F::Avro,
+        F::Orc,
     ];
 
     fn sample_bytes(fmt: F) -> Vec<u8> {
@@ -196,12 +272,16 @@ mod tests {
             F::Yaml => b"a: 1\nb: ok\n".to_vec(),
             F::Xml => b"<root><a>1</a></root>".to_vec(),
             F::Html => b"<!DOCTYPE html><html><body><p>hi</p></body></html>".to_vec(),
+            F::Markdown => b"# Title\n\nHello **world**.\n".to_vec(),
             F::Toml => b"# comment\na = 1\nb = \"ok\"\n".to_vec(),
             F::Hcl => b"a = 1\nb = \"ok\"\n".to_vec(),
             F::Ini => b"[s]\na = 1\n".to_vec(),
             F::Dotenv => b"A=1\nB=ok\n".to_vec(),
             F::Properties => b"a=1\nb=ok\n".to_vec(),
+            F::Logfmt => b"a=1 b=ok\na=2 b=hi\n".to_vec(),
             F::Lua => b"return { a = 1, b = \"ok\" }\n".to_vec(),
+            F::Protobuf => b"\x08\x01\x12\x02ok".to_vec(),
+            F::Textproto => b"a: 1\nb: \"ok\"\n".to_vec(),
             F::Cbor | F::MsgPack => {
                 let tape = crate::formats::json::build(br#"{"a":1}"#).unwrap();
                 let mut w = make_tree_writer(fmt, WriteOptions::default()).unwrap();
@@ -210,7 +290,7 @@ mod tests {
                 w.finish(&mut out).unwrap();
                 out
             }
-            F::Parquet | F::ArrowIpc | F::Sty | F::Xlsx | F::Ods => {
+            F::Parquet | F::Orc | F::ArrowIpc | F::Avro | F::Sty | F::Xlsx | F::Ods => {
                 let tbl = read_table_batches(
                     b"a,b\n1,ok\n2,hi\n",
                     F::Csv,
@@ -229,11 +309,59 @@ mod tests {
                 w.finish(&mut out).unwrap();
                 out
             }
+            F::Sqlite => {
+                // Minimal valid 2-page (1024-byte) SQLite 3 database with table `t(a INT, b TEXT)`
+                // and row `(1, 'ok')`.
+                let mut db = alloc::vec![0u8; 1024];
+                db[..16].copy_from_slice(b"SQLite format 3\0");
+                db[16..18].copy_from_slice(&512u16.to_be_bytes());
+                db[18] = 1; // write version
+                db[19] = 1; // read version
+                db[20] = 0; // reserved space
+                db[21] = 64; // max payload fraction
+                db[22] = 32; // min payload fraction
+                db[23] = 32; // leaf payload fraction
+                db[28..32].copy_from_slice(&2u32.to_be_bytes()); // page_count = 2
+                db[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema_format = 4
+                db[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+                // Page 1: sqlite_schema row ('table', 't', 't', 2, 'CREATE TABLE t (a INT, b TEXT)').
+                let ddl = b"CREATE TABLE t (a INT, b TEXT)";
+                let mut rec1 = alloc::vec![
+                    6,                          // header_size
+                    23,                         // 'table' (5*2+13)
+                    15,                         // 't' (1*2+13)
+                    15,                         // 't' (1*2+13)
+                    1,                          // rootpage i8
+                    (ddl.len() * 2 + 13) as u8, // sql TEXT
+                ];
+                rec1.extend_from_slice(b"tablett");
+                rec1.push(2);
+                rec1.extend_from_slice(ddl);
+                let cell1_off = 512 - (2 + rec1.len());
+                db[100] = 0x0D; // leaf table
+                db[103..105].copy_from_slice(&1u16.to_be_bytes());
+                db[105..107].copy_from_slice(&(cell1_off as u16).to_be_bytes());
+                db[108..110].copy_from_slice(&(cell1_off as u16).to_be_bytes());
+                db[cell1_off] = rec1.len() as u8;
+                db[cell1_off + 1] = 1; // rowid = 1
+                db[cell1_off + 2..cell1_off + 2 + rec1.len()].copy_from_slice(&rec1);
+                // Page 2: leaf table with row (1, 'ok').
+                let rec2 = [3u8, 9, 17, b'o', b'k']; // hdr=3, st=9 (int 1), st=17 ('ok')
+                let cell2_off = 512 - (2 + rec2.len());
+                db[512] = 0x0D;
+                db[515..517].copy_from_slice(&1u16.to_be_bytes());
+                db[517..519].copy_from_slice(&(cell2_off as u16).to_be_bytes());
+                db[520..522].copy_from_slice(&(cell2_off as u16).to_be_bytes());
+                db[512 + cell2_off] = rec2.len() as u8;
+                db[512 + cell2_off + 1] = 1; // rowid = 1
+                db[512 + cell2_off + 2..512 + cell2_off + 2 + rec2.len()].copy_from_slice(&rec2);
+                db
+            }
         }
     }
 
     #[test]
-    fn capflags_match_dispatch_1_to_1_for_all_23_formats() {
+    fn capflags_match_dispatch_1_to_1_for_all_30_formats() {
         for fmt in ALL_FORMATS {
             let flags = fmt.caps().flags;
             let bytes = sample_bytes(fmt);
@@ -255,6 +383,7 @@ mod tests {
             let single = match fmt {
                 F::Ndjson => b"{\"a\":1}\n".to_vec(),
                 F::Rfc7464 => b"\x1e{\"a\":1}\n".to_vec(),
+                F::Logfmt => b"a=1 b=ok\n".to_vec(),
                 _ => bytes.clone(),
             };
             let tr = with_doc_tape::<usize, SourceError>(
@@ -435,5 +564,293 @@ mod tests {
         ] {
             assert_eq!(F::from_name(alias), Some(expected), "alias {alias}");
         }
+    }
+
+    #[test]
+    fn format_parity_metadata_limits_offsets_and_rfc7464_streaming() {
+        // YAML default duplicate policy matches ReadOptions/dispatch (Last).
+        assert_eq!(
+            F::Yaml.caps().default_duplicates,
+            crate::model::format::Duplicates::Last
+        );
+
+        // HTML max_depth maps to Corrupt (not flattened to OutOfMemory); max_nodes maps to OutOfMemory.
+        let deep_html = b"<div><div><div><p>hi</p></div></div></div>";
+        let err_d = with_doc_tape::<(), SourceError>(
+            deep_html,
+            F::Html,
+            &ReadOptions {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err_d.kind, K::Corrupt, "html depth error: {err_d:?}");
+        let err_n = with_doc_tape::<(), SourceError>(
+            deep_html,
+            F::Html,
+            &ReadOptions {
+                max_nodes: Some(2),
+                ..Default::default()
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err_n.kind, K::OutOfMemory, "html node error: {err_n:?}");
+
+        // CBOR & MsgPack tree readers enforce opts.max_depth.
+        let nested_json = crate::formats::json::build(br#"[[[1]]]"#).unwrap();
+        for bin_fmt in [F::Cbor, F::MsgPack] {
+            let mut w = make_tree_writer(bin_fmt, WriteOptions::default()).unwrap();
+            let mut bin = Vec::new();
+            w.write_tree(&nested_json, None, &mut bin).unwrap();
+            w.finish(&mut bin).unwrap();
+            let res = with_doc_tape::<(), SourceError>(
+                &bin,
+                bin_fmt,
+                &ReadOptions {
+                    max_depth: Some(1),
+                    ..Default::default()
+                },
+                |_, _| Ok(()),
+            );
+            assert!(res.is_err(), "{bin_fmt} should reject depth > 1");
+        }
+
+        // TOML & HCL fast validators stay active and enforce opts.max_depth with byte offsets.
+        let toml_err = validate_bytes(
+            b"a = [[[1]]]\n",
+            F::Toml,
+            &ReadOptions {
+                max_depth: Some(2),
+                ..Default::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_err();
+        assert!(toml_err.offset > Some(0), "toml offset: {toml_err:?}");
+
+        let hcl_err = validate_bytes(
+            b"a = { b = { c = 1 } }\n",
+            F::Hcl,
+            &ReadOptions {
+                max_depth: Some(1),
+                ..Default::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_err();
+        assert!(hcl_err.offset > Some(0), "hcl offset: {hcl_err:?}");
+
+        // Config formats report byte offsets on parse errors and enforce parse-time max_nodes.
+        for (fmt, bad, cap_src) in [
+            (
+                F::Ini,
+                b"[ok]\na = 1\n[unclosed\n".as_slice(),
+                b"a=1\nb=2\nc=3\n".as_slice(),
+            ),
+            (
+                F::Dotenv,
+                b"A=1\nBAD LINE\n".as_slice(),
+                b"A=1\nB=2\nC=3\n".as_slice(),
+            ),
+            (
+                F::Hcl,
+                b"a = 1\nb = {\n".as_slice(),
+                b"a=1\nb=2\nc=3\n".as_slice(),
+            ),
+            (
+                F::Properties,
+                b"a=1\nb=\\uZZZZ\n".as_slice(),
+                b"a=1\nb=2\nc=3\n".as_slice(),
+            ),
+            (
+                F::Lua,
+                b"return {\n  a = 1,\n  b = @\n}".as_slice(),
+                b"return {a=1,b=2,c=3}".as_slice(),
+            ),
+        ] {
+            let pe =
+                with_doc_tape::<(), SourceError>(bad, fmt, &ReadOptions::default(), |_, _| Ok(()))
+                    .unwrap_err();
+            assert!(
+                pe.offset > Some(0),
+                "{fmt} syntax error should keep byte offset: {pe:?}"
+            );
+            let le = with_doc_tape::<(), SourceError>(
+                cap_src,
+                fmt,
+                &ReadOptions {
+                    max_nodes: Some(1),
+                    ..Default::default()
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(le.kind, K::OutOfMemory, "{fmt} max_nodes error: {le:?}");
+        }
+
+        // RFC 7464 supports both streaming batch conversion and READ_TABLE.
+        let rs = b"\x1e{\"id\":1,\"name\":\"a\"}\n\x1e{\"id\":2,\"name\":\"b\"}\n";
+        let tbl = read_table_batches(
+            rs,
+            F::Rfc7464,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(tbl.names, vec!["id", "name"]);
+        assert_eq!(tbl.batches.iter().map(|b| b.len()).sum::<usize>(), 2);
+
+        let mut csv_out = Vec::new();
+        let outcome = try_convert_stream(
+            &mut rs.as_slice(),
+            F::Rfc7464,
+            &mut csv_out,
+            F::Csv,
+            &ReadOptions::default(),
+            &WriteOptions::default(),
+            usize::MAX,
+            &InlineExecutor,
+            &NeverCancel,
+        );
+        assert!(
+            matches!(outcome, Ok(StreamConvertOutcome::Done)),
+            "expected streaming Rfc7464->Csv conversion"
+        );
+        assert_eq!(csv_out, b"id,name\n1,a\n2,b\n");
+
+        // parse_json_stream_tape decodes escaped strings cleanly (clears NEEDS_DECODE).
+        for (sfmt, input) in [
+            (
+                F::Ndjson,
+                br#"{"s":"hello\nworld","u":"caf\u00e9"}"#.as_slice(),
+            ),
+            (
+                F::Rfc7464,
+                b"\x1e{\"s\":\"hello\\nworld\",\"u\":\"caf\\u00e9\"}\n".as_slice(),
+            ),
+        ] {
+            let tape = parse_json_stream_tape(input, sfmt, &ReadOptions::default()).unwrap();
+            let mut vals = Vec::new();
+            let mut ascii_flags = Vec::new();
+            for &n in tape.nodes() {
+                if n.kind() == Some(crate::model::NodeKind::String)
+                    && n.role() == Some(crate::model::NodeRole::Value)
+                {
+                    assert_eq!(n.flags() & crate::model::node_flags::NEEDS_DECODE, 0);
+                    ascii_flags.push((n.flags() & crate::model::node_flags::PURE_ASCII) != 0);
+                    vals.push(tape.raw_bytes(n).unwrap().to_vec());
+                }
+            }
+            assert_eq!(
+                vals,
+                vec![b"hello\nworld".to_vec(), "café".as_bytes().to_vec()],
+                "escaped string decode for {sfmt}"
+            );
+            assert_eq!(
+                ascii_flags,
+                vec![true, false],
+                "PURE_ASCII recompute for {sfmt}"
+            );
+        }
+
+        // HCL depth overflow maps to Corrupt (not OutOfMemory).
+        assert_eq!(hcl_err.kind, K::Corrupt, "hcl depth kind: {hcl_err:?}");
+
+        // Lua syntax error points at the offending token byte offset (`@` at byte 23).
+        let lua_bad = b"return {\n  a = 1,\n  b = @\n}";
+        let lua_err =
+            with_doc_tape::<(), SourceError>(lua_bad, F::Lua, &ReadOptions::default(), |_, _| {
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(lua_err.offset, Some(24), "lua error offset: {lua_err:?}");
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    #[test]
+    fn logfmt_table_batches_has_gt_2p53_via_decimal20_to_float64() {
+        // Int64(>2^53) -> UInt64 (Decimal20) -> Float64 must widen to Variant (never lossy Float64).
+        let seq1 = b"v=9007199254740993\nv=18446744073709551615\nv=1.5\n";
+        let tbl1 = read_table_batches(
+            seq1,
+            F::Logfmt,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(tbl1.schema[0], LogicalType::Variant);
+        assert_eq!(
+            tbl1.batches[0].columns[0].logical_type,
+            LogicalType::Variant
+        );
+
+        // Reverse order: Float64 -> Int64(>2^53) must also widen to Variant.
+        let seq2 = b"v=1.5\nv=9007199254740993\n";
+        let tbl2 = read_table_batches(
+            seq2,
+            F::Logfmt,
+            &ReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(tbl2.schema[0], LogicalType::Variant);
+    }
+
+    #[cfg(all(feature = "fmt-protobuf", feature = "cst"))]
+    #[test]
+    fn textproto_preserve_facts_exact_comments_no_duplicates() {
+        use crate::model::facts::FactKind;
+
+        let src = b"# first\nitem: 1\n# second\nitem: 2\nsub # pre-brace\n{\n  # inner\n  x: 3\n  # nested footer\n}\n# root footer\n";
+        let ro = ReadOptions {
+            preserve_facts: true,
+            ..Default::default()
+        };
+        let collect_comments = |input: &[u8]| {
+            let mut texts: Vec<String> = Vec::new();
+            with_doc_tape(input, F::Textproto, &ro, |tape, facts| {
+                let f = facts.expect("expected comment facts");
+                for idx in 0..tape.nodes().len() as u32 {
+                    for entry in f.facts_for(idx) {
+                        if let FactKind::Comment(span) = entry.kind
+                            && let Some(bytes) = f.resolve_span(span, input)
+                        {
+                            texts.push(core::str::from_utf8(bytes).unwrap().into());
+                        }
+                    }
+                }
+                Ok::<(), SourceError>(())
+            })
+            .unwrap();
+            texts
+        };
+        let texts = collect_comments(src);
+        assert_eq!(
+            texts,
+            vec![
+                "# root footer",
+                "# first",
+                "# second",
+                "# pre-brace",
+                "# nested footer",
+                "# inner"
+            ],
+            "unexpected comment facts: {texts:?}"
+        );
+
+        // Inline comment right after opening brace on a non-root object.
+        let open_inline = b"sub { # inline-open\n  x: 1\n}\n";
+        assert_eq!(collect_comments(open_inline), vec!["# inline-open"]);
+
+        // Comment-only file must record its comment exactly once.
+        assert_eq!(collect_comments(b"# only\n"), vec!["# only"]);
     }
 }

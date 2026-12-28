@@ -396,6 +396,17 @@ stury db verify app.dbsty
 }
 ```
 
+## Reading existing `.sqlite` databases vs. `.dbsty/`
+
+`stury` can query existing SQLite 3 files directly in read-only mode (no import step required), attaching all user tables in one SQL namespace:
+
+```sh
+stury --sql 'SELECT u.name, COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id GROUP BY u.name' app.sqlite
+stury fmt --from sqlite --sheet users --to parquet app.sqlite -o users.parquet
+```
+
+Use `.sqlite` read support when integrating with existing application databases or migrating tables out to Parquet/ORC/Avro (note: virtual tables are unsupported, generated columns read as `NULL`, and `stury` prints a notice on stderr when a non-empty `-wal` file is present). Use `.dbsty/` when you want `stury`-managed mutable columnar storage with BM25F full-text/trigram search indexes.
+
 ## Choosing between Parquet, `.sty`, and `.dbsty/`
 
 | Aspect | Parquet (`.parquet`) | `.sty` (single file) | `.dbsty/` (directory) |

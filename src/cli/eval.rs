@@ -187,7 +187,8 @@ pub(crate) fn decode_doc_bytes(
         return Ok((ScalarValue::List(rows), None));
     }
     let (mut docs, mut bytes) = (Vec::new(), 0usize);
-    for_each_doc_tape::<StrErr>(raw, fmt, &read_opts_from_cli(o), |tape, _| {
+    let ro = read_opts_from_cli(o).map_err(|e| e.message)?;
+    for_each_doc_tape::<StrErr>(raw, fmt, &ro, |tape, _| {
         let sc = tape.to_scalar(0);
         bytes = bytes.saturating_add(scalar_stats(&sc).0);
         check_cap(bytes, o.max_memory, "decoded bytes (--max-memory)").map_err(StrErr)?;
@@ -226,7 +227,8 @@ pub(crate) fn infer_schema_str(
             }
         }
     } else {
-        for_each_doc_tape::<StrErr>(raw, fmt, &read_opts_from_cli(o), |t, _| {
+        let ro = read_opts_from_cli(o).map_err(|e| e.message)?;
+        for_each_doc_tape::<StrErr>(raw, fmt, &ro, |t, _| {
             inf.observe_tape(t).map_err(|e| StrErr(e.to_string()))
         })
         .map_err(|e| e.0)?;
@@ -311,7 +313,8 @@ fn eval_nav_bytes(
             Some(cancel::token()),
         )
     });
-    with_doc_tape::<(), StrErr>(raw, fmt, &read_opts_from_cli(o), |tape, _| {
+    let ro = read_opts_from_cli(o).map_err(|e| EvalError::Runtime(e.message))?;
+    with_doc_tape::<(), StrErr>(raw, fmt, &ro, |tape, _| {
         if cancel::is_cancelled() {
             return Err(StrErr("cancelled".into()));
         }

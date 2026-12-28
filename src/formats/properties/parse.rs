@@ -87,6 +87,22 @@ pub fn parse_properties_cst_with_options(
     src: SourceBuf,
     opts: PropertiesOptions,
 ) -> Result<CstTree, EE> {
+    parse_properties_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_properties_cst_with_options_offset(
+    src: SourceBuf,
+    opts: PropertiesOptions,
+) -> Result<CstTree, (EE, usize)> {
+    let mut err_pos = 0usize;
+    parse_properties_cst_inner(src, opts, &mut err_pos).map_err(|e| (e, err_pos))
+}
+
+fn parse_properties_cst_inner(
+    src: SourceBuf,
+    opts: PropertiesOptions,
+    err_pos: &mut usize,
+) -> Result<CstTree, EE> {
     let n = src.len();
     let mut builder = CstBuilder::new(FormatId::Properties, src);
     builder.start_node(SK::ROOT, 0, 0)?;
@@ -94,6 +110,7 @@ pub fn parse_properties_cst_with_options(
     let (mut pos, mut count, mut l0) = (push_utf8_bom_trivia(&mut builder)?, 0usize, 0u32);
     let (l0, l1) = loop {
         while pos < n {
+            *err_pos = pos;
             pos = push_prop_ws(&mut builder, pos)?;
             let s = builder.source_bytes();
             if pos < n && matches!(s[pos], b'\n' | b'\r') {
@@ -104,6 +121,7 @@ pub fn parse_properties_cst_with_options(
                 break;
             }
         }
+        *err_pos = pos;
         let l1 = builder.mark_trivia();
         if pos >= n {
             break (l0, l1);
@@ -115,6 +133,7 @@ pub fn parse_properties_cst_with_options(
             }
         }
         let key_lo = pos;
+        *err_pos = key_lo;
         let key_hi = scan_prop_span(builder.source_bytes(), key_lo, true)?;
         let after_ws = push_sep_ws_cont(&mut builder, key_hi)?;
         let k1 = builder.mark_trivia();
@@ -136,6 +155,7 @@ pub fn parse_properties_cst_with_options(
             } else {
                 (after_ws, k1)
             };
+        *err_pos = val_lo;
         let val_hi = scan_prop_span(builder.source_bytes(), val_lo, false)?;
         pos = push_eol_trivia(&mut builder, val_hi)?;
         push_src_leaf(&mut builder, TK::SCALAR, 0, val_lo, val_hi, s1)?;

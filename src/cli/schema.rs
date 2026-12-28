@@ -227,7 +227,16 @@ fn json_mode(o: &CliOptions) -> bool {
 fn is_col(f: F) -> bool {
     matches!(
         f,
-        F::Parquet | F::ArrowIpc | F::Sty | F::Csv | F::Tsv | F::Xlsx | F::Ods
+        F::Parquet
+            | F::Orc
+            | F::ArrowIpc
+            | F::Avro
+            | F::Sty
+            | F::Sqlite
+            | F::Csv
+            | F::Tsv
+            | F::Xlsx
+            | F::Ods
     )
 }
 const fn vstr(v: CompatVerdict) -> &'static str {
@@ -446,7 +455,7 @@ pub(crate) fn run_check_schema(o: &CliOptions, cfg: Option<&ProjectConfig>) -> R
         if let Some(ref mut sess) = ci {
             sess.report.add_target(target);
         }
-        let ro = read_opts_from_cli(&eff);
+        let ro = read_opts_from_cli(&eff)?;
         let Some(ref sp) = eff.schema_path else {
             if eff.schema_dtd {
                 let src = open_input_cli(fp, &eff)?;
@@ -704,7 +713,7 @@ fn run_infer(o: &CliOptions) -> Res {
     let (mut inf, pool, ro) = (
         SchemaInferrer::new(io_opts),
         LazyExecutor::new(o.threads),
-        read_opts_from_cli(o),
+        read_opts_from_cli(o)?,
     );
     let (mut js, mut bs, mut ts, mut buf_bytes) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
     let mut charge = |add: usize, nm: &str| -> Result<(), E> {

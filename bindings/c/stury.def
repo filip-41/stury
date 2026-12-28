@@ -65,6 +65,7 @@ EXPORTS
     stury_edit_apply_jq
     stury_edit_apply_sq
     stury_fmt_range
+    stury_sheet_patch_json
     stury_schema_diff
     stury_db_edit
     stury_db_index_add

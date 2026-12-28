@@ -34,6 +34,21 @@ name = "find_first_key"
 path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]
 
+[[example]]
+name = "logfmt_stream"
+path = "examples/logfmt_stream.rs"
+required-features = ["std", "fmt-logfmt"]
+
+[[example]]
+name = "cross_format_sql"
+path = "examples/cross_format_sql.rs"
+required-features = ["std", "fmt-csv", "fmt-parquet", "fmt-orc", "fmt-avro", "fmt-sqlite", "query-core"]
+
+[[example]]
+name = "protobuf_typed"
+path = "examples/protobuf_typed.rs"
+required-features = ["std", "fmt-protobuf", "cst"]
+
 [features]
 default = [
     "std",
@@ -42,15 +57,21 @@ default = [
     "fmt-json",
     "fmt-csv",
     "fmt-parquet",
+    "fmt-orc",
     "fmt-arrow",
+    "fmt-avro",
     "fmt-sty",
+    "fmt-sqlite",
     "dbsty",
     "fmt-sheet",
     "fmt-yaml",
     "fmt-xml",
     "fmt-html",
+    "fmt-markdown",
     "fmt-config",
     "fmt-binary",
+    "fmt-logfmt",
+    "fmt-protobuf",
     "query-nav",
     "query-peg",
     "query-core",
@@ -66,15 +87,21 @@ cli = [
     "fmt-json",
     "fmt-csv",
     "fmt-parquet",
+    "fmt-orc",
     "fmt-arrow",
+    "fmt-avro",
     "fmt-sty",
+    "fmt-sqlite",
     "dbsty",
     "fmt-sheet",
     "fmt-yaml",
     "fmt-xml",
     "fmt-html",
+    "fmt-markdown",
     "fmt-config",
     "fmt-binary",
+    "fmt-logfmt",
+    "fmt-protobuf",
     "query-core",
     "schema",
     "io-gzip",
@@ -92,15 +119,21 @@ io-zstd-c = ["std", "io-zstd", "dep:zstd"]
 fmt-json = []
 fmt-csv = ["__columnar"]
 fmt-parquet = ["__columnar", "io-gzip", "io-zstd"]
+fmt-orc = ["__columnar", "io-gzip", "io-zstd"]
 fmt-arrow = ["__columnar", "io-zstd"]
+fmt-avro = ["__columnar", "io-gzip", "io-zstd"]
 fmt-sty = ["__columnar", "__sketches"]
+fmt-sqlite = ["__columnar"]
 dbsty = ["fmt-sty"]
 fmt-sheet = ["__columnar", "io-gzip", "dep:libm", "fmt-xml"]
 fmt-yaml = []
 fmt-xml = []
 fmt-html = []
+fmt-markdown = []
 fmt-config = ["cst"]
 fmt-binary = []
+fmt-logfmt = []
+fmt-protobuf = ["cst"]
 query-nav = ["__regex"]
 query-peg = ["__columnar", "__regex"]
 query-core = ["__columnar", "__sketches", "__sql_lex", "query-peg", "query-nav", "dep:base64"]

@@ -50,6 +50,10 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("diff", "Semantic tree and keyed columnar diff"),
     ("merge", "Guarded 3-way semantic CST merge"),
     ("inspect", "Zero-scan O(1) metadata and schema inspection"),
+    (
+        "outline",
+        "Budget-bounded structural outline with copyable paths",
+    ),
     ("schema", "Infer, impact, migrate, or codegen schemas"),
     (
         "config",
@@ -82,11 +86,9 @@ fn formats_for(writable: bool) -> Vec<&'static str> {
                     ) && F::from_name(n)
                         .is_some_and(|f| f.caps().flags.intersects(C::WRITE_TREE | C::WRITE_BATCH)))
             } else {
-                !matches!(
-                    n,
-                    "yml" | "arrow:stream" | "arrow:file" | "raw" | "table" | "markdown" | "md"
-                ) && F::from_name(n)
-                    .is_some_and(|f| f.caps().flags.intersects(C::READ_TREE | C::READ_TABLE))
+                !matches!(n, "yml" | "arrow:stream" | "arrow:file" | "raw" | "table")
+                    && F::from_name(n)
+                        .is_some_and(|f| f.caps().flags.intersects(C::READ_TREE | C::READ_TABLE))
             }
         })
         .collect()
@@ -245,6 +247,11 @@ const FLAGS: &[FlagSpec] = &[
     flag!("stdio", "Serve JSON-RPC/NDJSON over stdin/stdout"),
     flag!("socket", File, "Unix domain socket path for serve"),
     flag!("db", Dir, "Keep a warm .dbsty/ database open in serve"),
+    flag!(
+        "http",
+        Any,
+        "Loopback-only Streamable HTTP bind address for mcp"
+    ),
     flag!("max-cache", Any, "Max cached queries/schemas in serve"),
     flag!("max-request-bytes", Any, "Max request size in bytes"),
     flag!(
@@ -289,6 +296,8 @@ const FLAGS: &[FlagSpec] = &[
     flag!("with-attrs", "Materialize XML attributes as @name keys"),
     flag!("yaml-schema", YamlSchema, "YAML schema dialect"),
     flag!("out-yaml-schema", YamlSchema, "Output YAML schema dialect"),
+    flag!("proto", File, ".proto schema file for protobuf wire"),
+    flag!("proto-message", Any, "Root message name in --proto schema"),
     flag!("all-sheets", "Read all XLSX/ODS worksheets"),
     flag!("header-row", Any, "Zero-based spreadsheet header row"),
     flag!("values-only", "Strip formulas, read cached sheet values"),
@@ -347,9 +356,29 @@ const FLAGS: &[FlagSpec] = &[
     flag!("create", "Create missing keys/paths during edit"),
     flag!("upsert", "Upsert keys/paths during edit"),
     flag!("verify", "Run post-commit CST verifier"),
+    flag!("atomic", "Stage and verify all files before atomic commit"),
+    flag!(
+        "verify-schema",
+        File,
+        "Verify staged edits against schema file"
+    ),
+    flag!(
+        "verify-query",
+        Any,
+        "Verify staged edits with query expression"
+    ),
+    flag!("verify-lang", Any, "Language for --verify-query"),
     flag!("edit-anchors", "Allow unsharing YAML anchors"),
     flag!("key", Any, "Primary key column(s)"),
-    flag!("budget-bytes", Any, "Compaction byte budget (db compact)"),
+    flag!("budget", Any, "Output byte budget (outline)"),
+    flag!("budget-bytes", Any, "Byte budget (outline / db compact)"),
+    flag!("budget-tokens", Any, "Approximate token budget (outline)"),
+    flag!("json", "Emit JSON output (outline)"),
+    flag!(
+        "path-style",
+        Any,
+        "Path notation: jq, sq, json-pointer (outline)"
+    ),
     flag!("limit", Any, "Maximum search hits (db search)"),
     flag!(
         "require-all",
@@ -746,21 +775,41 @@ USAGE:
   stury repl [OPTIONS] [FILE]
   stury --repl [OPTIONS] [FILE]
 
+OPTIONS:
+  --jq | --sq | --sql | --jsonpath | --xpath | --css  Initial query language (default: jq)
+  --from FORMAT        Force input format for initial FILE
+  --to FORMAT          Default output format
+  --max-depth N, --max-steps N, --max-nodes N, --max-memory BYTES
+
 REPL COMMANDS:
   :lang <sq|jq|sql|jsonpath|xpath|css>   Switch active query language
   :load <FILE>                           Load a new input document
   :to <json|yaml|toml|csv|table|raw|...> Switch output format
-  :from <FORMAT>                         Override input format detection
+  :from <FORMAT|auto>                    Override or reset input format detection
   :schema                                Infer JSON Schema of the loaded document
   :history                               Show session expression history
   :clear                                 Clear screen / reset multi-line buffer
   :help                                  Show REPL command reference
   :quit | :q                             Exit the REPL cleanly
 
+EXAMPLES:
+  stury repl data.json
+  stury repl --sql metrics.csv
+  stury --repl --sq config.yaml
+
 NOTES:
   Multi-line expressions continue automatically on unclosed (), [], {} or trailing '\\'.
   Pressing Ctrl-C cancels an in-flight query or pending multi-line buffer;
   pressing Ctrl-C twice on an empty prompt exits cleanly.
+
+EXIT CODES:
+  0    Exited cleanly (including double Ctrl-C at an empty prompt)
+  2    CLI usage, invalid option, or initial FILE open error
+  5    Runtime or resource-limit error during startup
+  130  Interrupted during startup
+
+SEE ALSO:
+  stury help languages, stury help formats, stury help exit-codes
 ";
 
 pub(crate) const HELP_FOLLOW: &str = "\
@@ -777,11 +826,28 @@ OPTIONS:
   --follow-max-events N    Stop cleanly after emitting N output events
   -R, --raw-input          Read newline-delimited raw strings instead of JSON
   --seq                    Follow RFC 7464 JSON text sequences
+  --skip-bad               Skip malformed records instead of aborting
   --max-memory BYTES       Hard cap on partial line buffer and per-record memory
+
+EXAMPLES:
+  stury -F 'select(.level == \"error\")' app.ndjson
+  stury --follow --from-start --follow-max-events 100 events.ndjson
+  stury -F --seq '.event' stream.jsonseq
+  stury -F -R --peg 'line <- { level: [A-Z]+, \" \", msg: .+ }' app.log
 
 NOTES:
   Detects file truncation (size < pos) and Unix log rotation (inode/dev/unlink).
   Flushes stdout after every record and exits with code 130 on SIGINT.
+
+EXIT CODES:
+  0    Stopped cleanly (e.g. --follow-max-events reached)
+  2    CLI usage, invalid option, or file open error
+  3    Query or grammar compile error
+  5    Runtime, parse, or resource-limit error
+  130  Interrupted by SIGINT / Ctrl-C
+
+SEE ALSO:
+  stury help streaming, stury help jq, stury help exit-codes
 ";
 
 pub(crate) const HELP_SERVE: &str = "\
@@ -795,6 +861,7 @@ OPTIONS:
   --stdio                  Serve requests over stdin/stdout
   --socket PATH            Listen on Unix domain socket (removed cleanly on exit)
   --db DIR                 Keep a warm .dbsty/ database open for db_* operations
+  --baseline-root DIR      Workspace root jail for file path parameters (default: cwd)
   --max-cache N            Max cached compiled queries & schemas (default: 128; 0 disables)
   --max-request-bytes N    Max request payload size in bytes (default: 4194304)
   --conn-timeout SECS      Max lifetime per client connection
@@ -805,31 +872,70 @@ OPTIONS:
 
 OPERATIONS:
   ping, version, stats, query, validate/check, convert/fmt,
-  diff, edit, patch, merge, inspect, schema.check, schema.infer, schema.impact,
+  diff, edit, edit.batch, patch, merge, inspect, outline, schema.check, schema.infer, schema.impact,
   db_status, db_query, db_get, db_put, db_delete, db_search, db_compact
+
+EXAMPLES:
+  stury serve --stdio --max-cache 256
+  stury serve --socket /tmp/stury.sock --baseline-root . --max-conns 32
+  echo '{\"id\":1,\"op\":\"ping\"}' | stury serve --stdio
+
+EXIT CODES:
+  0    Clean shutdown
+  2    CLI usage, invalid option, or socket bind error
+  5    Runtime or resource-limit error
+  130  Interrupted by SIGINT / Ctrl-C
+
+SEE ALSO:
+  stury help mcp, stury help ci, stury help exit-codes
 ";
 
 pub(crate) const HELP_MCP: &str = "\
-stury mcp - Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
+stury mcp - Model Context Protocol (MCP) JSON-RPC 2.0 server
 
 USAGE:
   stury mcp [OPTIONS]
+  stury mcp --http <LOOPBACK_ADDR> [OPTIONS]
   stury --mcp [OPTIONS]
 
 OPTIONS:
+  --http ADDR              Opt-in loopback-only Streamable HTTP transport on POST /mcp
+                           (127.0.0.1, [::1], or localhost only; non-loopback rejected)
   --max-cache N            Max cached compiled queries & schemas (default: 128)
   --max-request-bytes N    Max JSON-RPC payload size in bytes (default: 4194304)
+  --max-conns N            Max concurrent HTTP connections (default: 64)
+  --idle-timeout SECS      Per-connection HTTP idle timeout (default: 30; 0 disables)
   --baseline-root DIR      Workspace root jail for MCP file path parameters (default: cwd)
   --max-depth N, --max-steps N, --max-nodes N, --max-memory BYTES
 
 PROTOCOL:
-  Supports both newline-delimited JSON-RPC 2.0 and Content-Length framing over stdio.
-  Methods: initialize, notifications/initialized, ping, tools/list, tools/call
-  Tools:   stury_query, stury_validate, stury_convert, stury_diff, stury_edit,
-           stury_patch, stury_merge, stury_inspect, stury_schema_check,
-           stury_schema_infer, stury_schema_impact
-  Files:   Tools accept workspace-jailed path/old_path/new_path/schema_path parameters;
-           edit, patch, and merge support in_place and dry_run unified diffs.
+  Supports newline-delimited JSON-RPC 2.0 and Content-Length framing over stdio,
+  and opt-in loopback Streamable HTTP (POST /mcp) with Origin validation.
+  Versions:  2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05 (unknown -> latest)
+  Methods:   initialize, notifications/initialized, ping, tools/list, tools/call,
+             resources/list, resources/templates/list, resources/read,
+             prompts/list, prompts/get
+  Tools:     stury_query, stury_validate, stury_convert, stury_diff, stury_edit,
+             stury_edit_batch, stury_patch, stury_merge, stury_inspect, stury_outline,
+             stury_schema_check, stury_schema_infer, stury_schema_impact
+  Resources: stury://formats, stury://languages, stury://help/<topic>, and
+             workspace-jailed file://<path> resources
+  Prompts:   inspect_and_query, safe_edit, schema_validate_and_check, diff_and_merge
+  Files:     Tools and resources enforce workspace-jailed paths under --baseline-root;
+             edit, patch, and merge support in_place and dry_run unified diffs.
+
+EXAMPLES:
+  stury mcp --baseline-root /path/to/repo
+  stury --mcp --max-cache 64 --max-memory 268435456
+
+EXIT CODES:
+  0    Clean shutdown on EOF
+  2    CLI usage or invalid option error
+  5    Runtime or resource-limit error
+  130  Interrupted by SIGINT / Ctrl-C
+
+SEE ALSO:
+  stury help serve, stury help edit, stury help exit-codes
 ";
 
 pub(crate) const HELP_COMPLETIONS: &str = "\
@@ -838,12 +944,22 @@ stury completions - generate shell completion scripts
 USAGE:
   stury completions <bash|zsh|fish|powershell|elvish> [-o FILE]
 
+OPTIONS:
+  -o, --output FILE    Write generated script to FILE instead of stdout
+
 EXAMPLES:
   stury completions bash       > ~/.local/share/bash-completion/completions/stury
   stury completions zsh        > \"${fpath[1]}/_stury\"
   stury completions fish       > ~/.config/fish/completions/stury.fish
   stury completions powershell > stury.ps1
   stury completions elvish     > ~/.config/elvish/lib/stury.elv
+
+EXIT CODES:
+  0  Success
+  2  Unknown shell name, invalid option, or output file open error
+
+SEE ALSO:
+  stury help config, stury help all, stury help exit-codes
 ";
 
 pub(crate) const HELP_FORMATS: &str = "\
@@ -854,12 +970,14 @@ TEXT & DOCUMENT FORMATS:
   jsonc         JSON with comments and trailing commas
   json5         JSON5 (unquoted keys, single quotes, trailing commas)
   ndjson        Newline-delimited JSON (alias: jsonl)
+  logfmt        Structured logfmt & CLF/Combined access logs (aliases: clf, combined-log, access-log)
   json-seq      RFC 7464 RS-delimited JSON text sequences (--seq)
-  yaml          YAML 1.2 (multi-doc, anchors/aliases, comments)
+  yaml          YAML 1.2 (multi-doc, anchors/aliases, comments, --yaml-schema)
   toml          TOML 1.1 (use --from toml:1.0 for strict TOML 1.0)
   hcl           HCL2 / Terraform (.hcl, .tf, .tfvars)
-  xml           XML 1.0 (with optional sandboxed --xinclude)
-  html          HTML5
+  xml           XML 1.0 (--xinclude, --xml-arrays, --xml-mixed, --with-attrs, --dtd)
+  html          HTML5 (also streaming 'stury rewrite --html')
+  markdown      CommonMark / GitHub-Flavored Markdown (alias: md)
   ini           INI sections & key-values
   dotenv        .env key-values (--expand-env)
   properties    Java .properties
@@ -868,23 +986,35 @@ TEXT & DOCUMENT FORMATS:
 TABULAR, COLUMNAR & BINARY FORMATS:
   csv / tsv     Delimited tables (--header/--no-header, --delimiter, --quote, --ragged)
   parquet       Apache Parquet columnar files
+  orc           Apache ORC v0.12 columnar files
   arrow         Apache Arrow IPC file (--to arrow:stream for IPC stream)
+  avro          Apache Avro 1.11.1 Object Container File (.avro)
   sty           Native stury columnar container (.sty)
-  xlsx / ods    Excel & OpenDocument spreadsheets (--sheet, --eval-formulas)
+  sqlite        SQLite 3 database (read-only; --sheet selects table)
+  xlsx / ods    Excel & OpenDocument spreadsheets (--sheet, --all-sheets, --eval-formulas)
   cbor          RFC 8949 CBOR binary
   msgpack       MessagePack binary
+  protobuf      Protocol Buffers wire binary (.pb, .binpb; --proto, --proto-message)
+  textproto     Protocol Buffers TextFormat (.textproto, .txtpb, .pbtxt)
 
 OUTPUT-ONLY RENDERERS (--to):
   table         Aligned terminal table (--table)
   raw           Unquoted raw scalar strings (-r)
+  (Note: --to markdown / md renders GFM tables for tabular data or full Markdown for markup.)
+
+COMPRESSION & ENCODING:
+  Input:  auto-decompresses .gz/.zst/.lz4/.bz2/.xz (or --decompress) and UTF-16/32,
+          Latin-1, or Windows-1252 (--encoding)
+  Output: --compress none|gzip|zstd|lz4 with optional --compress-level N
 ";
 
 pub(crate) const HELP_LANGUAGES: &str = "\
-stury help languages - query languages (mutually exclusive; default: --jq; configurable via stury.toml defaults.query_lang)
+stury help languages - query languages (mutually exclusive; default: --jq)
+  Override the project default via defaults.query_lang in stury.toml.
 
-  --jq        jq 1.8.2 compatible filters (default), exact 64-bit ints, streaming (--stream), modules (-L)
+  --jq        jq 1.8.2 compatible filters (default), exact 64-bit ints, --stream, -L modules
               Example: stury '.items[] | select(.n > 0) | .name' data.json
-              Note: NDJSON/CSV/Parquet stream one object per row; pass -s/--slurp for a single array.
+              Note: NDJSON/CSV/Parquet emit one object per row; pass -s/--slurp for an array.
   --sq        Stury Query: readable pipelines, joins (--with -> sources.<name>), update {}, check {}
               Example: stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
   --sql       Stateless SQL over any format (table name: _ or input; --with NAME=[FORMAT:]PATH)

@@ -45,7 +45,7 @@ pub struct SturySchema {
 
 impl_poisonable!(SturySchema);
 
-/// Compiles a schema in `dialect` (`STURY_SCHEMA_JSON`, `STURY_SCHEMA_DDL`, or `STURY_SCHEMA_XSD`).
+/// Compiles a schema in `dialect` (`STURY_SCHEMA_JSON`, `STURY_SCHEMA_DDL`, `STURY_SCHEMA_XSD`, or `STURY_SCHEMA_DTD`).
 ///
 /// # Safety
 /// `src` must point to `len` readable bytes; `out_schema` must be a valid non-NULL pointer.
@@ -124,7 +124,47 @@ pub fn check_schema_doc(
     let mut findings: Vec<(String, String, String)> = Vec::new();
 
     match format {
-        f if is_tabular_format(f) && f != FormatId::Ndjson => {
+        FormatId::Ndjson | FormatId::Rfc7464 => {
+            enum CheckErr {
+                Ffi(FfiError),
+                EarlyStop,
+            }
+            impl From<stury::model::SourceError> for CheckErr {
+                fn from(e: stury::model::SourceError) -> Self {
+                    Self::Ffi(FfiError::from(e))
+                }
+            }
+            let ro = stury::formats::dispatch::ReadOptions::default();
+            let res = stury::formats::dispatch::for_each_doc_tape::<CheckErr>(
+                bytes,
+                format,
+                &ro,
+                |tape, _| {
+                    if cancel.is_cancelled() {
+                        return Err(CheckErr::Ffi(FfiError::new(
+                            STURY_ERR_CANCELLED,
+                            "operation cancelled",
+                        )));
+                    }
+                    let rep = validate_tape(doc, tape, &opts, &mut scratch);
+                    if !rep.valid {
+                        valid = false;
+                        for (f, d) in rep.result.findings.into_iter().zip(rep.details) {
+                            findings.push((d.instance_path, d.schema_path, f.message));
+                        }
+                        if opts.fail_fast {
+                            return Err(CheckErr::EarlyStop);
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            match res {
+                Ok(()) | Err(CheckErr::EarlyStop) => {}
+                Err(CheckErr::Ffi(e)) => return Err(e),
+            }
+        }
+        f if is_tabular_format(f) => {
             let (col_names, batches) = scan_tabular(bytes, format, cancel)?;
             let name_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
             for b in &batches {

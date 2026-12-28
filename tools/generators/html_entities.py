@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate `src/formats/html/entities/*.bin` from WHATWG `entities.json`.
+"""Generate `src/model/html_entities/*.bin` from WHATWG `entities.json`.
 
 Each node is one character of an HTML5 named character reference.
 - `nodes.bin` (`[]u32le`): `ch | count << 7 | first << 13`, children contiguous in byte order, root at 0.
@@ -19,7 +19,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE = Path(__file__).resolve().parent / "data" / "entities.json"
-OUT_DIR = REPO_ROOT / "src" / "formats" / "html" / "entities"
+OUT_DIR = REPO_ROOT / "src" / "model" / "html_entities"
 DIGEST = "d741d877ac77c4194c4ad526b5b4a19aef8dfe411ab840a466891cdbb9f362e6"
 
 
@@ -109,7 +109,7 @@ def run(*, check: bool = False) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Generate or verify src/formats/html/entities/*.bin.")
+    ap = argparse.ArgumentParser(description="Generate or verify src/model/html_entities/*.bin.")
     ap.add_argument("--check", action="store_true", help="Verify checked-in .bin files match without writing")
     args = ap.parse_args(argv)
     diffs = run(check=args.check)

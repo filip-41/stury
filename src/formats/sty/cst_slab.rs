@@ -127,7 +127,7 @@ mod cst_impl {
         | token_flags::BLOCK_SCALAR
         | token_flags::HAS_COMMENT;
 
-    const ALL_FORMATS: [FormatId; 23] = [
+    const ALL_FORMATS: [FormatId; 30] = [
         FormatId::Json,
         FormatId::Jsonc,
         FormatId::Json5,
@@ -151,6 +151,13 @@ mod cst_impl {
         FormatId::Ods,
         FormatId::ArrowIpc,
         FormatId::Sty,
+        FormatId::Logfmt,
+        FormatId::Protobuf,
+        FormatId::Textproto,
+        FormatId::Sqlite,
+        FormatId::Markdown,
+        FormatId::Avro,
+        FormatId::Orc,
     ];
     const ALL_ENCODINGS: [SourceEncoding; 6] = [
         SourceEncoding::Utf8 { has_bom: false },

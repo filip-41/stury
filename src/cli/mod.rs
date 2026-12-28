@@ -18,6 +18,7 @@ pub(crate) mod io;
 pub(crate) mod jq;
 pub(crate) mod nav_peg;
 pub(crate) mod out;
+pub(crate) mod outline;
 pub(crate) mod parity;
 pub(crate) mod quarantine;
 pub(crate) mod render;
@@ -204,6 +205,7 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Diff => subcmd::run_diff(&opts),
         Subcommand::Merge => subcmd::run_merge(&opts),
         Subcommand::Inspect => inspect::run_inspect(&opts, cfg.as_ref()),
+        Subcommand::Outline => outline::run_outline(&opts, cfg.as_ref()),
         Subcommand::Db(Some(db_sub)) => db::run_db(&opts, db_sub),
         Subcommand::Db(None) => unreachable!("validated in args::validate_option_matrix"),
         Subcommand::Schema(Some(schema_sub)) => schema::run_schema(&opts, schema_sub),

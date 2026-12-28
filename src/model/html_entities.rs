@@ -5,12 +5,13 @@
 //! expansions) alongside full numeric + Windows-1252 C1 replacement decoding per WHATWG §13.2.5.77–84.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
-static ENTITY_NODES: &[u8] = include_bytes!("entities/nodes.bin");
-static ENTITY_ROOT: &[u8] = include_bytes!("entities/root.bin");
-static ENTITY_TERMINALS: &[u8] = include_bytes!("entities/terminals.bin");
-static ENTITY_OFFSETS: &[u8] = include_bytes!("entities/offsets.bin");
-static ENTITY_TEXT: &[u8] = include_bytes!("entities/text.bin");
+static ENTITY_NODES: &[u8] = include_bytes!("html_entities/nodes.bin");
+static ENTITY_ROOT: &[u8] = include_bytes!("html_entities/root.bin");
+static ENTITY_TERMINALS: &[u8] = include_bytes!("html_entities/terminals.bin");
+static ENTITY_OFFSETS: &[u8] = include_bytes!("html_entities/offsets.bin");
+static ENTITY_TEXT: &[u8] = include_bytes!("html_entities/text.bin");
 
 /// WHATWG §13.2.5.80 numeric character reference replacement table for C1 controls `0x80..=0x9F`.
 static WIN1252_C1: [u16; 32] = [
@@ -204,6 +205,7 @@ fn decode_numeric_ref(rest_after_amp: &[u8]) -> DecodedRef {
 
 /// Decodes HTML5 character references and normalizes CR/CRLF (and optionally NUL -> U+FFFD) inside
 /// an attribute value slice, reusing caller scratch storage `out`.
+#[cfg(feature = "fmt-html")]
 pub(crate) fn decode_attr_entities(
     raw: &[u8],
     replace_nul: bool,

@@ -14,6 +14,7 @@ use crate::model::format::Duplicates;
 
 #[doc(hidden)]
 pub use parse::decode_ini_value;
+pub(crate) use parse::parse_ini_cst_with_options_offset;
 pub use parse::{
     parse_ini_cst, parse_ini_cst_with_options, project_ini_tape, project_ini_tape_with_options,
 };

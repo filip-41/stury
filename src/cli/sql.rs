@@ -16,8 +16,8 @@ use super::cancel;
 use super::config::ProjectConfig;
 use super::diag::{CliError as E, EXIT_OK, line_col};
 use super::input::{
-    Res, attach_dbsty_files, existing_file_filter_hint, exit_status, prepare_engine, probe_primary,
-    resolve_filter,
+    Res, attach_dbsty_files, attach_sqlite_tables, existing_file_filter_hint, exit_status,
+    prepare_engine, probe_primary, resolve_filter,
 };
 use super::io::LazyExecutor;
 use super::out::OutWriter;
@@ -75,7 +75,7 @@ pub(crate) fn run_sql(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let ex = LazyExecutor::new(o.threads);
     let eng0 = prepare_engine(o)?;
     let db_att = attach_dbsty_files(o, eng0)?;
-    let mut eng = db_att.eng;
+    let mut eng = attach_sqlite_tables(o, db_att.eng)?;
     let pt = if db_att.attached_any && db_att.remaining_files.is_empty() {
         None
     } else if db_att.attached_any {

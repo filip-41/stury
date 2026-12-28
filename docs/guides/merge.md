@@ -287,6 +287,9 @@ Commit a `.gitattributes` file at the root of your repository mapping extensions
 *.hcl         merge=stury
 *.tf          merge=stury
 *.xml         merge=stury
+*.textproto   merge=stury
+*.txtpb       merge=stury
+*.pbtxt       merge=stury
 k8s/**/*.yaml merge=stury-k8s
 ```
 
@@ -316,7 +319,7 @@ stury: YAML anchor guard refused merge at "/defaults/retries": concurrent edit t
 
 ### Format support, compression, and limits
 
-Formatting-preserving merges and `--strategy conflict-markers` work on the 11 text config and markup formats: JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, and Lua. Formats without formatting-preserving merging (CBOR, MessagePack, NDJSON, RFC 7464, and HTML) fall back to semantic value merging, supporting `strict`, `--ours`, and `--theirs`, while rejecting `--strategy conflict-markers` with exit code `2`. Tabular and columnar formats (CSV, TSV, Parquet, Arrow, `.sty`, XLSX, ODS) are not supported by `stury merge`.
+Formatting-preserving merges and `--strategy conflict-markers` work on the 12 text config and markup formats: JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, and Textproto. Formats without formatting-preserving merging (CBOR, MessagePack, NDJSON, RFC 7464, and HTML) fall back to semantic value merging, supporting `strict`, `--ours`, and `--theirs`, while rejecting `--strategy conflict-markers` with exit code `2`. Tabular and columnar formats (CSV, TSV, Parquet, Arrow, `.sty`, XLSX, ODS) are not supported by `stury merge`.
 
 In-place `-i` refuses compressed inputs (such as `.yaml.gz` or `.json.zst`) with exit code `2` so a compressed file is not overwritten with uncompressed bytes; write to a new file with `-o FILE` instead (and avoid registering compressed patterns like `*.gz` in `.gitattributes` for a Git merge driver). You can also bound nesting and input sizes with `--max-depth N` and `--max-memory BYTES`.
 

@@ -259,7 +259,11 @@ pub fn merge_cst(
     commit_opts.edit_anchors &= !check_guards;
     let committed = ours_s.commit(commit_opts)?;
 
-    if opts.guard_duplicate_keys && unresolved.is_empty() && !ops.is_empty() {
+    if opts.guard_duplicate_keys
+        && unresolved.is_empty()
+        && !ops.is_empty()
+        && format != FormatId::Html
+    {
         project_checked(
             driver,
             &ours_s,

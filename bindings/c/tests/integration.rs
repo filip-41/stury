@@ -62,9 +62,9 @@ use stury_c::schema::{
 };
 use stury_c::{
     STURY_ABI_VERSION, STURY_FORMAT_CBOR, STURY_FORMAT_CSV, STURY_FORMAT_HTML, STURY_FORMAT_JSON,
-    STURY_FORMAT_JSONC, STURY_FORMAT_PARQUET, STURY_FORMAT_TOML, STURY_FORMAT_UNKNOWN,
-    STURY_FORMAT_XML, STURY_FORMAT_YAML, stury_abi_version, stury_format_from_name, stury_sniff,
-    stury_version,
+    STURY_FORMAT_JSONC, STURY_FORMAT_PARQUET, STURY_FORMAT_SQLITE, STURY_FORMAT_TOML,
+    STURY_FORMAT_UNKNOWN, STURY_FORMAT_XML, STURY_FORMAT_YAML, stury_abi_version,
+    stury_format_from_name, stury_sniff, stury_version,
 };
 
 fn last_err_str() -> String {
@@ -106,6 +106,43 @@ fn discovery_version_sniff_and_null_safety() {
         assert_eq!(
             stury_format_from_name(c"parquet".as_ptr(), 7),
             STURY_FORMAT_PARQUET
+        );
+        assert_eq!(
+            stury_format_from_name(c"logfmt".as_ptr(), 6),
+            stury_c::STURY_FORMAT_LOGFMT
+        );
+        assert_eq!(
+            stury_format_from_name(c"clf".as_ptr(), 3),
+            stury_c::STURY_FORMAT_LOGFMT
+        );
+        let lf = b"level=info status=200 msg=\"ok\"\n";
+        assert_eq!(
+            stury_sniff(lf.as_ptr(), lf.len()),
+            stury_c::STURY_FORMAT_LOGFMT
+        );
+        assert_eq!(
+            stury_validate(lf.as_ptr(), lf.len(), stury_c::STURY_FORMAT_LOGFMT),
+            STURY_OK
+        );
+        let mut out = SturyBytes::default();
+        assert_eq!(
+            stury_convert(
+                lf.as_ptr(),
+                lf.len(),
+                stury_c::STURY_FORMAT_LOGFMT,
+                STURY_FORMAT_JSON,
+                STURY_WRITE_COMPACT,
+                &mut out,
+            ),
+            STURY_OK
+        );
+        assert_eq!(
+            take_bytes(out),
+            br#"{"level":"info","status":200,"msg":"ok"}"#
+                .iter()
+                .copied()
+                .chain([b'\n'])
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             stury_format_from_name(c"json".as_ptr(), 4),
@@ -2476,4 +2513,435 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn format_parity_tsv_ndjson_schema_native_doc_and_sheet_patch() {
+    use stury::FormatId;
+    use stury::host::NeverCancel;
+    use stury_c::doc::OwnedTape;
+    use stury_c::edit::stury_sheet_patch_json;
+    use stury_c::ops::table_source_from_bytes;
+    use stury_c::schema::check_schema_doc;
+
+    // 1. TSV table source forces tab delimiter even when cells contain commas.
+    let tsv = b"a\tb\nhello,world\t42\n";
+    let tsrc = table_source_from_bytes(tsv, FormatId::Tsv).unwrap();
+    let names: Vec<String> = tsrc
+        .table_schema()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert_eq!(names, vec!["a", "b"]);
+
+    // 2. NDJSON schema validation checks all records (catches invalid line 2).
+    let schema_json =
+        br#"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}"#;
+    let doc = stury::ops::schema::load_json_schema(
+        schema_json,
+        &stury::ops::schema::SchemaLoadOptions::default(),
+        &stury::ops::schema::EmptyResolver,
+    )
+    .unwrap();
+    let ndjson = b"{\"id\":1}\n{\"id\":\"oops\"}\n";
+    let (valid, findings) =
+        check_schema_doc(&doc, ndjson, FormatId::Ndjson, false, &NeverCancel).unwrap();
+    assert!(!valid && !findings.is_empty(), "must reject invalid line 2");
+
+    // 3. RFC 7464 schema validation also checks all records.
+    let rs = b"\x1e{\"id\":1}\n\x1e{\"id\":\"oops\"}\n";
+    let (rs_valid, rs_findings) =
+        check_schema_doc(&doc, rs, FormatId::Rfc7464, false, &NeverCancel).unwrap();
+    assert!(
+        !rs_valid && !rs_findings.is_empty(),
+        "must reject invalid rs record 2"
+    );
+
+    // 4. Native OwnedTape::parse for Ndjson, Rfc7464, and Xlsx.
+    let nt = OwnedTape::parse(b"{\"x\":1}\n{\"x\":2}\n", FormatId::Ndjson).unwrap();
+    assert_eq!(
+        nt.tape().nodes()[0].kind(),
+        Some(stury::model::NodeKind::Array)
+    );
+    let rt = OwnedTape::parse(b"\x1e{\"x\":1}\n\x1e{\"x\":2}\n", FormatId::Rfc7464).unwrap();
+    assert_eq!(
+        rt.tape().nodes()[0].kind(),
+        Some(stury::model::NodeKind::Array)
+    );
+
+    // 5. Surgical XLSX patch via C ABI stury_sheet_patch_json recalculates formulas.
+    let mut sheet = stury::formats::sheet::SheetData::new("Sheet1");
+    sheet.set(
+        0,
+        0,
+        stury::formats::sheet::CellData::value(stury::CellValue::Int(10)),
+    );
+    sheet.set(
+        0,
+        1,
+        stury::formats::sheet::CellData::formula("A1*2", stury::CellValue::Int(20)),
+    );
+    let wb = stury::formats::sheet::WorkbookData {
+        format: stury::formats::sheet::SheetFormat::Xlsx,
+        sheets: vec![sheet],
+        date_1904: false,
+    };
+    let xlsx = stury::formats::sheet::write_xlsx_workbook(&wb).unwrap();
+    let xt = OwnedTape::parse(&xlsx, FormatId::Xlsx).unwrap();
+    assert!(!xt.tape().nodes().is_empty());
+
+    let edits = br#"[{"sheet":"Sheet1","cell":"A1","value":25}]"#;
+    let mut out = SturyBytes::empty();
+    // SAFETY: Valid input buffers and output pointer.
+    let rc = unsafe {
+        stury_sheet_patch_json(
+            xlsx.as_ptr(),
+            xlsx.len(),
+            edits.as_ptr(),
+            edits.len(),
+            1,
+            &mut out,
+        )
+    };
+    assert_eq!(rc, STURY_OK, "sheet patch err: {}", last_err_str());
+    let patched = take_bytes(out);
+    let reader = stury::formats::sheet::SheetReader::open(&patched).unwrap();
+    let read_wb = reader
+        .read_workbook(&stury::formats::sheet::SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(
+        read_wb.sheets[0].get(0, 0).unwrap().value,
+        stury::CellValue::Int(25)
+    );
+    assert_eq!(
+        read_wb.sheets[0].get(0, 1).unwrap().value,
+        stury::CellValue::Int(50)
+    );
+
+    // 6. NDJSON additionalProperties: false catches unexpected key at record 70 (>64-line sniff window).
+    let strict_schema = stury::ops::schema::load_json_schema(
+        br#"{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}"#,
+        &stury::ops::schema::SchemaLoadOptions::default(),
+        &stury::ops::schema::EmptyResolver,
+    )
+    .unwrap();
+    let mut big_ndjson = Vec::new();
+    for i in 0..69 {
+        big_ndjson.extend_from_slice(format!("{{\"id\":{i}}}\n").as_bytes());
+    }
+    big_ndjson.extend_from_slice(b"{\"id\":69,\"extra\":true}\n");
+    let (ok70, f70) = check_schema_doc(
+        &strict_schema,
+        &big_ndjson,
+        FormatId::Ndjson,
+        false,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert!(
+        !ok70 && !f70.is_empty(),
+        "must reject extra field at record 70"
+    );
+
+    // 7. Native OwnedTape::parse decodes escaped strings in NDJSON and RFC 7464.
+    let esc_nt = OwnedTape::parse(br#"{"s":"hello\nworld"}"#, FormatId::Ndjson).unwrap();
+    assert!(
+        esc_nt
+            .tape()
+            .nodes()
+            .iter()
+            .filter(|n| n.kind() == Some(stury::model::NodeKind::String))
+            .all(|n| (n.flags() & stury::model::node_flags::NEEDS_DECODE) == 0)
+    );
+    let esc_rt = OwnedTape::parse(b"\x1e{\"s\":\"a\\nb\"}\n", FormatId::Rfc7464).unwrap();
+    assert!(
+        esc_rt
+            .tape()
+            .nodes()
+            .iter()
+            .filter(|n| n.kind() == Some(stury::model::NodeKind::String))
+            .all(|n| (n.flags() & stury::model::node_flags::NEEDS_DECODE) == 0)
+    );
+
+    // 8. stury_sheet_patch_json rejects invalid edit payloads.
+    for bad in [
+        br#"[{"sheet":0,"cell":"A1","clear":"yes"}]"#.as_slice(),
+        br#"[{"sheet":0,"cell":"A1","clear":true,"value":1}]"#.as_slice(),
+        br#"[{"sheet":0,"cell":"A1","row":0,"col":0,"value":1}]"#.as_slice(),
+        br#"[{"sheet":0,"cell":"A1","value":999999999999999999999999}]"#.as_slice(),
+    ] {
+        let mut bad_out = SturyBytes::empty();
+        // SAFETY: Valid buffers and output pointer.
+        let rc = unsafe {
+            stury_sheet_patch_json(
+                xlsx.as_ptr(),
+                xlsx.len(),
+                bad.as_ptr(),
+                bad.len(),
+                0,
+                &mut bad_out,
+            )
+        };
+        assert_ne!(
+            rc,
+            STURY_OK,
+            "must reject invalid edit: {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn sqlite_c_abi_sniff_validate_convert_and_sql_query() {
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import sqlite3, sys
+con = sqlite3.connect(":memory:")
+con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, qty INT)")
+con.executemany("INSERT INTO items VALUES (?, ?, ?)", [(1, "apple", 3), (2, "pear", 7)])
+sys.stdout.buffer.write(con.serialize())
+"#,
+        ])
+        .output()
+        .expect("python3 sqlite3 required");
+    assert!(out.status.success());
+    let db = out.stdout;
+
+    // SAFETY: All pointers reference live slices/locals for the duration of each call.
+    unsafe {
+        assert_eq!(stury_sniff(db.as_ptr(), db.len()), STURY_FORMAT_SQLITE);
+        assert_eq!(
+            stury_format_from_name(c"sqlite".as_ptr(), 6),
+            STURY_FORMAT_SQLITE
+        );
+        assert_eq!(
+            stury_format_from_name(c"sqlite3".as_ptr(), 7),
+            STURY_FORMAT_SQLITE
+        );
+        assert_eq!(
+            stury_validate(db.as_ptr(), db.len(), STURY_FORMAT_SQLITE),
+            STURY_OK
+        );
+
+        let mut json_out = SturyBytes::empty();
+        assert_eq!(
+            stury_convert(
+                db.as_ptr(),
+                db.len(),
+                STURY_FORMAT_SQLITE,
+                STURY_FORMAT_JSON,
+                STURY_WRITE_COMPACT,
+                &mut json_out
+            ),
+            STURY_OK
+        );
+        let json_str = String::from_utf8(take_bytes(json_out)).unwrap();
+        assert!(json_str.contains("\"apple\""), "got: {json_str}");
+        assert!(json_str.contains("\"pear\""), "got: {json_str}");
+
+        let sql = b"SELECT label, qty FROM _ ORDER BY id";
+        let mut q_out = SturyBytes::empty();
+        assert_eq!(
+            stury_query(
+                db.as_ptr(),
+                db.len(),
+                STURY_FORMAT_SQLITE,
+                STURY_LANG_SQL,
+                sql.as_ptr().cast(),
+                sql.len(),
+                &mut q_out
+            ),
+            STURY_OK
+        );
+        let q_str = String::from_utf8(take_bytes(q_out)).unwrap();
+        assert!(
+            q_str.contains("apple") && q_str.contains('7'),
+            "got: {q_str}"
+        );
+    }
+}
+
+#[test]
+fn orc_and_avro_validate_convert_and_sql() {
+    use stury_c::{STURY_FORMAT_AVRO, STURY_FORMAT_NDJSON, STURY_FORMAT_ORC};
+    let ndjson = br#"{"id":1,"name":"alice","val":10}
+{"id":2,"name":"bob","val":25}
+"#;
+    // SAFETY: All pointers reference live Rust slices/locals for the duration of each call.
+    unsafe {
+        for (fmt, name) in [(STURY_FORMAT_ORC, c"orc"), (STURY_FORMAT_AVRO, c"avro")] {
+            assert_eq!(
+                stury_format_from_name(name.as_ptr(), name.to_bytes().len()),
+                fmt
+            );
+            let mut bin_out = SturyBytes::empty();
+            assert_eq!(
+                stury_convert(
+                    ndjson.as_ptr(),
+                    ndjson.len(),
+                    STURY_FORMAT_NDJSON,
+                    fmt,
+                    0,
+                    &mut bin_out
+                ),
+                STURY_OK
+            );
+            let bytes = take_bytes(bin_out);
+            assert_eq!(stury_validate(bytes.as_ptr(), bytes.len(), fmt), STURY_OK);
+
+            let sql = b"SELECT COUNT(*), SUM(val) FROM _ WHERE id = 2";
+            let mut q_out = SturyBytes::empty();
+            assert_eq!(
+                stury_query(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    fmt,
+                    STURY_LANG_SQL,
+                    sql.as_ptr().cast(),
+                    sql.len(),
+                    &mut q_out
+                ),
+                STURY_OK
+            );
+            let q_str = String::from_utf8(take_bytes(q_out)).unwrap();
+            assert!(
+                q_str.contains('1') && q_str.contains("25"),
+                "fmt={fmt} got: {q_str}"
+            );
+        }
+    }
+}
+
+#[test]
+fn c_abi_protobuf_and_textproto_validate_and_convert() {
+    use stury_c::{STURY_FORMAT_PROTOBUF, STURY_FORMAT_TEXTPROTO};
+
+    // SAFETY: valid pointers and lengths.
+    unsafe {
+        assert_eq!(
+            stury_format_from_name(c"protobuf".as_ptr(), 8),
+            STURY_FORMAT_PROTOBUF
+        );
+        assert_eq!(
+            stury_format_from_name(c"textproto".as_ptr(), 9),
+            STURY_FORMAT_TEXTPROTO
+        );
+
+        let tp = b"name: \"alice\"\ncount: 3\n";
+        assert_eq!(
+            stury_validate(tp.as_ptr(), tp.len(), STURY_FORMAT_TEXTPROTO),
+            STURY_OK
+        );
+        let mut json_out = SturyBytes::empty();
+        assert_eq!(
+            stury_convert(
+                tp.as_ptr(),
+                tp.len(),
+                STURY_FORMAT_TEXTPROTO,
+                STURY_FORMAT_JSON,
+                STURY_WRITE_COMPACT,
+                &mut json_out,
+            ),
+            STURY_OK
+        );
+        let jstr = String::from_utf8(take_bytes(json_out)).unwrap();
+        assert!(
+            jstr.contains("\"name\":\"alice\"") && jstr.contains("\"count\":3"),
+            "got: {jstr}"
+        );
+
+        // Schemaless protobuf wire: field 1 = 42, field 2 = "hi".
+        let wire: &[u8] = &[0x08, 42, 0x12, 2, b'h', b'i'];
+        assert_eq!(
+            stury_validate(wire.as_ptr(), wire.len(), STURY_FORMAT_PROTOBUF),
+            STURY_OK
+        );
+        let mut pb_json = SturyBytes::empty();
+        assert_eq!(
+            stury_convert(
+                wire.as_ptr(),
+                wire.len(),
+                STURY_FORMAT_PROTOBUF,
+                STURY_FORMAT_JSON,
+                STURY_WRITE_COMPACT,
+                &mut pb_json,
+            ),
+            STURY_OK
+        );
+        let pstr = String::from_utf8(take_bytes(pb_json)).unwrap();
+        assert!(
+            pstr.contains("\"1\":42") && pstr.contains("\"2\":\"hi\""),
+            "got: {pstr}"
+        );
+
+        // Invalid wire type 6 fails validation.
+        let bad_wire: &[u8] = &[0x0E];
+        assert_ne!(
+            stury_validate(bad_wire.as_ptr(), bad_wire.len(), STURY_FORMAT_PROTOBUF),
+            STURY_OK
+        );
+    }
+}
+
+#[test]
+fn markdown_html_mode_css_and_inspect_and_logfmt_inspect() {
+    let md = b"---\nauthor: ada\n---\n\n# Hello\n\n## Section\n";
+    let logfmt = b"level=info status=200 msg=\"ok\"\nlevel=warn status=404 msg=\"miss\"\n";
+    // SAFETY: All pointers reference valid stack/static slices.
+    unsafe {
+        // Case-insensitive CSS selector on Markdown (exercises html_mode: true).
+        let sel = b"H2";
+        let mut q_out = SturyBytes::empty();
+        assert_eq!(
+            stury_query(
+                md.as_ptr(),
+                md.len(),
+                stury_c::STURY_FORMAT_MARKDOWN,
+                STURY_LANG_CSS,
+                sel.as_ptr().cast(),
+                sel.len(),
+                &mut q_out
+            ),
+            STURY_OK
+        );
+        let q_str = String::from_utf8(take_bytes(q_out)).unwrap();
+        assert!(q_str.contains("Section"), "got: {q_str}");
+
+        // stury_inspect on Markdown.
+        let mut md_ins = SturyBytes::empty();
+        assert_eq!(
+            stury_c::extra::stury_inspect(
+                md.as_ptr(),
+                md.len(),
+                stury_c::STURY_FORMAT_MARKDOWN,
+                &mut md_ins
+            ),
+            STURY_OK
+        );
+        let md_s = String::from_utf8(take_bytes(md_ins)).unwrap();
+        assert!(
+            md_s.contains("\"frontmatter\":\"yaml\"") && md_s.contains("\"h2\":1"),
+            "got: {md_s}"
+        );
+
+        // stury_inspect on Logfmt.
+        let mut lf_ins = SturyBytes::empty();
+        assert_eq!(
+            stury_c::extra::stury_inspect(
+                logfmt.as_ptr(),
+                logfmt.len(),
+                stury_c::STURY_FORMAT_LOGFMT,
+                &mut lf_ins
+            ),
+            STURY_OK
+        );
+        let lf_s = String::from_utf8(take_bytes(lf_ins)).unwrap();
+        assert!(
+            lf_s.contains("\"dialect\":\"logfmt\"") && lf_s.contains("\"records\":2"),
+            "got: {lf_s}"
+        );
+    }
 }

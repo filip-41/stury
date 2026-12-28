@@ -272,8 +272,149 @@ fn exit_codes_0_to_5_and_halt_error() {
             || stdout_str(&partial_stream).contains("[\n")
     );
 
-    // halt_error(N) -> exit N
-    assert_eq!(code_of(&run_cli(&["--jq", "-n", "halt_error(7)"], None)), 7);
+    // halt_error(N) -> exact jq 1.8.2 exit code and stderr parity
+    let he_null = run_cli(&["--jq", "-n", "halt_error(7)"], None);
+    assert_eq!(code_of(&he_null), 7);
+    assert_eq!(he_null.stderr, b"");
+
+    let he_str = run_cli(&["--jq", "-c", "halt_error(7)"], Some(br#""boom""#));
+    assert_eq!(code_of(&he_str), 7);
+    assert_eq!(he_str.stderr, b"boom");
+
+    let he_str_nl = run_cli(&["--jq", "-c", "halt_error(7)"], Some(br#""boom\n""#));
+    assert_eq!(code_of(&he_str_nl), 7);
+    assert_eq!(he_str_nl.stderr, b"boom\n");
+
+    let he_num = run_cli(&["--jq", "-c", "halt_error(7)"], Some(b"42"));
+    assert_eq!(code_of(&he_num), 7);
+    assert_eq!(he_num.stderr, b"42\n");
+
+    let he_obj = run_cli(&["--jq", "-c", "halt_error(7)"], Some(br#"{"a":1}"#));
+    assert_eq!(code_of(&he_obj), 7);
+    assert_eq!(he_obj.stderr, b"{\"a\":1}\n");
+
+    let he_halt = run_cli(&["--jq", "-c", "halt"], Some(br#""hi""#));
+    assert_eq!(code_of(&he_halt), 0);
+    assert_eq!(he_halt.stderr, b"");
+
+    let he_zero = run_cli(&["--jq", "-c", "halt_error(0)"], Some(br#""hi""#));
+    assert_eq!(code_of(&he_zero), 0);
+    assert_eq!(he_zero.stderr, b"hi");
+
+    let he_neg = run_cli(&["--jq", "-n", "halt_error(-1)"], None);
+    assert_eq!(code_of(&he_neg), 0);
+    assert_eq!(he_neg.stderr, b"");
+
+    let he_neg_str = run_cli(&["--jq", "-c", "halt_error(-1)"], Some(br#""msg""#));
+    assert_eq!(code_of(&he_neg_str), 0);
+    assert_eq!(he_neg_str.stderr, b"msg");
+}
+
+#[test]
+fn fmt_empty_stdin_usage_vs_explicit_dash() {
+    // Implicit empty stdin (non-TTY /dev/null or empty pipe) returns usage error (exit 2).
+    let no_args = run_cli(&["fmt"], None);
+    assert_eq!(code_of(&no_args), 2, "stderr={}", stderr_str(&no_args));
+    assert!(
+        stderr_str(&no_args).contains("fmt requires input"),
+        "stderr={}",
+        stderr_str(&no_args)
+    );
+    let empty_pipe = run_cli(&["fmt"], Some(b""));
+    assert_eq!(
+        code_of(&empty_pipe),
+        2,
+        "stderr={}",
+        stderr_str(&empty_pipe)
+    );
+
+    // Piped valid JSON still formats cleanly (exit 0).
+    let ok = run_cli(&["fmt"], Some(b"{}"));
+    assert_eq!(code_of(&ok), 0, "stderr={}", stderr_str(&ok));
+    assert_eq!(stdout_str(&ok), "{}\n");
+
+    // Explicit `-` with empty stdin returns parse error (exit 5).
+    let dash = run_cli(&["fmt", "-"], Some(b""));
+    assert_eq!(code_of(&dash), 5, "stderr={}", stderr_str(&dash));
+}
+
+#[test]
+fn sq_multi_inputs_streaming_and_buffered_mem_cap() {
+    let dir = TempDir::new("sq-multi-in");
+    let mut big = String::new();
+    for i in 0..5000 {
+        big.push_str(&format!(
+            "{{\"id\":{i},\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}\n"
+        ));
+    }
+    let path = dir.write("big.ndjson", big.as_bytes());
+
+    // Multi-pass `inputs` over a regular file streams in bounded memory by rewinding.
+    let out = run_cli(
+        &[
+            "--sq",
+            "--max-memory",
+            "1048576",
+            "[count(inputs), count(inputs)]",
+            path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    assert_eq!(stdout_str(&out).trim(), "[\n  5000,\n  5000\n]");
+
+    // Nested `inputs` falls back to bounded buffering and still produces the exact result on small input.
+    let small = dir.write("small.ndjson", b"1\n2\n3\n");
+    let nested = run_cli(
+        &[
+            "--sq",
+            "-c",
+            "for a in inputs { yield [a, count(inputs)] }",
+            small.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&nested), 0, "stderr={}", stderr_str(&nested));
+    assert_eq!(stdout_str(&nested), "[1,3]\n[2,3]\n[3,3]\n");
+
+    // Nested `inputs` after output has already been emitted returns a clean error without internal tokens.
+    let nested_after_emit = run_cli(
+        &[
+            "--sq",
+            "-c",
+            "for a in inputs { yield if a == 1 then a else count(inputs) }",
+            small.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&nested_after_emit),
+        5,
+        "stderr={}",
+        stderr_str(&nested_after_emit)
+    );
+    let nae_err = stderr_str(&nested_after_emit);
+    assert!(
+        nae_err.contains("nested sq inputs") && !nae_err.contains("__stury_"),
+        "stderr={nae_err}"
+    );
+
+    // Unseekable multi-pass stdin enforces --max-memory incrementally while buffering.
+    let oom = run_cli(
+        &[
+            "--sq",
+            "--max-memory",
+            "65536",
+            "[count(inputs), count(inputs)]",
+        ],
+        Some(big.as_bytes()),
+    );
+    assert_eq!(code_of(&oom), 5, "stderr={}", stderr_str(&oom));
+    let oom_err = stderr_str(&oom);
+    assert!(
+        oom_err.contains("memory limit exceeded") && !oom_err.contains("--max-memory 0"),
+        "stderr={oom_err}"
+    );
 }
 
 #[test]

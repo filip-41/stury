@@ -50,6 +50,13 @@ pub const STURY_FORMAT_XLSX: SturyFormat = 19;
 pub const STURY_FORMAT_ODS: SturyFormat = 20;
 pub const STURY_FORMAT_ARROW_IPC: SturyFormat = 21;
 pub const STURY_FORMAT_STY: SturyFormat = 22;
+pub const STURY_FORMAT_LOGFMT: SturyFormat = 23;
+pub const STURY_FORMAT_PROTOBUF: SturyFormat = 24;
+pub const STURY_FORMAT_TEXTPROTO: SturyFormat = 25;
+pub const STURY_FORMAT_SQLITE: SturyFormat = 26;
+pub const STURY_FORMAT_MARKDOWN: SturyFormat = 27;
+pub const STURY_FORMAT_AVRO: SturyFormat = 28;
+pub const STURY_FORMAT_ORC: SturyFormat = 29;
 pub const STURY_FORMAT_UNKNOWN: SturyFormat = 255;
 
 /// Static NUL-terminated library version string matching `stury::VERSION`.
@@ -88,6 +95,13 @@ pub const fn format_to_c(fmt: FormatId) -> SturyFormat {
         FormatId::Ods => STURY_FORMAT_ODS,
         FormatId::ArrowIpc => STURY_FORMAT_ARROW_IPC,
         FormatId::Sty => STURY_FORMAT_STY,
+        FormatId::Logfmt => STURY_FORMAT_LOGFMT,
+        FormatId::Protobuf => STURY_FORMAT_PROTOBUF,
+        FormatId::Textproto => STURY_FORMAT_TEXTPROTO,
+        FormatId::Sqlite => STURY_FORMAT_SQLITE,
+        FormatId::Markdown => STURY_FORMAT_MARKDOWN,
+        FormatId::Avro => STURY_FORMAT_AVRO,
+        FormatId::Orc => STURY_FORMAT_ORC,
         _ => STURY_FORMAT_UNKNOWN,
     }
 }
@@ -119,6 +133,13 @@ pub const fn format_from_c(fmt: SturyFormat) -> Option<FormatId> {
         STURY_FORMAT_ODS => Some(FormatId::Ods),
         STURY_FORMAT_ARROW_IPC => Some(FormatId::ArrowIpc),
         STURY_FORMAT_STY => Some(FormatId::Sty),
+        STURY_FORMAT_LOGFMT => Some(FormatId::Logfmt),
+        STURY_FORMAT_PROTOBUF => Some(FormatId::Protobuf),
+        STURY_FORMAT_TEXTPROTO => Some(FormatId::Textproto),
+        STURY_FORMAT_SQLITE => Some(FormatId::Sqlite),
+        STURY_FORMAT_MARKDOWN => Some(FormatId::Markdown),
+        STURY_FORMAT_AVRO => Some(FormatId::Avro),
+        STURY_FORMAT_ORC => Some(FormatId::Orc),
         _ => None,
     }
 }

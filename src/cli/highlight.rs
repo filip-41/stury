@@ -10,8 +10,9 @@ use stury::model::format::FormatId;
 use super::args::CliOptions;
 use super::out::resolve_stdout_color;
 
-/// Highlights structured text formats (`YAML`, `TOML`, `XML`, `HTML`, `HCL`, `INI`, `Dotenv`,
-/// `Properties`, `JSONC`, `JSON5`) on TTY/`-C` stdout without touching format writers.
+/// Highlights structured text formats (`YAML`, `TOML`, `XML`, `HTML`, `Markdown`, `HCL`, `INI`,
+/// `Dotenv`, `Properties`, `Logfmt`, `Textproto`, `JSONC`, `JSON5`) on TTY/`-C` stdout without
+/// touching format writers.
 pub(crate) fn maybe_highlight_output(
     o: &CliOptions,
     fmt: FormatId,
@@ -28,6 +29,9 @@ fn highlight_bytes(fmt: FormatId, bytes: &[u8]) -> Option<Vec<u8>> {
     match fmt {
         FormatId::Xml | FormatId::Html => highlight_markup(text, &mut out),
         FormatId::Jsonc | FormatId::Json5 => highlight_json_like(text, &mut out),
+        FormatId::Logfmt => highlight_logfmt(text, &mut out),
+        FormatId::Textproto => highlight_textproto(text, &mut out),
+        FormatId::Markdown => highlight_markdown(text, &mut out),
         FormatId::Yaml
         | FormatId::Toml
         | FormatId::Hcl
@@ -514,6 +518,286 @@ fn highlight_json_like(text: &str, out: &mut String) {
     }
 }
 
+fn highlight_logfmt(text: &str, out: &mut String) {
+    for seg in text.split_inclusive('\n') {
+        let (line, nl) = seg.strip_suffix('\n').map_or((seg, ""), |l| (l, "\n"));
+        let (bs, mut i) = (line.as_bytes(), 0);
+        while i < bs.len() {
+            let ws_s = i;
+            while i < bs.len() && bs[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&line[ws_s..i]);
+            if i >= bs.len() {
+                break;
+            }
+            if bs[i] == b'"' {
+                let s = i;
+                i += 1;
+                while i < bs.len() {
+                    if bs[i] == b'\\' {
+                        i = (i + 2).min(bs.len());
+                    } else if bs[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let _ = write!(out, "\x1b[32m{}\x1b[0m", &line[s..i]);
+                continue;
+            }
+            let s = i;
+            while i < bs.len() && !bs[i].is_ascii_whitespace() && bs[i] != b'=' {
+                i += 1;
+            }
+            if bs.get(i) == Some(&b'=') && i > s {
+                let _ = write!(out, "\x1b[36m{}\x1b[0m=", &line[s..i]);
+                i += 1;
+                let vs = i;
+                if bs.get(i) == Some(&b'"') {
+                    i += 1;
+                    while i < bs.len() {
+                        if bs[i] == b'\\' {
+                            i = (i + 2).min(bs.len());
+                        } else if bs[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let _ = write!(out, "\x1b[32m{}\x1b[0m", &line[vs..i]);
+                } else {
+                    while i < bs.len() && !bs[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    highlight_scalar_val(&line[vs..i], out);
+                }
+            } else {
+                let tok = &line[s..i];
+                if bs.get(i) == Some(&b'=') {
+                    i += 1;
+                    let _ = write!(out, "{tok}=");
+                } else if tok.starts_with('[') && tok.ends_with(']') {
+                    let _ = write!(out, "\x1b[2m{tok}\x1b[0m");
+                } else {
+                    highlight_scalar_val(tok, out);
+                }
+            }
+        }
+        out.push_str(nl);
+    }
+}
+
+fn highlight_textproto(text: &str, out: &mut String) {
+    let (bs, mut i) = (text.as_bytes(), 0);
+    while i < bs.len() {
+        if bs[i] == b'#' {
+            let end = memchr::memchr(b'\n', &bs[i..]).map_or(bs.len(), |r| i + r);
+            let _ = write!(out, "\x1b[2m{}\x1b[0m", &text[i..end]);
+            i = end;
+        } else if bs[i] == b'"' || bs[i] == b'\'' {
+            let (q, mut j) = (bs[i], i + 1);
+            while j < bs.len() {
+                if bs[j] == b'\\' {
+                    j = (j + 2).min(bs.len());
+                } else if bs[j] == q {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            let _ = write!(out, "\x1b[32m{}\x1b[0m", &text[i..j]);
+            i = j;
+        } else if bs[i] == b'[' {
+            let mut j = i + 1;
+            while j < bs.len() && bs[j] != b']' && bs[j] != b'\n' {
+                j += 1;
+            }
+            if bs.get(j) == Some(&b']') {
+                j += 1;
+                let _ = write!(out, "\x1b[36m{}\x1b[0m", &text[i..j]);
+                i = j;
+            } else {
+                out.push('[');
+                i += 1;
+            }
+        } else if bs[i].is_ascii_alphabetic() || bs[i] == b'_' {
+            let mut j = i + 1;
+            while j < bs.len() && (bs[j].is_ascii_alphanumeric() || bs[j] == b'_') {
+                j += 1;
+            }
+            let word = &text[i..j];
+            let next_nw = bs[j..].iter().find(|b| !b.is_ascii_whitespace());
+            let code = if next_nw == Some(&b':') {
+                "\x1b[36m"
+            } else if matches!(next_nw, Some(b'{' | b'<')) {
+                "\x1b[1;34m"
+            } else if matches!(word, "true" | "false" | "True" | "False") {
+                "\x1b[35m"
+            } else if matches!(
+                word,
+                "inf" | "inff" | "infinity" | "nan" | "NaN" | "Infinity"
+            ) {
+                "\x1b[33m"
+            } else {
+                ""
+            };
+            if code.is_empty() {
+                out.push_str(word);
+            } else {
+                let _ = write!(out, "{code}{word}\x1b[0m");
+            }
+            i = j;
+        } else if bs[i].is_ascii_digit()
+            || (matches!(bs[i], b'-' | b'+')
+                && bs
+                    .get(i + 1)
+                    .is_some_and(|&b| b.is_ascii_digit() || b == b'.'))
+        {
+            let mut j = i + 1;
+            while j < bs.len()
+                && (bs[j].is_ascii_hexdigit()
+                    || matches!(
+                        bs[j],
+                        b'.' | b'+' | b'-' | b'e' | b'E' | b'x' | b'X' | b'f' | b'F'
+                    ))
+            {
+                j += 1;
+            }
+            let _ = write!(out, "\x1b[33m{}\x1b[0m", &text[i..j]);
+            i = j;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn highlight_md_inline(s: &str, out: &mut String) {
+    let (bs, mut i) = (s.as_bytes(), 0);
+    while i < bs.len() {
+        if bs[i] == b'`' {
+            let ticks = bs[i..].iter().take_while(|&&b| b == b'`').count();
+            let pat = &s[i..i + ticks];
+            if let Some(rel) = s[i + ticks..].find(pat) {
+                let end = i + ticks + rel + ticks;
+                let _ = write!(out, "\x1b[32m{}\x1b[0m", &s[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(pat);
+            i += ticks;
+        } else if bs[i] == b'[' {
+            if let Some(rb_rel) = s[i + 1..].find("](") {
+                let lp = i + 1 + rb_rel + 2;
+                if let Some(rp_rel) = s[lp..].find(')') {
+                    let _ = write!(
+                        out,
+                        "[\x1b[36m{}\x1b[0m](\x1b[2m{}\x1b[0m)",
+                        &s[i + 1..i + 1 + rb_rel],
+                        &s[lp..lp + rp_rel]
+                    );
+                    i = lp + rp_rel + 1;
+                    continue;
+                }
+            }
+            out.push('[');
+            i += 1;
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+}
+
+fn highlight_markdown(text: &str, out: &mut String) {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut fm_delim: Option<&'static str> = None;
+    for (idx, seg) in text.split_inclusive('\n').enumerate() {
+        let (line, nl) = seg.strip_suffix('\n').map_or((seg, ""), |l| (l, "\n"));
+        let body = line.trim_end_matches('\r');
+        if idx == 0 && matches!(body, "---" | "+++") {
+            fm_delim = Some(if body == "---" { "---" } else { "+++" });
+            let _ = write!(out, "\x1b[2m{line}\x1b[0m{nl}");
+            continue;
+        }
+        if let Some(delim) = fm_delim {
+            if body == delim || (delim == "---" && body == "...") {
+                let _ = write!(out, "\x1b[2m{line}\x1b[0m{nl}");
+                fm_delim = None;
+            } else {
+                let fmt = if delim == "---" {
+                    FormatId::Yaml
+                } else {
+                    FormatId::Toml
+                };
+                highlight_kv_lines(seg, fmt, out);
+            }
+            continue;
+        }
+        let trimmed = body.trim_start();
+        if let Some((fch, flen)) = fence {
+            let _ = write!(out, "\x1b[32m{line}\x1b[0m{nl}");
+            let count = trimmed.bytes().take_while(|&b| b == fch).count();
+            if count >= flen && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(&fch @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+            let count = trimmed.bytes().take_while(|&b| b == fch).count();
+            if count >= 3 {
+                fence = Some((fch, count));
+                let _ = write!(out, "\x1b[32m{line}\x1b[0m{nl}");
+                continue;
+            }
+        }
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if hashes <= 6
+                && trimmed
+                    .as_bytes()
+                    .get(hashes)
+                    .is_none_or(|b| b.is_ascii_whitespace())
+            {
+                let _ = write!(out, "\x1b[1;34m{line}\x1b[0m{nl}");
+                continue;
+            }
+        }
+        let lead = body.len() - trimmed.len();
+        out.push_str(&line[..lead]);
+        let rest = &line[lead..];
+        if let Some(bq) = rest.strip_prefix('>') {
+            let _ = write!(out, "\x1b[2m>\x1b[0m");
+            highlight_md_inline(bq, out);
+        } else if let Some(m) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "))
+        {
+            let _ = write!(out, "\x1b[36m{}\x1b[0m", &rest[..2]);
+            highlight_md_inline(m, out);
+        } else {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0
+                && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+                && rest.as_bytes().get(digits + 1) == Some(&b' ')
+            {
+                let _ = write!(out, "\x1b[36m{}\x1b[0m", &rest[..digits + 2]);
+                highlight_md_inline(&rest[digits + 2..], out);
+            } else {
+                highlight_md_inline(rest, out);
+            }
+        }
+        out.push_str(nl);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,5 +860,33 @@ mod tests {
         for tok in [".5", "+1", "Infinity", "-Infinity", "NaN"] {
             assert!(hj.contains(&format!("\x1b[33m{tok}\x1b[0m")), "{hj}");
         }
+    }
+
+    #[test]
+    fn highlight_logfmt_textproto_markdown_roundtrip() {
+        let lf = "ts=2026-12-28T00:00:00Z level=info status=200 ok=true msg=\"hello world\"\n127.0.0.1 - - [28/Dec/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 200 123\n";
+        let hl =
+            String::from_utf8(highlight_bytes(FormatId::Logfmt, lf.as_bytes()).unwrap()).unwrap();
+        assert_eq!(strip_ansi(&hl), lf);
+        assert!(hl.contains("\x1b[36mlevel\x1b[0m="));
+        assert!(hl.contains("\x1b[32m\"hello world\"\x1b[0m"));
+        assert!(hl.contains("\x1b[33m200\x1b[0m"));
+
+        let tp = "# proto cfg\nname: \"api\"\ncount: 42\nenabled: true\nnested {\n  [pkg.ext]: 3.14\n}\n";
+        let htp = String::from_utf8(highlight_bytes(FormatId::Textproto, tp.as_bytes()).unwrap())
+            .unwrap();
+        assert_eq!(strip_ansi(&htp), tp);
+        assert!(htp.contains("\x1b[2m# proto cfg\x1b[0m"));
+        assert!(htp.contains("\x1b[36mname\x1b[0m: \x1b[32m\"api\"\x1b[0m"));
+        assert!(htp.contains("\x1b[1;34mnested\x1b[0m {"));
+        assert!(htp.contains("\x1b[36m[pkg.ext]\x1b[0m:"));
+
+        let md = "---\ntitle: demo\n---\n\n# Heading\n\n- see `code` and [link](https://example.com)\n\n```rust\nlet x = 1;\n```\n";
+        let hmd =
+            String::from_utf8(highlight_bytes(FormatId::Markdown, md.as_bytes()).unwrap()).unwrap();
+        assert_eq!(strip_ansi(&hmd), md);
+        assert!(hmd.contains("\x1b[1;34m# Heading\x1b[0m"));
+        assert!(hmd.contains("\x1b[32m`code`\x1b[0m"));
+        assert!(hmd.contains("\x1b[32mlet x = 1;\x1b[0m"));
     }
 }

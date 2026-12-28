@@ -945,3 +945,25 @@ def test_ctrl_c_interrupts_blocking_query() -> None:
         timer.cancel()
     elapsed = time.monotonic() - t0
     assert elapsed < 2.0, f"Ctrl-C took too long: {elapsed:.2f}s"
+
+
+def test_dtd_schema_and_html_edit_and_sheet_patch() -> None:
+    dtd = b"<!ELEMENT root (item+)><!ELEMENT item (#PCDATA)>"
+    schema = stury.compile_schema(dtd, format="dtd")
+    assert schema.check(b"<root><item>ok</item></root>", format="xml").valid is True
+    assert schema.check(b"<root></root>", format="xml").valid is False
+
+    with stury.open_edit(b"<div id='x'><a>old</a></div>", format="html") as ed:
+        ed.set("/div/a", "new")
+        assert ed.commit() == b"<div id='x'><a>new</a></div>"
+
+    xlsx = stury.convert(b"val\n10\n", "xlsx", "csv")
+    patched = stury.patch_workbook(xlsx, ({"sheet": 0, "cell": "A2", "value": 99},))
+    out = stury.convert(patched, "csv", "xlsx")
+    assert b"99" in out
+    with pytest.raises(ValueError):
+        stury.patch_workbook(xlsx, [{"sheet": True, "cell": "A2", "value": 1}])
+    with pytest.raises(ValueError):
+        stury.patch_workbook(xlsx, [{"sheet": 0, "cell": "A2", "clear": "yes"}])
+    with pytest.raises(ValueError):
+        stury.patch_workbook(xlsx, [{"sheet": 0, "cell": "A2", "clear": True, "value": 1}])

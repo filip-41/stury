@@ -6,8 +6,9 @@
 
 mod arena;
 pub(crate) mod atoms;
+#[cfg(feature = "cst")]
+pub(crate) mod cst;
 pub mod edit;
-pub(crate) mod entities;
 pub(crate) mod tokenizer;
 mod tree_builder;
 pub(crate) mod write;

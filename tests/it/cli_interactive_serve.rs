@@ -218,7 +218,22 @@ fn tiered_help_concise_and_topics() {
         "default --help should stay concise ({} lines)",
         cs.lines().count()
     );
-    assert!(cs.contains("stury help <subcommand|formats|languages|config|exit-codes|all>"));
+    assert!(cs.contains("stury <subcommand> --help"));
+    for topic in [
+        "ci",
+        "streaming",
+        "joins",
+        "follow",
+        "serve",
+        "mcp",
+        "repl",
+        "formats",
+        "languages",
+        "exit-codes",
+        "all",
+    ] {
+        assert!(cs.contains(topic), "--help missing topic '{topic}':\n{cs}");
+    }
 
     let all = run_cli(&["help", "all"], None);
     assert_eq!(code_of(&all), 0);
@@ -231,11 +246,18 @@ fn tiered_help_concise_and_topics() {
         (&["help", "languages"][..], "--jsonpath"),
         (&["help", "exit-codes"][..], "130"),
         (&["help", "config"][..], "stury.toml"),
+        (&["help", "ci"][..], "--update-baseline"),
+        (&["help", "streaming"][..], "--decompress"),
+        (&["help", "joins"][..], "--with"),
         (&["help", "repl"][..], ":lang"),
         (&["help", "follow"][..], "--follow-max-events"),
         (&["help", "serve"][..], "--socket"),
         (&["help", "mcp"][..], "tools/call"),
         (&["help", "completions"][..], "powershell"),
+        (&["help", "db", "index"][..], "--weights"),
+        (&["db", "index", "--help"][..], "EXAMPLES:"),
+        (&["help", "schema", "infer"][..], "--two-pass"),
+        (&["schema", "infer", "--help"][..], "EXAMPLES:"),
         (&["repl", "--help"][..], ":quit"),
         (&["serve", "--help"][..], "--stdio"),
         (&["mcp", "--help"][..], "stury_query"),
@@ -881,8 +903,19 @@ fn mcp_header_order_jsonrpc_validation_and_version_negotiation() {
     }
     assert_eq!(
         field(field(&resps[4], "result"), "protocolVersion"),
-        &ScalarValue::Utf8("2024-11-05".into())
+        &ScalarValue::Utf8("2025-11-25".into())
     );
+
+    // Reject non-loopback --http bind addresses with exit 2.
+    let bad_http = run_cli(&["mcp", "--http", "0.0.0.0:8080"], None);
+    assert_eq!(code_of(&bad_http), 2, "stderr={}", stderr_str(&bad_http));
+    assert!(
+        stderr_str(&bad_http).contains("loopback"),
+        "{}",
+        stderr_str(&bad_http)
+    );
+    let combo = run_cli(&["mcp", "--stdio", "--http", "127.0.0.1:0"], None);
+    assert_eq!(code_of(&combo), 2, "stderr={}", stderr_str(&combo));
 }
 
 #[cfg(unix)]

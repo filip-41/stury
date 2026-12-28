@@ -46,7 +46,7 @@ impl ValidationResult {
     }
 }
 
-/// Immutable compiled schema (JSON Schema, SQL DDL, or XSD 1.0), safe to share across threads.
+/// Immutable compiled schema (JSON Schema, SQL DDL, XSD 1.0, or XML DTD), safe to share across threads.
 #[pyclass(frozen, module = "stury")]
 pub struct Schema {
     doc: Arc<SchemaDoc>,
@@ -58,6 +58,7 @@ fn resolve_dialect(src: &[u8], format: Option<&str>) -> PyResult<SchemaDialect> 
             "json" | "jsonschema" | "json-schema" => Ok(SchemaDialect::JsonDraft202012),
             "ddl" | "sql" | "sqlddl" => Ok(SchemaDialect::SqlDdl),
             "xsd" | "xml" => Ok(SchemaDialect::Xsd10),
+            "dtd" | "xml-dtd" => Ok(SchemaDialect::XmlDtd),
             other => Err(SturyError::new_err(format!(
                 "unknown schema dialect `{other}`"
             ))),
@@ -79,7 +80,7 @@ fn resolve_dialect(src: &[u8], format: Option<&str>) -> PyResult<SchemaDialect> 
     }
 }
 
-/// Compiles a schema source (`json` / JSON Schema, `ddl` / SQL DDL, or `xsd` / XML Schema).
+/// Compiles a schema source (`json` / JSON Schema, `ddl` / SQL DDL, `xsd` / XML Schema, or `dtd` / XML DTD).
 #[pyfunction]
 #[pyo3(signature = (src, format=None))]
 pub fn compile_schema(

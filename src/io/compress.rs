@@ -1337,6 +1337,170 @@ fn decompress_gzip_zlib_incremental(
     )
 }
 
+/// Portable raw RFC 1951 deflate decoder preserving full LZ77 window history across chunks,
+/// enforcing `max_bytes` against bombs, and rejecting trailing garbage bytes.
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+fn decompress_deflate_raw_portable(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), CompressError> {
+    if src.is_empty() {
+        return Err(Corrupt("empty deflate stream"));
+    }
+    let mut decomp = miniz_oxide::inflate::core::DecompressorOxide::new();
+    out.clear();
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    let hard_cap = max_bytes.saturating_add(1);
+    loop {
+        if out_pos == out.len() && out_pos < hard_cap {
+            grow_inc_out(out, out_pos + 1, 4096, hard_cap)?;
+        }
+        let end = out.len().min(hard_cap);
+        let flags =
+            miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+        // Pass the full slice `&mut out[..end]` and cursor `out_pos` so LZ77 back-references
+        // retain full prior output history across chunks.
+        let (status, cons, prod) = miniz_oxide::inflate::core::decompress(
+            &mut decomp,
+            &src[in_pos..],
+            &mut out[..end],
+            out_pos,
+            flags,
+        );
+        in_pos += cons;
+        out_pos = out_pos
+            .checked_add(prod)
+            .ok_or(Corrupt("deflate output overflow"))?;
+        if out_pos > max_bytes {
+            return Err(OutOfMemory);
+        }
+        match status {
+            miniz_oxide::inflate::TINFLStatus::Done => {
+                if in_pos < src.len() {
+                    return Err(Corrupt("trailing bytes after deflate stream"));
+                }
+                out.truncate(out_pos);
+                return Ok(());
+            }
+            miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                if cons == 0 && prod == 0 {
+                    return Err(Corrupt("deflate inflate stalled"));
+                }
+            }
+            miniz_oxide::inflate::TINFLStatus::NeedsMoreInput
+            | miniz_oxide::inflate::TINFLStatus::Failed
+            | miniz_oxide::inflate::TINFLStatus::BadParam
+            | miniz_oxide::inflate::TINFLStatus::Adler32Mismatch
+            | miniz_oxide::inflate::TINFLStatus::FailedCannotMakeProgress => {
+                return Err(Corrupt("deflate inflate failed"));
+            }
+        }
+    }
+}
+
+/// Decompresses a raw RFC 1951 deflate stream (no zlib or gzip wrapper) into `out`, enforcing
+/// `max_bytes` against decompression bombs and rejecting trailing garbage bytes.
+pub fn decompress_deflate_raw(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), CompressError> {
+    #[cfg(feature = "io-gzip")]
+    {
+        if src.is_empty() {
+            return Err(Corrupt("empty deflate stream"));
+        }
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        {
+            let mut inf = zlib_rs::Inflate::new(false, 15);
+            let mut consumed_any = false;
+            run_incremental_decode(
+                src,
+                out,
+                max_bytes,
+                false,
+                "deflate decompression failed",
+                "deflate decompressed length mismatch",
+                |input, dst| {
+                    let (bi, bo) = (inf.total_in() as usize, inf.total_out() as usize);
+                    let status = inf
+                        .decompress(input, dst, zlib_rs::InflateFlush::NoFlush)
+                        .map_err(|_| Corrupt("deflate decompression failed"))?;
+                    let (cons, prod) =
+                        (inf.total_in() as usize - bi, inf.total_out() as usize - bo);
+                    consumed_any |= cons > 0;
+                    if status == zlib_rs::Status::StreamEnd {
+                        if !consumed_any {
+                            return Err(Corrupt("deflate decompression failed"));
+                        }
+                        if cons < input.len() {
+                            return Err(Corrupt("trailing bytes after deflate stream"));
+                        }
+                        return Ok((cons, prod, true));
+                    }
+                    if status == zlib_rs::Status::BufError && cons >= input.len() {
+                        return Err(Corrupt("deflate decompression failed"));
+                    }
+                    Ok((cons, prod, false))
+                },
+            )
+        }
+        #[cfg(any(target_family = "wasm", miri))]
+        {
+            decompress_deflate_raw_portable(src, out, max_bytes)
+        }
+    }
+    #[cfg(not(feature = "io-gzip"))]
+    {
+        let _ = (src, out, max_bytes);
+        Err(Unsupported(
+            "deflate decompression requires the `io-gzip` feature",
+        ))
+    }
+}
+
+/// Compresses `src` as a raw RFC 1951 deflate stream (no zlib or gzip wrapper) at `level`
+/// (`0..=9`), replacing `dst`.
+pub fn compress_deflate_raw(
+    src: &[u8],
+    level: i32,
+    dst: &mut Vec<u8>,
+) -> Result<(), CompressError> {
+    let lvl = level.clamp(0, 9);
+    #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
+    {
+        let bound = zlib_rs::compress_bound(src.len()).saturating_add(32);
+        dst.clear();
+        reserve_buf(dst, bound)?;
+        dst.resize(bound, 0);
+        let cfg = zlib_rs::DeflateConfig {
+            window_bits: -15,
+            ..zlib_rs::DeflateConfig::new(lvl)
+        };
+        let (written, rc) = zlib_rs::compress_slice(dst, src, cfg);
+        if rc != zlib_rs::ReturnCode::Ok {
+            return Err(Corrupt("deflate compression failed"));
+        }
+        let n = written.len();
+        dst.truncate(n);
+        Ok(())
+    }
+    #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
+    {
+        *dst = miniz_oxide::deflate::compress_to_vec(src, lvl as u8);
+        Ok(())
+    }
+    #[cfg(not(feature = "io-gzip"))]
+    {
+        let _ = (src, lvl, dst);
+        Err(Unsupported(
+            "deflate compression requires the `io-gzip` feature",
+        ))
+    }
+}
+
 /// Decompresses a Gzip block into `out`, using `zlib-rs` on native targets and `miniz_oxide` on
 /// WebAssembly / Miri.
 pub fn decompress_gzip(
@@ -4181,5 +4345,64 @@ mod tests {
             Compression::None
         );
         assert_eq!(out, b"plain");
+    }
+
+    #[cfg(feature = "io-gzip")]
+    #[test]
+    fn deflate_raw_portable_roundtrip_window_limits_and_trailing_bytes() {
+        let payload = b"raw rfc 1951 deflate payload repeated repeated repeated!";
+        let mut comp = Vec::new();
+        compress_deflate_raw(payload, 6, &mut comp).unwrap();
+        let mut out = Vec::new();
+        decompress_deflate_raw(&comp, &mut out, 1024).unwrap();
+        assert_eq!(out, payload);
+        decompress_deflate_raw_portable(&comp, &mut out, 1024).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(
+            decompress_deflate_raw_portable(&comp, &mut out, payload.len() - 1),
+            Err(OutOfMemory)
+        );
+        // Truncated stream returns Corrupt (not OutOfMemory) even with exact max_bytes.
+        let trunc = &comp[..comp.len().saturating_sub(2)];
+        let mut trunc_out = Vec::new();
+        assert!(matches!(
+            decompress_deflate_raw(trunc, &mut trunc_out, payload.len()),
+            Err(Corrupt(_))
+        ));
+        assert!(matches!(
+            decompress_deflate_raw_portable(trunc, &mut trunc_out, payload.len()),
+            Err(Corrupt(_))
+        ));
+        // Empty input is rejected.
+        assert!(matches!(
+            decompress_deflate_raw(b"", &mut out, 1024),
+            Err(Corrupt(_))
+        ));
+        assert!(matches!(
+            decompress_deflate_raw_portable(b"", &mut out, 1024),
+            Err(Corrupt(_))
+        ));
+        // Trailing garbage bytes are rejected.
+        comp.push(0xAA);
+        assert!(matches!(
+            decompress_deflate_raw(&comp, &mut out, 1024),
+            Err(Corrupt(_))
+        ));
+        assert!(matches!(
+            decompress_deflate_raw_portable(&comp, &mut out, 1024),
+            Err(Corrupt(_))
+        ));
+
+        // Exercise portable LZ77 window retention across multiple 4 KiB chunks.
+        let long = alloc::vec![b'a'; 16_384];
+        compress_deflate_raw(&long, 6, &mut comp).unwrap();
+        decompress_deflate_raw(&comp, &mut out, 32_768).unwrap();
+        assert_eq!(out, long);
+        decompress_deflate_raw_portable(&comp, &mut out, 32_768).unwrap();
+        assert_eq!(out, long);
+        assert_eq!(
+            decompress_deflate_raw_portable(&comp, &mut out, 16_383),
+            Err(OutOfMemory)
+        );
     }
 }

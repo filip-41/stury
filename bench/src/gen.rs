@@ -492,6 +492,36 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
     files.insert("edit_a.toml".into(), gen_config_toml(400));
     files.insert("edit_a.xml".into(), gen_catalog_xml(600));
 
+    // 10. Phase 2 format fixtures (logfmt, Markdown, Protobuf/Textproto, Avro, ORC, SQLite)
+    let app_logfmt = gen_app_logfmt(20_000);
+    let config_md = gen_config_md(500);
+    let service_proto = gen_service_proto();
+    let config_textproto = gen_config_textproto(1_500);
+    let logs_pb = gen_logs_pb(&service_proto, 4_000)?;
+    let table_avro = stury::convert(
+        files.get("table.csv").expect("table.csv"),
+        FormatId::Csv,
+        FormatId::Avro,
+        &WriteOptions::default(),
+    )
+    .map_err(|e| format!("avro write: {e}"))?;
+    let table_orc = stury::convert(
+        files.get("table.csv").expect("table.csv"),
+        FormatId::Csv,
+        FormatId::Orc,
+        &WriteOptions::default(),
+    )
+    .map_err(|e| format!("orc write: {e}"))?;
+    let table_sqlite = gen_table_sqlite(files.get("table.csv").expect("table.csv"))?;
+    files.insert("app.logfmt".into(), app_logfmt);
+    files.insert("config.md".into(), config_md);
+    files.insert("service.proto".into(), service_proto);
+    files.insert("config.textproto".into(), config_textproto);
+    files.insert("logs.pb".into(), logs_pb);
+    files.insert("table.avro".into(), table_avro);
+    files.insert("table.orc".into(), table_orc);
+    files.insert("table.sqlite".into(), table_sqlite);
+
     Ok(files)
 }
 
@@ -573,6 +603,170 @@ const WORDS: &[&str] = &[
     "pipeline",
     "kernel",
 ];
+
+fn gen_app_logfmt(lines: usize) -> Vec<u8> {
+    let mut rng = Rng::new(0x8001);
+    let mut out = String::with_capacity(lines * 112);
+    for i in 0..lines {
+        let svc = SERVICES[rng.range(SERVICES.len())];
+        let lvl = LEVELS[rng.range(LEVELS.len())];
+        let reg = REGIONS[rng.range(REGIONS.len())];
+        let status = match rng.range(20) {
+            0 => 502,
+            1 => 500,
+            2..=3 => 404,
+            _ => 200,
+        };
+        let ms = 1 + rng.range(950);
+        let _ = writeln!(
+            out,
+            "ts=2026-06-15T12:{:02}:{:02}Z level={lvl} service={svc} region={reg} status={status} ms={ms} msg=\"request handled {i}\"",
+            (i / 60) % 60,
+            i % 60,
+        );
+    }
+    out.into_bytes()
+}
+
+fn gen_config_md(sections: usize) -> Vec<u8> {
+    let mut rng = Rng::new(0x8002);
+    let mut out = String::with_capacity(sections * 260);
+    out.push_str(
+        "---\ntitle: Service Handbook\nversion: 2\nowner: platform\n---\n\n# Overview\n\n",
+    );
+    for i in 0..sections {
+        let svc = SERVICES[rng.range(SERVICES.len())];
+        let reg = REGIONS[rng.range(REGIONS.len())];
+        let port = 8000 + (i % 500);
+        let _ = write!(
+            out,
+            "## {svc}-{i}\n\nRuns in `{reg}` on port **{port}**. See [metrics](https://example.com/{svc}/{i}).\n\n```yaml\nservice: {svc}\nport: {port}\n```\n\n"
+        );
+    }
+    out.into_bytes()
+}
+
+fn gen_service_proto() -> Vec<u8> {
+    br#"syntax = "proto3";
+package bench;
+
+message LogEntry {
+  int64 id = 1;
+  int64 ts = 2;
+  string service = 3;
+  string level = 4;
+  string region = 5;
+  int32 status = 6;
+  double latency_ms = 7;
+  int64 bytes = 8;
+}
+
+message LogBatch {
+  repeated LogEntry records = 1;
+}
+"#
+    .to_vec()
+}
+
+fn gen_config_textproto(count: usize) -> Vec<u8> {
+    let mut rng = Rng::new(0x8003);
+    let mut out = String::with_capacity(count * 150);
+    out.push_str("# Service fleet textproto\nversion: 1\ncluster: \"prod-main\"\n");
+    for i in 0..count {
+        let svc = SERVICES[rng.range(SERVICES.len())];
+        let reg = REGIONS[rng.range(REGIONS.len())];
+        let port = 8000 + (i % 500);
+        let replicas = 1 + rng.range(8);
+        let _ = write!(
+            out,
+            "# entry {i}\nservices {{\n  id: {i}\n  name: \"{svc}-{i}\"\n  region: \"{reg}\"\n  port: {port}\n  replicas: {replicas}\n  tls: true\n}}\n"
+        );
+    }
+    out.into_bytes()
+}
+
+fn gen_logs_pb(proto_src: &[u8], count: usize) -> Result<Vec<u8>, String> {
+    let proto_str =
+        std::str::from_utf8(proto_src).map_err(|e| format!("service.proto utf8: {e}"))?;
+    let schema = stury::formats::protobuf::parse_proto(proto_str)
+        .map_err(|e| format!("parse service.proto: {e}"))?;
+    let json_bytes = gen_logs_json(count);
+    let tape = json::build(&json_bytes).map_err(|e| format!("parse logs json for pb: {e}"))?;
+    stury::formats::protobuf::encode_wire_typed(&tape, &schema, "bench.LogBatch")
+        .map_err(|e| format!("encode logs.pb: {e}"))
+}
+
+fn gen_table_sqlite(csv_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("stury_bench_gen_{}.sqlite", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    {
+        let conn = rusqlite::Connection::open(&tmp)
+            .map_err(|e| format!("open sqlite temp {}: {e}", tmp.display()))?;
+        conn.execute_batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA journal_mode = DELETE;
+             PRAGMA auto_vacuum = NONE;
+             CREATE TABLE t (
+               id INTEGER PRIMARY KEY,
+               dept TEXT NOT NULL,
+               region TEXT NOT NULL,
+               score INTEGER NOT NULL,
+               amount REAL NOT NULL,
+               active INTEGER NOT NULL,
+               ts INTEGER NOT NULL,
+               note TEXT NOT NULL
+             );",
+        )
+        .map_err(|e| format!("sqlite schema: {e}"))?;
+        let text = std::str::from_utf8(csv_bytes).map_err(|e| format!("table.csv utf8: {e}"))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("sqlite tx: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO t VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+                .map_err(|e| format!("sqlite prepare: {e}"))?;
+            for line in text.lines().skip(1) {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.split(',');
+                let id: i64 = parts
+                    .next()
+                    .ok_or("csv id")?
+                    .parse()
+                    .map_err(|e| format!("csv id: {e}"))?;
+                let dept = parts.next().ok_or("csv dept")?;
+                let region = parts.next().ok_or("csv region")?;
+                let score: i64 = parts
+                    .next()
+                    .ok_or("csv score")?
+                    .parse()
+                    .map_err(|e| format!("csv score: {e}"))?;
+                let amount: f64 = parts
+                    .next()
+                    .ok_or("csv amount")?
+                    .parse()
+                    .map_err(|e| format!("csv amount: {e}"))?;
+                let active: i64 = i64::from(parts.next().ok_or("csv active")? == "true");
+                let ts: i64 = parts
+                    .next()
+                    .ok_or("csv ts")?
+                    .parse()
+                    .map_err(|e| format!("csv ts: {e}"))?;
+                let note = parts.next().ok_or("csv note")?;
+                stmt.execute(rusqlite::params![
+                    id, dept, region, score, amount, active, ts, note
+                ])
+                .map_err(|e| format!("sqlite insert: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("sqlite commit: {e}"))?;
+    }
+    let bytes = fs::read(&tmp).map_err(|e| format!("read sqlite temp: {e}"))?;
+    let _ = fs::remove_file(&tmp);
+    Ok(bytes)
+}
 
 fn gen_logs_json(count: usize) -> Vec<u8> {
     let mut rng = Rng::new(0x1001);

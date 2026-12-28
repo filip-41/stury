@@ -501,6 +501,39 @@ stury --sql --null-missing-columns --to parquet -o all_cities.parquet \
   'SELECT * FROM _' q1.csv q2.csv
 ```
 
+### Querying SQLite, Avro OCF, and Apache ORC
+
+In addition to CSV, Parquet, and Arrow IPC, `stury` reads **SQLite 3** (`.sqlite`, `.sqlite3`, `.db`), **Apache Avro 1.11.1 OCF** (`.avro`), and **Apache ORC v0.12** (`.orc`) directly:
+
+```sh
+# Zero-import multi-table SQL join over an existing SQLite database
+stury --sql '
+SELECT u.name, COUNT(*) AS orders
+FROM orders AS o
+JOIN users AS u ON u.id = o.user_id
+GROUP BY u.name
+ORDER BY orders DESC
+' --table app.sqlite
+
+# Inspect and query Avro OCF (null, deflate, snappy, zstandard codecs)
+stury inspect events.avro
+stury --sql 'SELECT level, COUNT(*) FROM _ GROUP BY level' events.avro
+
+# Query Apache ORC v0.12 with stripe zone-map pruning and predicate pushdown
+stury inspect warehouse.orc
+stury --sql 'SELECT region, SUM(amount) FROM _ WHERE year = 2026 GROUP BY region' warehouse.orc
+
+# Convert any tabular source to Avro or ORC
+stury fmt --to avro events.ndjson -o events.avro
+stury fmt --to orc events.ndjson -o events.orc
+```
+
+Notes and current limits:
+
+- **SQLite:** pure-Rust read-only B-tree reader (`--sheet TABLE` selects one table; virtual tables are unsupported and generated columns read as `NULL`). If a non-empty `-wal` sibling file is present, `stury` prints a notice to stderr because uncommitted WAL frames are not replayed (suppressed automatically in `serve` and `mcp` modes).
+- **Avro OCF:** recursive records, schema aliases, and the `duration` logical type are not yet supported.
+- **ORC v0.12:** stripe zone-map pruning and predicate pushdown are active; `MAP`/`UNION` writers and row-index/Bloom pruning are not yet implemented.
+
 ## See also
 
 - [CLI reference](../cli.md) for all SQL, CSV, spreadsheet, and output flags

@@ -1,0 +1,621 @@
+//! Streaming Apache Avro 1.11.1 OCF readers ([`AvroFileSource`], [`AvroStreamReader`]) backed
+//! by a single shared [`BlockReaderState`] with precomputed projection plans and 64 KiB read-ahead.
+
+#![forbid(unsafe_code)]
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::host::{ByteRead, CancelToken, NeverCancel, ReadAt};
+use crate::model::SourceError;
+use crate::model::columnar::{
+    BATCH_SIZE, LogicalType, MorselSource, OwnedBatch, VariantSubtreeEncoder, VectorBatch,
+};
+
+use super::codec::{AvroCursor, ColBuilder, MAX_ZERO_BYTE_ELEMS, min_encoded_size};
+use super::container::{
+    AvroFileMeta, BudgetLease, ReadAtCursor, parse_avro_header_stream, read_avro_header,
+    read_next_block, read_next_block_from_cursor, skip_and_verify_next_block,
+    skip_and_verify_next_block_cursor,
+};
+use super::schema::AvroType;
+use super::{AvroError, AvroReadOptions, ensure};
+
+struct ActiveBlock {
+    data: Vec<u8>,
+    pos_cursor: usize,
+    rows_left: usize,
+}
+
+/// Precomputed per-reader projection plan avoiding per-batch allocations and per-cell
+/// `as_nullable_union()` checks.
+struct ProjPlan {
+    proj: Vec<usize>,
+    unique_cols: Vec<usize>,
+    col_to_builder: Vec<Option<usize>>,
+    proj_to_unique: Vec<usize>,
+    use_counts: Vec<usize>,
+    field_null_idx: Vec<Option<u8>>,
+    logical_schema: Vec<LogicalType>,
+}
+
+impl ProjPlan {
+    fn build(meta: &AvroFileMeta, projection: Option<&[usize]>) -> Result<Self, AvroError> {
+        let num_cols = num_schema_cols(meta);
+        let proj = match projection {
+            Some(p) => {
+                for &idx in p {
+                    if idx >= num_cols {
+                        return Err(AvroError::InvalidArgument(
+                            "avro projection column index out of bounds",
+                        ));
+                    }
+                }
+                p.to_vec()
+            }
+            None => (0..num_cols).collect(),
+        };
+        let mut unique_cols = Vec::with_capacity(proj.len());
+        let mut col_to_builder = alloc::vec![None; num_cols];
+        let mut proj_to_unique = Vec::with_capacity(proj.len());
+        for &ci in &proj {
+            if let Some(bi) = col_to_builder[ci] {
+                proj_to_unique.push(bi);
+            } else {
+                let bi = unique_cols.len();
+                unique_cols.push(ci);
+                col_to_builder[ci] = Some(bi);
+                proj_to_unique.push(bi);
+            }
+        }
+        let mut use_counts = alloc::vec![0usize; unique_cols.len()];
+        for &ui in &proj_to_unique {
+            use_counts[ui] += 1;
+        }
+        let mut field_null_idx = Vec::with_capacity(num_cols);
+        for ci in 0..num_cols {
+            let ty = col_type_at(meta, ci);
+            field_null_idx.push(ty.as_nullable_union().map(|(ni, _)| ni));
+        }
+        let logical_schema = proj
+            .iter()
+            .map(|&ci| col_type_at(meta, ci).logical_type())
+            .collect();
+        Ok(Self {
+            proj,
+            unique_cols,
+            col_to_builder,
+            proj_to_unique,
+            use_counts,
+            field_null_idx,
+            logical_schema,
+        })
+    }
+
+    #[inline]
+    fn is_empty_proj(&self) -> bool {
+        self.proj.is_empty()
+    }
+}
+
+fn num_schema_cols(meta: &AvroFileMeta) -> usize {
+    match &meta.schema.root {
+        AvroType::Record(r) => r.fields.len(),
+        _ => 1,
+    }
+}
+
+fn col_type_at(meta: &AvroFileMeta, idx: usize) -> &AvroType {
+    match &meta.schema.root {
+        AvroType::Record(r) => &r.fields[idx].schema,
+        other => other,
+    }
+}
+
+fn check_block_count(
+    meta: &AvroFileMeta,
+    count: usize,
+    block_len: usize,
+    max_depth: usize,
+    zero_byte_elems: &mut usize,
+) -> Result<(), AvroError> {
+    let min_row = min_encoded_size(&meta.schema.root, 0, max_depth);
+    if let Some(max_count) = block_len.checked_div(min_row) {
+        ensure(
+            count <= max_count,
+            "Avro block object count exceeds decompressed block size",
+        )?;
+    } else {
+        *zero_byte_elems = zero_byte_elems
+            .checked_add(count)
+            .filter(|&n| n <= MAX_ZERO_BYTE_ELEMS)
+            .ok_or(AvroError::OutOfMemory)?;
+    }
+    Ok(())
+}
+
+/// Shared block-draining state machine reused by [`AvroStreamReader`], [`AvroFileSource`], and
+/// [`read_avro_file`].
+struct BlockReaderState {
+    offset: u64,
+    cumulative: usize,
+    zero_byte_elems: usize,
+    comp_buf: Vec<u8>,
+    comp_hwm: usize,
+    raw_buf: Vec<u8>,
+    raw_hwm: usize,
+    read_ahead: Vec<u8>,
+    lease: BudgetLease,
+    active: Option<ActiveBlock>,
+    seq: u64,
+    done: bool,
+    enc: VariantSubtreeEncoder,
+    meta_scratch: Vec<u8>,
+    payload_scratch: Vec<u8>,
+}
+
+impl BlockReaderState {
+    fn new(start_offset: u64, opts: &AvroReadOptions) -> Self {
+        Self {
+            offset: start_offset,
+            cumulative: 0,
+            zero_byte_elems: 0,
+            comp_buf: Vec::new(),
+            comp_hwm: 0,
+            raw_buf: Vec::new(),
+            raw_hwm: 0,
+            read_ahead: Vec::new(),
+            lease: BudgetLease::new(opts.budget.as_ref()),
+            active: None,
+            seq: 0,
+            done: false,
+            enc: VariantSubtreeEncoder::new(),
+            meta_scratch: Vec::new(),
+            payload_scratch: Vec::new(),
+        }
+    }
+
+    fn decode_active_chunk(
+        &mut self,
+        meta: &AvroFileMeta,
+        plan: &ProjPlan,
+        opts: &AvroReadOptions,
+        out: &mut VectorBatch<'static>,
+    ) -> Result<usize, AvroError> {
+        let blk = self.active.as_mut().expect("active block checked");
+        let take = blk.rows_left.min(BATCH_SIZE);
+        let seq = self.seq;
+        self.seq += 1;
+
+        if plan.is_empty_proj() {
+            blk.rows_left -= take;
+            *out = VectorBatch::dense(Vec::new(), take, seq);
+            return Ok(take);
+        }
+
+        let mut builders = Vec::with_capacity(plan.unique_cols.len());
+        for &ci in &plan.unique_cols {
+            builders.push(ColBuilder::new(
+                col_type_at(meta, ci),
+                take,
+                opts.budget.clone(),
+            )?);
+        }
+
+        let mut cur = AvroCursor::with_zero_byte_budget(
+            &blk.data[blk.pos_cursor..],
+            opts.max_depth,
+            self.zero_byte_elems,
+        );
+        let record_fields = meta.schema.column_types();
+        let mut consumed_bytes = 0usize;
+        for _ in 0..take {
+            if !record_fields.is_empty() {
+                for (ci, field) in record_fields.iter().enumerate() {
+                    if let Some(bi) = plan.col_to_builder[ci] {
+                        builders[bi].push_datum_with_scratch(
+                            &mut cur,
+                            &field.schema,
+                            plan.field_null_idx[ci],
+                            &mut self.enc,
+                            &mut self.meta_scratch,
+                            &mut self.payload_scratch,
+                        )?;
+                    } else {
+                        cur.skip_value(&field.schema, 0)?;
+                    }
+                }
+            } else {
+                let root = &meta.schema.root;
+                if let AvroType::Record(_) = root {
+                    // 0-field record: nothing to read or skip.
+                } else if let Some(bi) = plan.col_to_builder[0] {
+                    builders[bi].push_datum_with_scratch(
+                        &mut cur,
+                        root,
+                        plan.field_null_idx[0],
+                        &mut self.enc,
+                        &mut self.meta_scratch,
+                        &mut self.payload_scratch,
+                    )?;
+                } else {
+                    cur.skip_value(root, 0)?;
+                }
+            }
+            consumed_bytes = blk.data.len() - blk.pos_cursor - cur.remaining();
+        }
+        self.zero_byte_elems = cur.zero_byte_elems();
+        blk.pos_cursor += consumed_bytes;
+        blk.rows_left -= take;
+
+        let mut finished = Vec::with_capacity(builders.len());
+        for b in builders {
+            finished.push(Some(b.finish()?));
+        }
+        let mut built_cols = Vec::with_capacity(plan.proj_to_unique.len());
+        let mut rem_uses = plan.use_counts.clone();
+        for &ui in &plan.proj_to_unique {
+            rem_uses[ui] -= 1;
+            if rem_uses[ui] == 0 {
+                built_cols.push(finished[ui].take().unwrap());
+            } else {
+                built_cols.push(finished[ui].as_ref().unwrap().clone());
+            }
+        }
+        *out = VectorBatch::dense(built_cols, take, seq);
+        Ok(take)
+    }
+
+    fn finish_empty_active(&mut self, skip_trailing_check: bool) -> Result<(), AvroError> {
+        if let Some(mut blk) = self.active.take() {
+            if !skip_trailing_check {
+                ensure(
+                    blk.pos_cursor == blk.data.len(),
+                    "trailing unconsumed bytes in Avro data block",
+                )?;
+            }
+            blk.data.clear();
+            self.raw_buf = blk.data;
+        }
+        Ok(())
+    }
+
+    fn next_batch_from_reader(
+        &mut self,
+        reader: &mut dyn ByteRead,
+        meta: &AvroFileMeta,
+        plan: &ProjPlan,
+        opts: &AvroReadOptions,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, AvroError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AvroError::Cancelled);
+            }
+            if let Some(ref blk) = self.active {
+                if blk.rows_left > 0 {
+                    self.decode_active_chunk(meta, plan, opts, out)?;
+                    return Ok(true);
+                }
+                self.finish_empty_active(plan.is_empty_proj())?;
+            }
+            if self.done {
+                return Ok(false);
+            }
+            let next = if plan.is_empty_proj() {
+                skip_and_verify_next_block(reader, meta, opts, cancel)?
+            } else {
+                read_next_block(
+                    reader,
+                    meta,
+                    opts,
+                    &mut self.cumulative,
+                    &mut self.comp_buf,
+                    &mut self.raw_buf,
+                    cancel,
+                )?
+            };
+            match next {
+                Some(0) => continue,
+                Some(count) => {
+                    if !plan.is_empty_proj() {
+                        check_block_count(
+                            meta,
+                            count,
+                            self.raw_buf.len(),
+                            opts.max_depth,
+                            &mut self.zero_byte_elems,
+                        )?;
+                    }
+                    self.active = Some(ActiveBlock {
+                        data: core::mem::take(&mut self.raw_buf),
+                        pos_cursor: 0,
+                        rows_left: count,
+                    });
+                }
+                None => {
+                    self.done = true;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    fn next_batch_from_read_at(
+        &mut self,
+        reader: &dyn ReadAt,
+        meta: &AvroFileMeta,
+        plan: &ProjPlan,
+        opts: &AvroReadOptions,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, AvroError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AvroError::Cancelled);
+            }
+            if let Some(ref blk) = self.active {
+                if blk.rows_left > 0 {
+                    self.decode_active_chunk(meta, plan, opts, out)?;
+                    return Ok(true);
+                }
+                self.finish_empty_active(plan.is_empty_proj())?;
+            }
+            if self.done {
+                return Ok(false);
+            }
+            let mut cur =
+                ReadAtCursor::with_buf(reader, self.offset, core::mem::take(&mut self.read_ahead));
+            let next = if plan.is_empty_proj() {
+                skip_and_verify_next_block_cursor(&mut cur, meta, opts, cancel)
+            } else {
+                read_next_block_from_cursor(
+                    &mut cur,
+                    meta,
+                    opts,
+                    &mut self.cumulative,
+                    &mut self.comp_buf,
+                    &mut self.comp_hwm,
+                    &mut self.raw_buf,
+                    &mut self.raw_hwm,
+                    &mut self.lease,
+                    cancel,
+                )
+            };
+            self.offset = cur.position();
+            self.read_ahead = cur.into_buf();
+            let next = next?;
+            match next {
+                Some(0) => continue,
+                Some(count) => {
+                    if !plan.is_empty_proj() {
+                        check_block_count(
+                            meta,
+                            count,
+                            self.raw_buf.len(),
+                            opts.max_depth,
+                            &mut self.zero_byte_elems,
+                        )?;
+                    }
+                    self.active = Some(ActiveBlock {
+                        data: core::mem::take(&mut self.raw_buf),
+                        pos_cursor: 0,
+                        rows_left: count,
+                    });
+                }
+                None => {
+                    self.done = true;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+/// Sequential streaming reader over any [`ByteRead`] producing 2,048-row [`OwnedBatch`]es.
+pub struct AvroStreamReader<R: ByteRead> {
+    reader: R,
+    meta: AvroFileMeta,
+    opts: AvroReadOptions,
+    plan: ProjPlan,
+    state: BlockReaderState,
+}
+
+impl<R: ByteRead> AvroStreamReader<R> {
+    /// Opens an Avro OCF stream, validating magic, metadata header, schema, and sync marker.
+    pub fn try_new(mut reader: R, opts: AvroReadOptions) -> Result<Self, AvroError> {
+        let meta = parse_avro_header_stream(&mut reader, &opts)?;
+        let plan = ProjPlan::build(&meta, opts.projection.as_deref())?;
+        let state = BlockReaderState::new(0, &opts);
+        Ok(Self {
+            reader,
+            meta,
+            opts,
+            plan,
+            state,
+        })
+    }
+
+    /// Returns parsed container header metadata.
+    #[inline]
+    #[must_use]
+    pub const fn meta(&self) -> &AvroFileMeta {
+        &self.meta
+    }
+
+    /// Returns projected columnar logical types.
+    #[inline]
+    #[must_use]
+    pub fn logical_schema(&self) -> &[LogicalType] {
+        &self.plan.logical_schema
+    }
+
+    /// Reads the next batch of up to 2,048 rows, returning `Ok(None)` at clean EOF.
+    pub fn next_batch_with_cancel(
+        &mut self,
+        cancel: &dyn CancelToken,
+    ) -> Result<Option<OwnedBatch>, AvroError> {
+        let mut out = VectorBatch::dense(Vec::new(), 0, 0);
+        if self.state.next_batch_from_reader(
+            &mut self.reader,
+            &self.meta,
+            &self.plan,
+            &self.opts,
+            &mut out,
+            cancel,
+        )? {
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Reads the next batch with no cancellation token.
+    pub fn next_batch(&mut self) -> Result<Option<OwnedBatch>, AvroError> {
+        self.next_batch_with_cancel(&NeverCancel)
+    }
+
+    /// Counts blocks and total rows by scanning block headers and verifying sync markers without
+    /// decompressing payloads (fast path for `inspect`).
+    pub fn count_blocks_and_rows(
+        &mut self,
+        cancel: &dyn CancelToken,
+    ) -> Result<(u64, u64), AvroError> {
+        let (mut blocks, mut rows) = (0u64, 0u64);
+        while let Some(count) =
+            skip_and_verify_next_block(&mut self.reader, &self.meta, &self.opts, cancel)?
+        {
+            blocks = blocks.saturating_add(1);
+            rows = rows.saturating_add(count as u64);
+        }
+        Ok((blocks, rows))
+    }
+}
+
+/// [`ReadAt`]-backed Avro OCF [`MorselSource`].
+pub struct AvroFileSource {
+    reader: Arc<dyn ReadAt>,
+    meta: Arc<AvroFileMeta>,
+    opts: AvroReadOptions,
+    plan: ProjPlan,
+    claimed: AtomicBool,
+}
+
+/// Worker state for [`AvroFileSource`].
+pub struct AvroWorkerState {
+    inner: BlockReaderState,
+}
+
+impl AvroFileSource {
+    /// Opens an Avro OCF file from a [`ReadAt`] reader, parsing only the header up front.
+    pub fn new(reader: Arc<dyn ReadAt>, opts: AvroReadOptions) -> Result<Self, AvroError> {
+        let meta = Arc::new(read_avro_header(reader.as_ref(), &opts)?);
+        Self::from_meta(reader, meta, opts)
+    }
+
+    /// Constructs an [`AvroFileSource`] reusing an already-parsed [`AvroFileMeta`] header.
+    pub fn from_meta(
+        reader: Arc<dyn ReadAt>,
+        meta: Arc<AvroFileMeta>,
+        opts: AvroReadOptions,
+    ) -> Result<Self, AvroError> {
+        let plan = ProjPlan::build(&meta, opts.projection.as_deref())?;
+        Ok(Self {
+            reader,
+            meta,
+            opts,
+            plan,
+            claimed: AtomicBool::new(false),
+        })
+    }
+
+    /// Returns parsed OCF container metadata.
+    #[inline]
+    #[must_use]
+    pub fn meta(&self) -> &AvroFileMeta {
+        &self.meta
+    }
+
+    /// Returns projected columnar logical types.
+    #[inline]
+    #[must_use]
+    pub fn logical_schema(&self) -> &[LogicalType] {
+        &self.plan.logical_schema
+    }
+}
+
+impl MorselSource<'static> for AvroFileSource {
+    type Morsel = ();
+    type WorkerState = AvroWorkerState;
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.plan.logical_schema
+    }
+
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        1
+    }
+
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        (!self.claimed.swap(true, Ordering::AcqRel)).then_some(())
+    }
+
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        AvroWorkerState {
+            inner: BlockReaderState::new(self.meta.data_offset, &self.opts),
+        }
+    }
+
+    fn next_batch(
+        &self,
+        _morsel: &mut Self::Morsel,
+        state: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        state
+            .inner
+            .next_batch_from_read_at(
+                self.reader.as_ref(),
+                &self.meta,
+                &self.plan,
+                &self.opts,
+                out,
+                cancel,
+            )
+            .map_err(SourceError::from)
+    }
+}
+
+/// Convenience helper reading all batches from an Avro OCF [`ReadAt`] reader.
+pub fn read_avro_file(
+    reader: Arc<dyn ReadAt>,
+    opts: AvroReadOptions,
+    cancel: &dyn CancelToken,
+) -> Result<(AvroFileMeta, Vec<OwnedBatch>), AvroError> {
+    let meta = read_avro_header(reader.as_ref(), &opts)?;
+    let plan = ProjPlan::build(&meta, opts.projection.as_deref())?;
+    let mut state = BlockReaderState::new(meta.data_offset, &opts);
+    let mut batches = Vec::new();
+    loop {
+        let mut batch = VectorBatch::dense(Vec::new(), 0, 0);
+        if !state.next_batch_from_read_at(
+            reader.as_ref(),
+            &meta,
+            &plan,
+            &opts,
+            &mut batch,
+            cancel,
+        )? {
+            break;
+        }
+        batches.push(batch);
+    }
+    Ok((meta, batches))
+}

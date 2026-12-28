@@ -890,6 +890,37 @@ impl JqVm<'_, '_, '_, '_, '_> {
     #[cold]
     #[inline(never)]
     fn exec_sq_inputs(&mut self, pc: usize) -> Result<Option<(usize, bool)>, JqEvalError> {
+        if self.s.st.input_cursor > 0
+            && self
+                .hooks
+                .next_input
+                .as_deref()
+                .is_some_and(super::JqInputSource::supports_rewind)
+        {
+            if self
+                .s
+                .st
+                .forks
+                .iter()
+                .any(|(k, _)| matches!(k, ForkKind::Inputs(_)))
+            {
+                return Err(eval_err(
+                    JqEvalErrorKind::NestedSqInputs,
+                    "nested sq inputs cannot rewind a streaming source",
+                ));
+            }
+            let rewound = self
+                .hooks
+                .next_input
+                .as_deref_mut()
+                .expect("checked Some")
+                .rewind();
+            match rewound {
+                Ok(true) => self.s.st.input_cursor = 0,
+                Ok(false) => {}
+                Err(msg) => return Ok(Some((self.throw_or_cancel(msg)?, false))),
+            }
+        }
         match self.pull_next_input() {
             Ok(Some((v, maybe_more))) => {
                 if maybe_more {
@@ -1092,10 +1123,18 @@ impl JqVm<'_, '_, '_, '_, '_> {
             Op::Halt => {
                 let (code, message) = if (instr.flags & HALT_WITH_VALUE) != 0 {
                     let (ch, vh) = self.pop2();
-                    (
-                        handle_as_f64(ch, self.store).unwrap_or(5.0) as i32,
-                        self.format_val_or_short(vh),
-                    )
+                    let code = (handle_as_f64(ch, self.store).unwrap_or(5.0) as i32).max(0);
+                    let uvh = unbox_primitive(vh, self.store);
+                    let msg = if uvh == VH::NULL {
+                        String::new()
+                    } else if let Some(s) = self.store.str_ref(&uvh) {
+                        String::from(s)
+                    } else {
+                        let mut s = self.format_val_or_short(uvh);
+                        s.push('\n');
+                        s
+                    };
+                    (code, msg)
                 } else {
                     (0, String::new())
                 };

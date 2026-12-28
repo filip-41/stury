@@ -69,11 +69,11 @@ $ stury --jq -c '.services[]' fixed.yaml | stury --from ndjson --sql --with owne
 
 | Area | What stury supports | Read more |
 | --- | --- | --- |
-| **23 format IDs (17 groups)** | JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON-seq, YAML, TOML, HCL, INI, dotenv, `.properties`, Lua, XML, HTML5, CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX/ODS, and experimental `.sty` | [Formats](#formats) |
+| **30 format IDs (23 groups)** | JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON-seq, logfmt/CLF, YAML, TOML, HCL, INI, dotenv, `.properties`, Lua, XML, HTML5, Markdown, CSV/TSV, CBOR, MessagePack, Protobuf/Textproto, SQLite 3, Arrow IPC, Avro OCF, ORC, Parquet, XLSX/ODS, and experimental `.sty` | [Formats](#formats) |
 | **7 query languages** | `jq 1.8.2` (default; configurable in `stury.toml`), [`sq`](docs/sq/README.md), SQL (joins, windows, `SUMMARIZE`), JSONPath, XPath 1.0, CSS selectors, and `~peg` grammars, mixable inline via `~lang{...}` | [Query & mix](#query-across-formats-and-mix-languages) |
-| **Lossless edits & 3-way merge** | Byte-preserving edits across 12 config/markup formats (plus `.xlsx`/`.ods` spreadsheets) keep comments, indentation, key order, CRLF, and untouched formulas intact; streaming `stury rewrite --html`; formatting-preserving 3-way `stury merge` across 11 text formats (plus semantic merge for HTML/CBOR/MsgPack/NDJSON) with Git driver mode | [Edit & merge](#edit-configs-and-spreadsheets-without-breaking-diffs) |
+| **Lossless edits & 3-way merge** | Byte-preserving edits across 13 config/markup formats (including HTML5 and Textproto, plus `.xlsx`/`.ods` spreadsheets) keep comments, indentation, key order, CRLF, and untouched formulas intact; streaming `stury rewrite --html`; formatting-preserving 3-way `stury merge` across 12 text formats (plus semantic merge for HTML/CBOR/MsgPack/NDJSON) with Git driver mode | [Edit & merge](#edit-configs-and-spreadsheets-without-breaking-diffs) |
 | **Schemas & CI checks** | JSON Schema (100% required pass rate across all 5 drafts, `4,941/4,941`), XSD 1.0, XML DTD, SQL DDL, breaking-change detection (`impact`/`migrate`), `infer`, `codegen`, `stury.toml`, baselines, and SARIF/JUnit reports | [CI & schemas](#validate-configs-and-catch-breaking-schemas-in-ci) |
-| **Logs, streams & automation** | Parallel execution with `--max-memory` spill, `--quarantine` for bad rows, `.gz`/`.zst`/`.lz4`/`.bz2`/`.xz` decompression and `--compress`, `--repl`, `--follow`, `stury serve`, `stury mcp` (11 tools), and experimental `.dbsty/` local storage | [Logs, streams & automation](#handle-dirty-logs-live-streams-and-automation) |
+| **Logs, streams & automation** | Parallel execution with `--max-memory` spill, `--quarantine` for bad rows, `.gz`/`.zst`/`.lz4`/`.bz2`/`.xz` decompression and `--compress`, `--repl`, `--follow`, `stury serve`, `stury mcp` (13 tools), and experimental `.dbsty/` local storage | [Logs, streams & automation](#handle-dirty-logs-live-streams-and-automation) |
 | **Libraries & bindings** | `no_std + alloc` Rust crate (with `#[derive(SturyDecode, SturyEncode, SturyModel)]` and opt-in `serde`), free-threaded Python wheel with Arrow PyCapsule, C99/C++11 ABI (94 symbols), and Wasm SIMD / WASI | [Library, Python, C & Wasm](#library-python-c-abi-and-webassembly) |
 
 ## Install
@@ -130,7 +130,7 @@ $ stury -R --peg 'line <- { ip: [0-9.]+, " ", method: [A-Z]+, " ", status: [0-9]
 
 ### Edit configs and spreadsheets without breaking diffs
 
-`stury edit` updates values in 12 text, markup, and config formats (JSON, JSONC, JSON5, YAML, TOML, XML, HTML5, HCL, INI, dotenv, `.properties`, and Lua) by rewriting only the changed byte spans. Comments, indentation, key order, quote styles, BOM, and CRLF line endings stay untouched.
+`stury edit` updates values in 13 text, markup, and config formats (JSON, JSONC, JSON5, YAML, TOML, XML, HTML5, HCL, INI, dotenv, `.properties`, Lua, and Textproto) by rewriting only the changed byte spans. Comments, indentation, key order, quote styles, BOM, and CRLF line endings stay untouched.
 
 The same command edits `.xlsx`, `.xlsm`, and `.ods` spreadsheets using A1 cell paths (such as `.A1 = 42` or `.Sheet2.B2 = "=SUM(A1:A5)"`), keeping untouched formulas and styles intact and clearing stale `calcChain.xml` entries. For large HTML5 streams, `stury rewrite --html` applies CSS-selector rules in constant memory. For branches that touched the same config file, `stury merge` performs a semantic 3-way merge that works standalone or as a Git merge driver (`--git`).
 
@@ -211,7 +211,7 @@ $ stury inspect access.sty
 
 Keep batch jobs running past broken rows with `--skip-bad`, `--quarantine`, `--max-bad-rows`, and `--max-bad-ratio`. `stury` decompresses `.gz`, `.zst`, `.lz4`, `.bz2`, and `.xz` files automatically, writes compressed output with `--compress`, transcodes non-UTF-8 inputs via `--encoding`, and scales across cores within `--max-memory`.
 
-For interactive or long-running workflows, `stury` ships with `--repl` for exploring files, `--follow` for tailing rotating logs, `stury serve` for a warm RPC daemon, `stury mcp` (11 tools with workspace-jailed file paths) for AI assistants, and `stury db` for experimental `.dbsty/` local analytical and full-text search databases.
+For interactive or long-running workflows, `stury` ships with `--repl` for exploring files, `--follow` for tailing rotating logs, `stury serve` for a warm RPC daemon, `stury mcp` (13 tools with workspace-jailed file paths) for AI assistants, and `stury db` for experimental `.dbsty/` local analytical and full-text search databases.
 
 Guides: [Logs & streams](docs/guides/logs-and-streams.md) · [MCP server](docs/guides/mcp.md) · [REPL & `serve` daemon](docs/guides/repl-and-daemon.md) · [Local `.dbsty/` database](docs/guides/local-database.md)
 
@@ -224,7 +224,7 @@ $ stury --explain-analyze --sql "SELECT region, SUM(amount) FROM input GROUP BY 
 $ stury --repl data.json                       # interactive REPL (:lang, :to, :load, :schema)
 $ stury --follow --jq 'select(.level == "ERR")' app.ndjson
 $ stury serve --socket /tmp/stury.sock         # warm RPC daemon (or --stdio)
-$ stury mcp                                    # MCP stdio server (11 tools + workspace-jailed paths)
+$ stury mcp                                    # MCP stdio server (13 tools + workspace-jailed paths)
 $ stury db init store.dbsty && stury db import store.dbsty events events.parquet
 $ stury db index create store.dbsty events idx_msg --search --cols message
 $ stury --sql "SELECT id FROM events WHERE search(message, 'timeout')" store.dbsty
@@ -236,26 +236,32 @@ $ stury --sql "SELECT id FROM events WHERE search(message, 'timeout')" store.dbs
 
 ## Formats
 
-All 23 format IDs (17 format groups) support validation, parsing, writing, inspection, and cross-format conversion. Three extra `--to` targets render human-readable output: `table`, `markdown`, and `raw`.
+All 30 format IDs (23 format groups) support validation, parsing, writing, inspection, and cross-format conversion. Two extra `--to` targets render human-readable output: `table` and `raw`.
 
 <details>
-<summary>Full format matrix (17 format groups / 23 format IDs)</summary>
+<summary>Full format matrix (23 format groups / 30 format IDs)</summary>
 
 | Format family | `--from` / `--to` IDs | Lossless edit | Notes |
 | --- | --- | --- | --- |
 | JSON | `json`, `jsonc`, `json5`, `ndjson`, `json-seq` | JSON, JSONC, JSON5 | Parallel JSON/NDJSON scans, RFC 8785 JCS (`json:jcs`) |
+| Logfmt / CLF | `logfmt` (`clf`, `combined-log`) | Rewrite | Streaming zero-DOM `DemandSink`, Apache/Nginx CLF/Combined access logs |
 | Native `.sty` *(Experimental)* | `sty` | Optional CST slab | Columnar container with stripe pruning and VARIANT auto-shredding |
 | DSV | `csv`, `tsv` | Rewrite | Multi-offset delimiter sniffing and parallel scan |
 | Parquet | `parquet` | Rewrite | Nested `Struct`/`List`/`Map`, `DataPageV2`, Page Index, Bloom filters, parallel RowGroups |
+| ORC | `orc` | Rewrite | Apache ORC v0.12 with stripe zone maps, RLEv1/RLEv2, `DICTIONARY_V2` |
+| Avro OCF | `avro` | Rewrite | Apache Avro 1.11.1 OCF (`null`, `deflate`, `snappy`, `zstandard` codecs) |
 | Arrow IPC | `arrow`, `arrow:stream` | Rewrite | Full Arrow IPC types, zero-copy `StringView` and `arrow.parquet.variant` |
+| SQLite 3 | `sqlite` (`sqlite3`, `db`) | Read-only | Pure-Rust `ReadAt` B-tree reader (`--sheet NAME` selects table) |
 | YAML | `yaml` (1.2) | Lossless | 100% YAML 1.2 parse/reject (`402/402`; `253/256` golden JSON), anchors/aliases, expansion budgets, multi-doc |
 | TOML | `toml` (1.1), `toml:1.0` | Lossless | Native date, time, and timestamp types |
 | HCL | `hcl` | Lossless | HCL2 blocks, attributes, heredocs, templates |
 | XML | `xml` (1.0) | Lossless | Iterative stack-safe parser, namespaces, `--dtd`, sandboxed `--xinclude` |
 | HTML | `html` (HTML5) | Lossless + streaming | CSS/XPath queries, `stury edit`, and streaming `stury rewrite --html` |
+| Markdown | `markdown` (`md`) | Rewrite | CommonMark / GFM markup tree, raw frontmatter, style facts, GFM table output |
 | Spreadsheets | `xlsx`, `ods` | Cell writeback | CLI `stury edit`/`patch` and Rust `patch_workbook`, formula evaluation |
 | CBOR | `cbor` | Rewrite | Deterministic writer, semantic tags, multi-doc |
 | MessagePack | `msgpack` | Rewrite | Ext and timestamp types, multi-doc |
+| Protobuf / Textproto | `protobuf` (`pb`), `textproto` | Lossless (textproto) | `.proto` proto2/proto3 schema, schemaless wire fallback, lossless TextFormat CST |
 | INI / Dotenv / Properties / Lua | `ini`, `dotenv`, `properties`, `lua` | Lossless | `--expand-env` for dotenv |
 
 </details>
@@ -313,7 +319,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for all 85 cases, M5 Max instructio
 
 ### Safety and verification
 
-- **Isolated `unsafe`:** 250 direct `#![forbid(unsafe_code)]` attributes cover 331 of 450 files in `src/` via module inheritance, including all of `ops/`, `lang/`, `ir/`, `api.rs`, `serde_bridge.rs`, and 14 of 17 format modules (only `csv` and `json` contain `unsafe` blocks; 43 of 450 `src/` files total). The remaining `unsafe` code (SIMD kernels, hot JSON/CSV pointer loops, columnar/sort/compression internals, host concurrency, and FFI) denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and is checked with AddressSanitizer, ThreadSanitizer, `PROT_NONE` guard-page tests, and Miri (Stacked Borrows and Tree Borrows, with `-Zmiri-strict-provenance` on Tree Borrows).
+- **Isolated `unsafe`:** 287 direct `#![forbid(unsafe_code)]` attributes cover 375 of 494 files in `src/` via module inheritance, including all of `ops/`, `lang/`, `ir/`, `api.rs`, `serde_bridge.rs`, and 20 of 23 format modules (only `csv` and `json` contain `unsafe` blocks; 43 of 494 `src/` files total). The remaining `unsafe` code (SIMD kernels, hot JSON/CSV pointer loops, columnar/sort/compression internals, host concurrency, and FFI) denies `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`, and is checked with AddressSanitizer, ThreadSanitizer, `PROT_NONE` guard-page tests, and Miri (Stacked Borrows and Tree Borrows, with `-Zmiri-strict-provenance` on Tree Borrows).
 - **Portability:** Tested on Linux, macOS, Windows, MSRV `1.89.0`, and 14 WebAssembly/WASI build configurations across 2 targets (`wasm32-unknown-unknown`, `wasm32-wasip1` via `wasmtime`).
 - **Fuzzing and simulation:** 24 libFuzzer targets cover parsers, writers, CST editing, compression, schemas, and storage, alongside seeded VOPR crash-recovery simulation for `.dbsty/`.
 - **Conformance:** Checked against `jq 1.8.2`, DuckDB, JSONTestSuite, yaml-test-suite, toml-test, JSON-Schema-Test-Suite, and html5lib/WPT.
@@ -415,9 +421,9 @@ With `--jq`, `stury` follows jq 1.8.2 answers, messages, and exit codes (`0`–`
 | Guide | Covers |
 | --- | --- |
 | [Coming from other tools](docs/guides/coming-from-other-tools.md) | Translating everyday commands from `yq`, `jq`, DuckDB, Miller, `qsv`, `xmllint`, `htmlq`, and `taplo` |
-| [Using stury as an MCP server](docs/guides/mcp.md) | Claude Code, Claude Desktop, and Cursor setup, all 11 tools, `dry_run`/`in_place`, and workspace path jailing |
+| [Using stury as an MCP server](docs/guides/mcp.md) | Claude Code, Claude Desktop, and Cursor setup, all 13 tools, `dry_run`/`in_place`, and workspace path jailing |
 | [3-way structural merge & Git driver](docs/guides/merge.md) | How `stury merge` works, keyed array merges (`--key`), conflict strategies, and `.gitconfig`/`.gitattributes` setup |
-| [Lossless editing](docs/guides/lossless-editing.md) | Editing 12 text/config formats plus `.xlsx`/`.ods` spreadsheets while keeping comments and formatting intact |
+| [Lossless editing](docs/guides/lossless-editing.md) | Editing 13 text/config/markup formats (including Textproto) plus `.xlsx`/`.ods` spreadsheets while keeping comments and formatting intact |
 | [CI & validation](docs/guides/ci-and-validation.md) | `stury.toml`, baselines, SARIF/GitHub/GitLab/JUnit reports, GitHub Actions, and `pre-commit` |
 | [Schemas & evolution](docs/guides/schemas-and-evolution.md) | Schema validation, `infer`, breaking-change `impact` witnesses, `migrate`, and `codegen` |
 | [Logs & streams](docs/guides/logs-and-streams.md) | NDJSON, compression, `~peg` log parsing, `--quarantine` circuit breakers, and `--follow` tailing |
@@ -432,7 +438,7 @@ With `--jq`, `stury` follows jq 1.8.2 answers, messages, and exit codes (`0`–`
 | Page | Covers |
 | --- | --- |
 | [docs/install.md](docs/install.md) | Package managers, containers, Nix, GitHub Action, pre-commit, shell completions |
-| [docs/cli.md](docs/cli.md) | All 17 subcommands, flags, formats, `stury.toml`, CI reporters, `repl`, `follow`, `serve`, `mcp` |
+| [docs/cli.md](docs/cli.md) | All 18 subcommands, flags, formats, `stury.toml`, CI reporters, `repl`, `follow`, `serve`, `mcp` |
 | [docs/stury.1](docs/stury.1) | Unix manual page (`man ./docs/stury.1`) |
 | [docs/sq/README.md](docs/sq/README.md) | `sq` language guide, expressions, joins/windows, `shape`/`check`, `update`, and builtins |
 | [docs/native.md](docs/native.md) | Native `.sty` (`STYF v1.0`) container and `.dbsty/` storage specification |

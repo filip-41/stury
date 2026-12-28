@@ -37,10 +37,14 @@ pub(crate) fn is_binary_format(fmt: FormatId) -> bool {
         FormatId::Cbor
             | FormatId::MsgPack
             | FormatId::Parquet
+            | FormatId::Orc
             | FormatId::ArrowIpc
+            | FormatId::Avro
             | FormatId::Sty
+            | FormatId::Sqlite
             | FormatId::Xlsx
             | FormatId::Ods
+            | FormatId::Protobuf
     )
 }
 
@@ -514,6 +518,9 @@ impl PeekByteRead {
     pub(crate) fn sniff_result(&mut self) -> Option<SniffResult> {
         self.0.sniff().ok()
     }
+    pub(crate) fn is_empty(&mut self) -> io::Result<bool> {
+        self.0.peek(1).map(|b| b.is_empty())
+    }
 }
 impl ByteRead for PeekByteRead {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
@@ -521,14 +528,46 @@ impl ByteRead for PeekByteRead {
     }
 }
 
-fn sniff_read_at(reader: &dyn ReadAt, len: u64, limit: usize) -> SniffResult {
+fn probe_orc_tail(reader: &dyn ReadAt, len: u64, head: &[u8]) -> bool {
+    if len < 10 || !head.starts_with(b"ORC") {
+        return false;
+    }
+    let tail_len = len.min(257) as usize;
+    let tail_off = len - tail_len as u64;
     if let Some(s) = reader.as_slice() {
+        stury::formats::detect::has_orc_postscript_tail(&s[tail_off as usize..])
+    } else {
+        let mut tail = vec![0u8; tail_len];
+        reader.read_exact_at(tail_off, &mut tail).is_ok()
+            && stury::formats::detect::has_orc_postscript_tail(&tail)
+    }
+}
+
+fn sniff_read_at(reader: &dyn ReadAt, len: u64, limit: usize) -> SniffResult {
+    let mut r = if let Some(s) = reader.as_slice() {
         let n = s.len().min(limit);
-        sniff_bytes_with_eof(&s[..n], (n as u64) >= len)
+        let head = &s[..n];
+        let mut sn = sniff_bytes_with_eof(head, (n as u64) >= len);
+        if sn.format.is_none() && (n as u64) < len && probe_orc_tail(reader, len, head) {
+            sn.format = Some(FormatId::Orc);
+            sn.confidence = stury::formats::detect::SniffConfidence::Definite;
+            sn.compression = CompressionKind::None;
+            sn.score = 100;
+        }
+        sn
     } else {
         let head = peek_read_at(reader, limit).unwrap_or_default();
-        sniff_bytes_with_eof(&head, (head.len() as u64) >= len)
-    }
+        let mut sn = sniff_bytes_with_eof(&head, (head.len() as u64) >= len);
+        if sn.format.is_none() && (head.len() as u64) < len && probe_orc_tail(reader, len, &head) {
+            sn.format = Some(FormatId::Orc);
+            sn.confidence = stury::formats::detect::SniffConfidence::Definite;
+            sn.compression = CompressionKind::None;
+            sn.score = 100;
+        }
+        sn
+    };
+    let _ = &mut r;
+    r
 }
 
 pub(crate) enum InputSource {
@@ -577,6 +616,12 @@ impl InputSource {
     pub(crate) fn sniff_info(&self) -> Option<&SniffResult> {
         match self {
             Self::Random { sniff, .. } | Self::Stream { sniff, .. } => sniff.as_ref(),
+        }
+    }
+    pub(crate) fn is_empty_input(&mut self) -> Result<bool, E> {
+        match self {
+            Self::Random { len, .. } => Ok(*len == 0),
+            Self::Stream { reader, name, .. } => reader.is_empty().map_err(|e| E::rt_at(name, e)),
         }
     }
     pub(crate) fn detect_format(
@@ -678,10 +723,21 @@ pub(crate) fn open_input_bounded(
     max_memory: Option<usize>,
     explicit_fmt: Option<FormatId>,
 ) -> Result<InputSource, E> {
-    open_input_with_opts(path, max_memory, explicit_fmt, true, None, false, true)
+    open_input_with_opts(
+        path,
+        max_memory,
+        explicit_fmt,
+        true,
+        None,
+        false,
+        true,
+        true,
+    )
 }
 
 pub(crate) fn open_input_cli(path: Option<&str>, o: &CliOptions) -> Result<InputSource, E> {
+    let emit_warnings =
+        !(o.mcp || o.serve_stdio || o.serve_socket.is_some() || o.serve_http.is_some());
     open_input_with_opts(
         path,
         o.max_memory,
@@ -690,6 +746,7 @@ pub(crate) fn open_input_cli(path: Option<&str>, o: &CliOptions) -> Result<Input
         o.encoding,
         o.encoding_lossy,
         true,
+        emit_warnings,
     )
 }
 
@@ -698,9 +755,19 @@ pub(crate) fn open_input_raw(
     max_memory: Option<usize>,
     explicit_fmt: Option<FormatId>,
 ) -> Result<InputSource, E> {
-    open_input_with_opts(path, max_memory, explicit_fmt, false, None, false, false)
+    open_input_with_opts(
+        path,
+        max_memory,
+        explicit_fmt,
+        false,
+        None,
+        false,
+        false,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_input_with_opts(
     path: Option<&str>,
     max_memory: Option<usize>,
@@ -709,6 +776,7 @@ fn open_input_with_opts(
     explicit_enc: Option<StreamEncoding>,
     lossy: bool,
     allow_decomp: bool,
+    emit_warnings: bool,
 ) -> Result<InputSource, E> {
     let force_tx = explicit_enc.is_some_and(|e| e != StreamEncoding::Auto) || lossy;
     let (std_r, name, p_opt): (Box<dyn Read + Send>, String, Option<&str>) =
@@ -737,10 +805,40 @@ fn open_input_with_opts(
                     let sn = sniff_bytes_with_eof(head, (head.len() as u64) >= len);
                     let full_sn = if sn.is_zip && (head.len() as u64) < len {
                         sniff_read_at(ra.as_ref(), len, DEFAULT_PEEK_BYTES)
+                    } else if sn.format.is_none()
+                        && (head.len() as u64) < len
+                        && probe_orc_tail(ra.as_ref(), len, head)
+                    {
+                        SniffResult {
+                            format: Some(FormatId::Orc),
+                            confidence: stury::formats::detect::SniffConfidence::Definite,
+                            compression: CompressionKind::None,
+                            encoding: stury::formats::detect::TextEncoding::Binary,
+                            is_zip: false,
+                            ambiguous: false,
+                            score: 100,
+                            alternatives: Vec::new(),
+                        }
                     } else {
                         sn
                     };
                     check_unsupported_container(head, &full_sn, p, Some(p), explicit_fmt, true)?;
+                    if emit_warnings
+                        && (full_sn.format == Some(FormatId::Sqlite)
+                            || explicit_fmt == Some(FormatId::Sqlite))
+                    {
+                        let wal_path = PathBuf::from(format!("{p}-wal"));
+                        if wal_path
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() > 0)
+                        {
+                            let _ = writeln!(
+                                io::stderr().lock(),
+                                "{}",
+                                stury::formats::sqlite::wal_companion_warning(p)
+                            );
+                        }
+                    }
                     let bin = explicit_fmt
                         .or_else(|| detect_format_from_path(Some(p)))
                         .is_some_and(is_binary_format);
@@ -1004,6 +1102,15 @@ impl AtomicFileWriter {
             }
         }
         Err(E::rt_at(path, "failed to allocate temp file"))
+    }
+
+    /// Flushes buffered bytes and calls `fsync` (`sync_all`) on the temp file before rename.
+    pub(crate) fn sync_all(&mut self) -> io::Result<()> {
+        if let Some(ref mut f) = self.file {
+            f.flush()?;
+            f.sync_all()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn commit(&mut self) -> io::Result<()> {

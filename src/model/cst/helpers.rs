@@ -9,14 +9,20 @@ use crate::model::TreeTape;
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-config"
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
 ))]
 use crate::model::cst::driver::DeleteOutcome;
 use crate::model::cst::driver::HoistedComment;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::cst::driver::Position;
 use crate::model::cst::editor::BatchEditor;
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
+))]
 use crate::model::cst::layout::DelimitedFlow;
 use crate::model::cst::layout::EditError as EE;
 #[cfg(feature = "fmt-json")]
@@ -25,7 +31,8 @@ use crate::model::cst::layout::QuoteStyle;
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-config"
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
 ))]
 use crate::model::cst::source::SourceBuf;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -37,15 +44,26 @@ use crate::model::cst::trivia::detect_indent;
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-config"
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
 ))]
 use crate::model::cst::trivia::detect_newline_style_opt;
-#[cfg(any(feature = "fmt-json", feature = "fmt-config"))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
 use crate::model::cst::trivia::{CommentEditor, CommentStyle, leading_indent_bytes};
 use crate::model::cst::trivia::{CommentPolicy, classify_item_leading};
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
+))]
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
+))]
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 #[cfg(feature = "fmt-json")]
 use crate::model::write::write_quoted_escaped_str;
@@ -63,9 +81,9 @@ macro_rules! crate_helpers {
 }
 
 crate_helpers!(
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn hex_nibble(b: u8) -> u8 = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xFF };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn synth_tok(ed: &mut BatchEditor<'_>, kind: TK, flags: u8, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, EE> = Ok(ChildId::token(ed.alloc_synth_token(kind, flags, b, l, t)?)?);
     /// Length of `pieces` with any trailing horizontal-whitespace trivia omitted.
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -79,22 +97,22 @@ crate_helpers!(
     #[cfg(feature = "fmt-json")]
     fn pre_comma_last_token(tree: &CstTree, entry_nid: NodeId, skip_tok: Option<TokenId>) -> Option<TokenId> = edge_non_skip_token(tree, entry_nid, skip_tok, true);
     fn apply_hoisted_comment(ed: &mut BatchEditor<'_>, hoisted: Option<&HoistedComment>) = if let Some(h) = hoisted { let mut c = h.pieces.clone(); c.extend_from_slice(ed.tree().leading_trivia(h.token)); ed.set_lead(h.owner, h.token, c); };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config", feature = "fmt-protobuf"))]
     fn detect_newline_with_ancestors(tree: &CstTree, cur: NodeId) -> &'static [u8] = { let mut c = cur; while !c.is_none() { if let Some(nl) = detect_newline_style_opt(tree, c) { return nl; } c = tree.parent_of(c); } b"\n" };
     #[inline] fn next_tape_sibling(tape: &TreeTape<'_>, idx: usize) -> usize = match tape.nodes().get(idx) { Some(n) if n.is_container() => idx + n.n() as usize, _ => idx + 1 };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn has_nl(trivia: &[TriviaPiece]) -> bool = trivia.iter().any(|p| p.kind() == TrK::Newline);
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn has_comment(trivia: &[TriviaPiece]) -> bool = trivia.iter().any(|p| p.kind().is_comment());
     #[cfg(feature = "fmt-yaml")]
     #[inline] fn ends_with_nl_byte(bytes: &[u8]) -> bool = matches!(bytes.last(), Some(b'\n' | b'\r'));
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config", feature = "fmt-protobuf"))]
     fn node_outer_trivia(tree: &CstTree, nid: NodeId) -> (Vec<TriviaPiece>, Vec<TriviaPiece>) = (tree.first_token(nid).map(|t| tree.leading_trivia(t).to_vec()).unwrap_or_default(), tree.last_token(nid).map(|t| tree.trailing_trivia(t).to_vec()).unwrap_or_default());
     #[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
     #[inline] fn make_indent_step(indent: usize, tab: bool) -> Vec<u8> = if tab { b"\t".to_vec() } else { vec![b' '; indent.max(1)] };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn validate_comment_ctrl(body: &str) -> Result<(), EE> = if body.bytes().any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) { Err(EE::UnspellableValue) } else { Ok(()) };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn record_token_comments_to_facts(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, tape_idx: u32) = if tree.token(tid).is_some_and(|t| t.has_comment()) { record_token_comments_to_facts_cold(tree, facts, tid, tape_idx); };
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
     fn validate_cst_bytes(bytes: &[u8], parse: impl FnOnce(SourceBuf) -> Result<CstTree, EE>, check: impl FnOnce(&CstTree) -> Result<(), EE>) -> Result<(), EE> = { let tree = parse(SourceBuf::from_utf8(bytes.to_vec()).map_err(|_| EE::InvalidResult)?).map_err(|_| EE::InvalidResult)?; check(&tree).map_err(|_| EE::InvalidResult) };
@@ -104,9 +122,9 @@ crate_helpers!(
     fn resolve_flow_index_val(tree: &CstTree, cur: NodeId, idx: usize, val_of: impl FnOnce(&CstTree, NodeId) -> Option<NodeId>) -> Result<NodeId, EE> = { let ci = DelimitedFlow::nth_item_index(tree, cur, idx).ok_or(EE::NotFound)?; val_of(tree, tree.child_node(cur, ci).ok_or(EE::InvalidTarget)?).ok_or(EE::InvalidTarget) };
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
     fn resolve_container_entry_slot(tree: &CstTree, container: NodeId, items: &[usize], first_slot: usize, end_slot: usize, pos: Position) -> Result<usize, EE> = resolve_position_in_slots(tree, items, first_slot, end_slot, pos, |t, a| { let (c, idx, _) = resolve_entry_in_container(t, a)?; (c == container).then_some(idx).ok_or(EE::InvalidTarget) });
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config", feature = "fmt-protobuf"))]
     fn delete_with_hoist(tree: &mut CstTree, container: NodeId, child_idx: usize, entry_nid: NodeId, policy: CommentPolicy, op: impl FnOnce(&mut BatchEditor<'_>, Option<&HoistedComment>) -> Result<(), EE>) -> Result<DeleteOutcome, EE> = { let deleted_first_token = tree.first_token(entry_nid); let hoisted = compute_hoisted_comment(tree, container, child_idx, entry_nid, policy); BatchEditor::run(tree, |ed| op(ed, hoisted.as_ref()))?; Ok(DeleteOutcome { deleted_first_token, hoisted }) };
-    #[cfg(any(feature = "fmt-xml", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-xml", feature = "fmt-config", feature = "fmt-protobuf"))]
     fn delete_entry_simple(tree: &mut CstTree, container: NodeId, child_idx: usize, entry_nid: NodeId, policy: CommentPolicy) -> Result<DeleteOutcome, EE> = delete_with_hoist(tree, container, child_idx, entry_nid, policy, |ed, h| { apply_hoisted_comment(ed, h); ed.remove_child(container, child_idx); Ok(()) });
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
     #[inline] fn is_noop_move(src_c: NodeId, src_idx: usize, dst_c: NodeId, ins_idx: usize) -> bool = src_c == dst_c && (ins_idx == src_idx || ins_idx == src_idx + 1);
@@ -114,7 +132,7 @@ crate_helpers!(
     #[inline] fn validate_move_pair(tree: &CstTree, src_c: NodeId, entry: NodeId, dst_c: NodeId) -> Result<(), EE> = (tree.kind_of(src_c) == tree.kind_of(dst_c) && !tree.is_ancestor_of(entry, dst_c)).then_some(()).ok_or(EE::InvalidTarget);
     #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     #[inline] fn check_depth_limit(depth: usize, max: usize) -> Result<(), EE> = if depth > max { Err(EE::Limit(crate::model::cst::CstLimitError::NodeLimitExceeded)) } else { Ok(()) };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-config"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
     fn flow_outer_trivia(ed: &mut BatchEditor<'_>, multiline: bool, ind: &[u8], nl: &[u8]) -> Result<(Vec<TriviaPiece>, Vec<TriviaPiece>), EE> = { let (mut l, mut t) = (Vec::new(), Vec::new()); if multiline { push_indent_trivia(ed, ind, &mut l)?; t.push(ed.nl(nl)?); } Ok((l, t)) };
     #[cfg(any(feature = "fmt-json", feature = "fmt-config"))]
     fn mutate_head_or_inline_comment(tree: &mut CstTree, entry: NodeId, head: bool, style: CommentStyle, pad_head: bool, body: Option<&str>) -> Result<(), EE> = if head { let (o, tok) = tree.first_token_with_owner(entry).ok_or(EE::InvalidTarget)?; let (nl, ind) = (detect_newline_with_ancestors(tree, o), leading_indent_bytes(tree, entry)); CommentEditor::mutate_head(tree, o, tok, style, &ind, nl, pad_head, body) } else { let (o, tok) = tree.last_token_with_owner(entry).ok_or(EE::InvalidTarget)?; CommentEditor::mutate_inline(tree, o, tok, style, body) };
@@ -594,7 +612,8 @@ pub(crate) fn find_next_token_in_doc(
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-config"
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
 ))]
 pub(crate) fn node_parent_and_slot(tree: &CstTree, nid: NodeId) -> Result<(NodeId, usize), EE> {
     let parent = tree.parent_of(nid);
@@ -656,7 +675,12 @@ pub(crate) fn detect_indent_step_in(
     b"  ".to_vec()
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
+))]
 pub(crate) fn record_trivia_comments_to_facts(
     tree: &CstTree,
     facts: &mut TreeFacts,
@@ -678,7 +702,12 @@ pub(crate) fn record_trivia_comments_to_facts(
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
+))]
 #[cold]
 fn record_token_comments_to_facts_cold(
     tree: &CstTree,
@@ -704,7 +733,7 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
         })
 }
 
-#[cfg(feature = "fmt-config")]
+#[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
 #[allow(dead_code)]
 mod config {
     use super::*;
@@ -1005,5 +1034,5 @@ mod config {
     pub(crate) use define_config_writer;
 }
 
-#[cfg(feature = "fmt-config")]
+#[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
 pub(crate) use config::*;

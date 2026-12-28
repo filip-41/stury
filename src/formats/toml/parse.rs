@@ -18,11 +18,11 @@ use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::diag::CstLimitError;
 use crate::model::diag::EditError;
 
+use super::tape::validate_with_options;
 #[cfg(feature = "cst")]
 use super::tape::{
     KeyStyle, NodeEv, ScalarStyle, TomlModePolicy, TomlParser, scan_comment_end, sealed,
 };
-use super::tape::{validate_with_options, validate_with_options_offset};
 #[cfg(feature = "cst")]
 use super::{
     SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_KEY_SEG, SK_TABLE_SECTION, TF_MULTILINE,
@@ -38,19 +38,6 @@ pub fn validate(src: &[u8]) -> Result<(), EditError> {
 /// Validates raw UTF-8 bytes as strict TOML under `spec` without building a CST.
 pub fn validate_with_spec(src: &[u8], spec: TomlSpec) -> Result<(), EditError> {
     validate_with_options(
-        src,
-        &TomlParseOptions {
-            spec,
-            limits: TomlLimits::default(),
-        },
-    )
-}
-
-pub(crate) fn validate_with_spec_offset(
-    src: &[u8],
-    spec: TomlSpec,
-) -> Result<(), (EditError, usize)> {
-    validate_with_options_offset(
         src,
         &TomlParseOptions {
             spec,

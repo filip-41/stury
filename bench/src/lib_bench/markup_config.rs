@@ -388,6 +388,73 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
+    // 8. Markdown parse (500 sections, YAML frontmatter + fenced code + links)
+    {
+        let data =
+            fs::read(fixtures_dir.join("config.md")).map_err(|e| format!("read config.md: {e}"))?;
+        let len = data.len() as u64;
+        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+            let (tape, _facts) =
+                stury::formats::markdown::parse_markdown(&data).expect("stury markdown");
+            ProbeOutcome::count(tape.nodes().len() as u64)
+        })];
+        cases.push(CaseRecord {
+            suite: "markup_config".into(),
+            case_id: "markdown_parse_500".into(),
+            description:
+                "Markdown MARKUP_TREE parse of 500 sections with frontmatter & code fences".into(),
+            input_bytes: len,
+            parity: "ok".into(),
+            extra_note: None,
+            entries,
+        });
+    }
+
+    // 9. Textproto parse (1,500 service messages)
+    {
+        let data = fs::read(fixtures_dir.join("config.textproto"))
+            .map_err(|e| format!("read config.textproto: {e}"))?;
+        let len = data.len() as u64;
+        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+            let tape = stury::formats::protobuf::parse_textproto(&data).expect("stury textproto");
+            ProbeOutcome::count(tape.nodes().len() as u64)
+        })];
+        cases.push(CaseRecord {
+            suite: "markup_config".into(),
+            case_id: "textproto_parse_1500".into(),
+            description: "Protocol Buffers TextFormat parse of 1,500 service entries".into(),
+            input_bytes: len,
+            parity: "ok".into(),
+            extra_note: None,
+            entries,
+        });
+    }
+
+    // 10. Protobuf typed wire decode (4,000 log records)
+    {
+        let proto_src = fs::read_to_string(fixtures_dir.join("service.proto"))
+            .map_err(|e| format!("read service.proto: {e}"))?;
+        let schema = stury::formats::protobuf::parse_proto(&proto_src)
+            .map_err(|e| format!("parse service.proto: {e}"))?;
+        let data =
+            fs::read(fixtures_dir.join("logs.pb")).map_err(|e| format!("read logs.pb: {e}"))?;
+        let len = data.len() as u64;
+        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+            let tape = stury::formats::protobuf::parse_wire_typed(&data, &schema, "bench.LogBatch")
+                .expect("stury protobuf wire");
+            ProbeOutcome::count(tape.nodes().len() as u64)
+        })];
+        cases.push(CaseRecord {
+            suite: "markup_config".into(),
+            case_id: "protobuf_wire_4000".into(),
+            description: "Typed Protocol Buffers wire binary decode of 4,000 records".into(),
+            input_bytes: len,
+            parity: "ok".into(),
+            extra_note: None,
+            entries,
+        });
+    }
+
     Ok(cases)
 }
 

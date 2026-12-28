@@ -1,0 +1,2106 @@
+//! Pure-Rust Protocol Buffers binary wire decoder/encoder (`TreeTape` + `FormatWriter`) with
+//! strict DoS guards, borrowed zero-copy decoding, pooled scratch encoding, proto3 default
+//! omission, proto2 groups, typed schema mode, and schemaless fallback (`#![forbid(unsafe_code)]`,
+//! `no_std + alloc`).
+
+#![forbid(unsafe_code)]
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::host::ByteWrite;
+use crate::model::facts::TreeFacts;
+use crate::model::format::FormatId;
+use crate::model::typed_model::TapeBuilder;
+use crate::model::wire::{
+    read_uleb128, write_uleb128, zigzag_decode_32, zigzag_decode_64, zigzag_encode_32,
+    zigzag_encode_64,
+};
+use crate::model::write::{FormatWriter, WriteError, WriteOptions, WriteReport};
+use crate::model::{MAX_SCALAR_LEN, NodeKind, TreeTape, node_flags};
+
+use super::proto::{
+    MAX_FIELD_NUMBER, ProtoDefaultValue, ProtoField, ProtoFieldLabel, ProtoFieldType, ProtoMessage,
+    ProtoScalarType, ProtoSchema,
+};
+use super::{ProtobufError, ProtobufOptions};
+
+const WIRE_VARINT: u8 = 0;
+const WIRE_I64: u8 = 1;
+const WIRE_LEN: u8 = 2;
+const WIRE_START_GROUP: u8 = 3;
+const WIRE_END_GROUP: u8 = 4;
+const WIRE_I32: u8 = 5;
+
+#[inline]
+fn read_varint(buf: &[u8], pos: &mut usize, base_off: usize) -> Result<u64, ProtobufError> {
+    let start = base_off + *pos;
+    if let Some(v) = read_uleb128(buf, pos) {
+        return Ok(v);
+    }
+    // Distinguish truncation from >10-byte / overflowing varint for accurate error variants.
+    let tail = &buf[*pos..];
+    if tail.len() < 10 && tail.iter().all(|&b| (b & 0x80) != 0) {
+        Err(ProtobufError::UnexpectedEof((base_off + buf.len()) as u64))
+    } else {
+        Err(ProtobufError::InvalidVarint(start as u64))
+    }
+}
+
+#[inline]
+fn read_tag(buf: &[u8], pos: &mut usize, base_off: usize) -> Result<(u32, u8), ProtobufError> {
+    let start = (base_off + *pos) as u64;
+    let raw = read_varint(buf, pos, base_off)?;
+    let wt = (raw & 0x07) as u8;
+    let field_num_u64 = raw >> 3;
+    if wt > WIRE_I32 {
+        return Err(ProtobufError::InvalidWireType(start, wt));
+    }
+    let field_num = u32::try_from(field_num_u64)
+        .ok()
+        .filter(|&n| (1..=MAX_FIELD_NUMBER).contains(&n))
+        .ok_or(ProtobufError::InvalidFieldNumber(start, field_num_u64))?;
+    Ok((field_num, wt))
+}
+
+#[inline]
+fn read_fixed<const N: usize>(
+    buf: &[u8],
+    pos: &mut usize,
+    base_off: usize,
+) -> Result<[u8; N], ProtobufError> {
+    let end = pos
+        .checked_add(N)
+        .ok_or(ProtobufError::UnexpectedEof((base_off + *pos) as u64))?;
+    let slice = buf
+        .get(*pos..end)
+        .ok_or(ProtobufError::UnexpectedEof((base_off + *pos) as u64))?;
+    *pos = end;
+    let mut arr = [0u8; N];
+    arr.copy_from_slice(slice);
+    Ok(arr)
+}
+
+#[inline]
+fn read_len_delimited<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    opts: ProtobufOptions,
+    base_off: usize,
+) -> Result<&'a [u8], ProtobufError> {
+    let start = (base_off + *pos) as u64;
+    let len_u64 = read_varint(buf, pos, base_off)?;
+    let max_allowed = opts.max_bytes.min(MAX_SCALAR_LEN);
+    let len = usize::try_from(len_u64)
+        .ok()
+        .filter(|&l| l <= max_allowed)
+        .ok_or(ProtobufError::InvalidLength(start))?;
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or(ProtobufError::InvalidLength(start))?;
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+#[inline]
+fn write_tag(field_num: u32, wt: u8, out: &mut Vec<u8>) {
+    write_uleb128(out, (u64::from(field_num) << 3) | u64::from(wt));
+}
+
+#[inline]
+fn check_scalar_len(len: usize, opts: ProtobufOptions) -> Result<(), ProtobufError> {
+    if len > opts.max_bytes.min(MAX_SCALAR_LEN) {
+        return Err(ProtobufError::LimitExceeded(
+            0,
+            "encoded payload exceeds max_bytes/MAX_SCALAR_LEN",
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn write_len_bytes(
+    bytes: &[u8],
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+) -> Result<(), ProtobufError> {
+    check_scalar_len(bytes.len(), opts)?;
+    write_uleb128(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[inline]
+fn check_nodes(
+    count: &mut usize,
+    opts: ProtobufOptions,
+    abs_pos: usize,
+) -> Result<(), ProtobufError> {
+    *count += 1;
+    if opts.max_nodes != 0 && *count > opts.max_nodes {
+        return Err(ProtobufError::LimitExceeded(
+            abs_pos as u64,
+            "node count exceeds max_nodes",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates wire binary bytes strictly without building a [`TreeTape`].
+pub fn validate_wire(bytes: &[u8]) -> Result<(), ProtobufError> {
+    validate_wire_with_options(bytes, ProtobufOptions::default())
+}
+
+/// Validates wire binary bytes strictly under `opts`.
+pub fn validate_wire_with_options(
+    bytes: &[u8],
+    opts: ProtobufOptions,
+) -> Result<(), ProtobufError> {
+    let mut nodes = 0usize;
+    let _ = validate_fields(bytes, opts, 0, None, &mut nodes, 0)?;
+    Ok(())
+}
+
+fn validate_fields(
+    buf: &[u8],
+    opts: ProtobufOptions,
+    depth: usize,
+    expected_end_group: Option<u32>,
+    nodes: &mut usize,
+    base_off: usize,
+) -> Result<usize, ProtobufError> {
+    if depth > opts.max_depth {
+        return Err(ProtobufError::DepthExceeded(base_off as u64));
+    }
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let abs_tag = base_off + pos;
+        let (field_num, wt) = read_tag(buf, &mut pos, base_off)?;
+        if wt == WIRE_END_GROUP {
+            return if expected_end_group == Some(field_num) {
+                Ok(pos)
+            } else {
+                Err(ProtobufError::InvalidGroup(abs_tag as u64))
+            };
+        }
+        check_nodes(nodes, opts, abs_tag)?;
+        match wt {
+            WIRE_VARINT => {
+                let _ = read_varint(buf, &mut pos, base_off)?;
+            }
+            WIRE_I64 => {
+                let _ = read_fixed::<8>(buf, &mut pos, base_off)?;
+            }
+            WIRE_LEN => {
+                let _ = read_len_delimited(buf, &mut pos, opts, base_off)?;
+            }
+            WIRE_I32 => {
+                let _ = read_fixed::<4>(buf, &mut pos, base_off)?;
+            }
+            WIRE_START_GROUP => {
+                let consumed = validate_fields(
+                    &buf[pos..],
+                    opts,
+                    depth + 1,
+                    Some(field_num),
+                    nodes,
+                    base_off + pos,
+                )?;
+                pos += consumed;
+            }
+            _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
+        }
+    }
+    if expected_end_group.is_some() {
+        return Err(ProtobufError::InvalidGroup((base_off + pos) as u64));
+    }
+    Ok(pos)
+}
+
+/// Decodes raw protobuf wire bytes without a schema into a [`TreeTape<'static>`].
+pub fn parse_wire(bytes: &[u8]) -> Result<TreeTape<'static>, ProtobufError> {
+    parse_wire_with_options(bytes, ProtobufOptions::default())
+}
+
+/// Decodes raw protobuf wire bytes without a schema under `opts`.
+pub fn parse_wire_with_options(
+    bytes: &[u8],
+    opts: ProtobufOptions,
+) -> Result<TreeTape<'static>, ProtobufError> {
+    let mut tb = TapeBuilder::new();
+    let mut nodes = 0usize;
+    let (entries, _) = decode_raw_fields(bytes, opts, 0, None, &mut nodes, 0, false)?;
+    emit_raw_entries(&entries, &mut tb);
+    Ok(tb.finish()?)
+}
+
+#[derive(Clone)]
+enum RawVal<'a> {
+    Varint(u64),
+    Fixed64(u64),
+    Fixed32(u32),
+    String(&'a str),
+    Bytes(&'a [u8]),
+    Msg(Vec<(u32, RawVal<'a>)>),
+}
+
+#[inline]
+fn looks_like_printable_utf8(b: &[u8]) -> Option<&str> {
+    let s = core::str::from_utf8(b).ok()?;
+    s.chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        .then_some(s)
+}
+
+#[inline]
+fn has_non_tab_control(b: &[u8]) -> bool {
+    b.iter().any(|&c| c < 0x20 && c != b'\t')
+}
+
+/// Single-pass heuristic nested-message decode: propagates `LimitExceeded` and `DepthExceeded`
+/// immediately, rolling back `*nodes` ONLY on structural parse failure.
+fn try_decode_heuristic_msg<'a>(
+    b: &'a [u8],
+    opts: ProtobufOptions,
+    depth: usize,
+    nodes: &mut usize,
+    base_off: usize,
+) -> Result<Option<Vec<(u32, RawVal<'a>)>>, ProtobufError> {
+    if b.is_empty() {
+        return Ok(None);
+    }
+    if depth > opts.max_depth {
+        return Err(ProtobufError::DepthExceeded(base_off as u64));
+    }
+    let saved_nodes = *nodes;
+    match decode_raw_fields(b, opts, depth, None, nodes, base_off, true) {
+        Ok((entries, _)) if !entries.is_empty() => Ok(Some(entries)),
+        Ok(_) => {
+            *nodes = saved_nodes;
+            Ok(None)
+        }
+        Err(e @ (ProtobufError::LimitExceeded(_, _) | ProtobufError::DepthExceeded(_))) => Err(e),
+        Err(_) => {
+            *nodes = saved_nodes;
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_raw_fields<'a>(
+    buf: &'a [u8],
+    opts: ProtobufOptions,
+    depth: usize,
+    expected_end_group: Option<u32>,
+    nodes: &mut usize,
+    base_off: usize,
+    heuristic: bool,
+) -> Result<(Vec<(u32, RawVal<'a>)>, usize), ProtobufError> {
+    if depth > opts.max_depth {
+        return Err(ProtobufError::DepthExceeded(base_off as u64));
+    }
+    let mut fields: Vec<(u32, RawVal<'a>)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let abs_tag = base_off + pos;
+        let (field_num, wt) = read_tag(buf, &mut pos, base_off)?;
+        if wt == WIRE_END_GROUP {
+            return if expected_end_group == Some(field_num) {
+                Ok((fields, pos))
+            } else {
+                Err(ProtobufError::InvalidGroup(abs_tag as u64))
+            };
+        }
+        if heuristic && (field_num > 10_000 || wt == WIRE_START_GROUP) {
+            return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+        }
+        check_nodes(nodes, opts, abs_tag)?;
+        let val = match wt {
+            WIRE_VARINT => RawVal::Varint(read_varint(buf, &mut pos, base_off)?),
+            WIRE_I64 => RawVal::Fixed64(u64::from_le_bytes(read_fixed::<8>(
+                buf, &mut pos, base_off,
+            )?)),
+            WIRE_I32 => RawVal::Fixed32(u32::from_le_bytes(read_fixed::<4>(
+                buf, &mut pos, base_off,
+            )?)),
+            WIRE_LEN => {
+                let pay_off = base_off + pos;
+                let payload = read_len_delimited(buf, &mut pos, opts, base_off)?;
+                if payload.is_empty() {
+                    RawVal::String("")
+                } else if !has_non_tab_control(payload)
+                    && let Some(s) = looks_like_printable_utf8(payload)
+                {
+                    RawVal::String(s)
+                } else if let Some(sub) =
+                    try_decode_heuristic_msg(payload, opts, depth + 1, nodes, pay_off)?
+                {
+                    RawVal::Msg(sub)
+                } else if let Some(s) = looks_like_printable_utf8(payload) {
+                    RawVal::String(s)
+                } else {
+                    RawVal::Bytes(payload)
+                }
+            }
+            WIRE_START_GROUP => {
+                let (sub, consumed) = decode_raw_fields(
+                    &buf[pos..],
+                    opts,
+                    depth + 1,
+                    Some(field_num),
+                    nodes,
+                    base_off + pos,
+                    false,
+                )?;
+                pos += consumed;
+                RawVal::Msg(sub)
+            }
+            _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
+        };
+        fields.push((field_num, val));
+    }
+    if expected_end_group.is_some() {
+        return Err(ProtobufError::InvalidGroup((base_off + pos) as u64));
+    }
+    Ok((fields, pos))
+}
+
+fn emit_raw_val(v: &RawVal<'_>, tb: &mut TapeBuilder) {
+    match v {
+        RawVal::Varint(u) => {
+            if let Ok(i) = i64::try_from(*u) {
+                tb.i64(i);
+            } else {
+                tb.u64(*u);
+            }
+        }
+        RawVal::Fixed64(u) => tb.u64(*u),
+        RawVal::Fixed32(u) => tb.u64(u64::from(*u)),
+        RawVal::String(s) => tb.str(s),
+        RawVal::Bytes(b) => tb.bytes(b),
+        RawVal::Msg(m) => emit_raw_entries(m, tb),
+    }
+}
+
+fn write_u32_key(mut n: u32, buf: &mut [u8; 10]) -> &str {
+    let mut i = buf.len();
+    if n == 0 {
+        return "0";
+    }
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    core::str::from_utf8(&buf[i..]).unwrap()
+}
+
+fn emit_raw_entries(entries: &[(u32, RawVal<'_>)], tb: &mut TapeBuilder) {
+    tb.begin_object();
+    if entries.is_empty() {
+        tb.end_object();
+        return;
+    }
+    let mut kbuf = [0u8; 10];
+    // Fast path: small entry lists without duplicates avoid BTreeMap allocation entirely.
+    if entries.len() <= 16 {
+        let mut has_dup = false;
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                if entries[i].0 == entries[j].0 {
+                    has_dup = true;
+                    break;
+                }
+            }
+            if has_dup {
+                break;
+            }
+        }
+        if !has_dup {
+            let mut order: [usize; 16] = [0; 16];
+            for (i, slot) in order.iter_mut().take(entries.len()).enumerate() {
+                *slot = i;
+            }
+            order[..entries.len()].sort_unstable_by_key(|&i| entries[i].0);
+            for &i in &order[..entries.len()] {
+                let (k, ref v) = entries[i];
+                tb.key(write_u32_key(k, &mut kbuf));
+                emit_raw_val(v, tb);
+            }
+            tb.end_object();
+            return;
+        }
+    }
+    let mut grouped: BTreeMap<u32, Vec<&RawVal<'_>>> = BTreeMap::new();
+    for (k, v) in entries {
+        grouped.entry(*k).or_default().push(v);
+    }
+    for (k, vals) in grouped {
+        tb.key(write_u32_key(k, &mut kbuf));
+        if vals.len() == 1 {
+            emit_raw_val(vals[0], tb);
+        } else {
+            tb.begin_array();
+            for v in vals {
+                emit_raw_val(v, tb);
+            }
+            tb.end_array();
+        }
+    }
+    tb.end_object();
+}
+
+/// Decodes protobuf wire bytes into a typed [`TreeTape<'static>`] using `schema` and `msg_name`.
+pub fn parse_wire_typed(
+    bytes: &[u8],
+    schema: &ProtoSchema,
+    msg_name: &str,
+) -> Result<TreeTape<'static>, ProtobufError> {
+    parse_wire_typed_with_options(bytes, schema, msg_name, ProtobufOptions::default())
+}
+
+/// Decodes protobuf wire bytes into a typed [`TreeTape<'static>`] under `opts`.
+pub fn parse_wire_typed_with_options(
+    bytes: &[u8],
+    schema: &ProtoSchema,
+    msg_name: &str,
+    opts: ProtobufOptions,
+) -> Result<TreeTape<'static>, ProtobufError> {
+    let msg_idx = schema
+        .find_message(msg_name)
+        .ok_or_else(|| ProtobufError::UnknownMessage(msg_name.to_string()))?;
+    let mut tb = TapeBuilder::new();
+    let mut nodes = 0usize;
+    let (decoded, _) = decode_typed_msg(bytes, schema, msg_idx, opts, 0, None, &mut nodes, 0)?;
+    validate_required_fields(&decoded, schema, msg_idx, 0)?;
+    emit_typed_msg(&decoded, schema, msg_idx, opts, &mut tb);
+    Ok(tb.finish()?)
+}
+
+#[derive(Clone)]
+enum TypedVal<'a> {
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    String(&'a str),
+    Bytes(&'a [u8]),
+    Msg(TypedMsg<'a>),
+}
+
+#[derive(Clone, Default)]
+struct TypedMsg<'a> {
+    /// Flat `(field_idx, value)` pairs; avoids `BTreeMap` and per-field `Vec` allocations.
+    fields: Vec<(usize, TypedVal<'a>)>,
+    /// Map entries keyed by `(field_idx, map_key_string)`.
+    maps: Vec<(usize, BTreeMap<String, TypedVal<'a>>)>,
+    /// Preserved unknown fields stored as flat `(field_number, raw_val)` pairs.
+    unknown: Vec<(u32, RawVal<'a>)>,
+}
+
+impl<'a> TypedMsg<'a> {
+    #[inline]
+    fn has_field(&self, f_idx: usize) -> bool {
+        self.fields.iter().any(|(i, _)| *i == f_idx)
+    }
+
+    #[inline]
+    fn remove_field(&mut self, f_idx: usize) {
+        self.fields.retain(|(i, _)| *i != f_idx);
+    }
+
+    #[inline]
+    fn get_map_mut(&mut self, f_idx: usize) -> &mut BTreeMap<String, TypedVal<'a>> {
+        if let Some(pos) = self.maps.iter().position(|(i, _)| *i == f_idx) {
+            return &mut self.maps[pos].1;
+        }
+        self.maps.push((f_idx, BTreeMap::new()));
+        &mut self.maps.last_mut().unwrap().1
+    }
+
+    #[inline]
+    fn get_map(&self, f_idx: usize) -> Option<&BTreeMap<String, TypedVal<'a>>> {
+        self.maps.iter().find(|(i, _)| *i == f_idx).map(|(_, m)| m)
+    }
+
+    #[inline]
+    fn set_singular(&mut self, f_idx: usize, val: TypedVal<'a>) {
+        if let Some(pos) = self.fields.iter().position(|(i, _)| *i == f_idx) {
+            self.fields[pos].1 = val;
+        } else {
+            self.fields.push((f_idx, val));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_typed_msg<'a>(
+    buf: &'a [u8],
+    schema: &'a ProtoSchema,
+    msg_idx: usize,
+    opts: ProtobufOptions,
+    depth: usize,
+    expected_end_group: Option<u32>,
+    nodes: &mut usize,
+    base_off: usize,
+) -> Result<(TypedMsg<'a>, usize), ProtobufError> {
+    if depth > opts.max_depth {
+        return Err(ProtobufError::DepthExceeded(base_off as u64));
+    }
+    let msg = &schema.messages[msg_idx];
+    let mut out = TypedMsg::default();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let abs_tag = base_off + pos;
+        let (field_num, wt) = read_tag(buf, &mut pos, base_off)?;
+        if wt == WIRE_END_GROUP {
+            return if expected_end_group == Some(field_num) {
+                Ok((out, pos))
+            } else {
+                Err(ProtobufError::InvalidGroup(abs_tag as u64))
+            };
+        }
+        check_nodes(nodes, opts, abs_tag)?;
+        let Some(f_idx) = msg.field_index_by_number(field_num) else {
+            let rv = match wt {
+                WIRE_VARINT => {
+                    let v = read_varint(buf, &mut pos, base_off)?;
+                    opts.preserve_unknown_fields.then_some(RawVal::Varint(v))
+                }
+                WIRE_I64 => {
+                    let v = u64::from_le_bytes(read_fixed::<8>(buf, &mut pos, base_off)?);
+                    opts.preserve_unknown_fields.then_some(RawVal::Fixed64(v))
+                }
+                WIRE_I32 => {
+                    let v = u32::from_le_bytes(read_fixed::<4>(buf, &mut pos, base_off)?);
+                    opts.preserve_unknown_fields.then_some(RawVal::Fixed32(v))
+                }
+                WIRE_LEN => {
+                    let b = read_len_delimited(buf, &mut pos, opts, base_off)?;
+                    opts.preserve_unknown_fields.then_some(RawVal::Bytes(b))
+                }
+                WIRE_START_GROUP => {
+                    if opts.preserve_unknown_fields {
+                        let (sub, consumed) = decode_raw_fields(
+                            &buf[pos..],
+                            opts,
+                            depth + 1,
+                            Some(field_num),
+                            nodes,
+                            base_off + pos,
+                            false,
+                        )?;
+                        pos += consumed;
+                        Some(RawVal::Msg(sub))
+                    } else {
+                        let consumed = validate_fields(
+                            &buf[pos..],
+                            opts,
+                            depth + 1,
+                            Some(field_num),
+                            nodes,
+                            base_off + pos,
+                        )?;
+                        pos += consumed;
+                        None
+                    }
+                }
+                _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
+            };
+            if let Some(rv) = rv {
+                out.unknown.push((field_num, rv));
+            }
+            continue;
+        };
+        let field = &msg.fields[f_idx];
+
+        if matches!(field.label, ProtoFieldLabel::Repeated)
+            && wt == WIRE_LEN
+            && field.ty.is_packable()
+        {
+            let pack_off = base_off + pos;
+            let packed = read_len_delimited(buf, &mut pos, opts, base_off)?;
+            let mut ppos = 0usize;
+            while ppos < packed.len() {
+                let elem_off = pack_off + ppos;
+                check_nodes(nodes, opts, elem_off)?;
+                let v =
+                    decode_typed_scalar_or_enum(packed, &mut ppos, &field.ty, schema, elem_off)?;
+                out.fields.push((f_idx, v));
+            }
+            continue;
+        }
+
+        if let ProtoFieldType::Map(key_sc, ref val_ty) = field.ty {
+            if wt != WIRE_LEN {
+                return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+            }
+            let entry_off = base_off + pos;
+            let entry = read_len_delimited(buf, &mut pos, opts, base_off)?;
+            let (k_str, v_val) = decode_map_entry(
+                entry,
+                key_sc,
+                val_ty,
+                schema,
+                opts,
+                depth + 1,
+                nodes,
+                entry_off,
+            )?;
+            // Per Protobuf spec, duplicate map keys REPLACE the previous value rather than merging.
+            out.get_map_mut(f_idx).insert(k_str, v_val);
+            continue;
+        }
+
+        let val = decode_typed_field_value(
+            buf, &mut pos, wt, field, schema, opts, depth, nodes, base_off, abs_tag,
+        )?;
+
+        if let Some(oo_idx) = field.oneof_index {
+            for &sibling in &msg.oneofs[oo_idx].fields {
+                if sibling != f_idx {
+                    out.remove_field(sibling);
+                }
+            }
+        }
+
+        if matches!(field.label, ProtoFieldLabel::Repeated) {
+            out.fields.push((f_idx, val));
+        } else if let TypedVal::Msg(new_m) = val {
+            let sub_idx = match field.ty {
+                ProtoFieldType::Message(idx) => idx,
+                _ => msg_idx,
+            };
+            if let Some(existing) = out
+                .fields
+                .iter_mut()
+                .find(|(i, _)| *i == f_idx)
+                .map(|(_, v)| v)
+            {
+                if let TypedVal::Msg(old_m) = existing {
+                    merge_typed_msg(old_m, new_m, schema, sub_idx);
+                } else {
+                    *existing = TypedVal::Msg(new_m);
+                }
+            } else {
+                out.fields.push((f_idx, TypedVal::Msg(new_m)));
+            }
+        } else {
+            out.set_singular(f_idx, val);
+        }
+    }
+    if expected_end_group.is_some() {
+        return Err(ProtobufError::InvalidGroup((base_off + pos) as u64));
+    }
+    Ok((out, pos))
+}
+
+fn validate_required_fields(
+    m: &TypedMsg<'_>,
+    schema: &ProtoSchema,
+    msg_idx: usize,
+    base_off: usize,
+) -> Result<(), ProtobufError> {
+    let msg = &schema.messages[msg_idx];
+    for (f_idx, f) in msg.fields.iter().enumerate() {
+        if f.label == ProtoFieldLabel::Required && !m.has_field(f_idx) {
+            return Err(ProtobufError::SchemaSyntax(
+                base_off as u64,
+                format!("missing required field '{}'", f.name),
+            ));
+        }
+        if let ProtoFieldType::Message(sub_idx) = f.ty {
+            for &(i, ref v) in &m.fields {
+                if i == f_idx
+                    && let TypedVal::Msg(sub_m) = v
+                {
+                    validate_required_fields(sub_m, schema, sub_idx, base_off)?;
+                }
+            }
+        }
+        if let ProtoFieldType::Map(_, ref val_ty) = f.ty
+            && let ProtoFieldType::Message(sub_idx) = **val_ty
+            && let Some(entries) = m.get_map(f_idx)
+        {
+            for v in entries.values() {
+                if let TypedVal::Msg(sub_m) = v {
+                    validate_required_fields(sub_m, schema, sub_idx, base_off)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_typed_msg<'a>(
+    dst: &mut TypedMsg<'a>,
+    src: TypedMsg<'a>,
+    schema: &ProtoSchema,
+    msg_idx: usize,
+) {
+    let msg = &schema.messages[msg_idx];
+    for (f_idx, val) in src.fields {
+        let field = &msg.fields[f_idx];
+        if let Some(oo_idx) = field.oneof_index {
+            for &sibling in &msg.oneofs[oo_idx].fields {
+                if sibling != f_idx {
+                    dst.remove_field(sibling);
+                }
+            }
+        }
+        if matches!(field.label, ProtoFieldLabel::Repeated) {
+            dst.fields.push((f_idx, val));
+        } else if let ProtoFieldType::Message(sub_idx) = field.ty
+            && let TypedVal::Msg(new_m) = val
+        {
+            if let Some(existing) = dst
+                .fields
+                .iter_mut()
+                .find(|(i, _)| *i == f_idx)
+                .map(|(_, v)| v)
+            {
+                if let TypedVal::Msg(old_m) = existing {
+                    merge_typed_msg(old_m, new_m, schema, sub_idx);
+                } else {
+                    *existing = TypedVal::Msg(new_m);
+                }
+            } else {
+                dst.fields.push((f_idx, TypedVal::Msg(new_m)));
+            }
+        } else {
+            dst.set_singular(f_idx, val);
+        }
+    }
+    for (f_idx, kvs) in src.maps {
+        let entry = dst.get_map_mut(f_idx);
+        for (k, v) in kvs {
+            // Per Protobuf spec, duplicate map keys replace rather than merge.
+            entry.insert(k, v);
+        }
+    }
+    dst.unknown.extend(src.unknown);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_typed_field_value<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    wt: u8,
+    field: &ProtoField,
+    schema: &'a ProtoSchema,
+    opts: ProtobufOptions,
+    depth: usize,
+    nodes: &mut usize,
+    base_off: usize,
+    abs_tag: usize,
+) -> Result<TypedVal<'a>, ProtobufError> {
+    if field.is_group {
+        let ProtoFieldType::Message(sub_idx) = field.ty else {
+            return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+        };
+        if wt != WIRE_START_GROUP {
+            return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+        }
+        let (sub_msg, consumed) = decode_typed_msg(
+            &buf[*pos..],
+            schema,
+            sub_idx,
+            opts,
+            depth + 1,
+            Some(field.number),
+            nodes,
+            base_off + *pos,
+        )?;
+        *pos += consumed;
+        return Ok(TypedVal::Msg(sub_msg));
+    }
+    decode_typed_value_by_type(
+        buf, pos, wt, &field.ty, schema, opts, depth, nodes, base_off, abs_tag,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_typed_value_by_type<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    wt: u8,
+    ty: &ProtoFieldType,
+    schema: &'a ProtoSchema,
+    opts: ProtobufOptions,
+    depth: usize,
+    nodes: &mut usize,
+    base_off: usize,
+    abs_tag: usize,
+) -> Result<TypedVal<'a>, ProtobufError> {
+    match ty {
+        ProtoFieldType::Scalar(ProtoScalarType::String) => {
+            if wt != WIRE_LEN {
+                return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+            }
+            let bytes = read_len_delimited(buf, pos, opts, base_off)?;
+            let s = core::str::from_utf8(bytes)
+                .map_err(|_| ProtobufError::InvalidUtf8(abs_tag as u64))?;
+            Ok(TypedVal::String(s))
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Bytes) => {
+            if wt != WIRE_LEN {
+                return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+            }
+            let bytes = read_len_delimited(buf, pos, opts, base_off)?;
+            Ok(TypedVal::Bytes(bytes))
+        }
+        ProtoFieldType::Scalar(sc) => {
+            if wt != sc.wire_type() {
+                return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+            }
+            decode_typed_scalar_or_enum(buf, pos, ty, schema, base_off)
+        }
+        ProtoFieldType::Enum(_) => {
+            if wt != WIRE_VARINT {
+                return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+            }
+            decode_typed_scalar_or_enum(buf, pos, ty, schema, base_off)
+        }
+        ProtoFieldType::Message(sub_idx) => {
+            if wt != WIRE_LEN {
+                return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt));
+            }
+            let sub_off = base_off + *pos;
+            let sub_bytes = read_len_delimited(buf, pos, opts, base_off)?;
+            let (sub_msg, _) = decode_typed_msg(
+                sub_bytes,
+                schema,
+                *sub_idx,
+                opts,
+                depth + 1,
+                None,
+                nodes,
+                sub_off,
+            )?;
+            Ok(TypedVal::Msg(sub_msg))
+        }
+        _ => Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
+    }
+}
+
+fn decode_typed_scalar_or_enum<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    ty: &ProtoFieldType,
+    schema: &'a ProtoSchema,
+    base_off: usize,
+) -> Result<TypedVal<'a>, ProtobufError> {
+    match ty {
+        ProtoFieldType::Scalar(ProtoScalarType::Int32) => Ok(TypedVal::Int(i64::from(
+            read_varint(buf, pos, base_off)? as i32,
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Int64) => {
+            Ok(TypedVal::Int(read_varint(buf, pos, base_off)? as i64))
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Uint32) => Ok(TypedVal::Uint(u64::from(
+            read_varint(buf, pos, base_off)? as u32,
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Uint64) => {
+            Ok(TypedVal::Uint(read_varint(buf, pos, base_off)?))
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Sint32) => Ok(TypedVal::Int(i64::from(
+            zigzag_decode_32(read_varint(buf, pos, base_off)? as u32),
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Sint64) => Ok(TypedVal::Int(zigzag_decode_64(
+            read_varint(buf, pos, base_off)?,
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Bool) => {
+            Ok(TypedVal::Bool(read_varint(buf, pos, base_off)? != 0))
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Fixed32) => {
+            Ok(TypedVal::Uint(u64::from(u32::from_le_bytes(read_fixed::<
+                4,
+            >(
+                buf, pos, base_off,
+            )?))))
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Fixed64) => Ok(TypedVal::Uint(u64::from_le_bytes(
+            read_fixed::<8>(buf, pos, base_off)?,
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Sfixed32) => Ok(TypedVal::Int(i64::from(
+            i32::from_le_bytes(read_fixed::<4>(buf, pos, base_off)?),
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Sfixed64) => Ok(TypedVal::Int(i64::from_le_bytes(
+            read_fixed::<8>(buf, pos, base_off)?,
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Float) => Ok(TypedVal::Float(f64::from(
+            f32::from_le_bytes(read_fixed::<4>(buf, pos, base_off)?),
+        ))),
+        ProtoFieldType::Scalar(ProtoScalarType::Double) => Ok(TypedVal::Float(f64::from_le_bytes(
+            read_fixed::<8>(buf, pos, base_off)?,
+        ))),
+        ProtoFieldType::Enum(e_idx) => {
+            let num = read_varint(buf, pos, base_off)? as i32;
+            if let Some(name) = schema.enums[*e_idx].name_of(num) {
+                Ok(TypedVal::String(name))
+            } else {
+                Ok(TypedVal::Int(i64::from(num)))
+            }
+        }
+        _ => Err(ProtobufError::InvalidWireType((base_off + *pos) as u64, 0)),
+    }
+}
+
+fn default_typed_val<'a>(ty: &ProtoFieldType, schema: &'a ProtoSchema) -> TypedVal<'a> {
+    match ty {
+        ProtoFieldType::Scalar(ProtoScalarType::Bool) => TypedVal::Bool(false),
+        ProtoFieldType::Scalar(ProtoScalarType::Float | ProtoScalarType::Double) => {
+            TypedVal::Float(0.0)
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::String) => TypedVal::String(""),
+        ProtoFieldType::Scalar(ProtoScalarType::Bytes) => TypedVal::Bytes(&[]),
+        ProtoFieldType::Scalar(
+            ProtoScalarType::Uint32
+            | ProtoScalarType::Uint64
+            | ProtoScalarType::Fixed32
+            | ProtoScalarType::Fixed64,
+        ) => TypedVal::Uint(0),
+        ProtoFieldType::Scalar(_) => TypedVal::Int(0),
+        ProtoFieldType::Enum(e_idx) => {
+            if let Some(n) = schema.enums[*e_idx].name_of(0) {
+                TypedVal::String(n)
+            } else {
+                TypedVal::Int(0)
+            }
+        }
+        ProtoFieldType::Message(_) => TypedVal::Msg(TypedMsg::default()),
+        _ => TypedVal::Int(0),
+    }
+}
+
+fn field_default_val<'a>(field: &'a ProtoField, schema: &'a ProtoSchema) -> Option<TypedVal<'a>> {
+    if matches!(field.label, ProtoFieldLabel::Repeated) || field.oneof_index.is_some() {
+        return None;
+    }
+    if matches!(
+        field.ty,
+        ProtoFieldType::Message(_) | ProtoFieldType::Map(_, _)
+    ) {
+        return None;
+    }
+    if let Some(ref d) = field.default {
+        return Some(match d {
+            ProtoDefaultValue::Bool(b) => TypedVal::Bool(*b),
+            ProtoDefaultValue::Int(i) => TypedVal::Int(*i),
+            ProtoDefaultValue::Uint(u) => TypedVal::Uint(*u),
+            ProtoDefaultValue::Float(f) => TypedVal::Float(*f),
+            ProtoDefaultValue::String(s) => TypedVal::String(s.as_str()),
+            ProtoDefaultValue::Bytes(b) => TypedVal::Bytes(b.as_slice()),
+            ProtoDefaultValue::Enum(s) => TypedVal::String(s.as_str()),
+        });
+    }
+    Some(default_typed_val(&field.ty, schema))
+}
+
+fn typed_val_to_map_key(v: &TypedVal<'_>) -> String {
+    match v {
+        TypedVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        TypedVal::Int(i) => i.to_string(),
+        TypedVal::Uint(u) => u.to_string(),
+        TypedVal::String(s) => (*s).to_string(),
+        _ => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_map_entry<'a>(
+    buf: &'a [u8],
+    key_sc: ProtoScalarType,
+    val_ty: &ProtoFieldType,
+    schema: &'a ProtoSchema,
+    opts: ProtobufOptions,
+    depth: usize,
+    nodes: &mut usize,
+    base_off: usize,
+) -> Result<(String, TypedVal<'a>), ProtobufError> {
+    let key_ty = ProtoFieldType::Scalar(key_sc);
+    let mut k = None;
+    let mut v: Option<TypedVal<'a>> = None;
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let abs_tag = base_off + pos;
+        let (fn_num, wt) = read_tag(buf, &mut pos, base_off)?;
+        if wt == WIRE_END_GROUP {
+            return Err(ProtobufError::InvalidGroup(abs_tag as u64));
+        }
+        check_nodes(nodes, opts, abs_tag)?;
+        match fn_num {
+            1 => {
+                k = Some(decode_typed_value_by_type(
+                    buf, &mut pos, wt, &key_ty, schema, opts, depth, nodes, base_off, abs_tag,
+                )?);
+            }
+            2 => {
+                let new_v = decode_typed_value_by_type(
+                    buf, &mut pos, wt, val_ty, schema, opts, depth, nodes, base_off, abs_tag,
+                )?;
+                match (&mut v, new_v, val_ty) {
+                    (
+                        Some(TypedVal::Msg(old_m)),
+                        TypedVal::Msg(new_m),
+                        ProtoFieldType::Message(sub_idx),
+                    ) => {
+                        merge_typed_msg(old_m, new_m, schema, *sub_idx);
+                    }
+                    (slot, nv, _) => *slot = Some(nv),
+                }
+            }
+            _ => match wt {
+                WIRE_VARINT => {
+                    let _ = read_varint(buf, &mut pos, base_off)?;
+                }
+                WIRE_I64 => {
+                    let _ = read_fixed::<8>(buf, &mut pos, base_off)?;
+                }
+                WIRE_I32 => {
+                    let _ = read_fixed::<4>(buf, &mut pos, base_off)?;
+                }
+                WIRE_LEN => {
+                    let _ = read_len_delimited(buf, &mut pos, opts, base_off)?;
+                }
+                WIRE_START_GROUP => {
+                    let consumed = validate_fields(
+                        &buf[pos..],
+                        opts,
+                        depth + 1,
+                        Some(fn_num),
+                        nodes,
+                        base_off + pos,
+                    )?;
+                    pos += consumed;
+                }
+                _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
+            },
+        }
+    }
+    let key_val = k.unwrap_or_else(|| default_typed_val(&key_ty, schema));
+    let val_val = v.unwrap_or_else(|| default_typed_val(val_ty, schema));
+    Ok((typed_val_to_map_key(&key_val), val_val))
+}
+
+fn emit_typed_val(
+    v: &TypedVal<'_>,
+    ty: &ProtoFieldType,
+    schema: &ProtoSchema,
+    opts: ProtobufOptions,
+    tb: &mut TapeBuilder,
+) {
+    match v {
+        TypedVal::Bool(b) => tb.bool(*b),
+        TypedVal::Int(i) => tb.i64(*i),
+        TypedVal::Uint(u) => tb.u64(*u),
+        TypedVal::Float(f) => tb.f64(*f),
+        TypedVal::String(s) => tb.str(s),
+        TypedVal::Bytes(b) => tb.bytes(b),
+        TypedVal::Msg(m) => {
+            if let ProtoFieldType::Message(sub_idx) = ty {
+                emit_typed_msg(m, schema, *sub_idx, opts, tb);
+            } else {
+                tb.begin_object();
+                tb.end_object();
+            }
+        }
+    }
+}
+
+fn emit_typed_msg(
+    m: &TypedMsg<'_>,
+    schema: &ProtoSchema,
+    msg_idx: usize,
+    opts: ProtobufOptions,
+    tb: &mut TapeBuilder,
+) {
+    let def: &ProtoMessage = &schema.messages[msg_idx];
+    tb.begin_object();
+    for (f_idx, field) in def.fields.iter().enumerate() {
+        if let ProtoFieldType::Map(_, ref val_ty) = field.ty {
+            if let Some(entries) = m.get_map(f_idx) {
+                tb.key(&field.name);
+                tb.begin_object();
+                for (k, v) in entries {
+                    tb.key(k);
+                    emit_typed_val(v, val_ty, schema, opts, tb);
+                }
+                tb.end_object();
+            }
+            continue;
+        }
+        if matches!(field.label, ProtoFieldLabel::Repeated) {
+            let mut any = false;
+            for &(i, ref v) in &m.fields {
+                if i == f_idx {
+                    if !any {
+                        tb.key(&field.name);
+                        tb.begin_array();
+                        any = true;
+                    }
+                    emit_typed_val(v, &field.ty, schema, opts, tb);
+                }
+            }
+            if any {
+                tb.end_array();
+            }
+        } else if let Some((_, first)) = m.fields.iter().find(|(i, _)| *i == f_idx) {
+            tb.key(&field.name);
+            emit_typed_val(first, &field.ty, schema, opts, tb);
+        } else if opts.emit_defaults
+            && let Some(dv) = field_default_val(field, schema)
+        {
+            tb.key(&field.name);
+            emit_typed_val(&dv, &field.ty, schema, opts, tb);
+        }
+    }
+    if !m.unknown.is_empty() {
+        let mut grouped: BTreeMap<u32, Vec<&RawVal<'_>>> = BTreeMap::new();
+        for (k, v) in &m.unknown {
+            grouped.entry(*k).or_default().push(v);
+        }
+        let mut kbuf = [0u8; 10];
+        for (k, vs) in grouped {
+            let ks = write_u32_key(k, &mut kbuf);
+            if def.field_by_name(ks).is_some() {
+                continue;
+            }
+            tb.key(ks);
+            if vs.len() == 1 {
+                emit_raw_val(vs[0], tb);
+            } else {
+                tb.begin_array();
+                for v in vs {
+                    emit_raw_val(v, tb);
+                }
+                tb.end_array();
+            }
+        }
+    }
+    tb.end_object();
+}
+
+/// Encodes a [`TreeTape`] into protobuf wire binary bytes using `schema` and `msg_name`.
+pub fn encode_wire_typed(
+    tape: &TreeTape<'_>,
+    schema: &ProtoSchema,
+    msg_name: &str,
+) -> Result<Vec<u8>, ProtobufError> {
+    encode_wire_typed_with_options(tape, schema, msg_name, ProtobufOptions::default())
+}
+
+/// Encodes a [`TreeTape`] into protobuf wire binary bytes using `schema`, `msg_name`, and `opts`.
+pub fn encode_wire_typed_with_options(
+    tape: &TreeTape<'_>,
+    schema: &ProtoSchema,
+    msg_name: &str,
+    opts: ProtobufOptions,
+) -> Result<Vec<u8>, ProtobufError> {
+    let msg_idx = schema
+        .find_message(msg_name)
+        .ok_or_else(|| ProtobufError::UnknownMessage(msg_name.to_string()))?;
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    let mut buf_pool = Vec::new();
+    encode_tape_msg(
+        tape,
+        0,
+        schema,
+        msg_idx,
+        opts,
+        &mut out,
+        &mut scratch,
+        &mut buf_pool,
+        0,
+    )?;
+    Ok(out)
+}
+
+/// Encodes a [`TreeTape`] with numeric field-number keys into protobuf wire bytes without a schema.
+pub fn encode_wire_schemaless(tape: &TreeTape<'_>) -> Result<Vec<u8>, ProtobufError> {
+    encode_wire_schemaless_with_options(tape, ProtobufOptions::default())
+}
+
+/// Encodes a [`TreeTape`] with numeric field-number keys into protobuf wire bytes under `opts`.
+pub fn encode_wire_schemaless_with_options(
+    tape: &TreeTape<'_>,
+    opts: ProtobufOptions,
+) -> Result<Vec<u8>, ProtobufError> {
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    let mut buf_pool = Vec::new();
+    encode_tape_schemaless(tape, 0, opts, &mut out, &mut scratch, &mut buf_pool, 0)?;
+    Ok(out)
+}
+
+#[inline]
+fn borrow_pool_buf(pool: &mut Vec<Vec<u8>>) -> Vec<u8> {
+    let mut b = pool.pop().unwrap_or_default();
+    b.clear();
+    b
+}
+
+#[inline]
+fn return_pool_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
+    if pool.len() < 128 {
+        pool.push(buf);
+    }
+}
+
+fn read_tape_str<'a>(
+    tape: &'a TreeTape<'_>,
+    idx: usize,
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a str, ProtobufError> {
+    let n = tape.nodes()[idx];
+    if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
+        let b = tape.raw_bytes(n).unwrap_or(&[]);
+        core::str::from_utf8(b).map_err(|_| ProtobufError::InvalidUtf8(0))
+    } else {
+        scratch.clear();
+        tape.decode_string(n, scratch)
+            .ok_or_else(|| ProtobufError::EncodeError("missing string bytes".into()))?
+            .map_err(|e| ProtobufError::EncodeError(format!("{e:?}")))?;
+        core::str::from_utf8(scratch.as_slice()).map_err(|_| ProtobufError::InvalidUtf8(0))
+    }
+}
+
+fn read_tape_i64(tape: &TreeTape<'_>, idx: usize) -> Result<i64, ProtobufError> {
+    let n = tape.nodes()[idx];
+    match n.kind() {
+        Some(NodeKind::Int) => Ok(n.lo() as i64),
+        Some(NodeKind::Uint) => i64::try_from(n.lo())
+            .map_err(|_| ProtobufError::EncodeError("unsigned integer overflows i64".into())),
+        Some(NodeKind::Number) => {
+            let s = tape
+                .raw_bytes(n)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .ok_or_else(|| ProtobufError::EncodeError("invalid number node".into()))?;
+            s.parse::<i64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as i64")))
+        }
+        _ => Err(ProtobufError::EncodeError("expected integer value".into())),
+    }
+}
+
+fn read_tape_u64(tape: &TreeTape<'_>, idx: usize) -> Result<u64, ProtobufError> {
+    let n = tape.nodes()[idx];
+    match n.kind() {
+        Some(NodeKind::Uint) => Ok(n.lo()),
+        Some(NodeKind::Int) => u64::try_from(n.lo() as i64)
+            .map_err(|_| ProtobufError::EncodeError("negative value for unsigned field".into())),
+        Some(NodeKind::Number) => {
+            let s = tape
+                .raw_bytes(n)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .ok_or_else(|| ProtobufError::EncodeError("invalid number node".into()))?;
+            s.parse::<u64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as u64")))
+        }
+        _ => Err(ProtobufError::EncodeError(
+            "expected unsigned integer".into(),
+        )),
+    }
+}
+
+fn read_tape_f64(tape: &TreeTape<'_>, idx: usize) -> Result<f64, ProtobufError> {
+    let n = tape.nodes()[idx];
+    match n.kind() {
+        Some(NodeKind::Float) => Ok(f64::from_bits(n.lo())),
+        Some(NodeKind::Int) => Ok((n.lo() as i64) as f64),
+        Some(NodeKind::Uint) => Ok(n.lo() as f64),
+        Some(NodeKind::Number) => {
+            let s = tape
+                .raw_bytes(n)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .ok_or_else(|| ProtobufError::EncodeError("invalid number node".into()))?;
+            s.parse::<f64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as f64")))
+        }
+        _ => Err(ProtobufError::EncodeError("expected float value".into())),
+    }
+}
+
+/// Checks whether a singular proto3 implicit-presence scalar/enum value should be omitted on wire
+/// encode (matches `protoc`: omits `0`, `false`, `""`, `b""`, enum `0`, and `+0.0`, while
+/// **preserving** `-0.0`!).
+fn is_proto3_default_value(
+    tape: &TreeTape<'_>,
+    vi: usize,
+    ty: &ProtoFieldType,
+    schema: &ProtoSchema,
+    scratch: &mut Vec<u8>,
+) -> Result<bool, ProtobufError> {
+    let n = tape.nodes()[vi];
+    match ty {
+        ProtoFieldType::Scalar(ProtoScalarType::Bool) => Ok(n.kind() == Some(NodeKind::False)),
+        ProtoFieldType::Scalar(ProtoScalarType::String) => {
+            let s = read_tape_str(tape, vi, scratch)?;
+            Ok(s.is_empty())
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Bytes) => match n.kind() {
+            Some(NodeKind::Bytes) => Ok(tape.raw_bytes(n).unwrap_or(&[]).is_empty()),
+            Some(NodeKind::String) => Ok(read_tape_str(tape, vi, scratch)?.is_empty()),
+            _ => Ok(false),
+        },
+        ProtoFieldType::Scalar(ProtoScalarType::Float) => {
+            let f = read_tape_f64(tape, vi)? as f32;
+            Ok(f.to_bits() == 0)
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Double) => {
+            let f = read_tape_f64(tape, vi)?;
+            Ok(f.to_bits() == 0)
+        }
+        ProtoFieldType::Scalar(
+            ProtoScalarType::Int32
+            | ProtoScalarType::Int64
+            | ProtoScalarType::Sint32
+            | ProtoScalarType::Sint64
+            | ProtoScalarType::Sfixed32
+            | ProtoScalarType::Sfixed64,
+        ) => Ok(read_tape_i64(tape, vi)? == 0),
+        ProtoFieldType::Scalar(
+            ProtoScalarType::Uint32
+            | ProtoScalarType::Uint64
+            | ProtoScalarType::Fixed32
+            | ProtoScalarType::Fixed64,
+        ) => Ok(read_tape_u64(tape, vi)? == 0),
+        ProtoFieldType::Enum(e_idx) => {
+            let is_zero = match n.kind() {
+                Some(NodeKind::String) => {
+                    let s = read_tape_str(tape, vi, scratch)?;
+                    schema.enums[*e_idx].number_of(s) == Some(0)
+                }
+                _ => read_tape_i64(tape, vi).ok() == Some(0),
+            };
+            Ok(is_zero)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tape_msg(
+    tape: &TreeTape<'_>,
+    root_idx: usize,
+    schema: &ProtoSchema,
+    msg_idx: usize,
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    buf_pool: &mut Vec<Vec<u8>>,
+    depth: usize,
+) -> Result<(), ProtobufError> {
+    if depth > opts.max_depth {
+        return Err(ProtobufError::DepthExceeded(root_idx as u64));
+    }
+    let nodes = tape.nodes();
+    if nodes.get(root_idx).and_then(|n| n.kind()) != Some(NodeKind::Object) {
+        return Err(ProtobufError::EncodeError(
+            "protobuf message must be encoded from an object".into(),
+        ));
+    }
+    let def = &schema.messages[msg_idx];
+    let has_required = def
+        .fields
+        .iter()
+        .any(|f| f.label == ProtoFieldLabel::Required);
+    let has_oneofs = !def.oneofs.is_empty();
+    let mut seen_bits = 0u64;
+    let mut seen_overflow: Vec<u32> = Vec::new();
+
+    // If a message declares `oneof` groups, resolve last-wins active field index per oneof.
+    let active_oneof: Vec<Option<usize>> = if has_oneofs {
+        let mut active = alloc::vec![None; def.oneofs.len()];
+        let end = root_idx
+            .saturating_add(nodes[root_idx].n() as usize)
+            .min(nodes.len());
+        let mut ki = root_idx + 1;
+        while ki < end {
+            let vi = tape.next_sibling(ki);
+            if vi >= end {
+                break;
+            }
+            if nodes[vi].kind() != Some(NodeKind::Null) {
+                let key = read_tape_str(tape, ki, scratch)?;
+                if let Some(f) = def.field_by_name(key)
+                    && let Some(oo) = f.oneof_index
+                {
+                    active[oo] = Some(vi);
+                }
+            }
+            ki = tape.next_sibling(vi);
+        }
+        active
+    } else {
+        Vec::new()
+    };
+
+    let end = root_idx
+        .saturating_add(nodes[root_idx].n() as usize)
+        .min(nodes.len());
+    let mut ki = root_idx + 1;
+    while ki < end {
+        let vi = tape.next_sibling(ki);
+        if vi >= end {
+            break;
+        }
+        let field_or_unknown = {
+            let key = read_tape_str(tape, ki, scratch)?;
+            if let Some(f) = def.field_by_name(key) {
+                Ok(Some(f))
+            } else if opts.preserve_unknown_fields
+                && let Ok(num) = key.parse::<u32>()
+                && (1..=MAX_FIELD_NUMBER).contains(&num)
+            {
+                Err(num)
+            } else {
+                Ok(None)
+            }
+        };
+        match field_or_unknown {
+            Ok(Some(field)) => {
+                if let Some(oo) = field.oneof_index
+                    && active_oneof[oo] != Some(vi)
+                {
+                    ki = tape.next_sibling(vi);
+                    continue;
+                }
+                if nodes[vi].kind() != Some(NodeKind::Null)
+                    && has_required
+                    && let Some(pos) = def.fields.iter().position(|f| f.number == field.number)
+                {
+                    if pos < 64 {
+                        seen_bits |= 1u64 << pos;
+                    } else {
+                        seen_overflow.push(field.number);
+                    }
+                }
+                encode_tape_field(tape, vi, field, schema, opts, out, scratch, buf_pool, depth)?;
+            }
+            Err(num) => {
+                if nodes[vi].kind() == Some(NodeKind::Array) {
+                    let aend = vi.saturating_add(nodes[vi].n() as usize).min(nodes.len());
+                    let mut ei = vi + 1;
+                    while ei < aend {
+                        encode_schemaless_val(tape, ei, num, opts, out, scratch, buf_pool, depth)?;
+                        ei = tape.next_sibling(ei);
+                    }
+                } else {
+                    encode_schemaless_val(tape, vi, num, opts, out, scratch, buf_pool, depth)?;
+                }
+            }
+            Ok(None) => {}
+        }
+        ki = tape.next_sibling(vi);
+    }
+
+    if has_required {
+        for (i, f) in def.fields.iter().enumerate() {
+            if f.label == ProtoFieldLabel::Required {
+                let seen = if i < 64 {
+                    (seen_bits & (1u64 << i)) != 0
+                } else {
+                    seen_overflow.contains(&f.number)
+                };
+                if !seen {
+                    return Err(ProtobufError::EncodeError(format!(
+                        "missing required field '{}'",
+                        f.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_tape_field(
+    tape: &TreeTape<'_>,
+    vi: usize,
+    field: &ProtoField,
+    schema: &ProtoSchema,
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    buf_pool: &mut Vec<Vec<u8>>,
+    depth: usize,
+) -> Result<(), ProtobufError> {
+    let nodes = tape.nodes();
+    let vnode = nodes[vi];
+    if vnode.kind() == Some(NodeKind::Null) {
+        return Ok(());
+    }
+    if let ProtoFieldType::Map(key_sc, ref val_ty) = field.ty {
+        if vnode.kind() != Some(NodeKind::Object) {
+            return Err(ProtobufError::EncodeError(format!(
+                "map field '{}' expects object",
+                field.name
+            )));
+        }
+        let end = vi.saturating_add(vnode.n() as usize).min(nodes.len());
+        let mut entry_buf = borrow_pool_buf(buf_pool);
+        let mut ki = vi + 1;
+        while ki < end {
+            let evi = tape.next_sibling(ki);
+            if evi >= end {
+                break;
+            }
+            entry_buf.clear();
+            {
+                let k_str = read_tape_str(tape, ki, scratch)?;
+                encode_map_key_str(k_str, key_sc, opts, &mut entry_buf)?;
+            }
+            encode_single_typed_value(
+                tape,
+                evi,
+                2,
+                false,
+                val_ty,
+                schema,
+                opts,
+                &mut entry_buf,
+                scratch,
+                buf_pool,
+                depth + 1,
+            )?;
+            write_tag(field.number, WIRE_LEN, out);
+            write_len_bytes(&entry_buf, opts, out)?;
+            ki = tape.next_sibling(evi);
+        }
+        return_pool_buf(buf_pool, entry_buf);
+        return Ok(());
+    }
+    if matches!(field.label, ProtoFieldLabel::Repeated) && vnode.kind() == Some(NodeKind::Array) {
+        let end = vi.saturating_add(vnode.n() as usize).min(nodes.len());
+        if field.is_packed_default() {
+            let mut packed = borrow_pool_buf(buf_pool);
+            let mut ei = vi + 1;
+            while ei < end {
+                encode_packed_elem(tape, ei, &field.ty, schema, &mut packed, scratch)?;
+                ei = tape.next_sibling(ei);
+            }
+            if !packed.is_empty() {
+                write_tag(field.number, WIRE_LEN, out);
+                write_len_bytes(&packed, opts, out)?;
+            }
+            return_pool_buf(buf_pool, packed);
+        } else {
+            let mut ei = vi + 1;
+            while ei < end {
+                encode_single_typed_value(
+                    tape,
+                    ei,
+                    field.number,
+                    field.is_group,
+                    &field.ty,
+                    schema,
+                    opts,
+                    out,
+                    scratch,
+                    buf_pool,
+                    depth,
+                )?;
+                ei = tape.next_sibling(ei);
+            }
+        }
+        return Ok(());
+    }
+    // Proto3 implicit-presence default omission (preserves `-0.0`, `optional`, `oneof`, messages, proto2).
+    if !field.has_explicit_presence()
+        && is_proto3_default_value(tape, vi, &field.ty, schema, scratch)?
+    {
+        return Ok(());
+    }
+    encode_single_typed_value(
+        tape,
+        vi,
+        field.number,
+        field.is_group,
+        &field.ty,
+        schema,
+        opts,
+        out,
+        scratch,
+        buf_pool,
+        depth,
+    )
+}
+
+fn encode_map_key_str(
+    k: &str,
+    sc: ProtoScalarType,
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+) -> Result<(), ProtobufError> {
+    write_tag(1, sc.wire_type(), out);
+    match sc {
+        ProtoScalarType::String => write_len_bytes(k.as_bytes(), opts, out)?,
+        ProtoScalarType::Bool => {
+            let b = match k {
+                "true" => 1u64,
+                "false" => 0u64,
+                _ => {
+                    return Err(ProtobufError::EncodeError(format!(
+                        "bad bool map key '{k}'"
+                    )));
+                }
+            };
+            write_uleb128(out, b);
+        }
+        ProtoScalarType::Int32 => {
+            let v = k
+                .parse::<i32>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad int32 map key '{k}'")))?;
+            write_uleb128(out, i64::from(v) as u64);
+        }
+        ProtoScalarType::Int64 => {
+            let v = k
+                .parse::<i64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad int64 map key '{k}'")))?;
+            write_uleb128(out, v as u64);
+        }
+        ProtoScalarType::Uint32 => {
+            let v = k
+                .parse::<u32>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad uint32 map key '{k}'")))?;
+            write_uleb128(out, u64::from(v));
+        }
+        ProtoScalarType::Uint64 => {
+            let v = k
+                .parse::<u64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad uint64 map key '{k}'")))?;
+            write_uleb128(out, v);
+        }
+        ProtoScalarType::Sint32 => {
+            let v = k
+                .parse::<i32>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad sint32 map key '{k}'")))?;
+            write_uleb128(out, u64::from(zigzag_encode_32(v)));
+        }
+        ProtoScalarType::Sint64 => {
+            let v = k
+                .parse::<i64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad sint64 map key '{k}'")))?;
+            write_uleb128(out, zigzag_encode_64(v));
+        }
+        ProtoScalarType::Fixed32 => {
+            let v = k
+                .parse::<u32>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad fixed32 map key '{k}'")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ProtoScalarType::Fixed64 => {
+            let v = k
+                .parse::<u64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad fixed64 map key '{k}'")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ProtoScalarType::Sfixed32 => {
+            let v = k
+                .parse::<i32>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad sfixed32 map key '{k}'")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ProtoScalarType::Sfixed64 => {
+            let v = k
+                .parse::<i64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("bad sfixed64 map key '{k}'")))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        _ => return Err(ProtobufError::EncodeError("invalid map key type".into())),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_single_typed_value(
+    tape: &TreeTape<'_>,
+    vi: usize,
+    field_num: u32,
+    is_group: bool,
+    ty: &ProtoFieldType,
+    schema: &ProtoSchema,
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    buf_pool: &mut Vec<Vec<u8>>,
+    depth: usize,
+) -> Result<(), ProtobufError> {
+    match ty {
+        ProtoFieldType::Scalar(ProtoScalarType::String) => {
+            let s = read_tape_str(tape, vi, scratch)?;
+            write_tag(field_num, WIRE_LEN, out);
+            write_len_bytes(s.as_bytes(), opts, out)?;
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Bytes) => {
+            let n = tape.nodes()[vi];
+            write_tag(field_num, WIRE_LEN, out);
+            match n.kind() {
+                Some(NodeKind::Bytes) => {
+                    let b = tape.raw_bytes(n).unwrap_or(&[]);
+                    write_len_bytes(b, opts, out)?;
+                }
+                Some(NodeKind::String) => {
+                    let s = read_tape_str(tape, vi, scratch)?;
+                    write_len_bytes(s.as_bytes(), opts, out)?;
+                }
+                _ => {
+                    return Err(ProtobufError::EncodeError(
+                        "expected bytes or string".into(),
+                    ));
+                }
+            }
+        }
+        ProtoFieldType::Scalar(sc) => {
+            write_tag(field_num, sc.wire_type(), out);
+            encode_packed_elem(tape, vi, ty, schema, out, scratch)?;
+        }
+        ProtoFieldType::Enum(_) => {
+            write_tag(field_num, WIRE_VARINT, out);
+            encode_packed_elem(tape, vi, ty, schema, out, scratch)?;
+        }
+        ProtoFieldType::Message(sub_idx) => {
+            if is_group {
+                write_tag(field_num, WIRE_START_GROUP, out);
+                encode_tape_msg(
+                    tape,
+                    vi,
+                    schema,
+                    *sub_idx,
+                    opts,
+                    out,
+                    scratch,
+                    buf_pool,
+                    depth + 1,
+                )?;
+                write_tag(field_num, WIRE_END_GROUP, out);
+            } else {
+                let mut sub_buf = borrow_pool_buf(buf_pool);
+                encode_tape_msg(
+                    tape,
+                    vi,
+                    schema,
+                    *sub_idx,
+                    opts,
+                    &mut sub_buf,
+                    scratch,
+                    buf_pool,
+                    depth + 1,
+                )?;
+                write_tag(field_num, WIRE_LEN, out);
+                write_len_bytes(&sub_buf, opts, out)?;
+                return_pool_buf(buf_pool, sub_buf);
+            }
+        }
+        _ => return Err(ProtobufError::EncodeError("unsupported field type".into())),
+    }
+    Ok(())
+}
+
+fn encode_packed_elem(
+    tape: &TreeTape<'_>,
+    vi: usize,
+    ty: &ProtoFieldType,
+    schema: &ProtoSchema,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), ProtobufError> {
+    match ty {
+        ProtoFieldType::Scalar(ProtoScalarType::Int32) => {
+            let v = i32::try_from(read_tape_i64(tape, vi)?)
+                .map_err(|_| ProtobufError::EncodeError("value out of int32 range".into()))?;
+            write_uleb128(out, i64::from(v) as u64);
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Int64) => {
+            write_uleb128(out, read_tape_i64(tape, vi)? as u64);
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Uint32) => {
+            let v = u32::try_from(read_tape_u64(tape, vi)?)
+                .map_err(|_| ProtobufError::EncodeError("value out of uint32 range".into()))?;
+            write_uleb128(out, u64::from(v));
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Uint64) => {
+            write_uleb128(out, read_tape_u64(tape, vi)?);
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Sint32) => {
+            let v = i32::try_from(read_tape_i64(tape, vi)?)
+                .map_err(|_| ProtobufError::EncodeError("value out of sint32 range".into()))?;
+            write_uleb128(out, u64::from(zigzag_encode_32(v)));
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Sint64) => {
+            write_uleb128(out, zigzag_encode_64(read_tape_i64(tape, vi)?));
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Bool) => {
+            let b = match tape.nodes()[vi].kind() {
+                Some(NodeKind::True) => 1u64,
+                Some(NodeKind::False) => 0u64,
+                _ => return Err(ProtobufError::EncodeError("expected bool value".into())),
+            };
+            write_uleb128(out, b);
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Fixed32) => {
+            let v = u32::try_from(read_tape_u64(tape, vi)?)
+                .map_err(|_| ProtobufError::EncodeError("value out of fixed32 range".into()))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Fixed64) => {
+            out.extend_from_slice(&read_tape_u64(tape, vi)?.to_le_bytes());
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Sfixed32) => {
+            let v = i32::try_from(read_tape_i64(tape, vi)?)
+                .map_err(|_| ProtobufError::EncodeError("value out of sfixed32 range".into()))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Sfixed64) => {
+            out.extend_from_slice(&read_tape_i64(tape, vi)?.to_le_bytes());
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Float) => {
+            let f = read_tape_f64(tape, vi)? as f32;
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        ProtoFieldType::Scalar(ProtoScalarType::Double) => {
+            out.extend_from_slice(&read_tape_f64(tape, vi)?.to_le_bytes());
+        }
+        ProtoFieldType::Enum(e_idx) => {
+            let num = match tape.nodes()[vi].kind() {
+                Some(NodeKind::String) => {
+                    let s = read_tape_str(tape, vi, scratch)?;
+                    schema.enums[*e_idx].number_of(s).ok_or_else(|| {
+                        ProtobufError::EncodeError(format!(
+                            "unknown enum value '{s}' for '{}'",
+                            schema.enums[*e_idx].name
+                        ))
+                    })?
+                }
+                _ => i32::try_from(read_tape_i64(tape, vi)?)
+                    .map_err(|_| ProtobufError::EncodeError("enum out of i32 range".into()))?,
+            };
+            write_uleb128(out, i64::from(num) as u64);
+        }
+        _ => return Err(ProtobufError::EncodeError("type cannot be packed".into())),
+    }
+    Ok(())
+}
+
+fn encode_tape_schemaless(
+    tape: &TreeTape<'_>,
+    root_idx: usize,
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    buf_pool: &mut Vec<Vec<u8>>,
+    depth: usize,
+) -> Result<(), ProtobufError> {
+    if depth > opts.max_depth {
+        return Err(ProtobufError::DepthExceeded(root_idx as u64));
+    }
+    let nodes = tape.nodes();
+    if nodes.get(root_idx).and_then(|n| n.kind()) != Some(NodeKind::Object) {
+        return Err(ProtobufError::EncodeError(
+            "schemaless protobuf encoding requires object with numeric field keys".into(),
+        ));
+    }
+    let end = root_idx
+        .saturating_add(nodes[root_idx].n() as usize)
+        .min(nodes.len());
+    let mut ki = root_idx + 1;
+    while ki < end {
+        let vi = tape.next_sibling(ki);
+        if vi >= end {
+            break;
+        }
+        let field_num = {
+            let k_str = read_tape_str(tape, ki, scratch)?;
+            k_str
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| (1..=MAX_FIELD_NUMBER).contains(&n))
+                .ok_or_else(|| {
+                    ProtobufError::EncodeError(format!(
+                        "schemaless protobuf requires numeric field key, got '{k_str}'"
+                    ))
+                })?
+        };
+        if nodes[vi].kind() == Some(NodeKind::Array) {
+            let aend = vi.saturating_add(nodes[vi].n() as usize).min(nodes.len());
+            let mut ei = vi + 1;
+            while ei < aend {
+                encode_schemaless_val(tape, ei, field_num, opts, out, scratch, buf_pool, depth)?;
+                ei = tape.next_sibling(ei);
+            }
+        } else {
+            encode_schemaless_val(tape, vi, field_num, opts, out, scratch, buf_pool, depth)?;
+        }
+        ki = tape.next_sibling(vi);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_schemaless_val(
+    tape: &TreeTape<'_>,
+    vi: usize,
+    field_num: u32,
+    opts: ProtobufOptions,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    buf_pool: &mut Vec<Vec<u8>>,
+    depth: usize,
+) -> Result<(), ProtobufError> {
+    let n = tape.nodes()[vi];
+    match n.kind() {
+        Some(NodeKind::Null) => {}
+        Some(NodeKind::False) => {
+            write_tag(field_num, WIRE_VARINT, out);
+            write_uleb128(out, 0);
+        }
+        Some(NodeKind::True) => {
+            write_tag(field_num, WIRE_VARINT, out);
+            write_uleb128(out, 1);
+        }
+        Some(NodeKind::Int) | Some(NodeKind::Uint) => {
+            write_tag(field_num, WIRE_VARINT, out);
+            write_uleb128(out, n.lo());
+        }
+        Some(NodeKind::Float) => {
+            write_tag(field_num, WIRE_I64, out);
+            out.extend_from_slice(&n.lo().to_le_bytes());
+        }
+        Some(NodeKind::Number) => {
+            let raw = tape
+                .raw_bytes(n)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .ok_or_else(|| ProtobufError::EncodeError("invalid number node".into()))?;
+            if let Ok(i) = raw.parse::<i64>() {
+                write_tag(field_num, WIRE_VARINT, out);
+                write_uleb128(out, i as u64);
+            } else if let Ok(u) = raw.parse::<u64>() {
+                write_tag(field_num, WIRE_VARINT, out);
+                write_uleb128(out, u);
+            } else {
+                let f = raw
+                    .parse::<f64>()
+                    .map_err(|_| ProtobufError::EncodeError("invalid number".into()))?;
+                write_tag(field_num, WIRE_I64, out);
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+        }
+        Some(NodeKind::String) => {
+            let s = read_tape_str(tape, vi, scratch)?;
+            write_tag(field_num, WIRE_LEN, out);
+            write_len_bytes(s.as_bytes(), opts, out)?;
+        }
+        Some(NodeKind::Bytes) => {
+            let b = tape.raw_bytes(n).unwrap_or(&[]);
+            write_tag(field_num, WIRE_LEN, out);
+            write_len_bytes(b, opts, out)?;
+        }
+        Some(NodeKind::Object) => {
+            let mut sub = borrow_pool_buf(buf_pool);
+            encode_tape_schemaless(tape, vi, opts, &mut sub, scratch, buf_pool, depth + 1)?;
+            write_tag(field_num, WIRE_LEN, out);
+            write_len_bytes(&sub, opts, out)?;
+            return_pool_buf(buf_pool, sub);
+        }
+        _ => {
+            return Err(ProtobufError::EncodeError(
+                "unsupported value in schemaless protobuf encoding".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Streaming [`FormatWriter`] serializing trees to binary protobuf wire format.
+pub struct ProtobufWriter {
+    schema: Option<(ProtoSchema, String)>,
+    opts: ProtobufOptions,
+}
+
+impl ProtobufWriter {
+    /// Creates a schemaless wire writer (requires numeric field-number object keys).
+    #[must_use]
+    pub fn new(_opts: WriteOptions) -> Self {
+        Self {
+            schema: None,
+            opts: ProtobufOptions::default(),
+        }
+    }
+
+    /// Creates a schema-guided wire writer for `msg_name` inside `schema`.
+    #[must_use]
+    pub fn with_schema(schema: ProtoSchema, msg_name: String, _opts: WriteOptions) -> Self {
+        Self {
+            schema: Some((schema, msg_name)),
+            opts: ProtobufOptions::default(),
+        }
+    }
+}
+
+impl FormatWriter for ProtobufWriter {
+    #[inline]
+    fn format(&self) -> FormatId {
+        FormatId::Protobuf
+    }
+
+    fn write_tree(
+        &mut self,
+        tape: &TreeTape<'_>,
+        _facts: Option<&TreeFacts>,
+        out: &mut dyn ByteWrite,
+    ) -> Result<WriteReport, WriteError> {
+        let encoded = match &self.schema {
+            Some((schema, msg_name)) => {
+                encode_wire_typed_with_options(tape, schema, msg_name, self.opts)
+            }
+            None => encode_wire_schemaless_with_options(tape, self.opts),
+        }
+        .map_err(|e| match e {
+            ProtobufError::DepthExceeded(_) => {
+                WriteError::UnsupportedValue("protobuf nesting depth exceeded")
+            }
+            ProtobufError::LimitExceeded(_, msg) => WriteError::UnsupportedValue(msg),
+            ProtobufError::InvalidUtf8(_) => {
+                WriteError::UnsupportedValue("invalid UTF-8 in protobuf string")
+            }
+            ProtobufError::UnknownMessage(_) => {
+                WriteError::BadOption("unknown protobuf message name")
+            }
+            ProtobufError::EncodeError(ref msg) if msg.contains("missing required field") => {
+                WriteError::UnsupportedValue("missing required protobuf field")
+            }
+            ProtobufError::EncodeError(ref msg) if msg.contains("numeric field key") => {
+                WriteError::UnsupportedValue("schemaless protobuf requires numeric field keys")
+            }
+            _ => WriteError::UnsupportedValue("failed to encode protobuf wire message"),
+        })?;
+        out.write_all(&encoded)?;
+        Ok(WriteReport {
+            bytes_written: encoded.len() as u64,
+            ..WriteReport::default()
+        })
+    }
+
+    fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
+        out.flush()?;
+        Ok(WriteReport::default())
+    }
+
+    #[cfg(feature = "__columnar")]
+    fn write_scalar(
+        &mut self,
+        value: &crate::model::columnar::ScalarValue,
+        out: &mut dyn ByteWrite,
+    ) -> Result<WriteReport, WriteError> {
+        let tape = crate::model::write::scalar_to_tape(value, false)?;
+        self.write_tree(&tape, None, out)
+    }
+}

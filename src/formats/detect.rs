@@ -239,7 +239,7 @@ pub fn sniff_bytes_with_eof(buf: &[u8], eof: bool) -> SniffResult {
         return r;
     }
     sniff_binary(buf, eof).unwrap_or_else(|| {
-        let br = looks_like_brotli(buf);
+        let br = !buf.starts_with(b"ORC") && looks_like_brotli(buf);
         let (cf, ck, sc) = if br {
             (Sc::Low, Ck::Brotli, 35)
         } else {
@@ -263,11 +263,17 @@ fn tier(s: u8) -> Sc {
 }
 
 fn sniff_magic(b: &[u8], eof: bool) -> Option<F> {
+    if b.starts_with(b"SQLite format 3\0") {
+        return Some(F::Sqlite);
+    }
     if b.len() >= 6 && &b[..4] == b"STYF" && b[4..6] == [1, 0] {
         return Some(F::Sty);
     }
     if b.starts_with(b"ARROW1\0\0") {
         return Some(F::ArrowIpc);
+    }
+    if b.starts_with(b"Obj\x01") {
+        return Some(F::Avro);
     }
     if b.len() >= 8 && b[..4] == [0xFF; 4] {
         let ml = u32le(b, 4) as i32;
@@ -283,8 +289,8 @@ fn sniff_magic(b: &[u8], eof: bool) -> Option<F> {
     if par && !matches!(b.get(4), Some(b',' | b'\t' | b'\r' | b'\n')) {
         return Some(F::Parquet);
     }
-    if b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-        return Some(F::Xlsx);
+    if eof && looks_like_orc_tail(b) {
+        return Some(F::Orc);
     }
     (b.len() >= 4 && b[..3] == [0xD9, 0xD9, 0xF7] && ((b[3] & 31) <= 27 || (b[3] & 31) == 31))
         .then_some(F::Cbor)
@@ -688,6 +694,14 @@ fn classify_text(text: &str, eof: bool) -> SniffResult {
         if low.starts_with("<!doctype html") {
             return hit(F::Html, Sc::Definite, Te::Utf8, 100);
         }
+        let is_full_html =
+            low.starts_with("<html") || low.starts_with("<head") || low.starts_with("<body");
+        if !is_full_html
+            && !low.starts_with("<!doctype ")
+            && let Some(md_sc) = looks_like_markdown(t)
+        {
+            return hit(F::Markdown, tier(md_sc), Te::Utf8, md_sc);
+        }
         if html.iter().any(|p| low.contains(p)) {
             return hit(F::Html, Sc::High, Te::Utf8, 90);
         }
@@ -711,6 +725,9 @@ fn classify_text(text: &str, eof: bool) -> SniffResult {
         if low.starts_with("<!doctype ") || xml_el {
             return hit(F::Xml, Sc::High, Te::Utf8, 90);
         }
+    }
+    if looks_like_clf_stream(t) {
+        return hit(F::Logfmt, Sc::High, Te::Utf8, 94);
     }
     score_lines(t, eof)
 }
@@ -930,8 +947,9 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
         .any(|p| f.starts_with(p))
         || (f.starts_with("--") && (t.contains("return {") || t.contains("local ")));
     let hcl = fnc.strip_suffix('{').is_some_and(|h| !h.contains(':'))
-        && t.contains('=')
+        && has_unquoted_eq(t)
         && t.contains('}');
+    let textproto = !hcl && !lua && looks_like_textproto(&lines, eof);
     let st = 72 + 10 * u8::from(c[1] > 0) + 8 * u8::from(sec && c[1] > 0);
     let se = [70 + 16 * u8::from(c[3] == c[2]), 92][usize::from((flg & 8) != 0)];
     let si = 80 + 4 * u8::from(sec) + 8 * u8::from(sec && (flg & 1) != 0);
@@ -940,20 +958,26 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
     let ini_ok = (ok & 4) != 0 && (sec || (flg & 1) != 0) && (c[4] > 0 || sec);
     let prop_ok = (ok & 8) != 0 && c[5] > 0 && ((flg & 2) != 0 || c[6] > 0);
     let y_ok = yh || (!t.lines().take(64).any(|r| r.starts_with('\t')) && c[7] > 0 && c[8] <= c[7]);
+    let md_score = looks_like_markdown(t);
     let rules = [
         (lua, F::Lua, 90),
         (hcl, F::Hcl, 90),
+        (textproto, F::Textproto, 91),
         ((ok & 1) != 0 && (c[0] > 0 || sec), F::Toml, st),
         ((ok & 2) != 0 && c[2] > 0, F::Dotenv, se),
         (ini_ok, F::Ini, si),
         (prop_ok, F::Properties, sp),
         (y_ok, F::Yaml, sy),
+        (md_score.is_some(), F::Markdown, md_score.unwrap_or(0)),
     ];
     let mut cands: Vec<(F, u8)> = rules
         .into_iter()
         .filter(|r| r.0)
         .map(|(_, f, s)| (f, s))
         .collect();
+    if let Some(ls) = score_logfmt(&lines, eof) {
+        cands.push((F::Logfmt, ls));
+    }
     let kv_all = !lines.is_empty() && c[4] as usize == lines.len();
     for (d, fmt) in [
         (b'\t', F::Tsv),
@@ -1007,9 +1031,847 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
     r
 }
 
+fn is_clf_line_detect(line: &[u8]) -> bool {
+    is_clf_line_detect_opt(line).is_some()
+}
+
+fn is_clf_line_detect_opt(line: &[u8]) -> Option<()> {
+    const MONTHS: [&[u8; 3]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    let is_hws = |c: u8| matches!(c, b' ' | b'\t');
+    let skip = |mut p: usize| {
+        while p < line.len() && is_hws(line[p]) {
+            p += 1;
+        }
+        p
+    };
+    let skip_sep = |p: usize| line.get(p).is_some_and(|&c| is_hws(c)).then(|| skip(p + 1));
+    let take_tok = |s: usize| {
+        let mut e = s;
+        while e < line.len() && !is_hws(line[e]) {
+            e += 1;
+        }
+        (e > s).then_some((s, e))
+    };
+    let scan_q = |s: usize| -> Option<usize> {
+        if line.get(s) != Some(&b'"') {
+            return None;
+        }
+        let mut p = s + 1;
+        while p < line.len() {
+            p += crate::kern::write::find_json_escape_utf8(&line[p..], b'"');
+            match *line.get(p)? {
+                b'"' => return Some(p + 1),
+                b'\\' => p = p.checked_add(2)?,
+                _ => return None,
+            }
+        }
+        None
+    };
+
+    let mut i = skip(0);
+    for idx in 0..3 {
+        let start = if idx == 0 { i } else { skip_sep(i)? };
+        let (s, e) = take_tok(start)?;
+        if matches!(line[s], b'[' | b'"' | b'{' | b'}' | b'#') {
+            return None;
+        }
+        i = e;
+    }
+    let ts_open = skip_sep(i)?;
+    if line.get(ts_open) != Some(&b'[') {
+        return None;
+    }
+    let rel = memchr::memchr(b']', &line[ts_open + 1..])?;
+    let ts = &line[ts_open + 1..ts_open + 1 + rel];
+    if ts.len() != 26 {
+        return None;
+    }
+    let dig = |r: core::ops::Range<usize>| ts[r].iter().all(u8::is_ascii_digit);
+    if !(dig(0..2)
+        && ts[2] == b'/'
+        && MONTHS.iter().any(|m| &ts[3..6] == m.as_slice())
+        && ts[6] == b'/'
+        && dig(7..11)
+        && ts[11] == b':'
+        && dig(12..14)
+        && ts[14] == b':'
+        && dig(15..17)
+        && ts[17] == b':'
+        && dig(18..20)
+        && ts[20] == b' '
+        && matches!(ts[21], b'+' | b'-')
+        && dig(22..26))
+    {
+        return None;
+    }
+    let req_end = scan_q(skip_sep(ts_open + 1 + rel + 1)?)?;
+    let (st_s, st_e) = take_tok(skip_sep(req_end)?)?;
+    let st = &line[st_s..st_e];
+    if !(st == b"-" || (st.len() == 3 && st.iter().all(u8::is_ascii_digit))) {
+        return None;
+    }
+    let (by_s, by_e) = take_tok(skip_sep(st_e)?)?;
+    let by = &line[by_s..by_e];
+    if !(by == b"-" || (!by.is_empty() && by.iter().all(u8::is_ascii_digit))) {
+        return None;
+    }
+    let tail = skip(by_e);
+    if tail == line.len() {
+        return Some(());
+    }
+    if tail == by_e {
+        return None;
+    }
+    let ref_end = scan_q(tail)?;
+    let ua_end = scan_q(skip_sep(ref_end)?)?;
+    (skip(ua_end) == line.len()).then_some(())
+}
+
+fn looks_like_clf_stream(t: &str) -> bool {
+    let mut non_empty = t
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        .take(8);
+    let Some(first) = non_empty.next() else {
+        return false;
+    };
+    if !is_clf_line_detect(first.as_bytes()) {
+        return false;
+    }
+    let (mut total, mut matched) = (1usize, 1usize);
+    for l in non_empty {
+        total += 1;
+        if is_clf_line_detect(l.as_bytes()) {
+            matched += 1;
+        }
+    }
+    matched * 5 >= total * 4
+}
+
+fn score_logfmt(lines: &[&str], eof: bool) -> Option<u8> {
+    const SHELL_WORDS: &[&[u8]] = &[
+        b"if", b"then", b"fi", b"else", b"elif", b"for", b"while", b"do", b"done", b"local",
+        b"export",
+    ];
+    let (mut non_comment, mut valid_lines, mut max_kv) = (0usize, 0usize, 0usize);
+    for &l in lines {
+        if l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with(['[', ';', '!']) || l.starts_with("export ") || l == "---" || l == "..." {
+            return None;
+        }
+        // Do not steal tab-separated tables whose cells happen to contain '='.
+        if l.contains('\t') {
+            return None;
+        }
+        non_comment += 1;
+        let b = l.as_bytes();
+        let (mut i, mut kv, mut bare, mut bad, mut first_tok) =
+            (0usize, 0usize, 0usize, false, true);
+        while i < b.len() {
+            while i < b.len() && b[i] == b' ' {
+                i += 1;
+            }
+            if i >= b.len() {
+                break;
+            }
+            let ks = i;
+            while i < b.len() && b[i] != b' ' && b[i] != b'=' {
+                if b[i] == b'"' || b[i] < 0x20 || b[i] == 0x7F {
+                    bad = true;
+                    break;
+                }
+                i += 1;
+            }
+            if bad {
+                break;
+            }
+            let key = &b[ks..i];
+            if key.is_empty() {
+                // Leading '=' (e.g. `key = val` or `=foo`) is TOML/INI/HCL/invalid, not logfmt.
+                return None;
+            }
+            if first_tok && SHELL_WORDS.contains(&key) {
+                return None;
+            }
+            first_tok = false;
+            if i < b.len() && b[i] == b'=' {
+                // URL query strings / paths / arithmetic expressions / CSV headers before '=' are not logfmt.
+                if key
+                    .iter()
+                    .any(|&c| matches!(c, b'?' | b'&' | b'+' | b';' | b','))
+                {
+                    bad = true;
+                    break;
+                }
+                let is_all_caps_env = key.len() >= 2
+                    && (key[0].is_ascii_uppercase() || key[0] == b'_')
+                    && key
+                        .iter()
+                        .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+                let is_dotted_prop = key.contains(&b'.')
+                    && key
+                        .iter()
+                        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
+                i += 1;
+                // Trailing '=' followed by whitespace or EOF (`foo= bar baz= qux`) is ambiguous.
+                if i >= b.len() || b[i] == b' ' {
+                    bad = true;
+                    break;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    let mut closed = false;
+                    while i < b.len() {
+                        if b[i] == b'\\' {
+                            i = i.saturating_add(2);
+                        } else if b[i] == b'"' {
+                            closed = true;
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !closed && eof {
+                        bad = true;
+                        break;
+                    }
+                    if i < b.len() && b[i] != b' ' {
+                        bad = true;
+                        break;
+                    }
+                } else {
+                    while i < b.len() && b[i] != b' ' {
+                        if b[i] == b'"' || b[i] == b'=' {
+                            // Reject `=` in unquoted values (e.g. `FOO=a=b` .env / .properties).
+                            bad = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if (is_all_caps_env || is_dotted_prop) && kv == 0 && bare == 0 {
+                        let rest_eq = b[i..].contains(&b'=');
+                        if !rest_eq {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    break;
+                }
+                kv += 1;
+            } else {
+                // Reject `key: val` YAML lines and shell statement separators (`;`).
+                if key.ends_with(b":") || key.ends_with(b";") {
+                    bad = true;
+                    break;
+                }
+                bare += 1;
+            }
+        }
+        // Require high `key=val` density so prose/math lines (`Given x=1 and y=2 ...`) stay out.
+        let total = kv + bare;
+        if !bad && kv >= 2 && total >= 2 && kv * 2 >= total && (kv > 2 || bare <= 1) {
+            valid_lines += 1;
+            max_kv = max_kv.max(kv);
+        }
+    }
+    if non_comment == 0 || max_kv < 2 {
+        return None;
+    }
+    if valid_lines * 5 < non_comment * 4 {
+        return None;
+    }
+    if valid_lines >= 2 {
+        Some(88)
+    } else if max_kv >= 3 {
+        Some(84)
+    } else {
+        Some(76)
+    }
+}
+
+fn has_unquoted_eq(t: &str) -> bool {
+    let (mut in_q, mut qch, mut esc, mut line_comment) = (false, b'"', false, false);
+    for &ch in t.as_bytes() {
+        if line_comment {
+            if ch == b'\n' {
+                line_comment = false;
+            }
+            continue;
+        }
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_q {
+            if ch == b'\\' {
+                esc = true;
+            } else if ch == qch {
+                in_q = false;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            in_q = true;
+            qch = ch;
+        } else if ch == b'#' {
+            line_comment = true;
+        } else if ch == b'=' {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_unquoted_hash_comment(line: &str) -> (&str, bool) {
+    let bytes = line.as_bytes();
+    let (mut in_q, mut qch, mut esc) = (false, b'"', false);
+    for (i, &ch) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+        } else if in_q {
+            if ch == b'\\' {
+                esc = true;
+            } else if ch == qch {
+                in_q = false;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            in_q = true;
+            qch = ch;
+        } else if ch == b'='
+            || (ch == b'/' && bytes.get(i + 1) == Some(&b'*'))
+            || (ch == b'*' && bytes.get(i + 1) == Some(&b'/'))
+        {
+            return ("", true);
+        } else if ch == b'#' {
+            return (line[..i].trim(), false);
+        }
+    }
+    (line.trim(), false)
+}
+
+fn looks_like_textproto(lines: &[&str], eof: bool) -> bool {
+    let mut blocks = 0usize;
+    let mut fields = 0usize;
+    let mut has_distinctive = false;
+    let mut has_trailing_comma = false;
+    let mut block_stack: Vec<(u8, usize, usize, bool)> = Vec::new();
+    let mut after_string = false;
+    let is_id = |s: &str| {
+        if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            return !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'/' | b'-'));
+        }
+        let b = s.as_bytes();
+        !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+    };
+    let is_quoted_line = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 2 && matches!(b[0], b'"' | b'\'') && b[b.len() - 1] == b[0]
+    };
+    for &l in lines {
+        if l.starts_with('#') {
+            continue;
+        }
+        if l == "---" || l == "..." || l.starts_with("- ") || l == "-" {
+            return false;
+        }
+        if l.contains("</") || l.starts_with("<?") || l.starts_with("<!") {
+            return false;
+        }
+        let (code, rejected) = strip_unquoted_hash_comment(l);
+        if rejected {
+            return false;
+        }
+        if code.is_empty() {
+            continue;
+        }
+        // Adjacent multiline string continuation line.
+        if after_string && is_quoted_line(code) {
+            has_distinctive = true;
+            continue;
+        }
+        after_string = false;
+        if code == "}" || code == ">" {
+            let expected = if code == "}" { b'{' } else { b'<' };
+            let Some((open, bf, bs, last_semi)) = block_stack.pop() else {
+                return false;
+            };
+            if open != expected {
+                return false;
+            }
+            // Reject CSS rule blocks where every declaration ends with `;` (or all but the last).
+            if bf > 0 && (bs == bf || (bf >= 2 && bs == bf - 1 && !last_semi)) {
+                return false;
+            }
+            continue;
+        }
+        if code.starts_with('[')
+            && !code.contains(':')
+            && !code.contains('{')
+            && !code.contains('<')
+        {
+            return false;
+        }
+        if let Some(rest) = code.strip_suffix('{').or_else(|| code.strip_suffix('<')) {
+            let delim = if code.ends_with('{') { b'{' } else { b'<' };
+            let has_colon = rest.trim().ends_with(':');
+            let head = rest.trim().strip_suffix(':').map_or(rest.trim(), str::trim);
+            if !is_id(head) {
+                return false;
+            }
+            if !has_colon || delim == b'<' || head.starts_with('[') {
+                has_distinctive = true;
+            }
+            blocks += 1;
+            block_stack.push((delim, 0, 0, false));
+            continue;
+        }
+        if let Some((k, v)) = code.split_once(':') {
+            let kt = k.trim();
+            if !is_id(kt) {
+                return false;
+            }
+            if kt.starts_with('[') {
+                has_distinctive = true;
+            }
+            let vt = v.trim();
+            if vt.ends_with('{') || vt.ends_with('<') {
+                let delim = if vt.ends_with('{') { b'{' } else { b'<' };
+                if delim == b'<' {
+                    has_distinctive = true;
+                }
+                blocks += 1;
+                block_stack.push((delim, 0, 0, false));
+            } else if !vt.is_empty() {
+                if vt.ends_with(',') {
+                    has_trailing_comma = true;
+                }
+                let has_semi = vt.ends_with(';');
+                if let Some((_, bf, bs, last_semi)) = block_stack.last_mut() {
+                    *bf += 1;
+                    if has_semi {
+                        *bs += 1;
+                    }
+                    *last_semi = has_semi;
+                }
+                let val_no_sep = vt.strip_suffix([';', ',']).map_or(vt, str::trim);
+                if is_quoted_line(val_no_sep) {
+                    after_string = true;
+                }
+                fields += 1;
+            } else {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    if has_trailing_comma && !has_distinctive {
+        return false;
+    }
+    if block_stack.is_empty() {
+        blocks >= 1 && fields >= 1
+    } else {
+        // Truncated preview (>64 lines or partial peek): allow unclosed block with strong evidence.
+        (lines.len() >= 64 || !eof) && blocks >= 1 && fields >= 2 && has_distinctive
+    }
+}
+
+fn is_md_atx_heading(l: &str) -> Option<usize> {
+    let b = l.as_bytes();
+    let mut n = 0usize;
+    while n < b.len() && b[n] == b'#' {
+        n += 1;
+    }
+    if (1..=6).contains(&n)
+        && b.get(n).is_some_and(|&c| matches!(c, b' ' | b'\t'))
+        && !l[n..].trim().is_empty()
+    {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn is_md_table_delim_line(l: &str) -> bool {
+    let t = l.trim();
+    if !t.contains('-') || !t.contains('|') {
+        return false;
+    }
+    let inner = t.strip_prefix('|').unwrap_or(t);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let parts: Vec<&str> = inner.split('|').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    parts.iter().all(|p| {
+        let s = p.trim();
+        let s = s.strip_prefix(':').unwrap_or(s);
+        let s = s.strip_suffix(':').unwrap_or(s);
+        !s.is_empty() && s.bytes().all(|b| b == b'-')
+    })
+}
+
+/// O(L) inline Markdown link detector (`[label](url)` not preceded by identifier char).
+fn is_md_inline_link(l: &str) -> bool {
+    let bytes = l.as_bytes();
+    let mut last_open: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => {
+                last_open = Some(i);
+                i += 1;
+            }
+            b']' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                if let Some(open) = last_open.take() {
+                    let prev_is_ident = open > 0
+                        && (bytes[open - 1].is_ascii_alphanumeric() || bytes[open - 1] == b'_');
+                    let url_start = i + 2;
+                    let mut p = url_start;
+                    let mut close = None;
+                    while p < bytes.len() {
+                        if bytes[p] == b')' {
+                            close = Some(p);
+                            break;
+                        }
+                        if bytes[p] == b'(' {
+                            break;
+                        }
+                        p += 1;
+                    }
+                    if let Some(c) = close {
+                        let url = l[url_start..c].trim();
+                        let url_ok = !url.is_empty()
+                            && (url.contains(['/', ':', '.', '#']) || url.starts_with("mailto:"));
+                        if !prev_is_ident && url_ok {
+                            return true;
+                        }
+                        i = c + 1;
+                        continue;
+                    }
+                    i = p.max(i + 2);
+                    continue;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn is_valid_detect_frontmatter(first: &str, body_lines: &[&str]) -> bool {
+    if body_lines.is_empty() || body_lines[0].trim().is_empty() {
+        return false;
+    }
+    let nonempty: Vec<&str> = body_lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if nonempty.is_empty() {
+        return false;
+    }
+    match first {
+        "+++" => nonempty.iter().all(|l| {
+            let t = l.trim();
+            t.starts_with('#') || (t.starts_with('[') && t.ends_with(']')) || t.contains('=')
+        }),
+        ";;;" | "---json" => nonempty[0].trim_start().starts_with(['{', '[']),
+        _ => {
+            let mut saw_key = false;
+            for &l in &nonempty {
+                let t = l.trim();
+                if t.starts_with('#') {
+                    continue;
+                }
+                let is_indented = l.starts_with([' ', '\t']);
+                let is_seq = t == "-" || t.starts_with("- ");
+                let is_kv = t.split_once(':').is_some_and(|(k, v)| {
+                    !k.is_empty()
+                        && !k.starts_with(['#', '-', '>', '`'])
+                        && (v.is_empty() || v.starts_with([' ', '\t']))
+                });
+                if is_kv {
+                    saw_key = true;
+                } else if !is_indented && !is_seq {
+                    return false;
+                }
+            }
+            saw_key
+        }
+    }
+}
+
+fn looks_like_markdown(t: &str) -> Option<u8> {
+    if t.starts_with("#!") {
+        return None;
+    }
+    let raw_lines: Vec<&str> = t.lines().take(128).collect();
+    if raw_lines.is_empty() {
+        return None;
+    }
+    // Check closed frontmatter at line 0 (`---`, `+++`, `;;;`, `---json`).
+    let first = raw_lines[0].trim_end();
+    let fm_close = match first {
+        "---" => Some(("---", "...")),
+        "+++" => Some(("+++", "+++")),
+        ";;;" => Some((";;;", ";;;")),
+        "---json" => Some(("---", "---")),
+        _ => None,
+    };
+    let (body_start, has_frontmatter) = if let Some((ca, cb)) = fm_close {
+        if let Some(ci) = raw_lines
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, l)| {
+                let lt = l.trim_end();
+                lt == ca || lt == cb
+            })
+            .map(|(i, _)| i)
+        {
+            if is_valid_detect_frontmatter(first, &raw_lines[1..ci]) {
+                (ci + 1, true)
+            } else {
+                (0, false)
+            }
+        } else {
+            (0, false)
+        }
+    } else {
+        (0, false)
+    };
+    let body = &raw_lines[body_start..];
+    if has_frontmatter && body.iter().all(|l| l.trim().is_empty()) {
+        return None;
+    }
+
+    let mut has_h1 = false;
+    let mut has_h2_plus = false;
+    let mut has_fence = false;
+    let mut has_gfm_table = false;
+    let mut has_link = false;
+    let mut has_blockquote = false;
+    let mut has_task = false;
+    let mut has_setext = false;
+    let mut has_list = false;
+    let mut has_prose = false;
+    let mut has_shell_or_kv = false;
+    let mut kv_lines = 0usize;
+    let mut nonempty_lines = 0usize;
+    let mut in_fence: Option<u8> = None;
+    let mut yaml_block_scalar_indent: Option<usize> = None;
+
+    for (idx, &raw) in body.iter().enumerate() {
+        let indent = raw.bytes().take_while(|&b| b == b' ').count();
+        let l = raw.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(base_ind) = yaml_block_scalar_indent {
+            if indent > base_ind {
+                continue;
+            }
+            yaml_block_scalar_indent = None;
+        }
+        nonempty_lines += 1;
+        if let Some(fc) = in_fence {
+            if l.bytes().take_while(|&b| b == fc).count() >= 3
+                && l.bytes().all(|b| b == fc || matches!(b, b' ' | b'\t'))
+            {
+                in_fence = None;
+            }
+            continue;
+        }
+        if l.starts_with("```") || l.starts_with("~~~") {
+            has_fence = true;
+            in_fence = Some(l.as_bytes()[0]);
+            continue;
+        }
+        // Track YAML block scalar headers (`key: |`, `key: |-`, `key: >`, `key: >+`) so indented
+        // prose or `# Heading` / table lines inside the YAML string never trigger Markdown.
+        if let Some((k, v)) = l.split_once(':')
+            && !k.is_empty()
+            && !k.contains(' ')
+            && matches!(v.trim(), "|" | "|-" | "|+" | ">" | ">-" | ">+")
+        {
+            kv_lines += 1;
+            yaml_block_scalar_indent = Some(indent);
+            continue;
+        }
+        if l.starts_with("export ")
+            || l.starts_with("local ")
+            || l.starts_with("function ")
+            || l.starts_with("import ")
+            || l.starts_with("def ")
+        {
+            has_shell_or_kv = true;
+        }
+        if let Some(lvl) = is_md_atx_heading(l) {
+            if lvl >= 2 {
+                has_h2_plus = true;
+            } else {
+                has_h1 = true;
+            }
+            continue;
+        }
+        if idx + 1 < body.len() && l.contains('|') && is_md_table_delim_line(body[idx + 1]) {
+            has_gfm_table = true;
+            continue;
+        }
+        if idx + 1 < body.len() && !l.starts_with(['-', '=', '#']) {
+            let next = body[idx + 1].trim();
+            let is_eq = next.len() >= 3 && next.bytes().all(|b| b == b'=');
+            let is_dash = next.len() >= 3 && next.bytes().all(|b| b == b'-');
+            // Avoid treating YAML document separator `---` after frontmatter as a Setext heading.
+            if is_eq || (is_dash && !(has_frontmatter && first == "---")) {
+                has_setext = true;
+            }
+        }
+        if l.starts_with("- [ ] ") || l.starts_with("- [x] ") || l.starts_with("- [X] ") {
+            has_task = true;
+            has_list = true;
+            continue;
+        }
+        if l.starts_with("> ") && l.len() > 2 {
+            has_blockquote = true;
+        }
+        if l.starts_with("- ") || l.starts_with("* ") || l.starts_with("+ ") {
+            has_list = true;
+        }
+        if is_md_inline_link(l) {
+            has_link = true;
+        }
+        let is_kv = l
+            .split_once(':')
+            .is_some_and(|(k, v)| !k.contains(' ') && (v.is_empty() || v.starts_with(' ')))
+            || l.split_once('=')
+                .is_some_and(|(k, _)| !k.trim().contains(' ') && !k.trim().is_empty());
+        if is_kv {
+            kv_lines += 1;
+        } else if l.contains(' ') && l.bytes().any(|b| b.is_ascii_alphabetic()) {
+            has_prose = true;
+        }
+    }
+
+    if has_shell_or_kv {
+        return None;
+    }
+    if has_frontmatter {
+        // After closed frontmatter, reject bare multi-doc YAML (`- item`, `# comment` + `k: v`).
+        let strong_md = has_h2_plus
+            || has_fence
+            || has_gfm_table
+            || has_link
+            || has_blockquote
+            || has_task
+            || has_setext
+            || (has_h1 && kv_lines == 0 && !has_list)
+            || (has_h1 && has_prose && kv_lines == 0);
+        return strong_md.then_some(96);
+    }
+    if has_gfm_table {
+        return Some(95);
+    }
+    if has_fence && (has_h1 || has_h2_plus || has_link || has_task || has_blockquote || has_prose) {
+        return Some(90);
+    }
+    if kv_lines > 0 && kv_lines * 2 >= nonempty_lines {
+        return None;
+    }
+    if has_task && (has_h1 || has_h2_plus || has_list) {
+        return Some(89);
+    }
+    if has_h2_plus
+        && kv_lines == 0
+        && (has_h1 || has_link || has_blockquote || has_setext || has_list || has_prose)
+    {
+        return Some(88);
+    }
+    if has_h1 && (has_link || has_blockquote || has_setext) {
+        return Some(88);
+    }
+    None
+}
+
+/// Validates a trailing Apache ORC protobuf `PostScript` whose field `8000` equals `"ORC"`,
+/// reusing [`crate::model::wire::PbWireCursor`].
+#[must_use]
+pub fn has_orc_postscript_tail(tail: &[u8]) -> bool {
+    let Some(&ps_len_b) = tail.last() else {
+        return false;
+    };
+    let ps_len = usize::from(ps_len_b);
+    if ps_len < 5 {
+        return false;
+    }
+    let Some(ps_start) = tail.len().checked_sub(1 + ps_len) else {
+        return false;
+    };
+    let mut cur = crate::model::wire::PbWireCursor::new(&tail[ps_start..tail.len() - 1]);
+    let mut found_magic = false;
+    while !cur.is_eof() {
+        let Some((field, wire)) = cur.read_tag() else {
+            return false;
+        };
+        match wire {
+            0 | 1 | 5 => {
+                if cur.skip_field(wire, field, 1).is_none() {
+                    return false;
+                }
+            }
+            2 => {
+                let Some(val) = cur.read_len_bytes() else {
+                    return false;
+                };
+                if field == 8000 {
+                    found_magic = val == b"ORC";
+                }
+            }
+            _ => return false,
+        }
+    }
+    found_magic
+}
+
+/// Verifies leading `b"ORC"` magic and a trailing protobuf `PostScript` containing field `8000`
+/// (`magic = "ORC"`), ensuring plain text starting with `"ORC"` is never misclassified as ORC.
+fn looks_like_orc_tail(b: &[u8]) -> bool {
+    b.len() >= 10 && &b[..3] == b"ORC" && has_orc_postscript_tail(&b[3..])
+}
+
 #[cfg(test)]
 mod sty_detect_tests {
     use super::*;
+
+    #[test]
+    fn sniff_orc_tail_and_reject_plain_text() {
+        assert_ne!(
+            sniff_bytes(b"ORACLE DATABASE REPORT\n").format,
+            Some(F::Orc)
+        );
+        assert_ne!(sniff_bytes(b"ORC").format, Some(F::Orc));
+        // Minimal valid ORC tail: header "ORC" + PostScript(field 8000 = "ORC") + ps_len
+        // field 8000, wire 2 => (8000 << 3) | 2 = 64002 => varint [0x82, 0xF4, 0x03], len 3, "ORC"
+        let mut orc = b"ORC\x00".to_vec();
+        let ps = [0x82u8, 0xF4, 0x03, 0x03, b'O', b'R', b'C'];
+        orc.extend_from_slice(&ps);
+        orc.push(ps.len() as u8);
+        assert_eq!(sniff_bytes(&orc).format, Some(F::Orc));
+    }
 
     #[test]
     fn sniff_sty_magic_and_csv_non_collision() {
@@ -1020,6 +1882,13 @@ mod sty_detect_tests {
         assert_ne!(sniff_bytes(b"STYF,b\n1,2\n").format, Some(F::Sty));
         assert_ne!(sniff_bytes(b"STYF: true\n").format, Some(F::Sty));
         assert_ne!(sniff_bytes(b"STYF foo\n").format, Some(F::Sty));
+
+        let mut sqlite_hdr = [0u8; 100];
+        sqlite_hdr[..16].copy_from_slice(b"SQLite format 3\0");
+        let r_sq = sniff_bytes(&sqlite_hdr);
+        assert_eq!(r_sq.format, Some(F::Sqlite));
+        assert_eq!(r_sq.confidence, Sc::Definite);
+        assert_eq!(r_sq.score, 100);
     }
 
     #[test]
@@ -1036,12 +1905,167 @@ mod sty_detect_tests {
 
         let ole2 = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0, 0];
         let r_ole = sniff_bytes(&ole2);
-        assert_eq!(r_ole.format, Some(F::Xlsx));
-        assert_eq!(r_ole.confidence, Sc::Definite);
+        assert_eq!(r_ole.format, None);
+        assert_ne!(r_ole.confidence, Sc::Definite);
 
         let semi = sniff_bytes(b"id;name;city\n1;alice;nyc\n2;bob;sf\n");
         assert_eq!(semi.format, Some(F::Csv));
         let pipe = sniff_bytes(b"id|name|city\n1|alice|nyc\n2|bob|sf\n");
         assert_eq!(pipe.format, Some(F::Csv));
+    }
+
+    #[test]
+    fn sniff_logfmt_and_clf_without_stealing_other_formats() {
+        let logfmt_multi = b"ts=2026-01-01T00:00:00Z level=info msg=\"started\" port=8080\nts=2026-01-01T00:00:01Z level=warn msg=\"slow\" ms=250\n";
+        assert_eq!(sniff_bytes(logfmt_multi).format, Some(F::Logfmt));
+
+        let clf = br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /index.html HTTP/1.1" 200 1024
+10.0.0.1 - - [10/Oct/2000:13:55:37 -0700] "POST /login HTTP/1.1" 302 0 "https://example.com" "Mozilla/5.0"
+"#;
+        let r_clf = sniff_bytes(clf);
+        assert_eq!(r_clf.format, Some(F::Logfmt));
+        assert_eq!(r_clf.confidence, Sc::High);
+
+        // Must NEVER steal .env, INI, TOML, Properties, CSV, TSV, YAML, HCL, or URL query strings.
+        assert_ne!(
+            sniff_bytes(b"DB_HOST=localhost\nDB_PORT=5432\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"export FOO=bar\nexport BAZ=qux\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"[server]\nhost = 127.0.0.1\nport = 8080\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"title = \"TOML\"\nport = 8080\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"app.name=my app\napp.port=8080\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"a,b,c\n1,2,3\n4,5,6\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(sniff_bytes(b"a\tb\tc\n1\t2\t3\n").format, Some(F::Logfmt));
+        assert_ne!(
+            sniff_bytes(b"level: info\nmsg: ok\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(sniff_bytes(b"foo=1&bar=2&baz=3\n").format, Some(F::Logfmt));
+        assert_ne!(sniff_bytes(b"?foo=1&bar=2&baz=3").format, Some(F::Logfmt));
+        // Prose, math, shell, trailing '=', 2-col TSV with '=', and CLF trailing garbage.
+        assert_ne!(
+            sniff_bytes(b"Given x=1 and y=2 we conclude x+y=3\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"if a=1 b=2; then echo ok; fi\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(sniff_bytes(b"foo= bar baz= qux\n").format, Some(F::Logfmt));
+        assert_eq!(sniff_bytes(b"a=1\tb=2\na=3\tb=4\n").format, Some(F::Tsv));
+        assert_ne!(
+            sniff_bytes(
+                br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100 garbage"#
+            )
+            .format,
+            Some(F::Logfmt)
+        );
+    }
+
+    #[test]
+    fn detect_textproto_without_stealing_other_formats() {
+        let tp = b"name: \"svc\"\nserver {\n  host: \"localhost\"\n  port: 8080\n}\n";
+        assert_eq!(sniff_bytes(tp).format, Some(F::Textproto));
+
+        let hcl = b"resource \"null_resource\" \"x\" {\n  name = \"a\"\n}\n";
+        assert_eq!(sniff_bytes(hcl).format, Some(F::Hcl));
+        let json = br#"{"server":{"host":"localhost","port":8080}}"#;
+        assert_eq!(sniff_bytes(json).format, Some(F::Json));
+        let yaml = b"server:\n  host: localhost\n  port: 8080\n";
+        assert_eq!(sniff_bytes(yaml).format, Some(F::Yaml));
+        let toml = b"[server]\nhost = \"localhost\"\nport = 8080\n";
+        assert_eq!(sniff_bytes(toml).format, Some(F::Toml));
+        let csv = b"host,port\nlocalhost,8080\nexample,443\n";
+        assert_eq!(sniff_bytes(csv).format, Some(F::Csv));
+        let xml = b"<server><host>localhost</host></server>";
+        assert_eq!(sniff_bytes(xml).format, Some(F::Xml));
+
+        // CSS declaration blocks must never be stolen as textproto.
+        let css = b"body {\n  color: red;\n  margin: 0;\n}\n";
+        assert_ne!(sniff_bytes(css).format, Some(F::Textproto));
+        let css_no_last_semi = b"body {\n  color: red;\n  margin: 0\n}\n";
+        assert_ne!(sniff_bytes(css_no_last_semi).format, Some(F::Textproto));
+        let css_comment = b"body {\n  color: red; /* inline */\n  margin: 0\n}\n";
+        assert_ne!(sniff_bytes(css_comment).format, Some(F::Textproto));
+
+        // Textproto with '=' or '/*' inside quoted string must still match textproto.
+        let tp_eq = b"msg {\n  query: \"a=b\"\n  note: \"keep # hash and /* literal */\"\n}\n";
+        assert_eq!(sniff_bytes(tp_eq).format, Some(F::Textproto));
+
+        // Mismatched delimiters must be rejected.
+        let bad_delim = b"msg {\n  a: 1\n>\n";
+        assert_ne!(sniff_bytes(bad_delim).format, Some(F::Textproto));
+
+        // Extension keys and multiline adjacent strings should match textproto.
+        let tp_ext = b"[pkg.ext] {\n  name: \"hello \"\n    \"world\"\n}\n";
+        assert_eq!(sniff_bytes(tp_ext).format, Some(F::Textproto));
+
+        // >64-line textproto with unclosed final block still matches when distinctive syntax present.
+        let mut long_tp = String::from("root {\n");
+        for i in 0..70 {
+            long_tp.push_str(&alloc::format!("  field_{i}: {i}\n"));
+        }
+        long_tp.push_str("}\n");
+        assert_eq!(sniff_bytes(long_tp.as_bytes()).format, Some(F::Textproto));
+
+        // Flow map with `key: {` and trailing comma without distinctive textproto syntax rejected.
+        let flow_map = b"server: {\n  host: \"localhost\",\n  port: 8080,\n}\n";
+        assert_ne!(sniff_bytes(flow_map).format, Some(F::Textproto));
+
+        // Single-rule CSS without trailing semicolon rejected as textproto.
+        let single_css = b"body { color: red }\n";
+        assert_ne!(sniff_bytes(single_css).format, Some(F::Textproto));
+    }
+
+    #[test]
+    fn detect_adversarial_orc_logfmt_markdown_yaml() {
+        // Streaming partial `ORC` prefix must not be misclassified as Brotli.
+        let orc_pfx = b"ORC\x00\x11\x22\x33\x44\x55\x66\x77\x88";
+        let r_pfx = sniff_bytes_with_eof(orc_pfx, false);
+        assert_eq!(r_pfx.compression, Ck::None);
+        assert_ne!(r_pfx.format, Some(F::Orc));
+
+        // Logfmt must reject `=` inside unquoted values, `,` in keys, ALL_CAPS_ENV, dotted props.
+        assert_ne!(sniff_bytes(b"FOO=a=b\nBAR=c=d\n").format, Some(F::Logfmt));
+        assert_ne!(
+            sniff_bytes(b"a,b=1 c=2\nd,e=3 f=4\n").format,
+            Some(F::Logfmt)
+        );
+        assert_ne!(
+            sniff_bytes(b"app.url=http://a?x=1\napp.name=demo\n").format,
+            Some(F::Logfmt)
+        );
+
+        // HTML-banner README with `# Heading` / table must classify as Markdown, not HTML/XML.
+        let readme = b"<div align=\"center\">\n  <img src=\"logo.png\">\n</div>\n\n# My Project\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        assert_eq!(sniff_bytes(readme).format, Some(F::Markdown));
+
+        // Full HTML documents remain HTML.
+        let html = b"<html><body><h1>Title</h1><p>hi</p></body></html>\n";
+        assert_eq!(sniff_bytes(html).format, Some(F::Html));
+
+        // Multi-doc YAML with `# comment` after `---` must remain YAML, never Markdown.
+        let yaml_md = b"---\nname: svc\n---\n# secondary doc\nport: 8080\n";
+        assert_eq!(sniff_bytes(yaml_md).format, Some(F::Yaml));
+
+        // YAML block scalar containing Markdown-looking `# Heading` + table must remain YAML.
+        let yaml_block = b"title: demo\nbody: |\n  # Not a heading\n  | a | b |\n  | --- | --- |\n  | 1 | 2 |\nport: 8080\n";
+        assert_eq!(sniff_bytes(yaml_block).format, Some(F::Yaml));
     }
 }

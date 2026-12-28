@@ -1,0 +1,54 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.github.filip-41/stury",
+  "title": "stury",
+  "description": "Multi-format structured data query, validation, schema, diff, merge, and lossless CST edit server.",
+  "repository": {
+    "url": "https://github.com/filip-41/stury",
+    "source": "github"
+  },
+  "version": "0.6.0",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "stury",
+      "version": "0.6.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ],
+  "capabilities": {
+    "tools": [
+      "stury_query",
+      "stury_validate",
+      "stury_convert",
+      "stury_diff",
+      "stury_edit",
+      "stury_patch",
+      "stury_merge",
+      "stury_inspect",
+      "stury_schema_check",
+      "stury_schema_infer",
+      "stury_schema_impact"
+    ],
+    "resources": [
+      "stury://formats",
+      "stury://languages",
+      "stury://help/{topic}",
+      "file://{path}"
+    ],
+    "prompts": [
+      "inspect_and_query",
+      "safe_edit",
+      "schema_validate_and_check",
+      "diff_and_merge"
+    ]
+  }
+}

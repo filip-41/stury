@@ -538,7 +538,7 @@ impl JqStreamOutcome {
         if let JqEvalErrorKind::Halt(code) = err.kind {
             Self {
                 halted: true,
-                error: (code != 0 && !err.message.is_empty()).then_some(err),
+                error: (!err.message.is_empty()).then_some(err),
                 ..Self::base(emitted, last_truthy, code, hybrid)
             }
         } else {

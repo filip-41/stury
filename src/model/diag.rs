@@ -29,6 +29,8 @@ pub enum CstLimitError {
     InvalidUtf16,
     /// Invalid UTF-8 input.
     InvalidUtf8,
+    /// Container nesting depth exceeded limit.
+    DepthExceeded,
     /// Unbalanced CST builder node nesting.
     UnbalancedTree,
 }
@@ -45,6 +47,7 @@ impl fmt::Display for CstLimitError {
             Self::TriviaLimitExceeded => "CST trivia slab exceeds index limit",
             Self::InvalidUtf16 => "invalid UTF-16 byte stream",
             Self::InvalidUtf8 => "invalid UTF-8 byte stream",
+            Self::DepthExceeded => "nesting depth limit exceeded",
             Self::UnbalancedTree => "unbalanced CST builder node stack",
         })
     }

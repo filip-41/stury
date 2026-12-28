@@ -26,7 +26,7 @@ Include where possible:
 
 ### Memory safety and `unsafe` isolation
 
-- **Core `#![forbid(unsafe_code)]`:** Format parsers and writers (18 of 20 format families), lossless CST editing, diff and merge, query frontends, schema validation/subsumption/codegen, `.sty`, `.dbsty/`, `api`, and `serde_bridge` forbid `unsafe` at compile time.
+- **Core `#![forbid(unsafe_code)]`:** 20 of 23 format modules enforce `#![forbid(unsafe_code)]` (`formats/parquet` contains no `unsafe` code; only `formats/json` and `formats/csv/scan.rs` contain `unsafe`), along with lossless CST editing, diff and merge, query frontends, schema validation/subsumption/codegen, `.sty`, `.dbsty/`, `api`, and `serde_bridge`.
 - **Audited `unsafe` boundaries:** `unsafe` is limited to SIMD kernels (`src/kern`), hot JSON/columnar/compression internals, host concurrency primitives, and the C/Python FFI crates (`bindings/`). Workspace lints deny `unsafe_op_in_unsafe_fn` and `clippy::undocumented_unsafe_blocks`.
 - **Verification:** `make miri` runs under `-Zmiri-strict-provenance -Zmiri-tree-borrows`, `make asan` runs AddressSanitizer across unit, integration, and `.dbsty/` simulation suites, and 24 libFuzzer targets fuzz parsers, writers, CST editing, compression, `.sty`, `.dbsty/`, and schemas.
 - **FFI panic and poison barriers (`bindings/c`):** Every `extern "C"` entrypoint wraps Rust code in `std::panic::catch_unwind`, returning `STURY_ERR_PANIC` on panic and poisoning mutable handles (`STURY_ERR_POISONED`) so torn state cannot be observed.

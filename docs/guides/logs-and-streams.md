@@ -366,6 +366,34 @@ stury -F -R -r 'select(startswith("ERROR"))' /var/log/app/service.log
 - Partial lines stay in a carry buffer capped at 64 MiB by default. Lower or raise that cap with `--max-memory BYTES` (plain integer, no suffix); if a single record exceeds the limit, `stury` exits with code `5`.
 - Pressing `Ctrl-C` (SIGINT) stops the loop cleanly and exits with code `130`.
 
+## Native `logfmt` and CLF/Combined access logs
+
+For structured `logfmt` (`key=value` and bare boolean keys) or Apache/Nginx Common and Combined access logs, `stury` parses lines directly with a streaming zero-DOM reader — no `--peg` grammar or `-R` flag needed:
+
+```sh
+# Query logfmt directly with SQL
+stury --from logfmt --sql '
+SELECT level, COUNT(*) AS events
+FROM _
+GROUP BY level
+ORDER BY events DESC
+' --table app.logfmt
+
+# Parse strict Apache/Nginx CLF/Combined access logs
+stury --from clf --sql '
+SELECT status, COUNT(*) AS hits
+FROM _
+GROUP BY status
+ORDER BY hits DESC
+' --table access.log
+
+# Stream-convert logfmt logs directly to NDJSON or Parquet
+stury fmt --from logfmt --to ndjson app.logfmt -o app.ndjson
+stury fmt --from clf --to parquet access.log -o access.parquet
+```
+
+Use `--from logfmt` to auto-detect logfmt vs. CLF lines, or `--from clf` (`combined-log`, `access-log`) to enforce strict CLF/Combined parsing.
+
 ## Performance and safety knobs for large streams
 
 When running `stury` on large log archives or inside shared containers, four flags give direct control over concurrency, memory, flushing, and visibility:

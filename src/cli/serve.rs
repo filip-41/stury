@@ -1,11 +1,12 @@
 //! Persistent NDJSON / JSON-RPC 2.0 daemon (`stury serve --stdio|--socket`) and
-//! Model Context Protocol (`stury mcp` / `stury --mcp`) stdio server.
+//! Model Context Protocol (`stury mcp [--http <ADDR>]` / `stury --mcp`) server.
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,10 @@ use stury::ops::diff::{
     apply_patch_to_session, diff_to_json_patch, diff_values, merge_cst, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession};
+use stury::ops::outline::{
+    BYTES_PER_TOKEN, DEFAULT_BUDGET_BYTES, DEFAULT_MAX_SAMPLE_ROWS, OutlineOptions, PathStyle,
+    outline_bytes, outline_table_source,
+};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
@@ -30,16 +35,18 @@ use stury::ops::schema::{
     SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact, load_json_schema,
     load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes, validate_tape,
 };
-use stury::ops::store::{DbEngine, SearchOptions, TableDef, attach_db_tables};
+use stury::ops::store::{DbEngine, DbTableSource, SearchOptions, TableDef, attach_db_tables};
 use stury::{VERSION, kern};
 
 use super::RunExit;
-use super::args::{CliOptions, QueryLang};
+use super::args::{CliOptions, QueryLang, parse_help_topic, subcommand_help};
 use super::cancel;
+use super::completions::{HELP_FORMATS, HELP_LANGUAGES};
 use super::diag::{CliError as E, EXIT_OK, format_unified_diff};
 use super::edit::{
-    apply_edit_script_to_session, format_sheet_summary, is_dot_edit_script,
-    patch_sheet_with_diff_ops, patch_sheet_with_script,
+    EditVerifyConfig, StagedEdit, apply_edit_script_to_session, compile_verify_query,
+    format_sheet_summary, is_dot_edit_script, patch_sheet_with_diff_ops, patch_sheet_with_script,
+    verify_and_commit_atomic,
 };
 use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes, eval_compiled,
@@ -60,8 +67,32 @@ const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
 const DEFAULT_MAX_CONNS: usize = 64;
 const MAX_MCP_HEADERS: usize = 64;
-const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
-const DEFAULT_MCP_VERSION: &str = "2024-11-05";
+const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_MCP_VERSION: &str = SUPPORTED_MCP_VERSIONS[0];
+const MAX_WORKSPACE_RESOURCES: usize = 64;
+const MAX_WORKSPACE_WALK_DEPTH: usize = 3;
+const SKIP_RESOURCE_DIRS: &[&str] = &["target", "node_modules"];
+const MCP_HELP_RESOURCE_TOPICS: &[&str] = &[
+    "validate",
+    "edit",
+    "patch",
+    "rewrite",
+    "fmt",
+    "diff",
+    "merge",
+    "inspect",
+    "config",
+    "db",
+    "schema",
+    "jq",
+    "sq",
+    "sql",
+    "jsonpath",
+    "xpath",
+    "css",
+    "peg",
+    "exit-codes",
+];
 #[cfg(unix)]
 #[rustfmt::skip]
 const HTTP_PREFIXES: &[&[u8]] = &[b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"PATCH ", b"OPTIONS ", b"HTTP/"];
@@ -73,6 +104,7 @@ const RPC_INVALID_PARAMS: i64 = -32602;
 const RPC_INTERNAL_ERROR: i64 = -32603;
 const RPC_SERVER_OVERLOADED: i64 = -32000;
 const RPC_REQUEST_TIMEOUT: i64 = -32001;
+const RPC_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Connection concurrency and timeout limits for `stury serve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +185,30 @@ fn s_str<'a>(v: &'a SV, key: &str) -> Option<&'a str> {
         SV::Utf8(s) => Some(s),
         _ => None,
     }
+}
+fn opt_bool(v: &SV, key: &str) -> Result<Option<bool>, OpError> {
+    match s_get(v, key) {
+        None | Some(SV::Null) => Ok(None),
+        Some(SV::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(OpError::invalid(format!("'{key}' must be a boolean"))),
+    }
+}
+fn opt_str<'a>(v: &'a SV, key: &str) -> Result<Option<&'a str>, OpError> {
+    match s_get(v, key) {
+        None | Some(SV::Null) => Ok(None),
+        Some(SV::Utf8(s)) => Ok(Some(s)),
+        Some(_) => Err(OpError::invalid(format!("'{key}' must be a string"))),
+    }
+}
+fn opt_pos_usize(v: &SV, key: &str) -> Result<Option<usize>, OpError> {
+    let val = match s_get(v, key) {
+        None | Some(SV::Null) => return Ok(None),
+        Some(SV::Int64(n)) if *n > 0 => usize::try_from(*n).ok(),
+        Some(SV::UInt64(n)) if *n > 0 => usize::try_from(*n).ok(),
+        Some(_) => None,
+    };
+    val.map(Some)
+        .ok_or_else(|| OpError::invalid(format!("'{key}' must be a positive integer")))
 }
 fn s_bool(v: &SV, key: &str) -> bool {
     matches!(s_get(v, key), Some(SV::Bool(true)))
@@ -309,6 +365,7 @@ struct ServerState {
     total_requests: u64,
     db: Option<Arc<DbEngine>>,
     db_path: Option<String>,
+    negotiated_mcp_version: &'static str,
 }
 
 impl Drop for ServerState {
@@ -345,6 +402,7 @@ impl ServerState {
             total_requests: 0,
             db: None,
             db_path: None,
+            negotiated_mcp_version: DEFAULT_MCP_VERSION,
         }
     }
 
@@ -469,7 +527,7 @@ impl ServerState {
         })
     }
 
-    fn resolve_jailed_path(&self, raw: &str) -> Result<PathBuf, OpError> {
+    fn lexical_jail_path(&self, raw: &str) -> Result<(PathBuf, PathBuf), OpError> {
         if raw.is_empty() || raw.contains('\0') {
             return Err(OpError::invalid("invalid empty or NUL file path"));
         }
@@ -486,8 +544,6 @@ impl ServerState {
         } else {
             root.join(req)
         };
-        // Reject lexical traversal outside workspace root before touching the filesystem
-        // so existence of files outside the jail is never disclosed.
         let mut norm = PathBuf::new();
         for comp in candidate.components() {
             match comp {
@@ -511,6 +567,11 @@ impl ServerState {
                 root.display()
             )));
         }
+        Ok((root, candidate))
+    }
+
+    fn resolve_jailed_path(&self, raw: &str) -> Result<PathBuf, OpError> {
+        let (root, candidate) = self.lexical_jail_path(raw)?;
         let canon = fs::canonicalize(&candidate)
             .map_err(|e| OpError::rt(format!("cannot resolve path '{raw}': {e}")))?;
         if !canon.starts_with(&root) {
@@ -651,9 +712,11 @@ impl ServerState {
             "convert" | "fmt" => self.op_convert(p),
             "diff" => self.op_diff(p),
             "edit" => self.op_edit(p, &tok),
+            "edit.batch" => self.op_edit_batch(p, &tok),
             "patch" => self.op_patch(p),
             "merge" => self.op_merge(p),
             "inspect" => self.op_inspect(p),
+            "outline" => self.op_outline(p),
             "schema.check" => self.op_schema_check(p),
             "schema.infer" => self.op_schema_infer(p),
             "schema.impact" => self.op_schema_impact(p),
@@ -746,7 +809,7 @@ impl ServerState {
             return self.op_schema_check(p);
         }
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", true, false)?;
-        let ro = read_opts_from_cli(&self.opts);
+        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
         let mut fs = vec![sb("valid", true), ss("format", fmt.name())];
         if let Err(e) = validate_bytes(&raw, fmt, &ro, &InlineExecutor, tok) {
             fs[0] = sb("valid", false);
@@ -763,7 +826,7 @@ impl ServerState {
             sort_keys: s_bool(p, "sort_keys"),
             ..Default::default()
         };
-        let ro = read_opts_from_cli(&self.opts);
+        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
         let out = stury::convert_with_read_options(&raw, ff, tf, &ro, &wo).map_err(OpError::rt)?;
         Ok(obj([
             ss("output", String::from_utf8_lossy(&out)),
@@ -950,7 +1013,7 @@ impl ServerState {
 
     fn op_patch(&self, p: &SV) -> Result<SV, OpError> {
         let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
-        if !matches!(fmt, F::Html | F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
+        if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
             return Err(OpError::invalid(format!(
                 "format '{}' does not support lossless patching",
                 fmt.name()
@@ -973,38 +1036,33 @@ impl ServerState {
         )
     }
 
-    fn op_edit(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
-        if !matches!(fmt, F::Html | F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
+    fn compute_edit_bytes(
+        &self,
+        raw: &[u8],
+        fmt: F,
+        label: &str,
+        p: &SV,
+        eo: EditOptions,
+        tok: &dyn CancelToken,
+    ) -> Result<Vec<u8>, OpError> {
+        if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
             return Err(OpError::invalid(format!(
                 "format '{}' does not support lossless CST editing",
                 fmt.name()
             )));
         }
-        let eo = EditOptions {
-            verify: s_bool(p, "verify"),
-            edit_anchors: s_bool(p, "edit_anchors"),
-            ..Default::default()
-        };
-        let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
-        let out = if s_get(p, "patch").is_some() || s_get(p, "merge_patch").is_some() {
-            self.apply_patch_bytes(&raw, fmt, label, p, eo)?
+        if s_get(p, "patch").is_some() || s_get(p, "merge_patch").is_some() {
+            self.apply_patch_bytes(raw, fmt, label, p, eo)
         } else if let Some(filter) = s_str(p, "filter") {
             if matches!(fmt, F::Xlsx | F::Ods) {
-                patch_sheet_with_script(
-                    &raw,
-                    label,
-                    filter,
-                    s_str(p, "sheet"),
-                    self.opts.max_memory,
-                )
-                .map_err(|e| OpError::rt(e.message))?
+                patch_sheet_with_script(raw, label, filter, s_str(p, "sheet"), self.opts.max_memory)
+                    .map_err(|e| OpError::rt(e.message))
             } else if is_dot_edit_script(filter) {
-                let mut sess = EditSession::parse_encoded(&raw, None, fmt).map_err(OpError::rt)?;
+                let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
                 sess.set_edit_anchors(eo.edit_anchors);
                 apply_edit_script_to_session(&mut sess, label, filter, s_bool(p, "create"))
                     .map_err(|e| OpError::rt(e.message))?;
-                sess.commit(eo).map_err(OpError::rt)?.bytes
+                Ok(sess.commit(eo).map_err(OpError::rt)?.bytes)
             } else {
                 let clk = MonotonicClock::new();
                 let mut ro = SqRunOptions {
@@ -1017,16 +1075,27 @@ impl ServerState {
                 ro.compile.max_depth = self.opts.max_depth.unwrap_or(ro.compile.max_depth);
                 ro.max_steps = self.opts.max_steps.unwrap_or(ro.max_steps);
                 ro.max_mem_bytes = self.opts.max_memory.unwrap_or(ro.max_mem_bytes);
-                QueryEngine::new()
-                    .update_doc_sq(filter, &raw, fmt, eo, &ro)
+                Ok(QueryEngine::new()
+                    .update_doc_sq(filter, raw, fmt, eo, &ro)
                     .map_err(OpError::rt)?
-                    .bytes
+                    .bytes)
             }
         } else {
-            return Err(OpError::invalid(
+            Err(OpError::invalid(
                 "edit requires 'filter' (dot-path edit or sq update script), 'patch' (RFC 6902), or 'merge_patch' (RFC 7396)",
-            ));
+            ))
+        }
+    }
+
+    fn op_edit(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
+        let eo = EditOptions {
+            verify: s_bool(p, "verify"),
+            edit_anchors: s_bool(p, "edit_anchors"),
+            ..Default::default()
         };
+        let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
+        let out = self.compute_edit_bytes(&raw, fmt, label, p, eo, tok)?;
         self.finish_edit_reply(
             &raw,
             &out,
@@ -1035,6 +1104,206 @@ impl ServerState {
             s_bool(p, "in_place"),
             s_bool(p, "dry_run"),
         )
+    }
+
+    fn op_edit_batch(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        let Some(SV::List(items)) = s_get(p, "files") else {
+            return Err(OpError::invalid(
+                "edit_batch requires a 'files' array of objects with 'path' (and optional per-file 'filter'/'patch'/'merge_patch')",
+            ));
+        };
+        if items.is_empty() {
+            return Err(OpError::invalid("edit_batch 'files' array cannot be empty"));
+        }
+        let dry_run = opt_bool(p, "dry_run")?.unwrap_or(false);
+        let in_place = opt_bool(p, "in_place")?.unwrap_or(!dry_run);
+        let effective_dry_run = dry_run || !in_place;
+        let top_create = opt_bool(p, "create")?.unwrap_or(false);
+        let top_verify = opt_bool(p, "verify")?.unwrap_or(false);
+        let top_anchors = opt_bool(p, "edit_anchors")?.unwrap_or(false);
+        let top_format = opt_str(p, "format")?;
+        let top_sheet = opt_str(p, "sheet")?;
+
+        let verify_schema_path = opt_str(p, "verify_schema_path")?;
+        let verify_query_expr = opt_str(p, "verify_query")?;
+        let verify_lang_str = opt_str(p, "verify_lang")?;
+        let _ = opt_str(p, "dialect")?;
+        if verify_lang_str.is_some() && verify_query_expr.is_none() {
+            return Err(OpError::invalid("'verify_lang' requires 'verify_query'"));
+        }
+
+        // Reuse cached ServerState schema loader when verifying against a schema.
+        let compiled_schema: Option<(Arc<SchemaDoc>, String)> = if verify_schema_path.is_some()
+            || s_get(p, "verify_schema").is_some()
+        {
+            let dtag = Self::parse_dialect(p, true)?;
+            let (doc, _) =
+                self.load_schema_from_param(p, "verify_schema", None, "verify_schema_path", dtag)?;
+            let label = verify_schema_path.unwrap_or("verify_schema").to_owned();
+            Some((doc, label))
+        } else {
+            None
+        };
+
+        let compiled_query = if let Some(expr) = verify_query_expr {
+            let lang = match verify_lang_str {
+                Some(ls) => parse_query_lang(ls).ok_or_else(|| {
+                    OpError::invalid(format!(
+                        "unsupported verify_lang '{ls}' (expected jq, sq, sql, jsonpath, xpath, css)"
+                    ))
+                })?,
+                None => QueryLang::Jq,
+            };
+            let c = compile_verify_query(expr, lang, &self.opts)
+                .map_err(|e| OpError::compile(e.message))?;
+            Some((c, expr.to_owned()))
+        } else {
+            None
+        };
+
+        let mut total_bytes = 0usize;
+        let mut seen_canon: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::with_capacity(items.len());
+        let mut staged: Vec<StagedEdit> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let (req_path, entry_params) = match item {
+                SV::Utf8(path) => (path.as_str(), p),
+                SV::Struct(_) => (
+                    opt_str(item, "path")?.ok_or_else(|| {
+                        OpError::invalid(format!("files[{idx}] missing required string 'path'"))
+                    })?,
+                    item,
+                ),
+                _ => {
+                    return Err(OpError::invalid(format!(
+                        "files[{idx}] must be a path string or object"
+                    )));
+                }
+            };
+            if in_place && !effective_dry_run {
+                let (_, cand) = self.lexical_jail_path(req_path)?;
+                if let Ok(meta) = fs::symlink_metadata(&cand)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(OpError::invalid(format!(
+                        "edit_batch refuses to overwrite symlink '{req_path}' in place"
+                    )));
+                }
+            }
+            let (canon, raw) = self.read_jailed_file(req_path)?;
+            if let Some(prev) = seen_canon.insert(canon.clone(), req_path.to_owned()) {
+                return Err(OpError::invalid(format!(
+                    "duplicate target path in edit_batch: '{prev}' and '{req_path}' resolve to the same file"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(raw.len());
+            if total_bytes > self.max_file_bytes {
+                return Err(OpError::rt(format!(
+                    "edit_batch aggregate input size ({total_bytes} bytes) exceeds limit ({} bytes)",
+                    self.max_file_bytes
+                )));
+            }
+            let fmt = if let Some(fs_str) = opt_str(entry_params, "format")?.or(top_format) {
+                F::from_name(fs_str).ok_or_else(|| {
+                    OpError::invalid(format!("unknown format '{fs_str}' for '{req_path}'"))
+                })?
+            } else {
+                detect_format_from_path(Some(req_path))
+                    .or_else(|| sniff_bytes_with_eof(&raw, true).format)
+                    .unwrap_or(F::Json)
+            };
+            let eo = EditOptions {
+                verify: opt_bool(entry_params, "verify")?.unwrap_or(false) || top_verify,
+                edit_anchors: opt_bool(entry_params, "edit_anchors")?.unwrap_or(false)
+                    || top_anchors,
+                ..Default::default()
+            };
+            let create = opt_bool(entry_params, "create")?.unwrap_or(top_create);
+            let sheet = opt_str(entry_params, "sheet")?.or(top_sheet);
+            let mut merged_fields = Vec::new();
+            let base = if s_get(entry_params, "filter").is_some()
+                || s_get(entry_params, "patch").is_some()
+                || s_get(entry_params, "merge_patch").is_some()
+            {
+                entry_params
+            } else {
+                p
+            };
+            if let SV::Struct(kvs) = base {
+                merged_fields.extend(
+                    kvs.iter()
+                        .filter(|(k, _)| !matches!(k.as_ref(), "create" | "sheet"))
+                        .cloned(),
+                );
+            }
+            merged_fields.push(sb("create", create));
+            if let Some(sh) = sheet {
+                merged_fields.push(ss("sheet", sh));
+            }
+            let eff_sv = s_obj(merged_fields);
+            let out = self.compute_edit_bytes(&raw, fmt, req_path, &eff_sv, eo, tok)?;
+            let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
+            let (dirty, diff_old, diff_new) = if is_sheet {
+                let old_s = format_sheet_summary(&raw);
+                let new_s = format_sheet_summary(&out);
+                let ch = match (&old_s, &new_s) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => out != raw,
+                };
+                (ch, old_s, new_s)
+            } else {
+                (out != raw, None, None)
+            };
+            staged.push(StagedEdit {
+                label: req_path.to_owned(),
+                target_path: canon.to_string_lossy().into_owned(),
+                format: fmt,
+                orig_bytes: raw,
+                new_bytes: out,
+                dirty,
+                diff_old,
+                diff_new,
+            });
+        }
+
+        let verify_cfg = EditVerifyConfig {
+            schema: compiled_schema
+                .as_ref()
+                .map(|(d, l)| (d.as_ref(), l.as_str())),
+            query: compiled_query
+                .as_ref()
+                .map(|(c, q)| (c, q.as_str(), &self.opts)),
+            max_depth: self.opts.max_depth,
+            max_errors: self.opts.max_errors,
+            diff_on_fail: true,
+            color_diff: false,
+        };
+        let results =
+            verify_and_commit_atomic(&staged, &verify_cfg, in_place, effective_dry_run, true)
+                .map_err(|e| OpError::rt(e.message))?;
+        let changed_count = results.iter().filter(|r| r.changed).count() as u64;
+        let written_count = results.iter().filter(|r| r.written).count() as u64;
+        let file_objs: Vec<SV> = results
+            .into_iter()
+            .map(|r| {
+                obj([
+                    ss("path", r.label),
+                    sb("changed", r.changed),
+                    sb("written", r.written),
+                    ss("diff", r.diff),
+                ])
+            })
+            .collect();
+        Ok(obj([
+            sb(
+                "committed",
+                written_count > 0 || (in_place && !dry_run && changed_count == 0),
+            ),
+            su("file_count", file_objs.len() as u64),
+            su("changed_count", changed_count),
+            su("written_count", written_count),
+            sf("files", SV::List(file_objs)),
+        ]))
     }
 
     fn op_merge(&self, p: &SV) -> Result<SV, OpError> {
@@ -1220,6 +1489,84 @@ impl ServerState {
         Ok(s_obj(fs))
     }
 
+    fn op_outline(&self, p: &SV) -> Result<SV, OpError> {
+        let budget_tokens = opt_pos_usize(p, "budget_tokens")?;
+        let budget_bytes = match (opt_pos_usize(p, "budget_bytes")?, budget_tokens) {
+            (Some(b), _) => b,
+            (None, Some(t)) => t.saturating_mul(BYTES_PER_TOKEN),
+            (None, None) => DEFAULT_BUDGET_BYTES,
+        };
+        let path_style = match opt_str(p, "path_style")? {
+            Some(ps) => PathStyle::from_name(ps).ok_or_else(|| {
+                OpError::invalid(format!(
+                    "unknown path_style '{ps}' (expected jq, sq, or json-pointer)"
+                ))
+            })?,
+            None => PathStyle::Jq,
+        };
+        let want_json = match opt_str(p, "output")? {
+            Some("json") => true,
+            Some("text") | None => false,
+            Some(other) => {
+                return Err(OpError::invalid(format!(
+                    "unknown output '{other}' (expected text or json)"
+                )));
+            }
+        };
+        let opts = OutlineOptions {
+            budget_bytes,
+            budget_tokens,
+            max_depth: opt_pos_usize(p, "max_depth")?.or(self.opts.max_depth),
+            sample_values: opt_pos_usize(p, "sample_values")?.unwrap_or(3),
+            max_sample_rows: DEFAULT_MAX_SAMPLE_ROWS,
+            max_preview_bytes: 48,
+            path_style,
+            json: want_json,
+        };
+
+        let table_opt = opt_str(p, "table")?;
+        let path_opt = opt_str(p, "path")?;
+        let (rendered, fmt_name, kind_name, truncated) = if let Some(path_str) = path_opt
+            && let Ok(canon) = self.resolve_jailed_path(path_str)
+            && super::db::is_dbsty_dir(&canon.to_string_lossy())
+        {
+            if let Some(tbl_name) = table_opt {
+                let db = super::db::open_db(&canon.to_string_lossy(), false, false)
+                    .map_err(|e| OpError::rt(e.message))?;
+                let src = DbTableSource::new(db, tbl_name).map_err(OpError::rt)?;
+                let rep = outline_table_source("dbsty", &src, &opts).map_err(OpError::rt)?;
+                let (rendered, trunc) = rep.render_with_meta(&opts);
+                (rendered, rep.format, String::from(rep.kind.as_str()), trunc)
+            } else {
+                let (text, trunc) = super::outline::outline_single_with_meta(
+                    Some(&canon.to_string_lossy()),
+                    &self.opts,
+                    &opts,
+                )
+                .map_err(|e| OpError::rt(e.message))?;
+                (text, String::from("dbsty"), String::from("table"), trunc)
+            }
+        } else {
+            let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", true, false)?;
+            let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::rt(e.message))?;
+            let rep = outline_bytes(&raw, fmt, &ro, &opts).map_err(OpError::rt)?;
+            let (rendered, trunc) = rep.render_with_meta(&opts);
+            (rendered, rep.format, String::from(rep.kind.as_str()), trunc)
+        };
+        let mut fs = vec![
+            ss("format", fmt_name.as_str()),
+            ss("kind", kind_name.as_str()),
+            sb("truncated", truncated),
+            su("bytes", rendered.len() as u64),
+        ];
+        if want_json && let Ok(tape) = fjson::build(rendered.as_bytes()) {
+            fs.push(sf("outline", tape.to_scalar(0)));
+        } else {
+            fs.push(ss("outline", rendered));
+        }
+        Ok(s_obj(fs))
+    }
+
     fn load_schema_from_param(
         &mut self,
         p: &SV,
@@ -1304,7 +1651,7 @@ impl ServerState {
                 validate_json_bytes(&doc, &raw, &vo, &mut sc)
             } else {
                 let mut r = None;
-                let ro = read_opts_from_cli(&self.opts);
+                let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
                 with_doc_tape::<(), StrErr>(&raw, fmt, &ro, |t, _| {
                     r = Some(validate_tape(&doc, t, &vo, &mut sc));
                     Ok(())
@@ -2059,10 +2406,12 @@ const MCP_TOOLS_JSON: &str = r#"{"tools":[
 {"name":"stury_validate","description":"Validate structured data syntax (JSON, YAML, TOML, JSONC, XML, CSV, etc.) inline or from a workspace path. For JSON Schema / DDL / XSD validation, use stury_schema_check (with schema_path for files).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to validate"},"format":{"type":"string","description":"Format name (default: json or inferred from path)"}}}},
 {"name":"stury_convert","description":"Convert structured data between formats (JSON, YAML, TOML, XML, CSV, etc.) inline or from a workspace path.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline input document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed source file path"},"from":{"type":"string","description":"Source format name (default: json or inferred from path)"},"to":{"type":"string","description":"Target format name (default: json)"},"compact":{"type":"boolean","description":"Compact single-line output"},"sort_keys":{"type":"boolean","description":"Sort object keys alphabetically"}},"required":["to"]}},
 {"name":"stury_diff","description":"Compute semantic structural diff or RFC 6902 JSON Patch between two inline documents or workspace paths.","inputSchema":{"type":"object","properties":{"old":{"description":"Original inline document"},"new":{"description":"Updated inline document"},"old_path":{"type":"string","description":"Workspace-jailed path to original document"},"new_path":{"type":"string","description":"Workspace-jailed path to updated document"},"format":{"type":"string","description":"Document format (default: json or inferred from paths)"},"key":{"type":"string","description":"Primary-key field for object array matching"},"emit_patch":{"type":"boolean","description":"Include RFC 6902 JSON Patch string"}}}},
-{"name":"stury_edit","description":"Losslessly edit configs, markup, or spreadsheets (YAML, TOML, JSON/JSONC/JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, XLSX, ODS) preserving comments and untouched formatting.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to edit"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"filter":{"type":"string","description":"Edit script: dot-path ('.a.b = 1 | del(.c) | rename(.old; \"new\") | add(.arr[0]; 9)') OR sq update using 'input.' root ('set input.a = 1; insert k = true after input.a; drop input.b; move input.x before input.y; for r in input.items where ... { set r.v = 1 }'). Do not mix dot-path and sq verbs in one script."},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"create":{"type":"boolean","description":"Create missing intermediate keys when setting a path"},"verify":{"type":"boolean","description":"Verify post-edit parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases (set true to edit through *alias without mutating the anchor)"},"in_place":{"type":"boolean","description":"Atomically write changes back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
+{"name":"stury_edit","description":"Losslessly edit configs, markup, or spreadsheets (YAML, TOML, JSON/JSONC/JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, Textproto, XLSX, ODS) preserving comments and untouched formatting.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to edit"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"filter":{"type":"string","description":"Edit script: dot-path ('.a.b = 1 | del(.c) | rename(.old; \"new\") | add(.arr[0]; 9)') OR sq update using 'input.' root ('set input.a = 1; insert k = true after input.a; drop input.b; move input.x before input.y; for r in input.items where ... { set r.v = 1 }'). Do not mix dot-path and sq verbs in one script."},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"create":{"type":"boolean","description":"Create missing intermediate keys when setting a path"},"verify":{"type":"boolean","description":"Verify post-edit parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases (set true to edit through *alias without mutating the anchor)"},"in_place":{"type":"boolean","description":"Atomically write changes back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
+{"name":"stury_edit_batch","description":"Atomically edit multiple workspace files, verifying every staged output against optional schema/query invariants before committing any file via atomic rename.","inputSchema":{"type":"object","properties":{"files":{"type":"array","description":"Target files (strings or objects with 'path' and optional per-file 'filter'/'patch'/'merge_patch'/'format'/'sheet'/'create'/'verify'/'edit_anchors')"},"format":{"type":"string","description":"Default document format for files in batch"},"sheet":{"type":"string","description":"Default worksheet name or 0-based index for XLSX/ODS targets"},"filter":{"type":"string","description":"Shared dot-path or sq update script applied to files without a per-file edit"},"patch":{"description":"Shared RFC 6902 JSON Patch"},"merge_patch":{"description":"Shared RFC 7396 JSON Merge Patch"},"verify_schema":{"description":"Inline schema (JSON Schema, SQL DDL, or XSD) validated against every staged output"},"verify_schema_path":{"type":"string","description":"Workspace-jailed schema file path validated against every staged output"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect for verify_schema/verify_schema_path"},"verify_query":{"type":"string","description":"Verification query evaluated against every staged output (fails on error, empty, false, or null)"},"verify_lang":{"type":"string","enum":["jq","sq","sql","jsonpath","xpath","css"],"description":"Language for verify_query (default: jq)"},"create":{"type":"boolean","description":"Create missing intermediate keys"},"verify":{"type":"boolean","description":"Run post-commit CST verifier"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases"},"in_place":{"type":"boolean","description":"Atomically commit changes (default: true unless dry_run is true)"},"dry_run":{"type":"boolean","description":"Verify and return unified diffs without modifying files"}},"required":["files"]}},
 {"name":"stury_patch","description":"Apply an RFC 6902 JSON Patch or RFC 7396 JSON Merge Patch losslessly to inline data or a workspace file.","inputSchema":{"type":"object","properties":{"data":{"description":"Inline source document text"},"path":{"type":"string","description":"Workspace-jailed file path to patch"},"format":{"type":"string","description":"Document format (inferred from path if omitted)"},"patch":{"description":"RFC 6902 JSON Patch array or JSON string"},"merge_patch":{"description":"RFC 7396 JSON Merge Patch object or JSON string"},"sheet":{"type":"string","description":"Target worksheet name or 0-based index for XLSX/ODS"},"verify":{"type":"boolean","description":"Verify post-patch parse/idempotence"},"edit_anchors":{"type":"boolean","description":"Allow unsharing YAML anchors/aliases during patching"},"in_place":{"type":"boolean","description":"Atomically write patched result back to 'path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
 {"name":"stury_merge","description":"Perform lossless semantic 3-way CST merge across base, ours, and theirs documents or workspace paths.","inputSchema":{"type":"object","properties":{"base":{"description":"Base revision inline text"},"ours":{"description":"Ours revision inline text"},"theirs":{"description":"Theirs revision inline text"},"base_path":{"type":"string","description":"Workspace-jailed path to base file"},"ours_path":{"type":"string","description":"Workspace-jailed path to ours file"},"theirs_path":{"type":"string","description":"Workspace-jailed path to theirs file"},"format":{"type":"string","description":"Document format (inferred from paths if omitted)"},"strategy":{"type":"string","enum":["strict","ours","theirs","conflict-markers"],"description":"Conflict resolution strategy (default: strict)"},"diff3":{"type":"boolean","description":"Include base section in conflict markers"},"key":{"type":"string","description":"Primary-key field for keyed object array merging"},"in_place":{"type":"boolean","description":"Atomically write merged output back to 'ours_path'"},"dry_run":{"type":"boolean","description":"Preview unified diff without writing to disk"}}}},
 {"name":"stury_inspect","description":"Inspect format, byte size, root structure, and keys/rows of an inline document or workspace file (including CSV and Parquet).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline document text or JSON value"},"path":{"type":"string","description":"Workspace-jailed file path to inspect"},"format":{"type":"string","description":"Optional explicit format name"}}}},
+{"name":"stury_outline","description":"Produce a budget-bounded structural outline with exact copyable paths across tree, stream, and columnar formats (including CSV, Parquet, Arrow, .sty, XLSX, ODS, and .dbsty/).","inputSchema":{"type":"object","properties":{"path":{"type":"string","description":"Workspace-jailed file or .dbsty/ directory path"},"input":{"type":"string","description":"Inline raw document text"},"data":{"description":"Inline document text or JSON value"},"format":{"type":"string","description":"Optional explicit format name"},"table":{"type":"string","description":"Table name for .dbsty/ directory outlines"},"budget_bytes":{"type":"integer","minimum":1,"description":"Maximum output size in bytes (default: 4096)"},"budget_tokens":{"type":"integer","minimum":1,"description":"Approximate token budget (~4 bytes/token)"},"max_depth":{"type":"integer","minimum":1,"description":"Maximum container depth to expand"},"sample_values":{"type":"integer","minimum":1,"description":"Maximum sample values per array or column (default: 3)"},"path_style":{"type":"string","enum":["jq","sq","json-pointer"],"description":"Path notation (default: jq)"},"output":{"type":"string","enum":["text","json"],"description":"Output mode (default: text)"}}}},
 {"name":"stury_schema_check","description":"Validate a document against a JSON Schema, SQL DDL, or XSD schema. Use schema_path for workspace schema files and schema for inline schema content.","inputSchema":{"type":"object","properties":{"schema":{"description":"Inline schema document content (JSON Schema object/text, DDL, or XSD) — NOT a file path"},"schema_path":{"type":"string","description":"Workspace-jailed path to schema file (e.g. 'schemas/app.schema.json')"},"data":{"description":"Inline instance document to validate"},"path":{"type":"string","description":"Workspace-jailed path to instance document"},"format":{"type":"string","description":"Instance format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"}}}},
 {"name":"stury_schema_infer","description":"Infer a JSON Schema or SQL DDL from sample structured data (inline or workspace path).","inputSchema":{"type":"object","properties":{"data":{"description":"Inline sample document or NDJSON stream"},"path":{"type":"string","description":"Workspace-jailed sample file path"},"format":{"type":"string","description":"Input format (default: json or inferred from path)"},"dialect":{"type":"string","enum":["json-schema","sql-ddl"],"description":"Output schema dialect (default: json-schema)"}}}},
 {"name":"stury_schema_impact","description":"Check formal schema compatibility and synthesize verified breaking-change counterexample witnesses. Use old_path/new_path for workspace schema files.","inputSchema":{"type":"object","properties":{"old_schema":{"description":"Old schema inline content (JSON Schema, DDL, or XSD) — NOT a file path"},"new_schema":{"description":"New schema inline content (JSON Schema, DDL, or XSD) — NOT a file path"},"old_path":{"type":"string","description":"Workspace-jailed path to old schema file"},"new_path":{"type":"string","description":"Workspace-jailed path to new schema file"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"},"mode":{"type":"string","enum":["backward","forward","full"],"description":"Compatibility direction (default: backward)"}}}}
@@ -2089,9 +2438,11 @@ fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {
         "stury_convert" => "convert",
         "stury_diff" => "diff",
         "stury_edit" => "edit",
+        "stury_edit_batch" => "edit.batch",
         "stury_patch" => "patch",
         "stury_merge" => "merge",
         "stury_inspect" => "inspect",
+        "stury_outline" => "outline",
         "stury_schema_check" => "schema.check",
         "stury_schema_infer" => "schema.infer",
         "stury_schema_impact" => "schema.impact",
@@ -2104,6 +2455,313 @@ fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {
         }
         Err(e) => mcp_text(id, e.2, true),
     }
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match detect_format_from_path(path.to_str()) {
+        Some(F::Json | F::Jsonc | F::Json5) => "application/json",
+        Some(F::Ndjson) => "application/x-ndjson",
+        Some(F::Yaml) => "application/yaml",
+        Some(F::Toml) => "application/toml",
+        Some(F::Xml) => "application/xml",
+        Some(F::Html) => "text/html",
+        Some(F::Csv) => "text/csv",
+        Some(F::Tsv) => "text/tab-separated-values",
+        _ => "text/plain",
+    }
+}
+
+fn collect_workspace_resources(root: &Path, dir: &Path, depth: usize, out: &mut Vec<SV>) {
+    if depth > MAX_WORKSPACE_WALK_DEPTH || out.len() >= MAX_WORKSPACE_RESOURCES {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= MAX_WORKSPACE_RESOURCES {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if ServerState::has_sensitive_component(Path::new(name_s)) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if SKIP_RESOURCE_DIRS.contains(&name_s)
+                || name_s.ends_with(".dbsty")
+                || name_s.starts_with('.')
+            {
+                continue;
+            }
+            collect_workspace_resources(root, &path, depth + 1, out);
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        out.push(obj([
+            ss("uri", format!("file://{rel_s}")),
+            ss("name", rel_s),
+            ss("mimeType", mime_for_path(&path)),
+        ]));
+    }
+}
+
+fn handle_mcp_resources_list(srv: &ServerState, id: SV) -> String {
+    let mut resources = Vec::with_capacity(MCP_HELP_RESOURCE_TOPICS.len() + 18);
+    resources.push(obj([
+        ss("uri", "stury://formats"),
+        ss("name", "Supported formats"),
+        ss(
+            "description",
+            "All structured input/output formats supported by stury.",
+        ),
+        ss("mimeType", "text/plain"),
+    ]));
+    resources.push(obj([
+        ss("uri", "stury://languages"),
+        ss("name", "Query languages"),
+        ss(
+            "description",
+            "Overview of jq, sq, sql, jsonpath, xpath, css, and peg.",
+        ),
+        ss("mimeType", "text/plain"),
+    ]));
+    for &topic in MCP_HELP_RESOURCE_TOPICS {
+        resources.push(obj([
+            ss("uri", format!("stury://help/{topic}")),
+            ss("name", format!("Help: {topic}")),
+            ss("mimeType", "text/plain"),
+        ]));
+    }
+    let root = fs::canonicalize(&srv.workspace_root).unwrap_or_else(|_| srv.workspace_root.clone());
+    collect_workspace_resources(&root, &root, 0, &mut resources);
+    rpc_ok(id, obj([sf("resources", SV::List(resources))]))
+}
+
+fn handle_mcp_resource_templates_list(id: SV) -> String {
+    let templates = vec![
+        obj([
+            ss("uriTemplate", "stury://help/{topic}"),
+            ss("name", "CLI help topic"),
+            ss(
+                "description",
+                "Focused reference help for a stury subcommand or query language.",
+            ),
+            ss("mimeType", "text/plain"),
+        ]),
+        obj([
+            ss("uriTemplate", "file://{path}"),
+            ss("name", "Workspace file"),
+            ss(
+                "description",
+                "Workspace-jailed file under --baseline-root.",
+            ),
+            ss("mimeType", "text/plain"),
+        ]),
+    ];
+    rpc_ok(id, obj([sf("resourceTemplates", SV::List(templates))]))
+}
+
+fn handle_mcp_resources_read(srv: &ServerState, id: SV, params: &SV) -> String {
+    let Some(uri) = s_str(params, "uri") else {
+        return rpc_err(
+            id,
+            RPC_INVALID_PARAMS,
+            "resources/read requires string 'uri'",
+        );
+    };
+    let reply = |mime: &str, text: &str| {
+        let item = obj([ss("uri", uri), ss("mimeType", mime), ss("text", text)]);
+        rpc_ok(id.clone(), obj([sf("contents", SV::List(vec![item]))]))
+    };
+    if uri == "stury://formats" {
+        return reply("text/plain", HELP_FORMATS);
+    }
+    if uri == "stury://languages" {
+        return reply("text/plain", HELP_LANGUAGES);
+    }
+    if let Some(topic) = uri.strip_prefix("stury://help/") {
+        return match parse_help_topic(topic) {
+            Some(ht) => reply("text/plain", subcommand_help(Some(ht))),
+            None => rpc_err(
+                id,
+                RPC_RESOURCE_NOT_FOUND,
+                &format!("Unknown help topic resource '{uri}'"),
+            ),
+        };
+    }
+    let Some(raw_path) = uri.strip_prefix("file://") else {
+        return rpc_err(
+            id,
+            RPC_RESOURCE_NOT_FOUND,
+            &format!("Unknown resource URI '{uri}'"),
+        );
+    };
+    let (canon, bytes) = match srv.read_jailed_file(raw_path) {
+        Ok(v) => v,
+        Err(e) => return rpc_err(id, e.1, &e.2),
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => reply(mime_for_path(&canon), &text),
+        Err(_) => rpc_err(
+            id,
+            RPC_INVALID_PARAMS,
+            &format!("Resource '{uri}' is not valid UTF-8 text"),
+        ),
+    }
+}
+
+const MCP_PROMPTS_JSON: &str = r#"{"prompts":[
+{"name":"inspect_and_query","description":"Inspect a structured file's format and schema before running a read-only query.","arguments":[{"name":"path","description":"Workspace-jailed path to inspect and query","required":true},{"name":"goal","description":"Optional question or extraction goal","required":false}]},
+{"name":"safe_edit","description":"Preview a lossless CST edit with dry_run, review the unified diff, then apply with verify.","arguments":[{"name":"path","description":"Workspace-jailed path to edit","required":true},{"name":"change","description":"Requested structural edit","required":true}]},
+{"name":"schema_validate_and_check","description":"Validate a document against a schema and verify evolution compatibility.","arguments":[{"name":"path","description":"Workspace-jailed instance document path","required":true},{"name":"schema_path","description":"Workspace-jailed schema file path","required":true}]},
+{"name":"diff_and_merge","description":"Compute a semantic diff or perform a guarded 3-way lossless CST merge.","arguments":[{"name":"ours_path","description":"Workspace-jailed path to ours revision","required":true},{"name":"theirs_path","description":"Workspace-jailed path to theirs revision","required":true},{"name":"base_path","description":"Optional workspace-jailed path to base revision","required":false}]}
+]}"#;
+
+fn handle_mcp_prompts_get(id: SV, params: &SV) -> String {
+    let Some(name) = s_str(params, "name") else {
+        return rpc_err(id, RPC_INVALID_PARAMS, "prompts/get requires string 'name'");
+    };
+    let empty = s_obj(Vec::new());
+    let args = match opt_obj(
+        params,
+        "arguments",
+        &empty,
+        &id,
+        "prompts/get 'arguments' must be an object",
+    ) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let req_arg = |k: &str| -> Result<&str, String> {
+        s_str(args, k).ok_or_else(|| {
+            rpc_err(
+                id.clone(),
+                RPC_INVALID_PARAMS,
+                &format!("prompt '{name}' requires string argument '{k}'"),
+            )
+        })
+    };
+    let opt_arg = |k: &str| -> Result<Option<&str>, String> {
+        match s_get(args, k) {
+            None | Some(SV::Null) => Ok(None),
+            Some(SV::Utf8(s)) => Ok(Some(s.as_str())),
+            Some(_) => Err(rpc_err(
+                id.clone(),
+                RPC_INVALID_PARAMS,
+                &format!("prompt '{name}' argument '{k}' must be a string"),
+            )),
+        }
+    };
+    let (desc, text) = match name {
+        "inspect_and_query" => {
+            let path = match req_arg("path") {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let goal = match opt_arg("goal") {
+                Ok(g) => g.unwrap_or("summarize the top-level structure and key values"),
+                Err(e) => return e,
+            };
+            (
+                "Inspect a file and run a targeted read-only query.",
+                format!(
+                    "1. Call `stury_inspect` with `{{\"path\": \"{path}\"}}` to confirm format, size, and root keys.\n\
+                     2. Call `stury_query` with `{{\"path\": \"{path}\", \"lang\": \"jq\", \"filter\": \"...\"}}` (or `sql`/`sq`/`xpath`) to {goal}.\n\
+                     3. Report exact results without modifying the file."
+                ),
+            )
+        }
+        "safe_edit" => {
+            let path = match req_arg("path") {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let change = match req_arg("change") {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            (
+                "Preview and apply a lossless CST edit safely.",
+                format!(
+                    "1. Call `stury_inspect` on `{path}` to confirm its format and current structure.\n\
+                     2. Call `stury_edit` with `{{\"path\": \"{path}\", \"dry_run\": true, \"verify\": true, ...}}` to preview the minimal unified diff for: {change}\n\
+                     3. Inspect the returned diff carefully and only then re-run `stury_edit` with `\"in_place\": true, \"verify\": true`."
+                ),
+            )
+        }
+        "schema_validate_and_check" => {
+            let path = match req_arg("path") {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let schema_path = match req_arg("schema_path") {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            (
+                "Validate a document against a workspace schema.",
+                format!(
+                    "1. Call `stury_schema_check` with `{{\"path\": \"{path}\", \"schema_path\": \"{schema_path}\"}}`.\n\
+                     2. If invalid, list every `instance_path`, `rule`, and `message`.\n\
+                     3. If comparing schema revisions, call `stury_schema_impact` with `old_path` and `new_path` to surface breaking-change witnesses."
+                ),
+            )
+        }
+        "diff_and_merge" => {
+            let ours = match req_arg("ours_path") {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let theirs = match req_arg("theirs_path") {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let text = if let Some(base) = match opt_arg("base_path") {
+                Ok(b) => b,
+                Err(e) => return e,
+            } {
+                format!(
+                    "1. Call `stury_merge` with `{{\"base_path\": \"{base}\", \"ours_path\": \"{ours}\", \"theirs_path\": \"{theirs}\", \"strategy\": \"strict\", \"dry_run\": true}}`.\n\
+                     2. Review `clean`, `conflicts`, and `diff` before deciding whether to apply with `in_place: true`."
+                )
+            } else {
+                format!(
+                    "1. Call `stury_diff` with `{{\"old_path\": \"{ours}\", \"new_path\": \"{theirs}\", \"emit_patch\": true}}`.\n\
+                     2. Summarize structural changes and highlight any risky removals or type changes."
+                )
+            };
+            ("Compare revisions or preview a 3-way CST merge.", text)
+        }
+        other => {
+            return rpc_err(id, RPC_INVALID_PARAMS, &format!("unknown prompt '{other}'"));
+        }
+    };
+    let msg = obj([
+        ss("role", "user"),
+        sf("content", obj([ss("type", "text"), ss("text", text)])),
+    ]);
+    rpc_ok(
+        id,
+        obj([ss("description", desc), sf("messages", SV::List(vec![msg]))]),
+    )
 }
 
 fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
@@ -2129,7 +2787,12 @@ fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
                 .copied()
                 .find(|&v| v == rv)
                 .unwrap_or(DEFAULT_MCP_VERSION);
-            let caps = obj([sf("tools", s_obj(Vec::new()))]);
+            srv.negotiated_mcp_version = proto;
+            let caps = obj([
+                sf("tools", s_obj(Vec::new())),
+                sf("resources", s_obj(Vec::new())),
+                sf("prompts", s_obj(Vec::new())),
+            ]);
             let info = obj([ss("name", "stury"), ss("version", VERSION)]);
             rpc_ok(
                 id,
@@ -2149,6 +2812,17 @@ fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
             rpc_ok(id, list)
         }
         "tools/call" => handle_mcp_tool_call(srv, id, params),
+        "resources/list" => handle_mcp_resources_list(srv, id),
+        "resources/templates/list" => handle_mcp_resource_templates_list(id),
+        "resources/read" => handle_mcp_resources_read(srv, id, params),
+        "prompts/list" => {
+            let list = fjson::build(MCP_PROMPTS_JSON.as_bytes()).map_or_else(
+                |_| obj([sf("prompts", SV::List(Vec::new()))]),
+                |t| t.to_scalar(0),
+            );
+            rpc_ok(id, list)
+        }
+        "prompts/get" => handle_mcp_prompts_get(id, params),
         other => rpc_err(
             id,
             RPC_METHOD_NOT_FOUND,
@@ -2251,7 +2925,438 @@ fn read_mcp_message<R: BufRead>(r: &mut R, max_bytes: usize) -> io::Result<McpRe
     }
 }
 
+fn parse_loopback_addr(raw: &str) -> Result<SocketAddr, E> {
+    let bad = |m: &str| {
+        E::usage(format!(
+            "stury: invalid --http address '{raw}': {m} (only loopback addresses 127.0.0.1, [::1], or localhost are allowed)"
+        ))
+    };
+    let s = raw.trim();
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return if sa.ip().is_loopback() {
+            Ok(sa)
+        } else {
+            Err(bad("non-loopback IP address refused"))
+        };
+    }
+    let Some((host, port_s)) = s.rsplit_once(':') else {
+        return Err(bad("expected HOST:PORT"));
+    };
+    let port: u16 = port_s.parse().map_err(|_| bad("invalid TCP port"))?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    Err(bad("non-loopback address refused"))
+}
+
+fn is_loopback_host(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains('@') || authority.contains('/') {
+        return false;
+    }
+    if let Some(after) = authority.strip_prefix('[') {
+        let Some((v6, tail)) = after.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && tail
+                .strip_prefix(':')
+                .is_none_or(|p| p.parse::<u16>().is_err())
+        {
+            return false;
+        }
+        return v6.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let s = origin.trim();
+    let rest = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    is_loopback_host(authority)
+}
+
+fn write_http_response(
+    w: &mut impl Write,
+    status: &str,
+    content_type: Option<&str>,
+    extra_hdr: Option<&str>,
+    body: &str,
+) -> io::Result<()> {
+    write!(w, "HTTP/1.1 {status}\r\nConnection: close\r\n")?;
+    if let Some(ct) = content_type {
+        write!(w, "Content-Type: {ct}\r\n")?;
+    }
+    if let Some(eh) = extra_hdr {
+        write!(w, "{eh}\r\n")?;
+    }
+    if status.starts_with("204") {
+        write!(w, "\r\n")?;
+    } else {
+        write!(w, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    }
+    w.flush()
+}
+
+fn handle_mcp_http_conn(srv: &Mutex<ServerState>, stream: TcpStream, idle: Option<Duration>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(idle);
+    let _ = stream.set_write_timeout(idle);
+    let Ok(writer) = stream.try_clone() else {
+        return;
+    };
+    handle_mcp_http_io(srv, stream, writer);
+}
+
+fn handle_mcp_http_io<R: Read, W: Write>(srv: &Mutex<ServerState>, reader: R, mut writer: W) {
+    let max_req = srv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .max_request_bytes;
+    let mut br = BufReader::new(reader);
+    let req_line = match read_bounded_line(&mut br, 8192, true) {
+        Ok(ReadLineOutcome::Line(l)) => l,
+        Ok(ReadLineOutcome::TooLarge) => {
+            let _ = write_http_response(
+                &mut writer,
+                "414 URI Too Long",
+                Some("application/json"),
+                None,
+                &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Request line too long"),
+            );
+            return;
+        }
+        _ => return,
+    };
+    let req_str = match std::str::from_utf8(req_line.trim_ascii()) {
+        Ok(s) if !s.is_empty() => s,
+        _ => {
+            let _ = write_http_response(
+                &mut writer,
+                "400 Bad Request",
+                Some("application/json"),
+                None,
+                &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Malformed request line"),
+            );
+            return;
+        }
+    };
+    let mut parts = req_str.split_whitespace();
+    let (Some(method), Some(target), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
+        let _ = write_http_response(
+            &mut writer,
+            "400 Bad Request",
+            Some("application/json"),
+            None,
+            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Malformed request line"),
+        );
+        return;
+    };
+    if !ver.starts_with("HTTP/1.") {
+        let _ = write_http_response(
+            &mut writer,
+            "505 HTTP Version Not Supported",
+            Some("application/json"),
+            None,
+            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Only HTTP/1.x supported"),
+        );
+        return;
+    }
+    let (mut cl, mut unsupported_te, mut bad_hdr, mut hdrs) = (None::<usize>, false, false, 0usize);
+    let mut origin_ok = true;
+    let mut host_hdr: Option<String> = None;
+    loop {
+        match read_bounded_line(&mut br, 8192, true) {
+            Ok(ReadLineOutcome::Line(h)) if h.trim_ascii().is_empty() => break,
+            Ok(ReadLineOutcome::Line(h)) => {
+                hdrs += 1;
+                if hdrs > MAX_MCP_HEADERS {
+                    bad_hdr = true;
+                    break;
+                }
+                let h = h.trim_ascii();
+                if let Some(cl_res) = parse_cl_header(h) {
+                    match cl_res {
+                        Ok(n) if cl.is_none() || cl == Some(n) => cl = Some(n),
+                        _ => bad_hdr = true,
+                    }
+                    continue;
+                }
+                if let Some(c) = memchr::memchr(b':', h) {
+                    let (name, val) = (&h[..c], h[c + 1..].trim_ascii());
+                    if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                        match std::str::from_utf8(val) {
+                            Ok(s) => {
+                                if s.split(',')
+                                    .any(|tok| !tok.trim().eq_ignore_ascii_case("identity"))
+                                {
+                                    unsupported_te = true;
+                                }
+                            }
+                            Err(_) => bad_hdr = true,
+                        }
+                    } else if name.eq_ignore_ascii_case(b"host") {
+                        match std::str::from_utf8(val) {
+                            Ok(s) if !s.trim().is_empty() => {
+                                let norm = s.trim().to_ascii_lowercase();
+                                if let Some(ref prev) = host_hdr {
+                                    if prev != &norm {
+                                        bad_hdr = true;
+                                    }
+                                } else {
+                                    host_hdr = Some(norm);
+                                }
+                            }
+                            _ => bad_hdr = true,
+                        }
+                    } else if name.eq_ignore_ascii_case(b"origin") {
+                        origin_ok &= std::str::from_utf8(val).is_ok_and(is_loopback_origin);
+                    }
+                } else {
+                    bad_hdr = true;
+                }
+            }
+            _ => {
+                bad_hdr = true;
+                break;
+            }
+        }
+    }
+    let Some(ref host_val) = host_hdr else {
+        let _ = write_http_response(
+            &mut writer,
+            "400 Bad Request",
+            Some("application/json"),
+            None,
+            &rpc_err(
+                SV::Null,
+                RPC_INVALID_REQUEST,
+                "Missing required Host header",
+            ),
+        );
+        return;
+    };
+    if bad_hdr {
+        let _ = write_http_response(
+            &mut writer,
+            "400 Bad Request",
+            Some("application/json"),
+            None,
+            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Malformed HTTP headers"),
+        );
+        return;
+    }
+    if !is_loopback_host(host_val) {
+        let _ = write_http_response(
+            &mut writer,
+            "403 Forbidden",
+            Some("application/json"),
+            None,
+            &rpc_err(
+                SV::Null,
+                RPC_INVALID_REQUEST,
+                "Forbidden: non-loopback Host rejected",
+            ),
+        );
+        return;
+    }
+    if !origin_ok {
+        let _ = write_http_response(
+            &mut writer,
+            "403 Forbidden",
+            Some("application/json"),
+            None,
+            &rpc_err(
+                SV::Null,
+                RPC_INVALID_REQUEST,
+                "Forbidden: non-loopback Origin rejected",
+            ),
+        );
+        return;
+    }
+    let path = target.split('?').next().unwrap_or(target);
+    if path != "/mcp" {
+        let _ = write_http_response(
+            &mut writer,
+            "404 Not Found",
+            Some("application/json"),
+            None,
+            &rpc_err(SV::Null, RPC_METHOD_NOT_FOUND, "Not found (use POST /mcp)"),
+        );
+        return;
+    }
+    match method {
+        "OPTIONS" => {
+            let _ = write_http_response(
+                &mut writer,
+                "204 No Content",
+                None,
+                Some("Allow: POST, DELETE, OPTIONS"),
+                "",
+            );
+            return;
+        }
+        "DELETE" => {
+            let _ =
+                write_http_response(&mut writer, "200 OK", Some("application/json"), None, "{}");
+            return;
+        }
+        "POST" => {}
+        _ => {
+            let _ = write_http_response(
+                &mut writer,
+                "405 Method Not Allowed",
+                Some("application/json"),
+                Some("Allow: POST, DELETE, OPTIONS"),
+                &rpc_err(
+                    SV::Null,
+                    RPC_INVALID_REQUEST,
+                    "Method not allowed (use POST /mcp)",
+                ),
+            );
+            return;
+        }
+    }
+    if unsupported_te {
+        let _ = write_http_response(
+            &mut writer,
+            "501 Not Implemented",
+            Some("application/json"),
+            None,
+            &rpc_err(
+                SV::Null,
+                RPC_INVALID_REQUEST,
+                "Unsupported Transfer-Encoding (only identity is supported)",
+            ),
+        );
+        return;
+    }
+    let Some(clen) = cl else {
+        let _ = write_http_response(
+            &mut writer,
+            "411 Length Required",
+            Some("application/json"),
+            None,
+            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Content-Length required"),
+        );
+        return;
+    };
+    if clen > max_req {
+        let _ = write_http_response(
+            &mut writer,
+            "413 Payload Too Large",
+            Some("application/json"),
+            None,
+            &rpc_err(
+                SV::Null,
+                RPC_INVALID_REQUEST,
+                &format!("Request exceeds --max-request-bytes ({max_req})"),
+            ),
+        );
+        return;
+    }
+    let mut body = Vec::with_capacity(clen.min(4096));
+    if br.take(clen as u64).read_to_end(&mut body).is_err() || body.len() < clen {
+        let _ = write_http_response(
+            &mut writer,
+            "400 Bad Request",
+            Some("application/json"),
+            None,
+            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Incomplete request body"),
+        );
+        return;
+    }
+    let (resp, proto) = {
+        let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+        let r = handle_mcp_message(&mut g, &body);
+        (r, g.negotiated_mcp_version)
+    };
+    match resp {
+        Some(json) => {
+            let hdr = format!("MCP-Protocol-Version: {proto}");
+            let _ = write_http_response(
+                &mut writer,
+                "200 OK",
+                Some("application/json"),
+                Some(&hdr),
+                &json,
+            );
+        }
+        None => {
+            let _ = write_http_response(&mut writer, "202 Accepted", None, None, "");
+        }
+    }
+}
+
+fn run_mcp_http(o: &CliOptions, addr_raw: &str) -> Res {
+    let addr = parse_loopback_addr(addr_raw)?;
+    let listener = TcpListener::bind(addr)
+        .map_err(|e| E::usage(format!("stury: failed to bind HTTP '{addr}': {e}")))?;
+    let local = listener.local_addr().unwrap_or(addr);
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| E::rt_at("mcp", e))?;
+    let _ = writeln!(
+        io::stderr().lock(),
+        "stury mcp listening on http://{local}/mcp"
+    );
+    let idle = match o.serve_idle_timeout {
+        Some(0) => None,
+        Some(s) => Some(Duration::from_secs(s)),
+        None => Some(DEFAULT_SOCKET_TIMEOUT),
+    };
+    let max_conns = o.serve_max_conns.unwrap_or(DEFAULT_MAX_CONNS);
+    let srv = Arc::new(Mutex::new(ServerState::new(o)));
+    let active = Arc::new(AtomicUsize::new(0));
+    while !cancel::is_cancelled() {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let Some(guard) = try_acquire_conn(&active, max_conns) else {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let reply = format_overload_reply(true);
+                    let _ = stream
+                        .write_all(reply.as_bytes())
+                        .and_then(|()| stream.flush());
+                    continue;
+                };
+                let srv_c = Arc::clone(&srv);
+                let _ = std::thread::Builder::new()
+                    .name("stury-mcp-http".into())
+                    .spawn(move || {
+                        let _g = guard;
+                        handle_mcp_http_conn(&srv_c, stream, idle);
+                    });
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => break,
+            Err(e) => return Err(E::rt_at("mcp", e)),
+        }
+    }
+    Ok(RunExit::Code(EXIT_OK))
+}
+
 pub(crate) fn run_mcp(o: &CliOptions) -> Res {
+    if let Some(ref addr) = o.serve_http {
+        return run_mcp_http(o, addr);
+    }
     let mut srv = ServerState::new(o);
     let (stdin, stdout) = (io::stdin(), io::stdout());
     let (mut br, mut bw) = (BufReader::new(stdin.lock()), stdout.lock());
@@ -2630,5 +3735,367 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_outline_and_edit_batch_roundtrip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("stury_mcp_batch_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("one.json");
+        let f2 = dir.join("two.json");
+        let orig1 = "{\"port\":8080,\"ok\":true}\n";
+        let orig2 = "{\"port\":9000,\"ok\":false}\n";
+        fs::write(&f1, orig1).unwrap();
+        fs::write(&f2, orig2).unwrap();
+
+        let opts = CliOptions {
+            baseline_root: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut srv = ServerState::new(&opts);
+
+        // 1. tools/list advertises stury_outline and stury_edit_batch.
+        let list_resp = handle_mcp_message(
+            &mut srv,
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .unwrap();
+        assert!(list_resp.contains("stury_outline"), "{list_resp}");
+        assert!(list_resp.contains("stury_edit_batch"), "{list_resp}");
+
+        // 2. stury_outline via MCP over workspace file.
+        let out_req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_outline","arguments":{"path":"one.json","budget_bytes":256,"output":"json"}}}"#;
+        let out_resp = handle_mcp_message(&mut srv, out_req).unwrap();
+        assert!(out_resp.contains("\"isError\":false"), "{out_resp}");
+        assert!(out_resp.contains(".port"), "{out_resp}");
+
+        // 3. stury_edit_batch rolls back when file #2 fails verify_query.
+        let fail_req = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","two.json"],"filter":".port = 4000","verify_query":".ok"}}}"#;
+        let fail_resp = handle_mcp_message(&mut srv, fail_req).unwrap();
+        assert!(fail_resp.contains("\"isError\":true"), "{fail_resp}");
+        assert!(fail_resp.contains("two.json"), "{fail_resp}");
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+
+        // 4. stury_edit_batch commits both files when all pass verify_schema + verify_query.
+        fs::write(&f2, "{\"port\":9000,\"ok\":true}\n").unwrap();
+        let ok_req = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","two.json"],"filter":".port = 4000","verify_schema":{"type":"object","required":["port","ok"],"properties":{"port":{"type":"integer","minimum":1024}}},"verify_query":".ok"}}}"#;
+        let ok_resp = handle_mcp_message(&mut srv, ok_req).unwrap();
+        assert!(ok_resp.contains("\"isError\":false"), "{ok_resp}");
+        assert!(fs::read_to_string(&f1).unwrap().contains("4000"));
+        assert!(fs::read_to_string(&f2).unwrap().contains("4000"));
+
+        // 5. Per-file create:false overrides top-level create:true.
+        let override_req = br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"create":true,"dry_run":true,"files":[{"path":"one.json","filter":".missing = 1","create":false}]}}}"#;
+        let override_resp = handle_mcp_message(&mut srv, override_req).unwrap();
+        assert!(
+            override_resp.contains("\"isError\":true"),
+            "{override_resp}"
+        );
+
+        // 6. Strict param typing & duplicate path rejection in stury_edit_batch.
+        for bad_req in [
+            br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","dry_run":"yes"}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","verify_schema_path":123}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","verify_query":".ok","verify_lang":99}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","./one.json"],"filter":".port = 1"}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"stury_outline","arguments":{"path":"one.json","budget_bytes":0}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["../outside.json"],"filter":".port = 1"}}}"#.as_slice(),
+        ] {
+            let resp = handle_mcp_message(&mut srv, bad_req).unwrap();
+            assert!(resp.contains("\"error\"") && resp.contains("-32602"), "{resp}");
+        }
+
+        // Verify outer MCP `truncated: true` matches inner JSON truncation on tight budget.
+        let ten_key = br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"stury_outline","arguments":{"data":{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9},"budget_bytes":64,"output":"json"}}}"#;
+        let trunc_resp = handle_mcp_message(&mut srv, ten_key).unwrap();
+        assert!(
+            trunc_resp.contains("\\\"truncated\\\":true"),
+            "{trunc_resp}"
+        );
+
+        // Verify zero leftover temp files.
+        let has_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".stury.tmp."));
+        assert!(!has_tmp);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_loopback_addr_and_origin_validation() {
+        assert!(parse_loopback_addr("127.0.0.1:8080").is_ok());
+        assert!(parse_loopback_addr("127.0.0.2:0").is_ok());
+        assert!(parse_loopback_addr("[::1]:9090").is_ok());
+        assert!(parse_loopback_addr("localhost:3000").is_ok());
+        assert!(parse_loopback_addr("LOCALHOST:3000").is_ok());
+        for bad in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "192.168.1.5:8080",
+            "example.com:8080",
+            "127.0.0.1",
+            "127.0.0.1:99999",
+        ] {
+            assert!(
+                parse_loopback_addr(bad).is_err(),
+                "expected non-loopback/invalid addr to be rejected: {bad}"
+            );
+        }
+
+        for ok in [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://127.0.0.1:8080",
+            "http://[::1]:5173",
+            "https://127.0.0.1/path",
+        ] {
+            assert!(is_loopback_origin(ok), "expected loopback origin: {ok}");
+        }
+        for bad in [
+            "null",
+            "https://evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost@evil.example",
+            "ftp://127.0.0.1",
+            "http://0.0.0.0:8080",
+            "http://[::]:8080",
+        ] {
+            assert!(
+                !is_loopback_origin(bad),
+                "expected origin to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_negotiation_resources_and_prompts() {
+        let dir = std::env::temp_dir().join(format!("stury-mcp-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("app.json"), r#"{"ok":true}"#).unwrap();
+        fs::create_dir_all(dir.join(".ssh")).unwrap();
+        fs::write(dir.join(".ssh/id_rsa"), "secret").unwrap();
+
+        let opts = CliOptions {
+            baseline_root: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut srv = ServerState::new(&opts);
+
+        let call = |s: &mut ServerState, json: &str| -> SV {
+            let out = handle_mcp_message(s, json.as_bytes()).expect("response");
+            fjson::build(out.as_bytes()).unwrap().to_scalar(0)
+        };
+
+        // Unknown/newer protocol version negotiates to latest supported (2025-11-25).
+        let init_new = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+        );
+        let res = s_get(&init_new, "result").unwrap();
+        assert_eq!(s_str(res, "protocolVersion"), Some("2025-11-25"));
+        let caps = s_get(res, "capabilities").unwrap();
+        assert!(s_get(caps, "tools").is_some());
+        assert!(s_get(caps, "resources").is_some());
+        assert!(s_get(caps, "prompts").is_some());
+
+        // Supported older versions are echoed verbatim.
+        for ver in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
+            let r = call(
+                &mut srv,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"method":"initialize","params":{{"protocolVersion":"{ver}"}}}}"#
+                ),
+            );
+            assert_eq!(
+                s_str(s_get(&r, "result").unwrap(), "protocolVersion"),
+                Some(ver)
+            );
+        }
+
+        // resources/list includes built-ins and workspace file, excludes .ssh.
+        let rlist = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#,
+        );
+        let list_s = compact_json_scalar(&rlist);
+        assert!(list_s.contains("stury://formats"), "{list_s}");
+        assert!(list_s.contains("stury://languages"), "{list_s}");
+        assert!(list_s.contains("stury://help/jq"), "{list_s}");
+        assert!(list_s.contains("file://app.json"), "{list_s}");
+        assert!(!list_s.contains("id_rsa"), "{list_s}");
+
+        // resources/read built-in and jailed workspace file.
+        let rfmt = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"stury://formats"}}"#,
+        );
+        assert!(compact_json_scalar(&rfmt).contains("json"), "{rfmt:?}");
+        let rhelp = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"stury://help/sql"}}"#,
+        );
+        assert!(compact_json_scalar(&rhelp).contains("SELECT"), "{rhelp:?}");
+        let rfile = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"file://app.json"}}"#,
+        );
+        assert!(compact_json_scalar(&rfile).contains("ok"), "{rfile:?}");
+
+        // Jail blocks traversal and sensitive dir reads.
+        let rtrav = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"file://../etc/passwd"}}"#,
+        );
+        assert!(s_get(&rtrav, "error").is_some(), "{rtrav:?}");
+        let rssh = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"file://.ssh/id_rsa"}}"#,
+        );
+        assert!(s_get(&rssh, "error").is_some(), "{rssh:?}");
+
+        // prompts/list and prompts/get.
+        let plist = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":9,"method":"prompts/list"}"#,
+        );
+        let plist_s = compact_json_scalar(&plist);
+        for name in [
+            "inspect_and_query",
+            "safe_edit",
+            "schema_validate_and_check",
+            "diff_and_merge",
+        ] {
+            assert!(plist_s.contains(name), "missing prompt {name}: {plist_s}");
+        }
+        let pget = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":10,"method":"prompts/get","params":{"name":"safe_edit","arguments":{"path":"app.json","change":"set ok to false"}}}"#,
+        );
+        assert!(compact_json_scalar(&pget).contains("dry_run"), "{pget:?}");
+        let pbad = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":"safe_edit","arguments":{"path":"app.json"}}}"#,
+        );
+        assert!(s_get(&pbad, "error").is_some(), "{pbad:?}");
+        let pbad_opt = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":12,"method":"prompts/get","params":{"name":"inspect_and_query","arguments":{"path":"app.json","goal":123}}}"#,
+        );
+        assert_eq!(
+            s_get(s_get(&pbad_opt, "error").unwrap(), "code"),
+            Some(&SV::Int64(RPC_INVALID_PARAMS))
+        );
+        let pbad_base = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"diff_and_merge","arguments":{"ours_path":"a","theirs_path":"b","base_path":true}}}"#,
+        );
+        assert_eq!(
+            s_get(s_get(&pbad_base, "error").unwrap(), "code"),
+            Some(&SV::Int64(RPC_INVALID_PARAMS))
+        );
+
+        // Undocumented stury://workspace/ alias is not accepted.
+        let ralias = call(
+            &mut srv,
+            r#"{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"stury://workspace/app.json"}}"#,
+        );
+        assert_eq!(
+            s_get(s_get(&ralias, "error").unwrap(), "code"),
+            Some(&SV::Int64(RPC_RESOURCE_NOT_FOUND))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_http_host_te_204_and_negotiated_header() {
+        let srv = Mutex::new(ServerState::new(&CliOptions::default()));
+        let send = |raw: &str| -> String {
+            let mut out = Vec::new();
+            handle_mcp_http_io(&srv, raw.as_bytes(), &mut out);
+            String::from_utf8(out).unwrap()
+        };
+
+        // Missing Host -> 400.
+        let r_no_host = send("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(
+            r_no_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_no_host}"
+        );
+
+        // Conflicting duplicate Host -> 400.
+        let r_dup_host = send(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: localhost:8080\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(
+            r_dup_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_dup_host}"
+        );
+
+        // Non-loopback Host -> 403 (even without Origin).
+        let r_evil_host =
+            send("POST /mcp HTTP/1.1\r\nHost: evil.example:8080\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(
+            r_evil_host.starts_with("HTTP/1.1 403 Forbidden"),
+            "{r_evil_host}"
+        );
+
+        // Non-chunked Transfer-Encoding: gzip -> 501.
+        let r_gzip = send(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(
+            r_gzip.starts_with("HTTP/1.1 501 Not Implemented"),
+            "{r_gzip}"
+        );
+
+        // OPTIONS /mcp -> 204 without Content-Length header.
+        let r_opt = send("OPTIONS /mcp HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+        assert!(r_opt.starts_with("HTTP/1.1 204 No Content"), "{r_opt}");
+        assert!(
+            !r_opt.to_ascii_lowercase().contains("content-length"),
+            "{r_opt}"
+        );
+
+        // Initialize with 2024-11-05 negotiates and echoes MCP-Protocol-Version: 2024-11-05.
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
+        let r_init = send(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ));
+        assert!(r_init.starts_with("HTTP/1.1 200 OK"), "{r_init}");
+        assert!(
+            r_init.contains("MCP-Protocol-Version: 2024-11-05\r\n"),
+            "{r_init}"
+        );
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
+        let r_ping = send(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Length: {}\r\n\r\n{ping_body}",
+            ping_body.len()
+        ));
+        assert!(r_ping.starts_with("HTTP/1.1 200 OK"), "{r_ping}");
+        assert!(
+            r_ping.contains("MCP-Protocol-Version: 2024-11-05\r\n"),
+            "{r_ping}"
+        );
+
+        // Verify server.json MCP Registry description length <= 100.
+        let manifest = fs::read_to_string("server.json").expect("read server.json");
+        let parsed = fjson::build(manifest.as_bytes()).unwrap().to_scalar(0);
+        let desc = s_str(&parsed, "description").expect("description field");
+        assert!(
+            desc.chars().count() <= 100,
+            "description too long ({}): {desc}",
+            desc.chars().count()
+        );
     }
 }

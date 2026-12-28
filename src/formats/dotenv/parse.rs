@@ -210,10 +210,28 @@ pub fn parse_dotenv_cst(src: SourceBuf) -> Result<CstTree, EE> {
 
 /// Parses `src` into a lossless Dotenv [`CstTree`] under `opts`.
 pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Result<CstTree, EE> {
+    parse_dotenv_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+pub(crate) fn parse_dotenv_cst_with_options_offset(
+    src: SourceBuf,
+    opts: DotenvOptions,
+) -> Result<CstTree, (EE, usize)> {
+    let mut err_pos = 0usize;
+    parse_dotenv_cst_inner(src, opts, &mut err_pos).map_err(|e| (e, err_pos))
+}
+
+fn parse_dotenv_cst_inner(
+    src: SourceBuf,
+    opts: DotenvOptions,
+    err_pos: &mut usize,
+) -> Result<CstTree, EE> {
     let (mut builder, n, mut pos) = start_root_object_cst(FormatId::Dotenv, src)?;
     let (mut count, mut l0) = (0usize, 0u32);
     let (l0, l1) = loop {
+        *err_pos = pos;
         pos = skip_blank_and_comment_lines(&mut builder, pos, b"#")?;
+        *err_pos = pos;
         let mut l1 = builder.mark_trivia();
         if pos >= n {
             break (l0, l1);
@@ -230,6 +248,7 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
                 (l0, l1, pos) = (e1, e1, next);
             }
         }
+        *err_pos = pos;
         let b = builder.source_bytes();
         if pos >= n || !is_key_start(b[pos]) {
             return Err(EE::SyntaxError);
@@ -238,12 +257,14 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
         pos += 1 + b[pos + 1..].iter().take_while(|&&c| is_key_cont(c)).count();
         let key_hi = pos;
         pos = push_hws_trivia(&mut builder, pos)?;
+        *err_pos = pos;
         let k1 = builder.mark_trivia();
         if pos >= n || builder.source_bytes()[pos] != b'=' {
             return Err(EE::SyntaxError);
         }
         let eq_pos = pos;
         let val_lo = push_hws_trivia(&mut builder, eq_pos + 1)?;
+        *err_pos = val_lo;
         let eq1 = builder.mark_trivia();
         push_src_tok(&mut builder, TK::IDENT, 0, key_lo, key_hi, (l0, l1, k1))?;
         push_src_tok(

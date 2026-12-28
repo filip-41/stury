@@ -27,16 +27,24 @@ pub use embed::{RegistryEmbedHook, validate_embed_tag};
 pub use jq_wire::{JqQueryResult, JqStreamOutcome};
 #[cfg(feature = "fmt-arrow")]
 pub use sources::ArrowTableSource;
+#[cfg(feature = "fmt-avro")]
+pub use sources::AvroTableSource;
 #[cfg(feature = "fmt-csv")]
 pub use sources::CsvTableSource;
+#[cfg(feature = "fmt-logfmt")]
+pub use sources::LogfmtTableSource;
 #[cfg(feature = "fmt-json")]
 pub use sources::NdjsonTableSource;
+#[cfg(feature = "fmt-orc")]
+pub use sources::OrcTableSource;
 #[cfg(feature = "fmt-parquet")]
 pub use sources::ParquetTableSource;
 #[cfg(feature = "dbsty")]
 pub(crate) use sources::RowCountMorselSource;
 #[cfg(feature = "fmt-sheet")]
 pub use sources::SheetTableSource;
+#[cfg(feature = "fmt-sqlite")]
+pub use sources::SqliteTableSource;
 #[cfg(feature = "fmt-sty")]
 pub use sources::StyTableSource;
 pub use sources::{
@@ -73,6 +81,8 @@ pub enum QueryError {
     Sq(crate::lang::sq::SqError),
     /// `sq` runtime evaluation, validation, or update error.
     SqRuntime(String),
+    /// Nested `sq` `inputs` attempted while a streaming source is active.
+    NestedSqInputs,
     /// Vectorized planning or execution error.
     Engine(EngineError),
     /// Navigation (`jsonpath` / `xpath` / `css`) evaluation error.
@@ -89,6 +99,9 @@ impl fmt::Display for QueryError {
             Self::Sql(e) => fmt::Display::fmt(e, f),
             Self::Sq(e) => fmt::Display::fmt(e, f),
             Self::SqRuntime(m) => write!(f, "sq runtime error: {m}"),
+            Self::NestedSqInputs => f.write_str(
+                "nested sq inputs cannot rewind a streaming source; simplify the query or raise --max-memory",
+            ),
             Self::Engine(e) => fmt::Display::fmt(e, f),
             Self::Nav(e) => fmt::Display::fmt(e, f),
             Self::Embed(m) => write!(f, "embed error: {m}"),

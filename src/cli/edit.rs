@@ -7,11 +7,13 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use stury::formats::dispatch::for_each_doc_tape;
 use stury::formats::json as fjson;
 use stury::formats::sheet::{
     CellEdit, CellValue, PatchOptions, SheetLimits, SheetReadOptions, SheetReader, SheetSelector,
     SheetTarget, format_a1, parse_a1, patch_workbook,
 };
+use stury::host::MonotonicClock;
 use stury::lang::did_you_mean;
 use stury::model::columnar::ScalarValue;
 use stury::model::cst::{SourceEncoding, SyntaxKind as SK};
@@ -22,6 +24,12 @@ use stury::ops::edit::{
     BatchEditOp, CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget,
     InsertSpec, Position, ValueSpec,
 };
+use stury::ops::query::QueryEngine;
+use stury::ops::schema::{
+    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
+    load_json_schema, load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes,
+    validate_tape,
+};
 
 use super::RunExit;
 use super::args::{CliDupsPolicy, CliFactsPolicy, CliOptions, OutputFormat, QueryLang, Subcommand};
@@ -29,11 +37,15 @@ use super::baseline::CiSession;
 use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, format_unified_diff};
+use super::eval::{CompiledQuery, QueryInput, compile_query, eval_compiled};
 use super::input::{
-    Res, emit_bytes, input_files, jopts, map_write_err, read_opts_from_cli, resolve_filter,
+    Res, StrErr, emit_bytes, input_files, jopts, map_write_err, read_opts_from_cli, resolve_filter,
 };
-use super::io::{open_input_cli, open_input_raw, read_text_file, refuse_compressed_in_place};
-use super::out::{OutWriter, check_binary_stdout_tty, resolve_diff_color};
+use super::io::{
+    AtomicFileWriter, open_input_cli, open_input_raw, read_file_bounded, read_text_file,
+    refuse_compressed_in_place,
+};
+use super::out::{OutWriter, check_binary_stdout_tty, compact_json_scalar, resolve_diff_color};
 use super::parity::{merge_patch_to_diff_ops, validate_dups_bytes};
 use super::report_ci::CiFinding;
 
@@ -554,6 +566,366 @@ fn parse_edit_script(script: &str) -> Result<Vec<EditOp>, E> {
     Ok(ops)
 }
 
+/// In-memory staged edit ready for verification and atomic multi-file commit.
+pub(crate) struct StagedEdit {
+    pub(crate) label: String,
+    pub(crate) target_path: String,
+    pub(crate) format: F,
+    pub(crate) orig_bytes: Vec<u8>,
+    pub(crate) new_bytes: Vec<u8>,
+    pub(crate) dirty: bool,
+    pub(crate) diff_old: Option<String>,
+    pub(crate) diff_new: Option<String>,
+}
+
+/// Optional compiled verification rules run against every staged output before any file commits.
+#[derive(Default)]
+pub(crate) struct EditVerifyConfig<'a> {
+    pub(crate) schema: Option<(&'a SchemaDoc, &'a str)>,
+    pub(crate) query: Option<(&'a CompiledQuery, &'a str, &'a CliOptions)>,
+    pub(crate) max_depth: Option<usize>,
+    pub(crate) max_errors: Option<usize>,
+    pub(crate) diff_on_fail: bool,
+    pub(crate) color_diff: bool,
+}
+
+/// Outcome for a single file inside an atomic batch commit.
+#[derive(Debug)]
+pub(crate) struct AtomicFileResult {
+    pub(crate) label: String,
+    pub(crate) changed: bool,
+    pub(crate) written: bool,
+    pub(crate) diff: String,
+}
+
+/// Loads and compiles a JSON Schema, SQL DDL, or XSD schema once for batch verification.
+pub(crate) fn compile_verify_schema_bytes(
+    bytes: &[u8],
+    label: &str,
+    dialect: Option<&str>,
+    opts: &CliOptions,
+) -> Result<SchemaDoc, E> {
+    let mut lo = SchemaLoadOptions::default();
+    lo.max_depth = opts.max_depth.unwrap_or(lo.max_depth);
+    lo.max_nodes = opts.max_nodes.unwrap_or(lo.max_nodes);
+    let dtag = match dialect.unwrap_or_else(|| {
+        let lower = label.to_ascii_lowercase();
+        if lower.ends_with(".xsd") {
+            "xsd"
+        } else if lower.ends_with(".sql") || lower.ends_with(".ddl") {
+            "sql-ddl"
+        } else {
+            "json-schema"
+        }
+    }) {
+        s if s.eq_ignore_ascii_case("xsd") => 2u8,
+        s if s.eq_ignore_ascii_case("sql-ddl")
+            || s.eq_ignore_ascii_case("sql")
+            || s.eq_ignore_ascii_case("ddl") =>
+        {
+            1u8
+        }
+        s if s.eq_ignore_ascii_case("json-schema") || s.eq_ignore_ascii_case("json") => 0u8,
+        other => {
+            return Err(E::usage(format!(
+                "stury: unknown verification schema dialect '{other}' (expected json-schema, sql-ddl, or xsd)"
+            )));
+        }
+    };
+    let doc = match dtag {
+        0 => load_json_schema(bytes, &lo, &EmptyResolver),
+        1 => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| E::rt_at(label, "verification DDL schema is not valid UTF-8"))?;
+            parse_ddl_schema_with_options(text, &lo)
+        }
+        _ => load_xsd_schema(bytes, &lo, &EmptyResolver),
+    }
+    .map_err(|e| E::rt_at(label, format!("verification schema error: {e}")))?;
+    Ok(doc)
+}
+
+/// Compiles a verification query expression once using `lang` (default: `jq`).
+pub(crate) fn compile_verify_query(
+    expr: &str,
+    lang: QueryLang,
+    opts: &CliOptions,
+) -> Result<CompiledQuery, E> {
+    compile_query(lang, expr, opts).map_err(|e| match e {
+        super::eval::EvalError::Compile(m, off) => E::compile(m, Some(expr), off),
+        super::eval::EvalError::Runtime(m) => E::runtime(m),
+        super::eval::EvalError::Cancelled => cancel::cancelled_error(),
+    })
+}
+
+fn format_diff_pair(
+    label: &str,
+    orig: &[u8],
+    new: &[u8],
+    diff_old: Option<&str>,
+    diff_new: Option<&str>,
+    color: bool,
+) -> String {
+    match (diff_old, diff_new) {
+        (Some(a), Some(b)) => format_unified_diff(label, a.as_bytes(), b.as_bytes(), color),
+        _ => format_unified_diff(label, orig, new, color),
+    }
+}
+
+fn format_staged_diff(item: &StagedEdit, color: bool) -> String {
+    format_diff_pair(
+        &item.label,
+        &item.orig_bytes,
+        &item.new_bytes,
+        item.diff_old.as_deref(),
+        item.diff_new.as_deref(),
+        color,
+    )
+}
+
+fn ensure_unique_targets(staged: &[StagedEdit]) -> Result<(), E> {
+    let mut seen: std::collections::HashMap<std::path::PathBuf, &str> =
+        std::collections::HashMap::with_capacity(staged.len());
+    for item in staged {
+        if item.target_path.is_empty() {
+            continue;
+        }
+        let canon = std::fs::canonicalize(&item.target_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&item.target_path));
+        if let Some(prev) = seen.insert(canon, item.label.as_str()) {
+            return Err(E::usage(format!(
+                "stury: duplicate target path in atomic edit: '{prev}' and '{}' resolve to the same file",
+                item.label
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn rollback_one_file(target_path: &str, orig_bytes: &[u8]) -> Result<(), String> {
+    let mut w = AtomicFileWriter::create(target_path, true).map_err(|e| e.message)?;
+    w.write_all(orig_bytes).map_err(|e| e.to_string())?;
+    w.sync_all().map_err(|e| e.to_string())?;
+    w.commit().map_err(|e| e.to_string())
+}
+
+/// Validates a single staged byte buffer against all configured verification checks.
+pub(crate) fn verify_staged_edit(
+    edit: &StagedEdit,
+    cfg: &EditVerifyConfig<'_>,
+) -> Result<(), String> {
+    if let Some((doc, schema_label)) = cfg.schema {
+        let mut vo = ValidateOptions::default();
+        vo.max_depth = cfg.max_depth.unwrap_or(vo.max_depth);
+        vo.max_errors = cfg.max_errors.unwrap_or(vo.max_errors);
+        let mut sc = ValidateScratch::new();
+        let format_err =
+            |doc_idx: Option<usize>, rep: &stury::ops::schema::ValidationReport| -> String {
+                let first = rep
+                    .result
+                    .findings
+                    .first()
+                    .map_or("validation failed", |f| f.message.as_str());
+                let path = rep.details.first().map_or("", |d| d.instance_path.as_str());
+                let where_s = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" at {path}")
+                };
+                let doc_s = doc_idx
+                    .map(|i| format!(" (doc #{})", i + 1))
+                    .unwrap_or_default();
+                format!("schema verification failed ({schema_label}){doc_s}{where_s}: {first}")
+            };
+        if edit.format == F::Json {
+            let rep = validate_json_bytes(doc, &edit.new_bytes, &vo, &mut sc);
+            if !rep.valid {
+                return Err(format_err(None, &rep));
+            }
+        } else {
+            let ro = stury::formats::dispatch::ReadOptions {
+                max_depth: cfg.max_depth,
+                ..Default::default()
+            };
+            let is_multi = edit.format.caps().flags.contains(C::MULTI_DOC);
+            let mut doc_idx = 0usize;
+            let mut schema_fail: Option<String> = None;
+            for_each_doc_tape::<StrErr>(&edit.new_bytes, edit.format, &ro, |t, _| {
+                let rep = validate_tape(doc, t, &vo, &mut sc);
+                if !rep.valid {
+                    schema_fail = Some(format_err(is_multi.then_some(doc_idx), &rep));
+                    return Err(StrErr(String::new()));
+                }
+                doc_idx += 1;
+                Ok(())
+            })
+            .map_err(|e| {
+                schema_fail
+                    .take()
+                    .unwrap_or_else(|| format!("schema '{schema_label}' parse failed: {}", e.0))
+            })?;
+            if let Some(msg) = schema_fail {
+                return Err(msg);
+            }
+            if doc_idx == 0 {
+                return Err(format!("schema '{schema_label}': empty document"));
+            }
+        }
+    }
+
+    if let Some((compiled, expr, opts)) = cfg.query {
+        let (eng, clk) = (QueryEngine::new(), MonotonicClock::new());
+        let inp = QueryInput::raw(&edit.new_bytes, edit.format, false);
+        let vals = eval_compiled(compiled, inp, opts, &eng, &clk).map_err(|e| {
+            let msg = match e {
+                super::eval::EvalError::Compile(m, _) | super::eval::EvalError::Runtime(m) => m,
+                super::eval::EvalError::Cancelled => String::from("cancelled"),
+            };
+            format!("query verification failed ({expr}): {msg}")
+        })?;
+        if vals.is_empty() {
+            return Err(format!(
+                "query verification failed ({expr}): query returned no values"
+            ));
+        }
+        for v in &vals {
+            if matches!(
+                v,
+                ScalarValue::Bool(false) | ScalarValue::Null | ScalarValue::Absent
+            ) {
+                return Err(format!(
+                    "query verification failed ({expr}): returned {}",
+                    compact_json_scalar(v)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every staged edit, writes sibling temp files (same directory/filesystem) with
+/// `sync_all`, and commits via atomic rename ONLY if every file passes. Leaves all originals
+/// untouched and removes all temp files on any error (and attempts best-effort rollback of
+/// already-renamed files if a later rename fails).
+pub(crate) fn verify_and_commit_atomic(
+    staged: &[StagedEdit],
+    verify: &EditVerifyConfig<'_>,
+    commit_to_disk: bool,
+    dry_run: bool,
+    include_diffs: bool,
+) -> Result<Vec<AtomicFileResult>, E> {
+    commit_staged_with(
+        staged,
+        verify,
+        commit_to_disk,
+        dry_run,
+        include_diffs,
+        |_idx, w| w.commit(),
+    )
+}
+
+fn commit_staged_with(
+    staged: &[StagedEdit],
+    verify: &EditVerifyConfig<'_>,
+    commit_to_disk: bool,
+    dry_run: bool,
+    include_diffs: bool,
+    mut commit_fn: impl FnMut(usize, &mut AtomicFileWriter) -> io::Result<()>,
+) -> Result<Vec<AtomicFileResult>, E> {
+    if commit_to_disk && !dry_run {
+        ensure_unique_targets(staged)?;
+    }
+
+    // Phase 1: verify ALL staged edits before creating a single temp file.
+    let mut failures: Vec<String> = Vec::new();
+    let mut diff_previews: Vec<String> = Vec::new();
+    for item in staged {
+        if let Err(msg) = verify_staged_edit(item, verify) {
+            failures.push(format!("{}: {msg}", item.label));
+            if verify.diff_on_fail && item.dirty {
+                let d = format_staged_diff(item, verify.color_diff);
+                if !d.is_empty() {
+                    diff_previews.push(d);
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        let mut msg = format!(
+            "stury: atomic edit verification failed (no files modified):\n  {}",
+            failures.join("\n  ")
+        );
+        if !diff_previews.is_empty() {
+            msg.push('\n');
+            for d in &diff_previews {
+                msg.push_str(d);
+            }
+        }
+        return Err(E::runtime(msg));
+    }
+
+    // Phase 2: stage sibling temp files and fsync ALL dirty targets before renaming ANY.
+    if commit_to_disk && !dry_run {
+        let mut temp_writers: Vec<(usize, AtomicFileWriter)> = Vec::new();
+        for (idx, item) in staged.iter().enumerate() {
+            if !item.dirty {
+                continue;
+            }
+            let mut w = AtomicFileWriter::create(&item.target_path, true)?;
+            w.write_all(&item.new_bytes)
+                .map_err(|e| E::rt_at(&item.label, e))?;
+            w.sync_all().map_err(|e| E::rt_at(&item.label, e))?;
+            temp_writers.push((idx, w));
+        }
+        // Phase 3: commit all staged temp files via atomic rename, rolling back on partial failure.
+        let mut committed: Vec<usize> = Vec::new();
+        for (idx, mut w) in temp_writers {
+            if let Err(err) = commit_fn(idx, &mut w) {
+                let mut restored = Vec::new();
+                let mut restore_failed = Vec::new();
+                for cidx in committed.into_iter().rev() {
+                    let prev = &staged[cidx];
+                    match rollback_one_file(&prev.target_path, &prev.orig_bytes) {
+                        Ok(()) => restored.push(prev.label.clone()),
+                        Err(re) => restore_failed.push(format!("{} ({re})", prev.label)),
+                    }
+                }
+                let mut msg = format!(
+                    "stury: {}: atomic commit failed during rename: {err}",
+                    staged[idx].label
+                );
+                if !restored.is_empty() {
+                    msg.push_str(&format!("; rolled back: {}", restored.join(", ")));
+                }
+                if !restore_failed.is_empty() {
+                    msg.push_str(&format!(
+                        "; FAILED to roll back: {}",
+                        restore_failed.join(", ")
+                    ));
+                }
+                return Err(E::runtime(msg));
+            }
+            committed.push(idx);
+        }
+    }
+
+    let mut results = Vec::with_capacity(staged.len());
+    for item in staged {
+        let diff = if include_diffs && item.dirty && (dry_run || commit_to_disk) {
+            format_staged_diff(item, false)
+        } else {
+            String::new()
+        };
+        results.push(AtomicFileResult {
+            label: item.label.clone(),
+            changed: item.dirty,
+            written: commit_to_disk && !dry_run && item.dirty,
+            diff,
+        });
+    }
+    Ok(results)
+}
+
 pub(crate) fn run_cst_edit_loop(
     o: &CliOptions,
     cfg: Option<&ProjectConfig>,
@@ -566,9 +938,10 @@ pub(crate) fn run_cst_edit_loop(
         }
         return Ok((RunExit::Code(EXIT_OK), 0, false));
     }
-    if o.in_place && (o.files.is_empty() || o.files.iter().any(|f| f == "-")) {
+    let effective_in_place = o.in_place || (o.atomic && !o.diff_preview);
+    if effective_in_place && (o.files.is_empty() || o.files.iter().any(|f| f == "-")) {
         return Err(E::usage(
-            "stury: --in-place requires regular file path(s) and cannot be used with stdin ('-')",
+            "stury: --in-place/--atomic requires regular file path(s) and cannot be used with stdin ('-')",
         ));
     }
     let tf = match o.to {
@@ -580,6 +953,31 @@ pub(crate) fn run_cst_edit_loop(
         }
         None => None,
     };
+    let use_staged = o.atomic || o.verify_schema.is_some() || o.verify_query.is_some();
+    let compiled_schema = if let Some(ref sp) = o.verify_schema {
+        let bytes = read_file_bounded(sp, o.max_memory)?;
+        Some((
+            compile_verify_schema_bytes(&bytes, sp, None, o)?,
+            sp.as_str(),
+        ))
+    } else {
+        None
+    };
+    let compiled_query = if let Some(ref q) = o.verify_query {
+        let lang = o.verify_lang.unwrap_or(QueryLang::Jq);
+        Some((compile_verify_query(q, lang, o)?, q.as_str()))
+    } else {
+        None
+    };
+    let diff_color = resolve_diff_color(o);
+    let verify_cfg = EditVerifyConfig {
+        schema: compiled_schema.as_ref().map(|(d, l)| (d, *l)),
+        query: compiled_query.as_ref().map(|(c, q)| (c, *q, o)),
+        max_depth: o.max_depth,
+        max_errors: o.max_errors,
+        diff_on_fail: o.diff_preview,
+        color_diff: diff_color,
+    };
     let mut ci = CiSession::start_if(ci_req, o, cfg)?;
     let (mut dirty_any, mut docs) = (false, 0u64);
     let mut out = if o.check {
@@ -587,12 +985,12 @@ pub(crate) fn run_cst_edit_loop(
     } else {
         Some(OutWriter::for_options(o)?)
     };
-    let diff_color = resolve_diff_color(o);
     let ci_code = if o.subcommand == Subcommand::Patch {
         "patch.modified"
     } else {
         "edit.modified"
     };
+    let mut staged: Vec<StagedEdit> = Vec::new();
     for fp in input_files(o) {
         cancel::check_cancelled()?;
         let eff = resolve_opt_for_file(o, cfg, fp);
@@ -615,16 +1013,16 @@ pub(crate) fn run_cst_edit_loop(
         let (nm, fmt) = (src.name().to_owned(), src.detect_format(eff.from, fp));
         let raw = src.read_all_bounded(eff.max_memory)?;
         if eff.dups == CliDupsPolicy::Refuse {
-            validate_dups_bytes(&raw, fmt, &nm, &read_opts_from_cli(&eff), eff.dups)?;
+            validate_dups_bytes(&raw, fmt, &nm, &read_opts_from_cli(&eff)?, eff.dups)?;
         }
-        if !matches!(fmt, F::Html | F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
+        if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
             return Err(E::rt_at(
                 &nm,
                 format!("lossless edit is not supported for format '{}'", fmt.name()),
             ));
         }
         let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
-        if is_sheet && !o.check && !o.diff_preview && !o.in_place {
+        if is_sheet && !o.check && !o.diff_preview && !effective_in_place {
             check_binary_stdout_tty(o, fmt)?;
         }
         docs += 1;
@@ -662,7 +1060,7 @@ pub(crate) fn run_cst_edit_loop(
             encoded = commit.render_original_encoding();
             &encoded
         };
-        if !o.check && !o.diff_preview && !o.in_place {
+        if !use_staged && !o.check && !o.diff_preview && !effective_in_place {
             if let Some(ex) = emit_bytes(o, fp, bytes, out.as_mut().unwrap())? {
                 return Ok((ex, docs, dirty_any));
             }
@@ -679,6 +1077,20 @@ pub(crate) fn run_cst_edit_loop(
         } else {
             (bytes != raw.as_slice(), None, None)
         };
+        if use_staged {
+            dirty_any |= dirty;
+            staged.push(StagedEdit {
+                label: nm,
+                target_path: fp.unwrap_or("").to_owned(),
+                format: fmt,
+                orig_bytes: raw,
+                new_bytes: bytes.to_vec(),
+                dirty,
+                diff_old,
+                diff_new,
+            });
+            continue;
+        }
         if o.check {
             if dirty {
                 if let Some(ref mut sess) = ci {
@@ -695,12 +1107,14 @@ pub(crate) fn run_cst_edit_loop(
         } else if o.diff_preview {
             dirty_any |= dirty;
             if dirty {
-                let udiff = match (&diff_old, &diff_new) {
-                    (Some(a), Some(b)) => {
-                        format_unified_diff(&nm, a.as_bytes(), b.as_bytes(), diff_color)
-                    }
-                    _ => format_unified_diff(&nm, &raw, bytes, diff_color),
-                };
+                let udiff = format_diff_pair(
+                    &nm,
+                    &raw,
+                    bytes,
+                    diff_old.as_deref(),
+                    diff_new.as_deref(),
+                    diff_color,
+                );
                 if let Some(ex) = emit_bytes(o, fp, udiff.as_bytes(), out.as_mut().unwrap())? {
                     return Ok((ex, docs, dirty_any));
                 }
@@ -709,10 +1123,50 @@ pub(crate) fn run_cst_edit_loop(
             return Ok((ex, docs, dirty_any));
         }
     }
+    if use_staged {
+        let commit_now = effective_in_place && !o.check && !o.diff_preview;
+        verify_and_commit_atomic(
+            &staged,
+            &verify_cfg,
+            commit_now,
+            o.check || o.diff_preview,
+            false,
+        )?;
+        if !commit_now {
+            for item in &staged {
+                let fp = (!item.target_path.is_empty()).then_some(item.target_path.as_str());
+                if o.check {
+                    if item.dirty {
+                        if let Some(ref mut sess) = ci {
+                            sess.report.push(CiFinding::error(
+                                ci_code,
+                                item.label.as_str(),
+                                format!("would modify: {}", item.label),
+                            ));
+                        } else {
+                            let _ = writeln!(io::stderr().lock(), "would modify: {}", item.label);
+                        }
+                    }
+                } else if o.diff_preview {
+                    if item.dirty {
+                        let udiff = format_staged_diff(item, diff_color);
+                        if let Some(ex) =
+                            emit_bytes(o, fp, udiff.as_bytes(), out.as_mut().unwrap())?
+                        {
+                            return Ok((ex, docs, dirty_any));
+                        }
+                    }
+                } else if let Some(ex) = emit_bytes(o, fp, &item.new_bytes, out.as_mut().unwrap())?
+                {
+                    return Ok((ex, docs, dirty_any));
+                }
+            }
+        }
+    }
     if let Some(sess) = ci {
         return Ok((sess.finish(o)?, docs, dirty_any));
     }
-    if !o.in_place
+    if !effective_in_place
         && !o.check
         && (!o.diff_preview || dirty_any || o.output_file.is_some())
         && let Some(mut w) = out
@@ -775,6 +1229,7 @@ fn try_fast_edit(
     match fmt {
         F::Json => EditSession::try_fast_json_commit(raw, &bops, eo),
         F::Hcl => EditSession::try_fast_hcl_commit(raw, &bops, eo),
+        F::Html => EditSession::try_fast_html_commit(raw, &bops, eo),
         _ => Ok(None),
     }
 }
@@ -1396,6 +1851,327 @@ mod tests {
         );
         let empty_rep = fs::read_to_string(&empty_json).unwrap();
         assert!(empty_rep.contains("\"errors\": 0"), "{empty_rep}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn has_temp_files(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".stury.tmp."))
+    }
+
+    #[test]
+    fn atomic_edit_verify_schema_rollback_and_commit() {
+        let dir = tmp_dir("atomic_schema");
+        let f1 = dir.join("a.json");
+        let f2 = dir.join("b.json");
+        let schema = dir.join("schema.json");
+        let orig1 = "{\"name\":\"alpha\",\"port\":8080}\n";
+        let orig2 = "{\"name\":\"beta\",\"port\":9000}\n";
+        fs::write(&f1, orig1).unwrap();
+        fs::write(&f2, orig2).unwrap();
+        fs::write(
+            &schema,
+            r#"{"type":"object","required":["name","port"],"properties":{"name":{"type":"string"},"port":{"type":"integer","minimum":1024}}}"#,
+        )
+        .unwrap();
+
+        // Fail case: file #2 ends up with port 80 (< 1024) -> rollback, ZERO files modified.
+        let o_fail = CliOptions {
+            subcommand: Subcommand::Edit,
+            atomic: true,
+            verify_schema: Some(schema.to_string_lossy().into_owned()),
+            diff_preview: false,
+            files: vec![
+                f1.to_string_lossy().into_owned(),
+                f2.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        // Setting port = 80 fails schema minimum (1024); rollback leaves all files untouched.
+        let err = run_edit_cst_ops(&o_fail, ".port = 80", None).unwrap_err();
+        assert!(
+            err.message.contains("verification failed"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("a.json"), "{}", err.message);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+        assert!(!has_temp_files(&dir));
+
+        // Asymmetric failure: f1 has {"name":"alpha","port":8080,"ok":true}, f2 has {"name":"beta","port":9000,"ok":false}.
+        let orig1_asym = "{\"name\":\"alpha\",\"port\":8080,\"ok\":true}\n";
+        let orig2_asym = "{\"name\":\"beta\",\"port\":9000,\"ok\":false}\n";
+        fs::write(&f1, orig1_asym).unwrap();
+        fs::write(&f2, orig2_asym).unwrap();
+        let err_q = run_edit_cst_ops(
+            &CliOptions {
+                subcommand: Subcommand::Edit,
+                atomic: true,
+                verify_query: Some(".ok and .port >= 1024".into()),
+                files: vec![
+                    f1.to_string_lossy().into_owned(),
+                    f2.to_string_lossy().into_owned(),
+                ],
+                ..Default::default()
+            },
+            ".port = 4000",
+            None,
+        )
+        .unwrap_err();
+        assert!(err_q.message.contains("b.json"), "{}", err_q.message);
+        assert!(!err_q.message.contains("a.json:"), "{}", err_q.message);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1_asym);
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2_asym);
+        assert!(!has_temp_files(&dir));
+
+        // Happy path: both pass schema and query verification -> both committed cleanly.
+        fs::write(&f2, "{\"name\":\"beta\",\"port\":9000,\"ok\":true}\n").unwrap();
+        let ok = run_edit_cst_ops(
+            &CliOptions {
+                subcommand: Subcommand::Edit,
+                atomic: true,
+                verify_schema: Some(schema.to_string_lossy().into_owned()),
+                verify_query: Some(".ok and .port >= 1024".into()),
+                files: vec![
+                    f1.to_string_lossy().into_owned(),
+                    f2.to_string_lossy().into_owned(),
+                ],
+                ..Default::default()
+            },
+            ".port = 4000",
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok, RunExit::Code(EXIT_OK));
+        assert!(fs::read_to_string(&f1).unwrap().contains("4000"));
+        assert!(fs::read_to_string(&f2).unwrap().contains("4000"));
+        assert!(!has_temp_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_edit_rejects_duplicate_targets_and_verifies_multidoc_and_depth() {
+        let dir = tmp_dir("atomic_guards");
+        let f1 = dir.join("dup.json");
+        let f1_alias = dir.join("./dup.json");
+        fs::write(&f1, "{\"port\":8080}\n").unwrap();
+
+        // Duplicate canonical path rejected before touching file.
+        let dup_err = run_edit_cst_ops(
+            &CliOptions {
+                subcommand: Subcommand::Edit,
+                atomic: true,
+                files: vec![
+                    f1.to_string_lossy().into_owned(),
+                    f1_alias.to_string_lossy().into_owned(),
+                ],
+                ..Default::default()
+            },
+            ".port = 9000",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            dup_err.message.contains("duplicate target path"),
+            "{}",
+            dup_err.message
+        );
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "{\"port\":8080}\n");
+
+        // Multi-doc YAML schema verification catches invalid doc #2.
+        let yaml_path = dir.join("multi.yaml");
+        let yaml_schema = dir.join("item.schema.json");
+        fs::write(
+            &yaml_path,
+            "name: ok\nport: 8080\n---\nname: bad\nport: 80\n",
+        )
+        .unwrap();
+        fs::write(
+            &yaml_schema,
+            r#"{"type":"object","required":["name","port"],"properties":{"port":{"type":"integer","minimum":1024}}}"#,
+        )
+        .unwrap();
+        let staged = [StagedEdit {
+            label: "multi.yaml".into(),
+            target_path: yaml_path.to_string_lossy().into_owned(),
+            format: F::Yaml,
+            orig_bytes: fs::read(&yaml_path).unwrap(),
+            new_bytes: fs::read(&yaml_path).unwrap(),
+            dirty: true,
+            diff_old: None,
+            diff_new: None,
+        }];
+        let doc = compile_verify_schema_bytes(
+            &fs::read(&yaml_schema).unwrap(),
+            "item.schema.json",
+            None,
+            &CliOptions::default(),
+        )
+        .unwrap();
+        let vcfg = EditVerifyConfig {
+            schema: Some((&doc, "item.schema.json")),
+            query: None,
+            max_depth: None,
+            max_errors: None,
+            diff_on_fail: false,
+            color_diff: false,
+        };
+        let multi_err = verify_staged_edit(&staged[0], &vcfg).unwrap_err();
+        assert!(multi_err.contains("doc #2"), "{multi_err}");
+
+        // `--max-depth` applies to `--verify-schema` even when `--verify-query` is unset.
+        let deep_json = br#"{"a":{"b":{"c":{"d":1}}}}"#;
+        let deep_staged = StagedEdit {
+            label: "deep.json".into(),
+            target_path: String::new(),
+            format: F::Json,
+            orig_bytes: deep_json.to_vec(),
+            new_bytes: deep_json.to_vec(),
+            dirty: true,
+            diff_old: None,
+            diff_new: None,
+        };
+        let deep_cfg = EditVerifyConfig {
+            schema: Some((&doc, "item.schema.json")),
+            query: None,
+            max_depth: Some(2),
+            max_errors: Some(1),
+            diff_on_fail: false,
+            color_diff: false,
+        };
+        let deep_err = verify_staged_edit(&deep_staged, &deep_cfg).unwrap_err();
+        assert!(
+            deep_err.contains("schema verification failed"),
+            "{deep_err}"
+        );
+
+        // Partial rename failure rolls back already-committed target via rollback_one_file.
+        let a = dir.join("r1.json");
+        let b = dir.join("r2.json");
+        fs::write(&a, "{\"v\":1}\n").unwrap();
+        fs::write(&b, "{\"v\":1}\n").unwrap();
+        let missing_dir = dir.join("no_such_dir").join("r2.json");
+        let staged_rb = vec![
+            StagedEdit {
+                label: "r1.json".into(),
+                target_path: a.to_string_lossy().into_owned(),
+                format: F::Json,
+                orig_bytes: b"{\"v\":1}\n".to_vec(),
+                new_bytes: b"{\"v\":2}\n".to_vec(),
+                dirty: true,
+                diff_old: None,
+                diff_new: None,
+            },
+            StagedEdit {
+                label: "r2.json".into(),
+                target_path: missing_dir.to_string_lossy().into_owned(),
+                format: F::Json,
+                orig_bytes: b"{\"v\":1}\n".to_vec(),
+                new_bytes: b"{\"v\":2}\n".to_vec(),
+                dirty: true,
+                diff_old: None,
+                diff_new: None,
+            },
+        ];
+        let rb_err =
+            verify_and_commit_atomic(&staged_rb, &EditVerifyConfig::default(), true, false, false)
+                .unwrap_err();
+        assert!(!rb_err.message.is_empty());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "{\"v\":1}\n");
+        assert!(!has_temp_files(&dir));
+
+        // Phase 3 partial rename failure: file 0 IS committed, file 1 fails -> file 0 rolled back.
+        let rb_dir = tmp_dir("phase3_rb");
+        let p1 = rb_dir.join("p1.json");
+        let p2 = rb_dir.join("p2.json");
+        fs::write(&p1, "{\"v\":1}\n").unwrap();
+        fs::write(&p2, "{\"v\":1}\n").unwrap();
+        let staged_p3 = vec![
+            StagedEdit {
+                label: "p1.json".into(),
+                target_path: p1.to_string_lossy().into_owned(),
+                format: F::Json,
+                orig_bytes: b"{\"v\":1}\n".to_vec(),
+                new_bytes: b"{\"v\":2}\n".to_vec(),
+                dirty: true,
+                diff_old: None,
+                diff_new: None,
+            },
+            StagedEdit {
+                label: "p2.json".into(),
+                target_path: p2.to_string_lossy().into_owned(),
+                format: F::Json,
+                orig_bytes: b"{\"v\":1}\n".to_vec(),
+                new_bytes: b"{\"v\":2}\n".to_vec(),
+                dirty: true,
+                diff_old: None,
+                diff_new: None,
+            },
+        ];
+        let mut saw_p1_written = false;
+        let p3_err = commit_staged_with(
+            &staged_p3,
+            &EditVerifyConfig::default(),
+            true,
+            false,
+            false,
+            |idx, w| {
+                if idx == 0 {
+                    w.commit()?;
+                    saw_p1_written = fs::read_to_string(&p1).unwrap().contains('2');
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected rename failure",
+                    ))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            saw_p1_written,
+            "file 0 should have been committed before fault"
+        );
+        assert!(
+            p3_err.message.contains("rolled back: p1.json"),
+            "{}",
+            p3_err.message
+        );
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "{\"v\":1}\n");
+        assert_eq!(fs::read_to_string(&p2).unwrap(), "{\"v\":1}\n");
+        assert!(!has_temp_files(&rb_dir));
+
+        // Phase 3 rollback failure reporting when p1 is deleted/replaced with a dir before rollback.
+        let p3_rb_fail = commit_staged_with(
+            &staged_p3,
+            &EditVerifyConfig::default(),
+            true,
+            false,
+            false,
+            |idx, w| {
+                if idx == 0 {
+                    w.commit()?;
+                    let _ = fs::remove_file(&p1);
+                    fs::create_dir(&p1)?;
+                    Ok(())
+                } else {
+                    Err(io::Error::other("injected failure"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            p3_rb_fail.message.contains("FAILED to roll back: p1.json"),
+            "{}",
+            p3_rb_fail.message
+        );
+        let _ = fs::remove_dir_all(&rb_dir);
 
         let _ = fs::remove_dir_all(&dir);
     }

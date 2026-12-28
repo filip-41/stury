@@ -15,6 +15,7 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
+pub(crate) use parse::parse_lua_cst_with_options_offset;
 #[doc(hidden)]
 pub use parse::{LuaNumber, decode_lua_string, parse_lua_number};
 pub use parse::{

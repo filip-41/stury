@@ -13,6 +13,7 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
+pub(crate) use parse::parse_dotenv_cst_with_options_offset;
 #[doc(hidden)]
 pub use parse::{decode_dotenv_value, expand_dotenv_vars};
 pub use parse::{

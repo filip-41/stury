@@ -237,7 +237,7 @@ impl<'src> TapeSink<'src> {
         (regs, SinkAction::Continue)
     }
 
-    #[cfg(feature = "fmt-xml")]
+    #[cfg(any(feature = "fmt-xml", feature = "fmt-markdown"))]
     #[inline]
     pub(crate) fn set_node_meta(&mut self, regs: TapeRegs, idx: u32, ns_id: u8, name_hash16: u16) {
         // SAFETY: `self.base <= regs.out` within one allocation; `idx` is a previously written node.

@@ -3,7 +3,7 @@
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
-NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,schema,io-gzip,io-zstd
+NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-orc,fmt-arrow,fmt-avro,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-markdown,fmt-config,fmt-binary,fmt-logfmt,fmt-protobuf,fmt-sqlite,query-nav,query-peg,query-core,schema,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
 ASAN_TESTS := --lib --test it --test dbsty_dst
 

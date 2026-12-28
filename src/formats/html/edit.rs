@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,9 +20,9 @@ use super::atoms::{
     canon_tag_name, html_start_ns, is_font_breakout_attr, is_html_integration_encoding,
     is_mathml_text_integration_point, is_special_foreign, is_svg_html_integration, meta,
 };
-use super::entities::decode_attr_entities;
 use super::tokenizer::{is_html_ws, is_script_delim_tag, is_tag_delimiter};
 use super::{HtmlParseOptions, parse_html};
+use crate::model::html_entities::decode_attr_entities;
 
 /// Half-open byte range `[start, end)` within the original HTML source bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -1242,6 +1243,7 @@ fn upsert_attr(attrs: &mut Vec<(String, String)>, ns: Namespace, name: &str, val
 pub struct HtmlEditor {
     src: Vec<u8>,
     nodes: Vec<EditorNode>,
+    reordered_parents: BTreeMap<HtmlNodeId, Vec<ByteSpan>>,
     dirty: bool,
 }
 
@@ -1270,6 +1272,7 @@ impl HtmlEditor {
         Ok(Self {
             src,
             nodes,
+            reordered_parents: BTreeMap::new(),
             dirty: false,
         })
     }
@@ -1954,6 +1957,96 @@ impl HtmlEditor {
         }
     }
 
+    /// Reorders the live direct children of `parent` according to permutation `new_order`,
+    /// preserving live child [`HtmlNodeId`] handles, deleted sibling tombstones, document
+    /// preamble/DOCTYPE, `RawBytes` children, and untouched interstitial bytes.
+    pub fn reorder_children(
+        &mut self,
+        parent: HtmlNodeId,
+        new_order: &[usize],
+    ) -> Result<(), HtmlEditError> {
+        let (_, _, _, is_void, replaced) = self.node_context(parent, true)?;
+        if is_void || replaced {
+            return Err(HtmlEditError::InvalidTarget);
+        }
+        let live = self.children(parent);
+        let len = live.len();
+        if new_order.len() != len {
+            return Err(HtmlEditError::InvalidTarget);
+        }
+        let mut seen = vec![false; len];
+        for &idx in new_order {
+            if idx >= len || seen[idx] {
+                return Err(HtmlEditError::InvalidTarget);
+            }
+            seen[idx] = true;
+        }
+        if new_order.iter().enumerate().all(|(i, &p)| i == p) {
+            return Ok(());
+        }
+
+        // Capture the original live source element spans on the first reorder of `parent` so
+        // repeated reorders and later edits/deletions never resurrect deleted siblings or touch
+        // interstitial preamble/DOCTYPE bytes.
+        let src_slots: Vec<ByteSpan> = live
+            .iter()
+            .filter_map(|&cid| match &self.nodes[cid.0 as usize].kind {
+                EditNodeKind::Source(cs) => Some(cs.outer),
+                _ => None,
+            })
+            .collect();
+        if !src_slots.is_empty() {
+            self.reordered_parents.entry(parent).or_insert(src_slots);
+        }
+
+        // Place reordered live children into the existing live element slots of `node.children`,
+        // keeping deleted tombstones and non-element (`RawBytes`/text) siblings undisturbed.
+        let reordered: Vec<HtmlNodeId> = new_order.iter().map(|&idx| live[idx]).collect();
+        let mut r_iter = reordered.into_iter();
+        let mut kids = core::mem::take(&mut self.nodes[parent.0 as usize].children);
+        for slot in &mut kids {
+            let n = &self.nodes[slot.0 as usize];
+            if !n.deleted
+                && n.is_element()
+                && let Some(next_id) = r_iter.next()
+            {
+                *slot = next_id;
+            }
+        }
+        self.nodes[parent.0 as usize].children = kids;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn render_subtree_bytes(&self, node: HtmlNodeId) -> Result<Vec<u8>, HtmlEditError> {
+        match &self.nodes[node.0 as usize].kind {
+            EditNodeKind::Source(s) => {
+                if self.nodes[node.0 as usize].deleted {
+                    return Ok(Vec::new());
+                }
+                if let Some(ref repl) = s.replaced_outer {
+                    return Ok(repl.clone());
+                }
+                let (lo, hi) = (s.outer.start, s.outer.end);
+                let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+                self.collect_splices(node, &mut raw)?;
+                let mut local = Vec::with_capacity(raw.len());
+                for (a, b, r) in raw {
+                    if a >= lo && b <= hi {
+                        local.push((a - lo, b - lo, r));
+                    }
+                }
+                let (bytes, _) = normalize_and_apply_splices(&self.src[lo..hi], local)?;
+                Ok(bytes)
+            }
+            _ => {
+                let mut buf = Vec::new();
+                self.render_synthetic_node(node, &mut buf);
+                Ok(buf)
+            }
+        }
+    }
+
     /// Commits all pending edits into final HTML bytes and minimal sorted non-overlapping splices.
     ///
     /// Untouched regions of the original document are preserved 100% byte-for-byte.
@@ -1965,7 +2058,7 @@ impl HtmlEditor {
             });
         }
         let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-        self.collect_splices(HtmlNodeId::DOCUMENT, &mut raw);
+        self.collect_splices(HtmlNodeId::DOCUMENT, &mut raw)?;
         let (bytes, splices) = normalize_and_apply_splices(&self.src, raw)?;
         Ok(HtmlCommitResult { bytes, splices })
     }
@@ -1998,7 +2091,11 @@ impl HtmlEditor {
         }
     }
 
-    fn collect_splices(&self, root: HtmlNodeId, out: &mut Vec<(usize, usize, Vec<u8>)>) {
+    fn collect_splices(
+        &self,
+        root: HtmlNodeId,
+        out: &mut Vec<(usize, usize, Vec<u8>)>,
+    ) -> Result<(), HtmlEditError> {
         enum Task {
             Visit(HtmlNodeId),
             EmitSynthAt(usize, Vec<HtmlNodeId>),
@@ -2071,6 +2168,42 @@ impl HtmlEditor {
                     };
 
                     let kids = &node.children;
+                    if let Some(slots) = self.reordered_parents.get(&nid)
+                        && !slots.is_empty()
+                    {
+                        // Keep pre-existing deleted source tombstones deleted without overlapping
+                        // the recorded live reorder slots.
+                        for &cid in kids {
+                            if self.nodes[cid.0 as usize].deleted
+                                && let EditNodeKind::Source(cs) = &self.nodes[cid.0 as usize].kind
+                                && slots
+                                    .binary_search_by_key(&cs.outer.start, |s| s.start)
+                                    .is_err()
+                            {
+                                out.push((cs.outer.start, cs.outer.end, Vec::new()));
+                            }
+                        }
+                        let live: Vec<HtmlNodeId> = kids
+                            .iter()
+                            .copied()
+                            .filter(|&cid| !self.nodes[cid.0 as usize].deleted)
+                            .collect();
+                        let last_slot = slots.len() - 1;
+                        for (k, slot) in slots.iter().enumerate() {
+                            let mut buf = Vec::new();
+                            if k < last_slot {
+                                if let Some(&cid) = live.get(k) {
+                                    buf = self.render_subtree_bytes(cid)?;
+                                }
+                            } else {
+                                for &cid in live.get(k..).unwrap_or(&[]) {
+                                    buf.extend_from_slice(&self.render_subtree_bytes(cid)?);
+                                }
+                            }
+                            out.push((slot.start, slot.end, buf));
+                        }
+                        continue;
+                    }
                     let (mut child_tasks, mut i, mut last_src_end) = (Vec::new(), 0usize, None);
                     while i < kids.len() {
                         if let EditNodeKind::Source(cs) = &self.nodes[kids[i].0 as usize].kind {
@@ -2103,6 +2236,7 @@ impl HtmlEditor {
                 }
             }
         }
+        Ok(())
     }
 
     fn emit_start_tag_splices(&self, s: &SourceElem, out: &mut Vec<(usize, usize, Vec<u8>)>) {
@@ -2558,5 +2692,23 @@ mod tests {
         ed.rename_element(div, "section").unwrap();
         let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
         assert_eq!(out, r#"<section  data-new = 'val' >hello</section>"#);
+    }
+
+    #[test]
+    fn reorder_children_preserves_live_raw_bytes_sibling() {
+        let html = b"<ul><li>a</li><li>b</li></ul>";
+        let mut ed = HtmlEditor::parse(html).unwrap();
+        let ul = ed.find_elements_by_tag("ul")[0];
+        let _ = ed
+            .insert_child(
+                ul,
+                HtmlInsertPos::At(1),
+                HtmlChildSpec::RawHtml(String::from("<!--mid-->")),
+            )
+            .unwrap();
+        ed.reorder_children(ul, &[1, 0]).unwrap();
+        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
+        assert_eq!(out, "<ul><li>b</li><!--mid--><li>a</li></ul>");
+        assert_eq!(ed.children(ul).len(), 2);
     }
 }

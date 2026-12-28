@@ -82,6 +82,20 @@ pub enum FormatId {
     ArrowIpc = 21,
     /// Native `.sty` (`STYF v1.0`) single-file columnar binary container.
     Sty = 22,
+    /// Structured `logfmt` key-value logs and Apache/Nginx CLF/Combined access logs.
+    Logfmt = 23,
+    /// Protocol Buffers wire binary format (`.pb`, `.binpb`).
+    Protobuf = 24,
+    /// Protocol Buffers TextFormat (`.textproto`, `.txtpb`, `.pbtxt`).
+    Textproto = 25,
+    /// SQLite 3 database file (read-only).
+    Sqlite = 26,
+    /// CommonMark / GitHub-Flavored Markdown markup.
+    Markdown = 27,
+    /// Apache Avro 1.11.1 Object Container File (`.avro`).
+    Avro = 28,
+    /// Apache ORC v0.12 columnar binary format.
+    Orc = 29,
 }
 
 /// Bitflag capability set describing what a [`FormatId`] supports natively.
@@ -236,8 +250,48 @@ const YAML_FACTS: FactMask = FactMask::YAML_TAG
     .union(FactMask::COMMENT);
 
 const STYLE_COMMENT: FactMask = FactMask::COMMENT.union(FactMask::STYLE);
+const MARKDOWN_FACTS: FactMask = FactMask::XML_ATTR
+    .union(FactMask::STYLE)
+    .union(FactMask::COMMENT);
 
 impl FormatId {
+    /// Total number of [`FormatId`] variants.
+    pub const COUNT: usize = 30;
+
+    /// All [`FormatId`] variants in discriminant order (`Json = 0 ..= Orc = 29`).
+    pub const ALL: [FormatId; 30] = [
+        Self::Json,
+        Self::Jsonc,
+        Self::Json5,
+        Self::Yaml,
+        Self::Xml,
+        Self::Ndjson,
+        Self::Rfc7464,
+        Self::Csv,
+        Self::Tsv,
+        Self::Parquet,
+        Self::Toml,
+        Self::Html,
+        Self::Cbor,
+        Self::MsgPack,
+        Self::Ini,
+        Self::Dotenv,
+        Self::Hcl,
+        Self::Properties,
+        Self::Lua,
+        Self::Xlsx,
+        Self::Ods,
+        Self::ArrowIpc,
+        Self::Sty,
+        Self::Logfmt,
+        Self::Protobuf,
+        Self::Textproto,
+        Self::Sqlite,
+        Self::Markdown,
+        Self::Avro,
+        Self::Orc,
+    ];
+
     /// Returns the static [`FormatCaps`] descriptor for this format.
     #[inline]
     #[must_use]
@@ -290,7 +344,7 @@ impl FormatId {
                 Some(RecordFraming::Newline),
             ),
             Self::Rfc7464 => mk_caps(
-                SR | PAR | MD | RT | ND_W,
+                SR | PAR | TAB | MD | RT | RTB | ND_W,
                 F::NONE,
                 D::Last,
                 Some(RecordFraming::RecordSeparator),
@@ -304,7 +358,7 @@ impl FormatId {
             Self::Yaml => mk_caps(
                 MD | CST | NSK | NFF | COM | RT | JSON_W,
                 YAML_FACTS,
-                D::Refuse,
+                D::Last,
                 None,
             ),
             Self::Xml => mk_caps(
@@ -313,8 +367,16 @@ impl FormatId {
                 D::All,
                 None,
             ),
-            Self::Html => mk_caps(MK | COM | RT | WT | WP, XML_FACTS, D::All, None),
-            Self::Parquet => mk_caps(PAR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
+            Self::Html => mk_caps(MK | CST | COM | RT | WT | WP | WS, XML_FACTS, D::All, None),
+            Self::Markdown => mk_caps(
+                MK | COM | RT | WT | WB | WP | WS,
+                MARKDOWN_FACTS,
+                D::All,
+                None,
+            ),
+            Self::Parquet | Self::Orc => {
+                mk_caps(PAR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None)
+            }
             Self::Toml => mk_caps(COM | NFF | NT | CFG_PRETTY, STYLE_COMMENT, D::Refuse, None),
             Self::Hcl => mk_caps(
                 COM | CFG_PRETTY,
@@ -336,6 +398,21 @@ impl FormatId {
                 None,
             ),
             Self::Sty => mk_caps(PAR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
+            Self::Logfmt => mk_caps(
+                SR | TAB | MD | RT | RTB | WT | WB | WS | WA,
+                F::NONE,
+                D::Last,
+                Some(RecordFraming::Newline),
+            ),
+            Self::Protobuf => mk_caps(RT | WT | NB | NFF, F::NONE, D::Last, None),
+            Self::Textproto => mk_caps(
+                RT | WT | WP | WS | WA | CST | COM | NFF,
+                STYLE_COMMENT,
+                D::All,
+                None,
+            ),
+            Self::Sqlite => mk_caps(RT | RTB | TAB | NB, F::NONE, D::Last, None),
+            Self::Avro => mk_caps(SR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
         }
     }
 
@@ -366,6 +443,7 @@ impl FormatId {
             Self::Toml => "toml",
             Self::Xml => "xml",
             Self::Html => "html",
+            Self::Markdown => "markdown",
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Parquet => "parquet",
@@ -380,6 +458,12 @@ impl FormatId {
             Self::Ods => "ods",
             Self::ArrowIpc => "arrow",
             Self::Sty => "sty",
+            Self::Logfmt => "logfmt",
+            Self::Protobuf => "protobuf",
+            Self::Textproto => "textproto",
+            Self::Sqlite => "sqlite",
+            Self::Avro => "avro",
+            Self::Orc => "orc",
         }
     }
 
@@ -397,9 +481,11 @@ impl FormatId {
             "toml" | "toml1.0" | "toml1.1" | "toml:1.0" | "toml:1.1" => Some(Self::Toml),
             "xml" => Some(Self::Xml),
             "html" | "htm" | "html5" => Some(Self::Html),
+            "markdown" | "md" | "mkd" | "mdown" => Some(Self::Markdown),
             "csv" => Some(Self::Csv),
             "tsv" | "tab" => Some(Self::Tsv),
             "parquet" | "pq" | "parq" => Some(Self::Parquet),
+            "orc" => Some(Self::Orc),
             "cbor" => Some(Self::Cbor),
             "msgpack" | "mp" | "mpk" | "msgpk" => Some(Self::MsgPack),
             "ini" | "cfg" => Some(Self::Ini),
@@ -412,6 +498,12 @@ impl FormatId {
             "arrow" | "arrow-ipc" | "arrows" | "arrow:stream" | "arrow:file" | "ipc"
             | "feather" => Some(Self::ArrowIpc),
             "sty" | "styf" => Some(Self::Sty),
+            "logfmt" | "clf" | "combined-log" | "access-log" | "logfmt:clf" | "logfmt:logfmt"
+            | "logfmt:auto" => Some(Self::Logfmt),
+            "protobuf" | "pb" | "proto-wire" | "binpb" => Some(Self::Protobuf),
+            "textproto" | "txtpb" | "pbtxt" | "textpb" | "ascii-proto" => Some(Self::Textproto),
+            "sqlite" | "sqlite3" | "sqlite-db" | "db" => Some(Self::Sqlite),
+            "avro" | "avro-ocf" => Some(Self::Avro),
             _ => None,
         }
     }

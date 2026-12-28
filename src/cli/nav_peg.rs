@@ -544,7 +544,7 @@ pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     for fp in input_files(o) {
         cancel::check_cancelled()?;
         let eff = resolve_opt_for_file(o, cfg, fp);
-        let ro = read_opts_from_cli(&eff);
+        let ro = read_opts_from_cli(&eff)?;
         let mut src = open_input_cli(fp, &eff)?;
         let (nm, fmt) = (src.name().to_owned(), src.detect_format(eff.from, fp));
         if !fmt.caps().flags.contains(C::READ_TREE) {

@@ -136,6 +136,13 @@ enum {
     STURY_FORMAT_ODS        = 20,
     STURY_FORMAT_ARROW_IPC  = 21,
     STURY_FORMAT_STY        = 22,
+    STURY_FORMAT_LOGFMT     = 23,
+    STURY_FORMAT_PROTOBUF   = 24,
+    STURY_FORMAT_TEXTPROTO  = 25,
+    STURY_FORMAT_SQLITE     = 26,
+    STURY_FORMAT_MARKDOWN   = 27,
+    STURY_FORMAT_AVRO       = 28,
+    STURY_FORMAT_ORC        = 29,
     STURY_FORMAT_UNKNOWN    = 255
 };
 
@@ -435,6 +442,18 @@ STURY_API stury_err_t stury_edit_apply_sq(stury_edit_t *edit, const char *expr, 
 STURY_API stury_err_t stury_fmt_range(
     const uint8_t *data, size_t len, stury_format_t fmt,
     size_t start_byte, size_t end_byte, uint32_t flags, stury_bytes_t *out
+);
+
+/* Surgically patches cells in an OOXML (.xlsx/.xlsm) or ODS workbook using a JSON array of
+ * edit objects: [{"sheet": "Sheet1"|0, "cell": "B2", "value": ...|"formula": "..."|"clear": true}].
+ * Pass `row`/`col` (0-based integers) instead of `cell` if preferred. */
+STURY_API stury_err_t stury_sheet_patch_json(
+    const uint8_t  *workbook,
+    size_t          workbook_len,
+    const uint8_t  *edits_json,
+    size_t          edits_json_len,
+    uint32_t        recalculate,
+    stury_bytes_t  *out
 );
 
 /* -------------------------------------------------------------------------
