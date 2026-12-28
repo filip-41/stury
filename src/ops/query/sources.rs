@@ -4192,7 +4192,12 @@ level=info status=200 ms=5.0 msg=\"fast\"
         );
     }
 
-    #[cfg(all(feature = "fmt-orc", feature = "std"))]
+    #[cfg(all(
+        feature = "fmt-orc",
+        feature = "std",
+        not(miri),
+        not(target_family = "wasm")
+    ))]
     #[test]
     fn orc_table_source_sql_groupby_orderby_and_file_read_at() {
         use crate::formats::orc::{OrcBatchWriter, OrcCodec, OrcWriteOptions};

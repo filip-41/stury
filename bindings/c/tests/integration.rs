@@ -141,7 +141,7 @@ fn discovery_version_sniff_and_null_safety() {
             br#"{"level":"info","status":200,"msg":"ok"}"#
                 .iter()
                 .copied()
-                .chain([b'\n'])
+                .chain(*b"\n")
                 .collect::<Vec<_>>()
         );
         assert_eq!(
