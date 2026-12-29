@@ -15,9 +15,9 @@ use crate::model::columnar::{
 
 use super::codec::{AvroCursor, ColBuilder, MAX_ZERO_BYTE_ELEMS, min_encoded_size};
 use super::container::{
-    AvroFileMeta, BudgetLease, ReadAtCursor, parse_avro_header_stream, read_avro_header,
-    read_next_block, read_next_block_from_cursor, read_next_block_from_slice,
-    skip_and_verify_next_block, skip_and_verify_next_block_cursor,
+    AvroBlockSrc, AvroFileMeta, BudgetLease, ReadAtCursor, StreamBlockSrc,
+    parse_avro_header_stream, read_avro_header, read_next_block_from_slice, read_next_block_src,
+    skip_and_verify_next_block_src,
 };
 use super::schema::AvroType;
 use super::{AvroError, AvroReadOptions, ensure};
@@ -296,6 +296,57 @@ impl BlockReaderState {
         Ok(())
     }
 
+    fn fetch_next_block_src(
+        &mut self,
+        src: &mut impl AvroBlockSrc,
+        meta: &AvroFileMeta,
+        plan: &ProjPlan,
+        opts: &AvroReadOptions,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, AvroError> {
+        let next = if plan.is_empty_proj() {
+            skip_and_verify_next_block_src(src, meta, opts, cancel)?
+        } else {
+            read_next_block_src(
+                src,
+                meta,
+                opts,
+                &mut self.cumulative,
+                &mut self.comp_buf,
+                &mut self.comp_hwm,
+                &mut self.raw_buf,
+                &mut self.raw_hwm,
+                &mut self.lease,
+                cancel,
+            )?
+        };
+        match next {
+            Some(0) => Ok(true),
+            Some(count) => {
+                if !plan.is_empty_proj() {
+                    check_block_count(
+                        meta,
+                        count,
+                        self.raw_buf.len(),
+                        opts.max_depth,
+                        &mut self.zero_byte_elems,
+                    )?;
+                }
+                self.active = Some(ActiveBlock {
+                    data: core::mem::take(&mut self.raw_buf),
+                    slice_range: None,
+                    pos_cursor: 0,
+                    rows_left: count,
+                });
+                Ok(true)
+            }
+            None => {
+                self.done = true;
+                Ok(false)
+            }
+        }
+    }
+
     fn next_batch_from_reader(
         &mut self,
         reader: &mut dyn ByteRead,
@@ -319,45 +370,8 @@ impl BlockReaderState {
             if self.done {
                 return Ok(false);
             }
-            let next = if plan.is_empty_proj() {
-                skip_and_verify_next_block(reader, meta, opts, cancel)?
-            } else {
-                read_next_block(
-                    reader,
-                    meta,
-                    opts,
-                    &mut self.cumulative,
-                    &mut self.comp_buf,
-                    &mut self.comp_hwm,
-                    &mut self.raw_buf,
-                    &mut self.raw_hwm,
-                    &mut self.lease,
-                    cancel,
-                )?
-            };
-            match next {
-                Some(0) => continue,
-                Some(count) => {
-                    if !plan.is_empty_proj() {
-                        check_block_count(
-                            meta,
-                            count,
-                            self.raw_buf.len(),
-                            opts.max_depth,
-                            &mut self.zero_byte_elems,
-                        )?;
-                    }
-                    self.active = Some(ActiveBlock {
-                        data: core::mem::take(&mut self.raw_buf),
-                        slice_range: None,
-                        pos_cursor: 0,
-                        rows_left: count,
-                    });
-                }
-                None => {
-                    self.done = true;
-                    return Ok(false);
-                }
+            if !self.fetch_next_block_src(&mut StreamBlockSrc(reader), meta, plan, opts, cancel)? {
+                return Ok(false);
             }
         }
     }
@@ -440,52 +454,15 @@ impl BlockReaderState {
                 self.ra_pos,
                 self.ra_end,
             );
-            let next = if plan.is_empty_proj() {
-                skip_and_verify_next_block_cursor(&mut cur, meta, opts, cancel)
-            } else {
-                read_next_block_from_cursor(
-                    &mut cur,
-                    meta,
-                    opts,
-                    &mut self.cumulative,
-                    &mut self.comp_buf,
-                    &mut self.comp_hwm,
-                    &mut self.raw_buf,
-                    &mut self.raw_hwm,
-                    &mut self.lease,
-                    cancel,
-                )
-            };
+            let res = self.fetch_next_block_src(&mut cur, meta, plan, opts, cancel);
             self.offset = cur.position();
             let (buf, fp, bp, be) = cur.into_state();
             self.read_ahead = buf;
             self.ra_file_pos = fp;
             self.ra_pos = bp;
             self.ra_end = be;
-            let next = next?;
-            match next {
-                Some(0) => continue,
-                Some(count) => {
-                    if !plan.is_empty_proj() {
-                        check_block_count(
-                            meta,
-                            count,
-                            self.raw_buf.len(),
-                            opts.max_depth,
-                            &mut self.zero_byte_elems,
-                        )?;
-                    }
-                    self.active = Some(ActiveBlock {
-                        data: core::mem::take(&mut self.raw_buf),
-                        slice_range: None,
-                        pos_cursor: 0,
-                        rows_left: count,
-                    });
-                }
-                None => {
-                    self.done = true;
-                    return Ok(false);
-                }
+            if !res? {
+                return Ok(false);
             }
         }
     }
@@ -561,9 +538,12 @@ impl<R: ByteRead> AvroStreamReader<R> {
         cancel: &dyn CancelToken,
     ) -> Result<(u64, u64), AvroError> {
         let (mut blocks, mut rows) = (0u64, 0u64);
-        while let Some(count) =
-            skip_and_verify_next_block(&mut self.reader, &self.meta, &self.opts, cancel)?
-        {
+        while let Some(count) = skip_and_verify_next_block_src(
+            &mut StreamBlockSrc(&mut self.reader),
+            &self.meta,
+            &self.opts,
+            cancel,
+        )? {
             blocks = blocks.saturating_add(1);
             rows = rows.saturating_add(count as u64);
         }

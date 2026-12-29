@@ -1941,6 +1941,71 @@ fn encode_tape_field(
     )
 }
 
+/// Scalar wire payload matching [`ProtoScalarType`].
+enum ScalarWireVal {
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Bool(bool),
+}
+
+/// Encodes a validated scalar value onto `out` in its canonical protobuf wire representation.
+fn write_scalar_wire(
+    sc: ProtoScalarType,
+    val: ScalarWireVal,
+    out: &mut Vec<u8>,
+) -> Result<(), ProtobufError> {
+    let bad = |msg: &str| ProtobufError::EncodeError(msg.into());
+    match (sc, val) {
+        (ProtoScalarType::Int32, ScalarWireVal::I64(n)) => {
+            let v = i32::try_from(n).map_err(|_| bad("value out of int32 range"))?;
+            write_uleb128(out, i64::from(v) as u64);
+        }
+        (ProtoScalarType::Int64, ScalarWireVal::I64(n)) => {
+            write_uleb128(out, n as u64);
+        }
+        (ProtoScalarType::Uint32, ScalarWireVal::U64(n)) => {
+            let v = u32::try_from(n).map_err(|_| bad("value out of uint32 range"))?;
+            write_uleb128(out, u64::from(v));
+        }
+        (ProtoScalarType::Uint64, ScalarWireVal::U64(n)) => {
+            write_uleb128(out, n);
+        }
+        (ProtoScalarType::Sint32, ScalarWireVal::I64(n)) => {
+            let v = i32::try_from(n).map_err(|_| bad("value out of sint32 range"))?;
+            write_uleb128(out, u64::from(zigzag_encode_32(v)));
+        }
+        (ProtoScalarType::Sint64, ScalarWireVal::I64(n)) => {
+            write_uleb128(out, zigzag_encode_64(n));
+        }
+        (ProtoScalarType::Bool, ScalarWireVal::Bool(b)) => {
+            write_uleb128(out, u64::from(b));
+        }
+        (ProtoScalarType::Fixed32, ScalarWireVal::U64(n)) => {
+            let v = u32::try_from(n).map_err(|_| bad("value out of fixed32 range"))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        (ProtoScalarType::Fixed64, ScalarWireVal::U64(n)) => {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        (ProtoScalarType::Sfixed32, ScalarWireVal::I64(n)) => {
+            let v = i32::try_from(n).map_err(|_| bad("value out of sfixed32 range"))?;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        (ProtoScalarType::Sfixed64, ScalarWireVal::I64(n)) => {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        (ProtoScalarType::Float, ScalarWireVal::F64(f)) => {
+            out.extend_from_slice(&(f as f32).to_le_bytes());
+        }
+        (ProtoScalarType::Double, ScalarWireVal::F64(f)) => {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        _ => return Err(bad("unsupported scalar wire type")),
+    }
+    Ok(())
+}
+
 fn encode_map_key_str(
     k: &str,
     sc: ProtoScalarType,
@@ -1949,82 +2014,41 @@ fn encode_map_key_str(
 ) -> Result<(), ProtobufError> {
     write_tag(1, sc.wire_type(), out);
     match sc {
-        ProtoScalarType::String => write_len_bytes(k.as_bytes(), opts, out)?,
+        ProtoScalarType::String => write_len_bytes(k.as_bytes(), opts, out),
         ProtoScalarType::Bool => {
             let b = match k {
-                "true" => 1u64,
-                "false" => 0u64,
+                "true" => true,
+                "false" => false,
                 _ => {
                     return Err(ProtobufError::EncodeError(format!(
                         "bad bool map key '{k}'"
                     )));
                 }
             };
-            write_uleb128(out, b);
+            write_scalar_wire(sc, ScalarWireVal::Bool(b), out)
         }
-        ProtoScalarType::Int32 => {
-            let v = k
-                .parse::<i32>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad int32 map key '{k}'")))?;
-            write_uleb128(out, i64::from(v) as u64);
-        }
-        ProtoScalarType::Int64 => {
+        ProtoScalarType::Int32
+        | ProtoScalarType::Int64
+        | ProtoScalarType::Sint32
+        | ProtoScalarType::Sint64
+        | ProtoScalarType::Sfixed32
+        | ProtoScalarType::Sfixed64 => {
             let v = k
                 .parse::<i64>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad int64 map key '{k}'")))?;
-            write_uleb128(out, v as u64);
+                .map_err(|_| ProtobufError::EncodeError(format!("bad signed map key '{k}'")))?;
+            write_scalar_wire(sc, ScalarWireVal::I64(v), out)
         }
-        ProtoScalarType::Uint32 => {
-            let v = k
-                .parse::<u32>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad uint32 map key '{k}'")))?;
-            write_uleb128(out, u64::from(v));
-        }
-        ProtoScalarType::Uint64 => {
+        ProtoScalarType::Uint32
+        | ProtoScalarType::Uint64
+        | ProtoScalarType::Fixed32
+        | ProtoScalarType::Fixed64 => {
             let v = k
                 .parse::<u64>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad uint64 map key '{k}'")))?;
-            write_uleb128(out, v);
+                .map_err(|_| ProtobufError::EncodeError(format!("bad unsigned map key '{k}'")))?;
+            write_scalar_wire(sc, ScalarWireVal::U64(v), out)
         }
-        ProtoScalarType::Sint32 => {
-            let v = k
-                .parse::<i32>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad sint32 map key '{k}'")))?;
-            write_uleb128(out, u64::from(zigzag_encode_32(v)));
-        }
-        ProtoScalarType::Sint64 => {
-            let v = k
-                .parse::<i64>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad sint64 map key '{k}'")))?;
-            write_uleb128(out, zigzag_encode_64(v));
-        }
-        ProtoScalarType::Fixed32 => {
-            let v = k
-                .parse::<u32>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad fixed32 map key '{k}'")))?;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ProtoScalarType::Fixed64 => {
-            let v = k
-                .parse::<u64>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad fixed64 map key '{k}'")))?;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ProtoScalarType::Sfixed32 => {
-            let v = k
-                .parse::<i32>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad sfixed32 map key '{k}'")))?;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ProtoScalarType::Sfixed64 => {
-            let v = k
-                .parse::<i64>()
-                .map_err(|_| ProtobufError::EncodeError(format!("bad sfixed64 map key '{k}'")))?;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        _ => return Err(ProtobufError::EncodeError("invalid map key type".into())),
+        _ => Err(ProtobufError::EncodeError("invalid map key type".into())),
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2120,70 +2144,40 @@ fn encode_packed_elem(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
 ) -> Result<(), ProtobufError> {
-    match ty {
-        ProtoFieldType::Scalar(ProtoScalarType::Int32) => {
-            let v = i32::try_from(read_tape_i64(tape, vi)?)
-                .map_err(|_| ProtobufError::EncodeError("value out of int32 range".into()))?;
-            write_uleb128(out, i64::from(v) as u64);
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Int64) => {
-            write_uleb128(out, read_tape_i64(tape, vi)? as u64);
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Uint32) => {
-            let v = u32::try_from(read_tape_u64(tape, vi)?)
-                .map_err(|_| ProtobufError::EncodeError("value out of uint32 range".into()))?;
-            write_uleb128(out, u64::from(v));
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Uint64) => {
-            write_uleb128(out, read_tape_u64(tape, vi)?);
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Sint32) => {
-            let v = i32::try_from(read_tape_i64(tape, vi)?)
-                .map_err(|_| ProtobufError::EncodeError("value out of sint32 range".into()))?;
-            write_uleb128(out, u64::from(zigzag_encode_32(v)));
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Sint64) => {
-            write_uleb128(out, zigzag_encode_64(read_tape_i64(tape, vi)?));
-        }
+    match *ty {
+        ProtoFieldType::Scalar(
+            sc @ (ProtoScalarType::Int32
+            | ProtoScalarType::Int64
+            | ProtoScalarType::Sint32
+            | ProtoScalarType::Sint64
+            | ProtoScalarType::Sfixed32
+            | ProtoScalarType::Sfixed64),
+        ) => write_scalar_wire(sc, ScalarWireVal::I64(read_tape_i64(tape, vi)?), out),
+        ProtoFieldType::Scalar(
+            sc @ (ProtoScalarType::Uint32
+            | ProtoScalarType::Uint64
+            | ProtoScalarType::Fixed32
+            | ProtoScalarType::Fixed64),
+        ) => write_scalar_wire(sc, ScalarWireVal::U64(read_tape_u64(tape, vi)?), out),
         ProtoFieldType::Scalar(ProtoScalarType::Bool) => {
             let b = match tape.nodes()[vi].kind() {
-                Some(NodeKind::True) => 1u64,
-                Some(NodeKind::False) => 0u64,
+                Some(NodeKind::True) => true,
+                Some(NodeKind::False) => false,
                 _ => return Err(ProtobufError::EncodeError("expected bool value".into())),
             };
-            write_uleb128(out, b);
+            write_scalar_wire(ProtoScalarType::Bool, ScalarWireVal::Bool(b), out)
         }
-        ProtoFieldType::Scalar(ProtoScalarType::Fixed32) => {
-            let v = u32::try_from(read_tape_u64(tape, vi)?)
-                .map_err(|_| ProtobufError::EncodeError("value out of fixed32 range".into()))?;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Fixed64) => {
-            out.extend_from_slice(&read_tape_u64(tape, vi)?.to_le_bytes());
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Sfixed32) => {
-            let v = i32::try_from(read_tape_i64(tape, vi)?)
-                .map_err(|_| ProtobufError::EncodeError("value out of sfixed32 range".into()))?;
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Sfixed64) => {
-            out.extend_from_slice(&read_tape_i64(tape, vi)?.to_le_bytes());
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Float) => {
-            let f = read_tape_f64(tape, vi)? as f32;
-            out.extend_from_slice(&f.to_le_bytes());
-        }
-        ProtoFieldType::Scalar(ProtoScalarType::Double) => {
-            out.extend_from_slice(&read_tape_f64(tape, vi)?.to_le_bytes());
+        ProtoFieldType::Scalar(sc @ (ProtoScalarType::Float | ProtoScalarType::Double)) => {
+            write_scalar_wire(sc, ScalarWireVal::F64(read_tape_f64(tape, vi)?), out)
         }
         ProtoFieldType::Enum(e_idx) => {
             let num = match tape.nodes()[vi].kind() {
                 Some(NodeKind::String) => {
                     let s = read_tape_str(tape, vi, scratch)?;
-                    schema.enums[*e_idx].number_of(s).ok_or_else(|| {
+                    schema.enums[e_idx].number_of(s).ok_or_else(|| {
                         ProtobufError::EncodeError(format!(
                             "unknown enum value '{s}' for '{}'",
-                            schema.enums[*e_idx].name
+                            schema.enums[e_idx].name
                         ))
                     })?
                 }
@@ -2191,10 +2185,10 @@ fn encode_packed_elem(
                     .map_err(|_| ProtobufError::EncodeError("enum out of i32 range".into()))?,
             };
             write_uleb128(out, i64::from(num) as u64);
+            Ok(())
         }
-        _ => return Err(ProtobufError::EncodeError("type cannot be packed".into())),
+        _ => Err(ProtobufError::EncodeError("type cannot be packed".into())),
     }
-    Ok(())
 }
 
 fn encode_tape_schemaless(

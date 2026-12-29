@@ -456,7 +456,8 @@ pub(crate) fn eval_stats_may_match(
     eval_stats_op_may_match(&pred.op, min, max, null_count, row_count)
 }
 
-fn eval_stats_op_may_match(
+#[allow(dead_code)]
+pub(crate) fn eval_stats_op_may_match(
     op: &PredicateOp,
     min: &ScalarValue,
     max: &ScalarValue,

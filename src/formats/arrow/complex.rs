@@ -8,11 +8,14 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::model::columnar::builders::{
+    PackError, prepare_pack_buf_with_limit, try_new_inlined_view_fast,
+};
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
     LogicalType, MAX_BUFFER_CHUNK_BYTES, ScalarValue, StringView, TimeUnit, TimezoneTable,
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantMeta, VariantRef,
-    VariantSubtreeEncoder, pack_variant_view, variant_enc,
+    VariantSubtreeEncoder, encode_col_row_into, pack_variant_view, variant_enc,
 };
 
 use super::{ArrowError, ArrowField, ArrowType, ArrowUnionMode, MAX_NESTING_DEPTH, ensure};
@@ -385,178 +388,6 @@ pub(crate) fn resolve_union_type_ids(
     }
 }
 
-fn encode_variant_raw_into(
-    enc: &mut VariantSubtreeEncoder,
-    meta: &[u8],
-    raw: &[u8],
-    depth: u8,
-) -> Result<(), ArrowError> {
-    ensure(depth <= MAX_NESTING_DEPTH, "Variant depth exceeded")?;
-    match VariantRef::decode(meta, raw) {
-        Some(VariantRef::Array(arr)) => {
-            if !enc.open_container(false) {
-                return Err(bad("Variant container depth"));
-            }
-            for i in 0..arr.len() {
-                match arr.get_raw(i) {
-                    Some(e) => encode_variant_raw_into(enc, meta, e, depth + 1)?,
-                    None => {
-                        enc.push_scalar_with(variant_enc::encode_null);
-                    }
-                }
-            }
-            enc.close_container();
-        }
-        Some(VariantRef::Object(obj)) => {
-            if !enc.open_container(true) {
-                return Err(bad("Variant container depth"));
-            }
-            for i in 0..obj.len() {
-                if let (Some(k), Some((_, vr))) = (obj.get_key_at(i), obj.get_raw_at(i)) {
-                    enc.push_key(k);
-                    encode_variant_raw_into(enc, meta, vr, depth + 1)?;
-                }
-            }
-            enc.close_container();
-        }
-        Some(_) => {
-            enc.push_scalar_with(|o| o.extend_from_slice(raw));
-        }
-        None => {
-            enc.push_scalar_with(variant_enc::encode_null);
-        }
-    }
-    Ok(())
-}
-
-fn encode_scalar_into_subtree(
-    enc: &mut VariantSubtreeEncoder,
-    sv: &ScalarValue,
-    depth: u8,
-) -> Result<(), ArrowError> {
-    ensure(depth <= MAX_NESTING_DEPTH, "Union nesting depth exceeded")?;
-    match sv {
-        ScalarValue::Null | ScalarValue::Absent => {
-            enc.push_scalar_with(variant_enc::encode_null);
-        }
-        ScalarValue::Bool(b) => {
-            enc.push_scalar_with(|o| variant_enc::encode_bool(o, *b));
-        }
-        ScalarValue::Int32(v) => {
-            enc.push_scalar_with(|o| variant_enc::encode_i32(o, *v));
-        }
-        ScalarValue::Int64(v) => {
-            enc.push_scalar_with(|o| variant_enc::encode_i64(o, *v));
-        }
-        ScalarValue::UInt64(v) => {
-            enc.push_scalar_with(|o| match i64::try_from(*v) {
-                Ok(n) => variant_enc::encode_i64(o, n),
-                Err(_) => variant_enc::encode_decimal16(o, i128::from(*v), 0),
-            });
-        }
-        ScalarValue::Int128(v) => {
-            enc.push_scalar_with(|o| variant_enc::encode_decimal16(o, *v, 0));
-        }
-        ScalarValue::Decimal128 {
-            value,
-            precision,
-            scale,
-        } => {
-            enc.push_scalar_with(|o| variant_enc::encode_decimal(o, *value, *precision, *scale));
-        }
-        ScalarValue::Date32(d) => {
-            enc.push_scalar_with(|o| variant_enc::encode_date32(o, *d));
-        }
-        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-            enc.push_scalar_with(|o| {
-                if !variant_enc::encode_timestamp64(o, *ticks, *tz_id, *unit) {
-                    variant_enc::encode_i64(o, *ticks);
-                }
-            });
-        }
-        ScalarValue::Float64(f) => {
-            enc.push_scalar_with(|o| variant_enc::encode_f64(o, *f));
-        }
-        ScalarValue::Utf8(s) => {
-            enc.push_scalar_with(|o| variant_enc::encode_str(o, s.as_bytes()));
-        }
-        ScalarValue::Binary(b) => {
-            enc.push_scalar_with(|o| variant_enc::encode_binary(o, b));
-        }
-        ScalarValue::Variant(framed) => match sv.variant_parts() {
-            Some((meta, raw)) => encode_variant_raw_into(enc, meta, raw, depth)?,
-            None => {
-                let _ = framed;
-                enc.push_scalar_with(variant_enc::encode_null);
-            }
-        },
-        ScalarValue::List(items) => {
-            if !enc.open_container(false) {
-                return Err(bad("Union list depth"));
-            }
-            for item in items {
-                encode_scalar_into_subtree(enc, item, depth + 1)?;
-            }
-            enc.close_container();
-        }
-        ScalarValue::Struct(fields) => {
-            if !enc.open_container(true) {
-                return Err(bad("Union struct depth"));
-            }
-            for (name, val) in fields {
-                enc.push_key(name.as_bytes());
-                encode_scalar_into_subtree(enc, val, depth + 1)?;
-            }
-            enc.close_container();
-        }
-    }
-    Ok(())
-}
-
-fn encode_col_row_into_subtree(
-    enc: &mut VariantSubtreeEncoder,
-    col: &ColumnVector<'_>,
-    row: usize,
-    depth: u8,
-) -> Result<(), ArrowError> {
-    ensure(depth <= MAX_NESTING_DEPTH, "Union nesting depth exceeded")?;
-    if !col.is_valid(row) {
-        enc.push_scalar_with(variant_enc::encode_null);
-        return Ok(());
-    }
-    match &col.data {
-        ColumnData::Struct { fields, .. } => {
-            if !enc.open_container(true) {
-                return Err(bad("Union struct depth"));
-            }
-            for (name, fc) in fields {
-                enc.push_key(name.as_bytes());
-                encode_col_row_into_subtree(enc, fc, row, depth + 1)?;
-            }
-            enc.close_container();
-            Ok(())
-        }
-        ColumnData::List { offsets, values } => {
-            if !enc.open_container(false) {
-                return Err(bad("Union list depth"));
-            }
-            for idx in offsets[row] as usize..offsets[row + 1] as usize {
-                encode_col_row_into_subtree(enc, values, idx, depth + 1)?;
-            }
-            enc.close_container();
-            Ok(())
-        }
-        ColumnData::Variant(vc) => {
-            encode_variant_raw_into(enc, vc.meta_for_row(row), vc.raw_value(row), depth)
-        }
-        ColumnData::Dictionary { keys, values } => {
-            encode_col_row_into_subtree(enc, values, keys.get(row), depth)
-        }
-        ColumnData::Constant { value, .. } => encode_scalar_into_subtree(enc, value, depth),
-        _ => encode_scalar_into_subtree(enc, &col.slice_row_typed_scalar(row), depth),
-    }
-}
-
 /// Decodes an Arrow `Sparse` or `Dense` `Union` into a `LogicalType::Variant` [`ColumnVector`],
 /// validating all `type_ids`, `offsets`, child lengths, and charging materialized output bytes to
 /// defeat dense-union aliasing bombs.
@@ -629,7 +460,14 @@ pub(crate) fn decode_union_to_variant(
             | ColumnData::Dictionary { .. }
             | ColumnData::Constant { .. } => {
                 enc.reset(false);
-                encode_col_row_into_subtree(&mut enc, child, crow, 0)?;
+                encode_col_row_into(
+                    &mut enc,
+                    child,
+                    crow,
+                    0,
+                    usize::from(MAX_NESTING_DEPTH) + 1,
+                    false,
+                );
                 ensure(
                     enc.finish_into(&mut meta_scratch, &mut val_scratch),
                     "Union Variant encoding failed",
@@ -638,7 +476,7 @@ pub(crate) fn decode_union_to_variant(
             }
             _ => {
                 let sv = child.slice_row_typed_scalar(crow);
-                encode_scalar_flat(&sv, &mut val_scratch);
+                variant_enc::encode_scalar(&mut val_scratch, &sv);
                 &VARIANT_EMPTY_METADATA
             }
         };
@@ -662,35 +500,6 @@ pub(crate) fn decode_union_to_variant(
         LogicalType::Variant,
         ColumnData::Variant(Box::new(vc)),
     ))
-}
-
-fn encode_scalar_flat(sv: &ScalarValue, out: &mut Vec<u8>) {
-    match sv {
-        ScalarValue::Null | ScalarValue::Absent => variant_enc::encode_null(out),
-        ScalarValue::Bool(b) => variant_enc::encode_bool(out, *b),
-        ScalarValue::Int32(v) => variant_enc::encode_i32(out, *v),
-        ScalarValue::Int64(v) => variant_enc::encode_i64(out, *v),
-        ScalarValue::UInt64(v) => match i64::try_from(*v) {
-            Ok(n) => variant_enc::encode_i64(out, n),
-            Err(_) => variant_enc::encode_decimal16(out, i128::from(*v), 0),
-        },
-        ScalarValue::Int128(v) => variant_enc::encode_decimal16(out, *v, 0),
-        ScalarValue::Decimal128 {
-            value,
-            precision,
-            scale,
-        } => variant_enc::encode_decimal(out, *value, *precision, *scale),
-        ScalarValue::Date32(d) => variant_enc::encode_date32(out, *d),
-        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-            if !variant_enc::encode_timestamp64(out, *ticks, *tz_id, *unit) {
-                variant_enc::encode_i64(out, *ticks);
-            }
-        }
-        ScalarValue::Float64(f) => variant_enc::encode_f64(out, *f),
-        ScalarValue::Utf8(s) => variant_enc::encode_str(out, s.as_bytes()),
-        ScalarValue::Binary(b) => variant_enc::encode_binary(out, b),
-        _ => variant_enc::encode_scalar(out, sv),
-    }
 }
 
 fn match_union_child(fields: &[ArrowField], sv: &ScalarValue) -> Result<usize, ArrowError> {
@@ -1041,165 +850,6 @@ fn expand_validity(
     Ok((!out.all_are_valid()).then_some(out))
 }
 
-fn expand_list_child_by_indices(
-    col: &ColumnVector<'static>,
-    indices: &[u32],
-    charge: &mut impl FnMut(usize) -> Result<(), ArrowError>,
-    depth: u8,
-) -> Result<ColumnVector<'static>, ArrowError> {
-    ensure(depth <= MAX_NESTING_DEPTH, "REE depth exceeded")?;
-    let rows = indices.len();
-    let val = if let Some(bm) = col.validity()
-        && !bm.all_are_valid()
-        && rows > 0
-    {
-        let n_words = rows.div_ceil(64);
-        charge(n_words.checked_mul(8).ok_or(ArrowError::OutOfMemory)?)?;
-        let mut out = ValidityBitmap::all_null(rows);
-        for (dst, &src) in indices.iter().enumerate() {
-            if bm.is_valid(src as usize) {
-                out.set_valid(dst);
-            }
-        }
-        (!out.all_are_valid()).then_some(out)
-    } else {
-        None
-    };
-    macro_rules! gather_flat {
-        ($v:expr, $var:ident, $ty:ty) => {{
-            charge(
-                rows.checked_mul(core::mem::size_of::<$ty>())
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out = Vec::new();
-            reserve_exact(&mut out, rows)?;
-            out.extend(indices.iter().map(|&i| $v[i as usize]));
-            ColumnData::$var(out)
-        }};
-    }
-    let data = match &col.data {
-        ColumnData::FlatBool(v) => gather_flat!(v, FlatBool, u8),
-        ColumnData::FlatI32(v) => gather_flat!(v, FlatI32, i32),
-        ColumnData::FlatI64(v) => gather_flat!(v, FlatI64, i64),
-        ColumnData::FlatU64(v) => gather_flat!(v, FlatU64, u64),
-        ColumnData::FlatF64(v) => gather_flat!(v, FlatF64, f64),
-        ColumnData::FlatI128(v) => gather_flat!(v, FlatI128, i128),
-        ColumnData::StringView { views, buffers } => {
-            charge(
-                rows.checked_mul(core::mem::size_of::<StringView>())
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out = Vec::new();
-            reserve_exact(&mut out, rows)?;
-            out.extend(indices.iter().map(|&i| views[i as usize]));
-            ColumnData::StringView {
-                views: out,
-                buffers: buffers.clone(),
-            }
-        }
-        ColumnData::Constant { value, .. } => {
-            charge(rows.div_ceil(8))?;
-            ColumnData::Constant {
-                value: value.clone(),
-                len: rows,
-            }
-        }
-        ColumnData::Dictionary { keys, values } => {
-            charge(
-                rows.checked_mul(usize::from(keys.key_bits() / 8))
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out = Vec::new();
-            reserve_exact(&mut out, rows)?;
-            out.extend(indices.iter().map(|&i| keys.get(i as usize) as u32));
-            ColumnData::Dictionary {
-                keys: DictKeys::from_u32_vec(out, values.len()),
-                values: Arc::clone(values),
-            }
-        }
-        ColumnData::Variant(vc) => {
-            charge(
-                rows.checked_mul(core::mem::size_of::<StringView>())
-                    .ok_or(ArrowError::OutOfMemory)?,
-            )?;
-            let mut out_views = Vec::new();
-            reserve_exact(&mut out_views, rows)?;
-            out_views.extend(indices.iter().map(|&i| vc.values[i as usize]));
-            let meta = match &vc.metadata {
-                VariantMeta::Shared(a) => VariantMeta::Shared(Arc::clone(a)),
-                VariantMeta::PerRow { views, buffers } => {
-                    charge(
-                        rows.checked_mul(core::mem::size_of::<StringView>())
-                            .ok_or(ArrowError::OutOfMemory)?,
-                    )?;
-                    let mut mv = Vec::new();
-                    reserve_exact(&mut mv, rows)?;
-                    mv.extend(indices.iter().map(|&i| views[i as usize]));
-                    VariantMeta::PerRow {
-                        views: mv,
-                        buffers: buffers.clone(),
-                    }
-                }
-            };
-            ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                meta,
-                out_views,
-                vc.buffers.clone(),
-            )))
-        }
-        ColumnData::Struct { fields, .. } => {
-            let mut out_fields = Vec::with_capacity(fields.len());
-            for (nm, fc) in fields {
-                out_fields.push((
-                    nm.clone(),
-                    expand_list_child_by_indices(fc, indices, charge, depth + 1)?,
-                ));
-            }
-            ColumnData::Struct {
-                fields: out_fields,
-                len: rows,
-            }
-        }
-        ColumnData::List { offsets, values } => {
-            let rp1 = rows.checked_add(1).ok_or(ArrowError::OutOfMemory)?;
-            charge(rp1.checked_mul(4).ok_or(ArrowError::OutOfMemory)?)?;
-            let mut total_elems = 0usize;
-            for &i in indices {
-                let idx = i as usize;
-                let elen = (offsets[idx + 1] - offsets[idx]) as usize;
-                total_elems = total_elems
-                    .checked_add(elen)
-                    .ok_or(ArrowError::OutOfMemory)?;
-            }
-            ensure(
-                u32::try_from(total_elems).is_ok(),
-                "REE expanded list offsets overflow",
-            )?;
-            charge(total_elems.checked_mul(4).ok_or(ArrowError::OutOfMemory)?)?;
-            let mut new_offs = Vec::new();
-            reserve_exact(&mut new_offs, rp1)?;
-            new_offs.push(0u32);
-            let mut elem_idx = Vec::new();
-            reserve_exact(&mut elem_idx, total_elems)?;
-            for &i in indices {
-                let idx = i as usize;
-                elem_idx.extend(offsets[idx]..offsets[idx + 1]);
-                new_offs.push(elem_idx.len() as u32);
-            }
-            let inner = expand_list_child_by_indices(values, &elem_idx, charge, depth + 1)?;
-            ColumnData::List {
-                offsets: new_offs,
-                values: Box::new(inner),
-            }
-        }
-    };
-    Ok(ColumnVector::with_validity(
-        col.logical_type.clone(),
-        data,
-        val,
-    ))
-}
-
 /// Expands a `RunEndEncoded` `values` column using validated `run_lens` summing to `rows`,
 /// charging every allocation to `charge` BEFORE allocating to defeat run-end explosion bombs.
 pub(crate) fn expand_ree_column(
@@ -1347,7 +997,14 @@ pub(crate) fn expand_ree_column(
                     new_offs.push(elem_idx.len() as u32);
                 }
             }
-            let inner = expand_list_child_by_indices(elem_col, &elem_idx, charge, depth + 1)?;
+            let inner = elem_col.try_gather_indices(
+                &elem_idx,
+                charge,
+                || ArrowError::OutOfMemory,
+                usize::from(depth) + 1,
+                usize::from(MAX_NESTING_DEPTH),
+                || bad("REE depth or expanded list offsets overflow"),
+            )?;
             ColumnData::List {
                 offsets: new_offs,
                 values: Box::new(inner),
@@ -1489,22 +1146,22 @@ pub(crate) fn pack_bytes_view(
     buffers: &mut BufferBackingList<'static>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<StringView, ArrowError> {
-    if bytes.len() <= 12 {
-        return Ok(StringView::new_inline(bytes));
+    if let Some(inline) = try_new_inlined_view_fast(bytes) {
+        return Ok(inline);
     }
     if bytes.len() > MAX_BUFFER_CHUNK_BYTES {
         return Err(ArrowError::OutOfMemory);
     }
-    if !outline.is_empty() && outline.len().saturating_add(bytes.len()) > MAX_BUFFER_CHUNK_BYTES {
-        let v = core::mem::take(outline);
-        let bk = BufferBacking::from_vec_with_budget(v, budget).ok_or(ArrowError::OutOfMemory)?;
-        let _ = buffers.push(bk);
-    }
-    let off = outline.len() as u32;
-    outline
-        .try_reserve(bytes.len())
-        .map_err(|_| ArrowError::OutOfMemory)?;
+    let (bidx, off) = prepare_pack_buf_with_limit(
+        bytes.len(),
+        MAX_BUFFER_CHUNK_BYTES,
+        outline,
+        buffers,
+        budget,
+    )
+    .map_err(|e| match e {
+        PackError::OutOfMemory | PackError::LimitExceeded => ArrowError::OutOfMemory,
+    })?;
     outline.extend_from_slice(bytes);
-    StringView::try_new_outline(bytes, buffers.as_slice().len() as u32, off)
-        .ok_or(bad("FixedSizeBinary view"))
+    StringView::try_new_outline(bytes, bidx, off).ok_or(bad("FixedSizeBinary view"))
 }

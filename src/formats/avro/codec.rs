@@ -9,10 +9,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::MAX_SCALAR_LEN;
+use crate::model::columnar::builders::{PackError, PackGrowth, StringViewPacker};
 use crate::model::columnar::{
-    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    ScalarValue, StringView, TimeUnit, TimezoneTable, ValidityBitmap, VariantColumn, VariantRef,
-    VariantSubtreeEncoder, decode_variant_framed, frame_variant_into, variant_enc,
+    BudgetAccount, ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, TimezoneTable,
+    ValidityBitmap, VariantColumn, VariantMeta, VariantSubtreeEncoder, encode_scalar_into,
+    frame_variant_into,
 };
 use crate::model::wire::{
     decode_be_decimal_i128, encode_be_decimal_minimal, write_uleb128, zigzag_decode_32,
@@ -616,7 +617,7 @@ impl<'a> AvroCursor<'a> {
                     Ok(inner)
                 } else {
                     let mut enc = VariantSubtreeEncoder::new();
-                    encode_scalar_into_variant(&mut enc, &inner, 0);
+                    encode_scalar_into(&mut enc, &inner, 0, 64, true);
                     let mut meta = Vec::new();
                     let mut val = Vec::new();
                     if !enc.finish_into(&mut meta, &mut val) {
@@ -633,169 +634,10 @@ impl<'a> AvroCursor<'a> {
     }
 }
 
-fn encode_variant_raw_into(enc: &mut VariantSubtreeEncoder, meta: &[u8], raw: &[u8], depth: usize) {
-    if depth >= 64 {
-        enc.mark_failed();
-        return;
-    }
-    match VariantRef::decode(meta, raw) {
-        Some(VariantRef::Array(arr)) => {
-            if enc.open_container(false) {
-                for i in 0..arr.len() {
-                    match arr.get_raw(i) {
-                        Some(elem) => encode_variant_raw_into(enc, meta, elem, depth + 1),
-                        None => {
-                            enc.mark_failed();
-                            break;
-                        }
-                    }
-                }
-                enc.close_container();
-            }
-        }
-        Some(VariantRef::Object(obj)) => {
-            if enc.open_container(true) {
-                for i in 0..obj.len() {
-                    if let (Some(key), Some((_, vraw))) = (obj.get_key_at(i), obj.get_raw_at(i)) {
-                        enc.push_key(key);
-                        encode_variant_raw_into(enc, meta, vraw, depth + 1);
-                    } else {
-                        enc.mark_failed();
-                        break;
-                    }
-                }
-                enc.close_container();
-            }
-        }
-        Some(_) => enc.push_scalar_with(|out| out.extend_from_slice(raw)),
-        None => enc.mark_failed(),
-    }
-}
-
-fn encode_scalar_into_variant(enc: &mut VariantSubtreeEncoder, val: &ScalarValue, depth: usize) {
-    if depth >= 64 {
-        enc.mark_failed();
-        return;
-    }
-    match val {
-        ScalarValue::Variant(b) => match decode_variant_framed(b) {
-            Some((meta, raw)) => encode_variant_raw_into(enc, meta, raw, depth),
-            None => enc.mark_failed(),
-        },
-        ScalarValue::List(items) => {
-            if enc.open_container(false) {
-                for it in items {
-                    encode_scalar_into_variant(enc, it, depth + 1);
-                }
-                enc.close_container();
-            }
-        }
-        ScalarValue::Struct(fields) => {
-            if enc.open_container(true) {
-                for (k, v) in fields {
-                    enc.push_key(k.as_bytes());
-                    encode_scalar_into_variant(enc, v, depth + 1);
-                }
-                enc.close_container();
-            }
-        }
-        other => {
-            let mut ok = true;
-            enc.push_scalar_with(|out| {
-                ok = variant_enc::encode_value_view(out, other.as_view());
-            });
-            if !ok {
-                enc.mark_failed();
-            }
-        }
-    }
-}
-
-/// Byte builder for [`ColumnData::StringView`] backing buffers.
-pub(crate) struct BytesColBuilder {
-    views: Vec<StringView>,
-    buffers: BufferBackingList<'static>,
-    pack: Vec<u8>,
-    budget: Option<Arc<dyn BudgetAccount>>,
-}
-
-impl BytesColBuilder {
-    fn new(cap: usize, budget: Option<Arc<dyn BudgetAccount>>) -> Self {
-        Self {
-            views: Vec::with_capacity(cap),
-            buffers: BufferBackingList::Empty,
-            pack: Vec::new(),
-            budget,
-        }
-    }
-
-    fn push(&mut self, bytes: &[u8]) -> Result<(), AvroError> {
-        if let Some(sv) = StringView::try_new_inline(bytes) {
-            self.views.push(sv);
-            return Ok(());
-        }
-        const PACK_LIMIT: usize = 1 << 20;
-        if bytes.len() > PACK_LIMIT {
-            let next_idx =
-                u32::try_from(self.buffers.as_slice().len() + usize::from(!self.pack.is_empty()))
-                    .map_err(|_| AvroError::OutOfMemory)?;
-            let sv =
-                StringView::try_new_outline(bytes, next_idx, 0).ok_or(AvroError::OutOfMemory)?;
-            self.flush_pack()?;
-            let mut owned = Vec::new();
-            owned
-                .try_reserve_exact(bytes.len())
-                .map_err(|_| AvroError::OutOfMemory)?;
-            owned.extend_from_slice(bytes);
-            let backing = BufferBacking::from_vec_with_budget(owned, self.budget.as_ref())
-                .ok_or(AvroError::OutOfMemory)?;
-            let idx = self.buffers.push(backing);
-            debug_assert_eq!(idx, next_idx);
-            self.views.push(sv);
-            return Ok(());
-        }
-        if !self.pack.is_empty() && self.pack.len().saturating_add(bytes.len()) > PACK_LIMIT {
-            self.flush_pack()?;
-        }
-        let off = u32::try_from(self.pack.len()).map_err(|_| AvroError::OutOfMemory)?;
-        self.pack
-            .try_reserve(bytes.len())
-            .map_err(|_| AvroError::OutOfMemory)?;
-        self.pack.extend_from_slice(bytes);
-        let buf_idx = self.buffers.as_slice().len() as u32;
-        self.views
-            .push(StringView::try_new_outline(bytes, buf_idx, off).ok_or(AvroError::OutOfMemory)?);
-        Ok(())
-    }
-
-    fn push_empty(&mut self) {
-        self.views.push(StringView::new_inline(&[]));
-    }
-
-    fn flush_pack(&mut self) -> Result<(), AvroError> {
-        if !self.pack.is_empty() {
-            let data = core::mem::take(&mut self.pack);
-            let backing = BufferBacking::from_vec_with_budget(data, self.budget.as_ref())
-                .ok_or(AvroError::OutOfMemory)?;
-            self.buffers.push(backing);
-        }
-        Ok(())
-    }
-
-    fn finish(
-        mut self,
-        lt: LogicalType,
-        validity: Option<ValidityBitmap>,
-    ) -> Result<ColumnVector<'static>, AvroError> {
-        self.flush_pack()?;
-        Ok(ColumnVector::with_validity(
-            lt,
-            ColumnData::StringView {
-                views: self.views,
-                buffers: self.buffers,
-            },
-            validity,
-        ))
+#[inline]
+fn map_pack_err(err: PackError) -> AvroError {
+    match err {
+        PackError::OutOfMemory | PackError::LimitExceeded => AvroError::OutOfMemory,
     }
 }
 
@@ -857,15 +699,16 @@ pub(crate) enum ColBuilder {
     },
     Str {
         lt: LogicalType,
-        buf: BytesColBuilder,
+        packer: StringViewPacker,
         val: ValidityBitmap,
         has_null: bool,
+        budget: Option<Arc<dyn BudgetAccount>>,
     },
     Variant {
-        col: VariantColumn<'static>,
+        meta: VariantMeta,
+        packer: StringViewPacker,
         val: ValidityBitmap,
         has_null: bool,
-        pack: Vec<u8>,
         budget: Option<Arc<dyn BudgetAccount>>,
     },
     Generic {
@@ -993,15 +836,16 @@ impl ColBuilder {
                 AvroType::String(_) | AvroType::Bytes(_) | AvroType::Enum(_) | AvroType::Fixed(_),
             ) => Self::Str {
                 lt,
-                buf: BytesColBuilder::new(cap, budget),
+                packer: StringViewPacker::with_capacity(cap, PackGrowth::DEFAULT_FIXED_1M),
                 val: ValidityBitmap::with_capacity(cap),
                 has_null: false,
+                budget,
             },
             (LogicalType::Variant, _) => Self::Variant {
-                col: VariantColumn::new(),
+                meta: VariantMeta::empty(),
+                packer: StringViewPacker::with_capacity(cap, PackGrowth::DEFAULT_FIXED_1M),
                 val: ValidityBitmap::with_capacity(cap),
                 has_null: false,
-                pack: Vec::new(),
                 budget,
             },
             _ => {
@@ -1105,20 +949,27 @@ impl ColBuilder {
                     *has_null = true;
                 }
                 Self::Str {
-                    buf, val, has_null, ..
+                    packer,
+                    val,
+                    has_null,
+                    ..
                 } => {
-                    buf.push_empty();
+                    packer.push_empty();
                     val.push(false);
                     *has_null = true;
                 }
                 Self::Variant {
-                    col, val, has_null, ..
+                    meta,
+                    packer,
+                    val,
+                    has_null,
+                    ..
                 } => {
-                    col.metadata.push_row_meta(
-                        col.values.len(),
+                    meta.push_row_meta(
+                        packer.views.len(),
                         &crate::model::columnar::VARIANT_EMPTY_METADATA,
                     );
-                    col.values.push(VariantColumn::null_view());
+                    packer.views.push(VariantColumn::null_view());
                     val.push(false);
                     *has_null = true;
                 }
@@ -1179,41 +1030,40 @@ impl ColBuilder {
                 vals.push(decode_decimal_be(raw, *prec)?);
                 val.push(true);
             }
-            Self::Str { buf, val, .. } => {
-                match eff_ty {
-                    AvroType::String(_) => {
-                        let s = cur.read_str()?;
-                        buf.push(s.as_bytes())?;
-                    }
-                    AvroType::Bytes(_) => {
-                        let b = cur.read_bytes()?;
-                        buf.push(b)?;
-                    }
-                    AvroType::Fixed(f) => {
-                        let b = cur.read_exact(f.size)?;
-                        buf.push(b)?;
-                    }
+            Self::Str {
+                packer,
+                val,
+                budget,
+                ..
+            } => {
+                let bytes = match eff_ty {
+                    AvroType::String(_) => cur.read_str()?.as_bytes(),
+                    AvroType::Bytes(_) => cur.read_bytes()?,
+                    AvroType::Fixed(f) => cur.read_exact(f.size)?,
                     AvroType::Enum(e) => {
                         let idx = cur.read_i32()?;
                         ensure(
                             idx >= 0 && (idx as usize) < e.symbols.len(),
                             "Avro enum index out of bounds",
                         )?;
-                        buf.push(e.symbols[idx as usize].as_bytes())?;
+                        e.symbols[idx as usize].as_bytes()
                     }
                     _ => {
                         return Err(AvroError::Corrupt(
                             "unexpected Avro type for string builder",
                         ));
                     }
-                }
+                };
+                packer
+                    .push_bytes(bytes, budget.as_ref())
+                    .map_err(map_pack_err)?;
                 val.push(true);
             }
             Self::Variant {
-                col,
+                meta,
+                packer,
                 val,
                 has_null,
-                pack,
                 budget,
             } => {
                 let AvroType::Union(bs) = eff_ty else {
@@ -1226,17 +1076,17 @@ impl ColBuilder {
                 )?;
                 let branch = &bs[idx as usize];
                 if matches!(branch, AvroType::Null) {
-                    col.metadata.push_row_meta(
-                        col.values.len(),
+                    meta.push_row_meta(
+                        packer.views.len(),
                         &crate::model::columnar::VARIANT_EMPTY_METADATA,
                     );
-                    col.values.push(VariantColumn::null_view());
+                    packer.views.push(VariantColumn::null_view());
                     val.push(false);
                     *has_null = true;
                 } else {
                     let s = cur.read_scalar(branch, 1)?;
                     enc.reset(false);
-                    encode_scalar_into_variant(enc, &s, 0);
+                    encode_scalar_into(enc, &s, 0, 64, true);
                     meta_scratch.clear();
                     payload_scratch.clear();
                     if !enc.finish_into(meta_scratch, payload_scratch) {
@@ -1244,58 +1094,11 @@ impl ColBuilder {
                             "failed to encode Avro union branch into variant",
                         ));
                     }
-                    col.metadata
-                        .push_row_meta(col.values.len(), meta_scratch.as_slice());
-                    let sv = if let Some(inline) = StringView::try_new_inline(payload_scratch) {
-                        inline
-                    } else {
-                        const PACK_LIMIT: usize = 1 << 20;
-                        if payload_scratch.len() > PACK_LIMIT {
-                            let next_idx = u32::try_from(
-                                col.buffers.as_slice().len() + usize::from(!pack.is_empty()),
-                            )
-                            .map_err(|_| AvroError::OutOfMemory)?;
-                            let sv = StringView::try_new_outline(payload_scratch, next_idx, 0)
-                                .ok_or(AvroError::OutOfMemory)?;
-                            if !pack.is_empty() {
-                                let flushed = core::mem::take(pack);
-                                let backing =
-                                    BufferBacking::from_vec_with_budget(flushed, budget.as_ref())
-                                        .ok_or(AvroError::OutOfMemory)?;
-                                col.buffers.push(backing);
-                            }
-                            let mut owned = Vec::new();
-                            owned
-                                .try_reserve_exact(payload_scratch.len())
-                                .map_err(|_| AvroError::OutOfMemory)?;
-                            owned.extend_from_slice(payload_scratch);
-                            let backing =
-                                BufferBacking::from_vec_with_budget(owned, budget.as_ref())
-                                    .ok_or(AvroError::OutOfMemory)?;
-                            let idx = col.buffers.push(backing);
-                            debug_assert_eq!(idx, next_idx);
-                            sv
-                        } else {
-                            if !pack.is_empty()
-                                && pack.len().saturating_add(payload_scratch.len()) > PACK_LIMIT
-                            {
-                                let flushed = core::mem::take(pack);
-                                let backing =
-                                    BufferBacking::from_vec_with_budget(flushed, budget.as_ref())
-                                        .ok_or(AvroError::OutOfMemory)?;
-                                col.buffers.push(backing);
-                            }
-                            let off =
-                                u32::try_from(pack.len()).map_err(|_| AvroError::OutOfMemory)?;
-                            pack.try_reserve(payload_scratch.len())
-                                .map_err(|_| AvroError::OutOfMemory)?;
-                            pack.extend_from_slice(payload_scratch);
-                            let bidx = col.buffers.as_slice().len() as u32;
-                            StringView::try_new_outline(payload_scratch, bidx, off)
-                                .ok_or(AvroError::OutOfMemory)?
-                        }
-                    };
-                    col.values.push(sv);
+                    let row_idx = packer.views.len();
+                    packer
+                        .push_bytes(payload_scratch, budget.as_ref())
+                        .map_err(map_pack_err)?;
+                    meta.push_row_meta(row_idx, meta_scratch.as_slice());
                     val.push(true);
                 }
             }
@@ -1417,28 +1220,22 @@ impl ColBuilder {
             }
             Self::Str {
                 lt,
-                buf,
+                packer,
                 val,
                 has_null,
-            } => buf.finish(lt, has_null.then_some(val)),
-            Self::Variant {
-                mut col,
-                val,
-                has_null,
-                pack,
                 budget,
-            } => {
-                if !pack.is_empty() {
-                    let backing = BufferBacking::from_vec_with_budget(pack, budget.as_ref())
-                        .ok_or(AvroError::OutOfMemory)?;
-                    col.buffers.push(backing);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Variant,
-                    ColumnData::Variant(Box::new(col)),
-                    has_null.then_some(val),
-                ))
-            }
+            } => packer
+                .into_column_vector(lt, has_null.then_some(val), budget.as_ref())
+                .map_err(map_pack_err),
+            Self::Variant {
+                meta,
+                packer,
+                val,
+                has_null,
+                budget,
+            } => packer
+                .into_variant_column_with_meta(meta, has_null.then_some(val), budget.as_ref())
+                .map_err(map_pack_err),
             Self::Generic {
                 lt, scalars, lease, ..
             } => {

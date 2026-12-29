@@ -117,88 +117,44 @@ impl<'a> JsonParser<'a> {
         Ok(b)
     }
 
-    fn parse_hex4(&mut self) -> Result<u16, AvroError> {
-        let b0 = self.next_byte()?;
-        let b1 = self.next_byte()?;
-        let b2 = self.next_byte()?;
-        let b3 = self.next_byte()?;
-        crate::model::decode_hex4_bytes(b0, b1, b2, b3)
-            .ok_or_else(|| self.schema_err("invalid hex digit in \\u escape"))
-    }
-
     fn parse_string(&mut self) -> Result<String, AvroError> {
         let q = self.next_byte()?;
         if q != b'"' {
             return Err(self.schema_err("expected '\"' in avro schema JSON"));
         }
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-        loop {
+        let start = self.pos;
+        let mut has_escape = false;
+        let end = loop {
             let b = self.next_byte()?;
             if b == b'"' {
-                let tail = &self.src[chunk_start..self.pos - 1];
-                if !tail.is_empty() {
-                    let s = core::str::from_utf8(tail)
-                        .map_err(|_| self.schema_err("invalid UTF-8 in avro schema string"))?;
-                    out.push_str(s);
-                }
-                if out.len() > MAX_SCALAR_LEN {
-                    return Err(AvroError::OutOfMemory);
-                }
-                return Ok(out);
+                break self.pos - 1;
             }
             if b < 0x20 {
                 return Err(self.schema_err("unescaped control character in JSON string"));
             }
             if b == b'\\' {
-                let seg = &self.src[chunk_start..self.pos - 1];
-                if !seg.is_empty() {
-                    let s = core::str::from_utf8(seg)
-                        .map_err(|_| self.schema_err("invalid UTF-8 in avro schema string"))?;
-                    out.push_str(s);
-                }
-                let esc = self.next_byte()?;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0C'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hi = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&hi) {
-                            if self.next_byte()? != b'\\' || self.next_byte()? != b'u' {
-                                return Err(self.schema_err("missing low surrogate in \\u escape"));
-                            }
-                            let lo = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                return Err(self.schema_err("invalid low surrogate in \\u escape"));
-                            }
-                            let cp = 0x1_0000
-                                + ((u32::from(hi - 0xD800)) << 10)
-                                + u32::from(lo - 0xDC00);
-                            let ch = char::from_u32(cp)
-                                .ok_or_else(|| self.schema_err("invalid unicode scalar"))?;
-                            out.push(ch);
-                        } else if (0xDC00..=0xDFFF).contains(&hi) {
-                            return Err(self.schema_err("unpaired low surrogate in \\u escape"));
-                        } else {
-                            let ch = char::from_u32(u32::from(hi))
-                                .ok_or_else(|| self.schema_err("invalid unicode scalar"))?;
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err(self.schema_err("invalid escape sequence in JSON string")),
-                }
-                if out.len() > MAX_SCALAR_LEN {
-                    return Err(AvroError::OutOfMemory);
-                }
-                chunk_start = self.pos;
+                has_escape = true;
+                let _ = self.next_byte()?;
             }
+        };
+        let raw = &self.src[start..end];
+        if !has_escape {
+            if raw.len() > MAX_SCALAR_LEN {
+                return Err(AvroError::OutOfMemory);
+            }
+            let s = core::str::from_utf8(raw)
+                .map_err(|_| self.schema_err("invalid UTF-8 in avro schema string"))?;
+            return Ok(s.to_string());
         }
+        let mut buf = Vec::new();
+        crate::model::unescape_json_string(raw, &mut buf).map_err(|e| match e {
+            crate::model::ParseErrorKind::OutOfMemory => AvroError::OutOfMemory,
+            _ => self.schema_err("invalid escape sequence in JSON string"),
+        })?;
+        if buf.len() > MAX_SCALAR_LEN {
+            return Err(AvroError::OutOfMemory);
+        }
+        String::from_utf8(buf).map_err(|_| self.schema_err("invalid UTF-8 in avro schema string"))
     }
 
     fn parse_number(&mut self) -> Result<String, AvroError> {

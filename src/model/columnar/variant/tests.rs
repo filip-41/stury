@@ -110,6 +110,89 @@ fn dictionary_variant_promote_framing_timestamp_hash_and_validity_invariants() {
         TimeUnit::Second,
     ));
 
+    // 2b. Non-strict encode_scalar and encode_col_row_into fall back to i64 ticks for
+    // overflowing Timestamp64 (flat, Constant, Dictionary, Struct, List), while strict_decode fails.
+    let ov_ts = ScalarValue::Timestamp64 {
+        ticks: i64::MAX,
+        tz_id: 0,
+        unit: TimeUnit::Second,
+    };
+    variant_enc::encode_scalar(&mut raw_ts, &ov_ts);
+    assert!(matches!(
+        VariantRef::decode(&VARIANT_EMPTY_METADATA, &raw_ts),
+        Some(VariantRef::Int64(i64::MAX))
+    ));
+
+    let ts_lt = LogicalType::Timestamp64 {
+        unit: TimeUnit::Second,
+        tz_id: 0,
+    };
+    let flat_ts = ColumnVector::new(ts_lt.clone(), ColumnData::FlatI64(vec![i64::MAX]));
+    let const_ts = ColumnVector::new(
+        ts_lt.clone(),
+        ColumnData::Constant {
+            value: ov_ts,
+            len: 1,
+        },
+    );
+    let dict_ts = ColumnVector::new(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(ts_lt.clone()),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(vec![0]),
+            values: Arc::new(flat_ts.clone()),
+        },
+    );
+    let list_ts = ColumnVector::new(
+        LogicalType::List(Box::new(ts_lt.clone())),
+        ColumnData::List {
+            offsets: vec![0, 1],
+            values: Box::new(flat_ts.clone()),
+        },
+    );
+    let struct_ts = ColumnVector::new(
+        LogicalType::Struct(Arc::from([(Box::from("t"), ts_lt)])),
+        ColumnData::Struct {
+            fields: vec![(Box::from("t"), flat_ts.clone())],
+            len: 1,
+        },
+    );
+    let mut enc = VariantSubtreeEncoder::new();
+    let (mut meta_out, mut val_out) = (Vec::new(), Vec::new());
+    for col in [&flat_ts, &const_ts, &dict_ts] {
+        enc.reset(false);
+        encode_col_row_into(&mut enc, col, 0, 0, MAX_VARIANT_DEPTH, false);
+        assert!(enc.finish_into(&mut meta_out, &mut val_out));
+        assert!(matches!(
+            VariantRef::decode(&meta_out, &val_out),
+            Some(VariantRef::Int64(i64::MAX))
+        ));
+        enc.reset(false);
+        encode_col_row_into(&mut enc, col, 0, 0, MAX_VARIANT_DEPTH, true);
+        assert!(!enc.finish_into(&mut meta_out, &mut val_out));
+    }
+    enc.reset(false);
+    encode_col_row_into(&mut enc, &list_ts, 0, 0, MAX_VARIANT_DEPTH, false);
+    assert!(enc.finish_into(&mut meta_out, &mut val_out));
+    match VariantRef::decode(&meta_out, &val_out) {
+        Some(VariantRef::Array(a)) => {
+            assert_eq!(a.len(), 1);
+            assert!(matches!(a.get(0), Some(VariantRef::Int64(i64::MAX))));
+        }
+        other => panic!("expected array, got {other:?}"),
+    }
+    enc.reset(false);
+    encode_col_row_into(&mut enc, &struct_ts, 0, 0, MAX_VARIANT_DEPTH, false);
+    assert!(enc.finish_into(&mut meta_out, &mut val_out));
+    match VariantRef::decode(&meta_out, &val_out) {
+        Some(VariantRef::Object(o)) => {
+            assert!(matches!(o.get(b"t"), Some(VariantRef::Int64(i64::MAX))));
+        }
+        other => panic!("expected object, got {other:?}"),
+    }
+
     // 3. Dictionary validity/absent lifting + Constant Null/Absent predicates never lie.
     let mut inner = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 0, 0]));
     let mut vbm = ValidityBitmap::all_valid(3);

@@ -1293,44 +1293,71 @@ fn decompress_gzip_portable(
 }
 
 #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
-fn decompress_gzip_zlib_incremental(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZlibMode {
+    Gzip,
+    RawDeflate,
+}
+
+#[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
+fn decompress_zlib_incremental(
     src: &[u8],
     out: &mut Vec<u8>,
     limit: usize,
     exact_len: bool,
+    mode: ZlibMode,
 ) -> Result<(), CompressError> {
+    let is_gzip = mode == ZlibMode::Gzip;
     if src.is_empty() {
-        return Err(Corrupt("empty Gzip stream"));
+        return Err(Corrupt(match mode {
+            ZlibMode::Gzip => "empty Gzip stream",
+            ZlibMode::RawDeflate => "empty deflate stream",
+        }));
     }
-    let mut inf = zlib_rs::Inflate::new(true, 16 + 15);
+    let (wbits, err_msg, mismatch_msg) = match mode {
+        ZlibMode::Gzip => (
+            16 + 15,
+            "Gzip decompression failed",
+            "Gzip decompressed length mismatch",
+        ),
+        ZlibMode::RawDeflate => (
+            15,
+            "deflate decompression failed",
+            "deflate decompressed length mismatch",
+        ),
+    };
+    let mut inf = zlib_rs::Inflate::new(is_gzip, wbits);
     let mut member_consumed = 0usize;
     run_incremental_decode(
         src,
         out,
         limit,
         exact_len,
-        "Gzip decompression failed",
-        "Gzip decompressed length mismatch",
+        err_msg,
+        mismatch_msg,
         |input, dst| {
             let (bi, bo) = (inf.total_in() as usize, inf.total_out() as usize);
             let status = inf
                 .decompress(input, dst, zlib_rs::InflateFlush::NoFlush)
-                .map_err(|_| Corrupt("Gzip decompression failed"))?;
+                .map_err(|_| Corrupt(err_msg))?;
             let (cons, prod) = (inf.total_in() as usize - bi, inf.total_out() as usize - bo);
             member_consumed += cons;
             if status == zlib_rs::Status::StreamEnd {
                 if member_consumed == 0 {
-                    return Err(Corrupt("Gzip decompression failed"));
+                    return Err(Corrupt(err_msg));
                 }
                 if cons < input.len() {
-                    inf = zlib_rs::Inflate::new(true, 16 + 15);
-                    member_consumed = 0;
-                    return Ok((cons, prod, false));
+                    if is_gzip {
+                        inf = zlib_rs::Inflate::new(true, 16 + 15);
+                        member_consumed = 0;
+                        return Ok((cons, prod, false));
+                    }
+                    return Err(Corrupt("trailing bytes after deflate stream"));
                 }
                 return Ok((cons, prod, true));
             }
             if status == zlib_rs::Status::BufError && cons >= input.len() {
-                return Err(Corrupt("Gzip decompression failed"));
+                return Err(Corrupt(err_msg));
             }
             Ok((cons, prod, false))
         },
@@ -1407,50 +1434,13 @@ pub fn decompress_deflate_raw(
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<(), CompressError> {
-    #[cfg(feature = "io-gzip")]
+    #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
     {
-        if src.is_empty() {
-            return Err(Corrupt("empty deflate stream"));
-        }
-        #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        {
-            let mut inf = zlib_rs::Inflate::new(false, 15);
-            let mut consumed_any = false;
-            run_incremental_decode(
-                src,
-                out,
-                max_bytes,
-                false,
-                "deflate decompression failed",
-                "deflate decompressed length mismatch",
-                |input, dst| {
-                    let (bi, bo) = (inf.total_in() as usize, inf.total_out() as usize);
-                    let status = inf
-                        .decompress(input, dst, zlib_rs::InflateFlush::NoFlush)
-                        .map_err(|_| Corrupt("deflate decompression failed"))?;
-                    let (cons, prod) =
-                        (inf.total_in() as usize - bi, inf.total_out() as usize - bo);
-                    consumed_any |= cons > 0;
-                    if status == zlib_rs::Status::StreamEnd {
-                        if !consumed_any {
-                            return Err(Corrupt("deflate decompression failed"));
-                        }
-                        if cons < input.len() {
-                            return Err(Corrupt("trailing bytes after deflate stream"));
-                        }
-                        return Ok((cons, prod, true));
-                    }
-                    if status == zlib_rs::Status::BufError && cons >= input.len() {
-                        return Err(Corrupt("deflate decompression failed"));
-                    }
-                    Ok((cons, prod, false))
-                },
-            )
-        }
-        #[cfg(any(target_family = "wasm", miri))]
-        {
-            decompress_deflate_raw_portable(src, out, max_bytes)
-        }
+        decompress_zlib_incremental(src, out, max_bytes, false, ZlibMode::RawDeflate)
+    }
+    #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
+    {
+        decompress_deflate_raw_portable(src, out, max_bytes)
     }
     #[cfg(not(feature = "io-gzip"))]
     {
@@ -1521,7 +1511,7 @@ pub fn decompress_gzip(
         #[cfg(all(not(target_family = "wasm"), not(miri)))]
         {
             if expected_len > 65_536 && expected_len > deflate.len().saturating_mul(16) {
-                return decompress_gzip_zlib_incremental(src, out, expected_len, true);
+                return decompress_zlib_incremental(src, out, expected_len, true, ZlibMode::Gzip);
             }
             prepare_out(out, expected_len, max_bytes, true, 0)?;
             let (written, rc) = zlib_rs::decompress_slice(
@@ -2596,12 +2586,12 @@ impl OutputCodec {
     /// Infers an [`OutputCodec`] from a file extension (with or without leading `.`).
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
-        let s = ext.trim().trim_start_matches('.');
-        if s.eq_ignore_ascii_case("gz") || s.eq_ignore_ascii_case("gzip") {
+        let ext = ext.trim().trim_start_matches('.');
+        if ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("gzip") {
             Some(Self::Gzip)
-        } else if s.eq_ignore_ascii_case("zst") || s.eq_ignore_ascii_case("zstd") {
+        } else if ext.eq_ignore_ascii_case("zst") || ext.eq_ignore_ascii_case("zstd") {
             Some(Self::Zstd)
-        } else if s.eq_ignore_ascii_case("lz4") {
+        } else if ext.eq_ignore_ascii_case("lz4") {
             Some(Self::Lz4)
         } else {
             None
@@ -2830,7 +2820,7 @@ fn decompress_gzip_stream(
 ) -> Result<(), CompressError> {
     #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
     {
-        decompress_gzip_zlib_incremental(src, out, max_bytes, false)
+        decompress_zlib_incremental(src, out, max_bytes, false, ZlibMode::Gzip)
     }
     #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
     {
@@ -4003,6 +3993,10 @@ mod tests {
         assert_eq!(OutputCodec::parse(""), None);
         assert_eq!(OutputCodec::parse("brotli"), None);
         assert_eq!(OutputCodec::from_extension(".gz"), Some(OutputCodec::Gzip));
+        assert_eq!(
+            OutputCodec::from_extension(" .gz "),
+            Some(OutputCodec::Gzip)
+        );
         assert_eq!(OutputCodec::from_extension("zst"), Some(OutputCodec::Zstd));
         assert_eq!(OutputCodec::from_extension(".LZ4"), Some(OutputCodec::Lz4));
         assert_eq!(OutputCodec::from_extension("json"), None);

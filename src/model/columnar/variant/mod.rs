@@ -23,7 +23,9 @@ pub use encode::{
 pub use promote::merge_and_promote;
 pub(crate) use promote::{VariantScalar, promote_flat_to_variant, write_variant_scalar_inline};
 #[allow(unused_imports)]
-pub(crate) use promote::{append_or_promote, variant_column_from_scalars};
+pub(crate) use promote::{
+    append_or_promote, encode_col_row_into, encode_scalar_into, variant_column_from_scalars,
+};
 
 /// Minimal Parquet VARIANT v1 metadata for values containing no object keys.
 pub const VARIANT_EMPTY_METADATA: [u8; 3] = [0x01, 0x00, 0x00];
@@ -54,7 +56,6 @@ const PRIM_TIMESTAMP_UTC_NANOS: u8 = 18;
 const PRIM_TIMESTAMP_NTZ_NANOS: u8 = 19;
 
 const VARIANT_NULL_BYTE: u8 = (PRIM_NULL << 2) | BASIC_PRIMITIVE;
-const F64_EXACT_INT_LIMIT: u64 = 1u64 << 53;
 /// Maximum permitted nesting depth for Parquet VARIANT v1 containers.
 pub(crate) const MAX_VARIANT_DEPTH: usize = 128;
 

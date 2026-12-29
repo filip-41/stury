@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use crate::host::ReadAt;
 use crate::model::columnar::{
     CmpOp, DynamicFilter, LogicalType, PredicateOp, ScalarValue, ScanPredicate, TimeUnit,
-    TimezoneTable,
+    TimezoneTable, eval_stats_op_may_match,
 };
 
 use super::OrcError;
@@ -517,7 +517,7 @@ pub(crate) fn stripe_may_match(
         let Some(stats) = meta.stripe_col_stats(stripe_idx, col_meta.type_id) else {
             continue;
         };
-        if !col_stats_may_match(stats, col_meta, &pred.op) {
+        if !col_stats_op_may_match(stats, col_meta, &pred.op) {
             return false;
         }
     }
@@ -532,41 +532,14 @@ pub(crate) fn stripe_may_match(
             let Some(stats) = meta.stripe_col_stats(stripe_idx, col_meta.type_id) else {
                 continue;
             };
-            let Some((lo, hi)) = dynamic_filter_bounds(df) else {
-                continue;
-            };
-            let (Some(smin), Some(smax)) = extract_orc_min_max(stats, col_meta) else {
-                continue;
-            };
-            if !ranges_overlap(&smin, &smax, &lo, &hi) {
-                return false;
+            for pred in df.to_scan_predicates() {
+                if !col_stats_op_may_match(stats, col_meta, &pred.op) {
+                    return false;
+                }
             }
         }
     }
     true
-}
-
-fn dynamic_filter_bounds(df: &DynamicFilter) -> Option<(ScalarValue, ScalarValue)> {
-    for pred in df.to_scan_predicates() {
-        match pred.op {
-            PredicateOp::Between { lo, hi, .. } => return Some((lo, hi)),
-            PredicateOp::Cmp(CmpOp::Eq, v) => return Some((v.clone(), v)),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn ranges_overlap(
-    smin: &ScalarValue,
-    smax: &ScalarValue,
-    qlo: &ScalarValue,
-    qhi: &ScalarValue,
-) -> bool {
-    let (Some(o1), Some(o2)) = (cmp_stat_scalar(smax, qlo), cmp_stat_scalar(smin, qhi)) else {
-        return true;
-    };
-    o1 != core::cmp::Ordering::Less && o2 != core::cmp::Ordering::Greater
 }
 
 /// Exact decimal string comparator supporting arbitrary precision and scale without losing
@@ -689,86 +662,13 @@ fn extract_orc_min_max(
     }
 }
 
-fn cmp_stat_scalar(a: &ScalarValue, b: &ScalarValue) -> Option<core::cmp::Ordering> {
-    use core::cmp::Ordering;
-    match (a, b) {
-        (ScalarValue::Int64(x), ScalarValue::Int64(y)) => Some(x.cmp(y)),
-        (ScalarValue::Int64(x), ScalarValue::Int32(y)) => Some((*x).cmp(&i64::from(*y))),
-        (ScalarValue::Int32(x), ScalarValue::Int64(y)) => Some(i64::from(*x).cmp(y)),
-        (ScalarValue::Int32(x), ScalarValue::Int32(y)) => Some(x.cmp(y)),
-        (ScalarValue::UInt64(x), ScalarValue::UInt64(y)) => Some(x.cmp(y)),
-        (ScalarValue::Int64(x), ScalarValue::UInt64(y)) => {
-            if *x < 0 {
-                Some(Ordering::Less)
-            } else {
-                Some((*x as u64).cmp(y))
-            }
-        }
-        (ScalarValue::UInt64(x), ScalarValue::Int64(y)) => {
-            if *y < 0 {
-                Some(Ordering::Greater)
-            } else {
-                Some((*x).cmp(&(*y as u64)))
-            }
-        }
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.partial_cmp(y),
-        (ScalarValue::Int64(x), ScalarValue::Float64(y)) => {
-            if y.is_nan() {
-                None
-            } else {
-                crate::model::columnar::cmp_i64_f64(*x, *y)
-            }
-        }
-        (ScalarValue::Float64(x), ScalarValue::Int64(y)) => {
-            if x.is_nan() {
-                None
-            } else {
-                crate::model::columnar::cmp_i64_f64(*y, *x).map(Ordering::reverse)
-            }
-        }
-        (ScalarValue::Int32(x), ScalarValue::Float64(y)) => {
-            if y.is_nan() {
-                None
-            } else {
-                crate::model::columnar::cmp_i64_f64(i64::from(*x), *y)
-            }
-        }
-        (ScalarValue::Float64(x), ScalarValue::Int32(y)) => {
-            if x.is_nan() {
-                None
-            } else {
-                crate::model::columnar::cmp_i64_f64(i64::from(*y), *x).map(Ordering::reverse)
-            }
-        }
-        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
-        (ScalarValue::Date32(x), ScalarValue::Date32(y)) => Some(x.cmp(y)),
-        (
-            ScalarValue::Decimal128 {
-                value: x,
-                scale: sx,
-                ..
-            },
-            ScalarValue::Decimal128 {
-                value: y,
-                scale: sy,
-                ..
-            },
-        ) if sx == sy => Some(x.cmp(y)),
-        _ => None,
-    }
-}
-
-fn col_stats_may_match(stats: &OrcColumnStats, col: &OrcColumnMeta, op: &PredicateOp) -> bool {
+fn col_stats_op_may_match(stats: &OrcColumnStats, col: &OrcColumnMeta, op: &PredicateOp) -> bool {
     match op {
-        PredicateOp::Or(ops) => ops.iter().any(|sub| col_stats_may_match(stats, col, sub)),
+        PredicateOp::Or(ops) => ops
+            .iter()
+            .any(|sub| col_stats_op_may_match(stats, col, sub)),
         PredicateOp::IsNull => stats.has_null.unwrap_or(true),
-        PredicateOp::IsNotNull => {
-            if let Some(nv) = stats.number_of_values {
-                nv > 0
-            } else {
-                true
-            }
-        }
+        PredicateOp::IsNotNull => stats.number_of_values.is_none_or(|nv| nv > 0),
         PredicateOp::Prefix(_) => true,
         _ => {
             if stats.number_of_values == Some(0) {
@@ -782,79 +682,29 @@ fn col_stats_may_match(stats: &OrcColumnStats, col: &OrcColumnMeta, op: &Predica
             {
                 return true;
             }
+            // Truncated string `lower_bound`/`upper_bound` cannot prove all rows equal `target`.
+            if matches!(
+                col.kind,
+                OrcTypeKind::String | OrcTypeKind::Varchar | OrcTypeKind::Char
+            ) && matches!(op, PredicateOp::Cmp(CmpOp::Ne, _))
+                && stats
+                    .string_stats
+                    .as_ref()
+                    .is_none_or(|s| s.minimum.is_none() || s.maximum.is_none())
+            {
+                return true;
+            }
+            if matches!(op, PredicateOp::InList(vals) if vals.is_empty()) {
+                return false;
+            }
             let (Some(min_v), Some(max_v)) = extract_orc_min_max(stats, col) else {
                 return true;
             };
-            match op {
-                PredicateOp::Cmp(cmp, target) => {
-                    if target.is_null_or_absent() {
-                        return true;
-                    }
-                    let (Some(lo_ord), Some(hi_ord)) = (
-                        cmp_stat_scalar(&min_v, target),
-                        cmp_stat_scalar(&max_v, target),
-                    ) else {
-                        return true;
-                    };
-                    use core::cmp::Ordering;
-                    match cmp {
-                        CmpOp::Eq => lo_ord != Ordering::Greater && hi_ord != Ordering::Less,
-                        CmpOp::Ne => {
-                            // Truncated string `lower_bound`/`upper_bound` cannot prove all rows
-                            // equal `target`; only prune `!=` on exact `minimum`/`maximum`.
-                            let exact_str = matches!(
-                                col.kind,
-                                OrcTypeKind::String | OrcTypeKind::Varchar | OrcTypeKind::Char
-                            ) && stats
-                                .string_stats
-                                .as_ref()
-                                .is_some_and(|s| s.minimum.is_some() && s.maximum.is_some());
-                            let can_prune_ne = !matches!(
-                                col.kind,
-                                OrcTypeKind::String | OrcTypeKind::Varchar | OrcTypeKind::Char
-                            ) || exact_str;
-                            !(can_prune_ne
-                                && lo_ord == Ordering::Equal
-                                && hi_ord == Ordering::Equal)
-                        }
-                        CmpOp::Lt => lo_ord == Ordering::Less,
-                        CmpOp::Le => lo_ord != Ordering::Greater,
-                        CmpOp::Gt => hi_ord == Ordering::Greater,
-                        CmpOp::Ge => hi_ord != Ordering::Less,
-                    }
-                }
-                PredicateOp::Between {
-                    lo,
-                    hi,
-                    lo_inclusive,
-                    hi_inclusive,
-                } => {
-                    let (Some(max_vs_lo), Some(min_vs_hi)) =
-                        (cmp_stat_scalar(&max_v, lo), cmp_stat_scalar(&min_v, hi))
-                    else {
-                        return true;
-                    };
-                    use core::cmp::Ordering;
-                    let ok_lo = if *lo_inclusive {
-                        max_vs_lo != Ordering::Less
-                    } else {
-                        max_vs_lo == Ordering::Greater
-                    };
-                    let ok_hi = if *hi_inclusive {
-                        min_vs_hi != Ordering::Greater
-                    } else {
-                        min_vs_hi == Ordering::Less
-                    };
-                    ok_lo && ok_hi
-                }
-                PredicateOp::InList(vals) => vals.iter().any(|v| {
-                    col_stats_may_match(stats, col, &PredicateOp::Cmp(CmpOp::Eq, v.clone()))
-                }),
-                PredicateOp::IsNull
-                | PredicateOp::IsNotNull
-                | PredicateOp::Prefix(_)
-                | PredicateOp::Or(_) => true,
-            }
+            let null_count = u64::from(stats.has_null.unwrap_or(false));
+            let row_count = stats
+                .number_of_values
+                .map_or(u64::MAX, |nv| nv.saturating_add(null_count));
+            eval_stats_op_may_match(op, &min_v, &max_v, null_count, row_count)
         }
     }
 }

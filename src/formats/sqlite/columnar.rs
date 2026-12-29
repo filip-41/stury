@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -11,10 +10,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::host::{CancelToken, Executor, InlineExecutor, ReadAt, SyncLock};
+use crate::model::columnar::builders::{
+    AdaptiveColStorage, F64_EXACT_INT_LIMIT, PackError, PackGrowth, StringViewPacker, mark_null,
+    mark_valid,
+};
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
-    LogicalType, OwnedBatch, ScalarValue, StreamSchemaPolicy, StringView, ValidityBitmap,
-    VariantColumn, VariantMeta, VectorBatch, align_batch_to_schema, variant_enc,
+    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
+    StreamSchemaPolicy, ValidityBitmap, VariantColumn, VectorBatch, align_batch_to_schema,
+    variant_enc,
 };
 
 use super::btree::{self, BtreeCellRef, BtreeCursor, PageBitset};
@@ -24,11 +27,8 @@ use super::{
     SqliteTableInfo, SqliteValue,
 };
 
-/// Threshold above which `i64` cannot be represented losslessly as `f64` (`2^53`).
-const F64_EXACT_INT_LIMIT: u64 = 1u64 << 53;
-
-/// Maximum packed buffer size before rolling over to a new [`BufferBacking`] chunk.
-const MAX_PACK_BUF_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum packed buffer size before rolling over to a new `BufferBacking` chunk.
+const PACK_GROWTH: PackGrowth = PackGrowth::fixed(64 * 1024 * 1024);
 
 /// Materialized `(column_names, logical_schema, batches)` returned by [`read_sqlite_batches`].
 pub type SqliteTableBatches = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);
@@ -127,642 +127,11 @@ pub fn widen_sqlite_type(
 }
 
 #[inline]
-fn mark_null(valid: &mut Option<ValidityBitmap>, row_idx: usize) {
-    let bm = valid.get_or_insert_with(|| ValidityBitmap::all_valid(row_idx));
-    bm.push(false);
-}
-
-#[inline]
-fn mark_valid(valid: &mut Option<ValidityBitmap>) {
-    if let Some(bm) = valid.as_mut() {
-        bm.push(true);
-    }
-}
-
-#[inline]
-fn prepare_pack_buf(
-    needed: usize,
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(u32, u32), SqliteError> {
-    if needed > i32::MAX as usize {
-        return Err(SqliteError::Corrupt(
-            "SQLite StringView exceeds Arrow limits".into(),
-        ));
-    }
-    let will_flush = !buf.is_empty() && buf.len().saturating_add(needed) > MAX_PACK_BUF_BYTES;
-    let next_bidx = if will_flush {
-        buffers.len().checked_add(1)
-    } else {
-        Some(buffers.len())
-    }
-    .filter(|&i| i <= i32::MAX as usize)
-    .ok_or_else(|| SqliteError::Corrupt("SQLite batch buffer index overflow".into()))?;
-    let next_off = if will_flush { 0 } else { buf.len() };
-    if next_off > i32::MAX as usize {
-        return Err(SqliteError::Corrupt(
-            "SQLite batch buffer offset overflow".into(),
-        ));
-    }
-    if will_flush {
-        let flushed = core::mem::take(buf);
-        let bk =
-            BufferBacking::from_vec_with_budget(flushed, budget).ok_or(SqliteError::OutOfMemory)?;
-        let _ = buffers.push(bk);
-    }
-    buf.try_reserve(needed)
-        .map_err(|_| SqliteError::OutOfMemory)?;
-    Ok((next_bidx as u32, next_off as u32))
-}
-
-#[inline]
-fn append_view_bytes(
-    bytes: &[u8],
-    views: &mut Vec<StringView>,
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), SqliteError> {
-    if let Some(inline) = StringView::try_new_inline(bytes) {
-        views.push(inline);
-        return Ok(());
-    }
-    let (bidx, off) = prepare_pack_buf(bytes.len(), buf, buffers, budget)?;
-    buf.extend_from_slice(bytes);
-    let sv = StringView::try_new_outline(bytes, bidx, off)
-        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
-    views.push(sv);
-    Ok(())
-}
-
-#[inline]
-fn append_variant_str(
-    bytes: &[u8],
-    views: &mut Vec<StringView>,
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), SqliteError> {
-    if let Some(inline) = variant_enc::short_str_view(bytes) {
-        views.push(inline);
-        return Ok(());
-    }
-    let header_len = if bytes.len() <= 63 { 1usize } else { 5usize };
-    let needed = header_len
-        .checked_add(bytes.len())
-        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
-    let (bidx, off) = prepare_pack_buf(needed, buf, buffers, budget)?;
-    let start = buf.len();
-    variant_enc::encode_str(buf, bytes);
-    let sv = StringView::try_new_outline(&buf[start..], bidx, off)
-        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
-    views.push(sv);
-    Ok(())
-}
-
-#[inline]
-fn append_variant_binary(
-    bytes: &[u8],
-    views: &mut Vec<StringView>,
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), SqliteError> {
-    if let Some(inline) = variant_enc::short_binary_view(bytes) {
-        views.push(inline);
-        return Ok(());
-    }
-    let needed = 5usize
-        .checked_add(bytes.len())
-        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
-    let (bidx, off) = prepare_pack_buf(needed, buf, buffers, budget)?;
-    let start = buf.len();
-    variant_enc::encode_binary(buf, bytes);
-    let sv = StringView::try_new_outline(&buf[start..], bidx, off)
-        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
-    views.push(sv);
-    Ok(())
-}
-
-/// Resolves the raw bytes of a `StringView` stored in `(old_buf, old_buffers)` before promotion.
-#[inline]
-fn resolve_view_bytes<'a>(
-    view: &'a StringView,
-    old_buf: &'a [u8],
-    old_buffers: &'a BufferBackingList<'static>,
-) -> &'a [u8] {
-    if let Some(inline) = view.inline_bytes() {
-        return inline;
-    }
-    let bidx = view.buf_idx().expect("outline view has buf_idx") as usize;
-    let off = view.offset().expect("outline view has offset") as usize;
-    let len = view.len();
-    if bidx < old_buffers.len() {
-        &old_buffers.as_slice()[bidx].as_slice()[off..off + len]
-    } else {
-        &old_buf[off..off + len]
-    }
-}
-
-#[inline]
-fn all_null_then_valid(null_prefix: usize) -> Option<ValidityBitmap> {
-    if null_prefix == 0 {
-        None
-    } else {
-        let mut bm = ValidityBitmap::all_null(null_prefix);
-        bm.push(true);
-        Some(bm)
-    }
-}
-
-enum AdaptiveCol {
-    AllNull,
-    Int64 {
-        vals: Vec<i64>,
-        valid: Option<ValidityBitmap>,
-        has_gt_2p53: bool,
-    },
-    Float64 {
-        vals: Vec<f64>,
-        valid: Option<ValidityBitmap>,
-        /// Lazy bitmask marking rows originally pushed as `Int64` (all satisfy `|v| <= 2^53`),
-        /// allocated only when `Int64` and `Float64` actually mix in this column.
-        was_int: Option<ValidityBitmap>,
-    },
-    Utf8 {
-        views: Vec<StringView>,
-        buf: Vec<u8>,
-        buffers: BufferBackingList<'static>,
-        valid: Option<ValidityBitmap>,
-    },
-    Binary {
-        views: Vec<StringView>,
-        buf: Vec<u8>,
-        buffers: BufferBackingList<'static>,
-        valid: Option<ValidityBitmap>,
-    },
-    Variant {
-        views: Vec<StringView>,
-        buf: Vec<u8>,
-        buffers: BufferBackingList<'static>,
-        valid: Option<ValidityBitmap>,
-    },
-}
-
-impl AdaptiveCol {
-    #[inline]
-    fn push_null(&mut self, row_idx: usize) {
-        match self {
-            Self::AllNull => {}
-            Self::Int64 { vals, valid, .. } => {
-                vals.push(0);
-                mark_null(valid, row_idx);
-            }
-            Self::Float64 {
-                vals,
-                valid,
-                was_int,
-            } => {
-                vals.push(0.0);
-                mark_null(valid, row_idx);
-                if let Some(w) = was_int.as_mut() {
-                    w.push(false);
-                }
-            }
-            Self::Utf8 { views, valid, .. } | Self::Binary { views, valid, .. } => {
-                views.push(StringView::EMPTY);
-                mark_null(valid, row_idx);
-            }
-            Self::Variant { views, valid, .. } => {
-                views.push(VariantColumn::null_view());
-                mark_null(valid, row_idx);
-            }
-        }
-    }
-
-    fn promote_to_variant(
-        &mut self,
-        row_idx: usize,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), SqliteError> {
-        let prev = core::mem::replace(self, Self::AllNull);
-        let mut views = Vec::with_capacity(row_idx + 1);
-        let mut buf = Vec::new();
-        let mut buffers = BufferBackingList::Empty;
-        let valid = match prev {
-            Self::AllNull => {
-                views.resize(row_idx, VariantColumn::null_view());
-                if row_idx > 0 {
-                    Some(ValidityBitmap::all_null(row_idx))
-                } else {
-                    None
-                }
-            }
-            Self::Int64 { vals, valid, .. } => {
-                for (i, &v) in vals.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        views.push(variant_enc::int64_view(v));
-                    } else {
-                        views.push(VariantColumn::null_view());
-                    }
-                }
-                valid
-            }
-            Self::Float64 {
-                vals,
-                valid,
-                was_int,
-            } => {
-                for (i, &f) in vals.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        if was_int.as_ref().is_some_and(|w| w.is_valid(i)) {
-                            views.push(variant_enc::int64_view(f as i64));
-                        } else {
-                            views.push(variant_enc::f64_view(f));
-                        }
-                    } else {
-                        views.push(VariantColumn::null_view());
-                    }
-                }
-                valid
-            }
-            Self::Utf8 {
-                views: old_views,
-                buf: old_buf,
-                buffers: old_buffers,
-                valid,
-            } => {
-                for (i, sv) in old_views.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        let bytes = resolve_view_bytes(sv, &old_buf, &old_buffers);
-                        append_variant_str(bytes, &mut views, &mut buf, &mut buffers, budget)?;
-                    } else {
-                        views.push(VariantColumn::null_view());
-                    }
-                }
-                valid
-            }
-            Self::Binary {
-                views: old_views,
-                buf: old_buf,
-                buffers: old_buffers,
-                valid,
-            } => {
-                for (i, sv) in old_views.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        let bytes = resolve_view_bytes(sv, &old_buf, &old_buffers);
-                        append_variant_binary(bytes, &mut views, &mut buf, &mut buffers, budget)?;
-                    } else {
-                        views.push(VariantColumn::null_view());
-                    }
-                }
-                valid
-            }
-            Self::Variant {
-                views: old_views,
-                buf: old_buf,
-                buffers: old_buffers,
-                valid,
-            } => {
-                *self = Self::Variant {
-                    views: old_views,
-                    buf: old_buf,
-                    buffers: old_buffers,
-                    valid,
-                };
-                return Ok(());
-            }
-        };
-        *self = Self::Variant {
-            views,
-            buf,
-            buffers,
-            valid,
-        };
-        Ok(())
-    }
-
-    #[inline]
-    fn push_int(
-        &mut self,
-        row_idx: usize,
-        v: i64,
-        cap: usize,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), SqliteError> {
-        let gt = v.unsigned_abs() > F64_EXACT_INT_LIMIT;
-        match self {
-            Self::AllNull => {
-                let mut vals = Vec::with_capacity(cap.max(row_idx + 1));
-                vals.resize(row_idx, 0);
-                vals.push(v);
-                *self = Self::Int64 {
-                    vals,
-                    valid: all_null_then_valid(row_idx),
-                    has_gt_2p53: gt,
-                };
-            }
-            Self::Int64 {
-                vals,
-                valid,
-                has_gt_2p53,
-            } => {
-                if gt {
-                    *has_gt_2p53 = true;
-                }
-                vals.push(v);
-                mark_valid(valid);
-            }
-            Self::Float64 {
-                vals,
-                valid,
-                was_int,
-            } if !gt => {
-                vals.push(v as f64);
-                mark_valid(valid);
-                let wi = was_int.get_or_insert_with(|| ValidityBitmap::all_null(row_idx));
-                wi.push(true);
-            }
-            Self::Variant { views, valid, .. } => {
-                views.push(variant_enc::int64_view(v));
-                mark_valid(valid);
-            }
-            _ => {
-                self.promote_to_variant(row_idx, budget)?;
-                if let Self::Variant { views, valid, .. } = self {
-                    views.push(variant_enc::int64_view(v));
-                    mark_valid(valid);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn push_float(
-        &mut self,
-        row_idx: usize,
-        f: f64,
-        cap: usize,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), SqliteError> {
-        match self {
-            Self::AllNull => {
-                let mut vals = Vec::with_capacity(cap.max(row_idx + 1));
-                vals.resize(row_idx, 0.0);
-                vals.push(f);
-                *self = Self::Float64 {
-                    vals,
-                    valid: all_null_then_valid(row_idx),
-                    was_int: None,
-                };
-            }
-            Self::Float64 {
-                vals,
-                valid,
-                was_int,
-            } => {
-                vals.push(f);
-                mark_valid(valid);
-                if let Some(w) = was_int.as_mut() {
-                    w.push(false);
-                }
-            }
-            Self::Int64 {
-                vals,
-                valid,
-                has_gt_2p53,
-            } if !*has_gt_2p53 => {
-                let mut fvals = Vec::with_capacity(vals.capacity().max(row_idx + 1));
-                for (i, &v) in vals.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        fvals.push(v as f64);
-                    } else {
-                        fvals.push(0.0);
-                    }
-                }
-                fvals.push(f);
-                let mut wi = match valid {
-                    Some(bm) => bm.clone(),
-                    None => ValidityBitmap::all_valid(vals.len()),
-                };
-                wi.push(false);
-                let mut new_valid = valid.take();
-                mark_valid(&mut new_valid);
-                *self = Self::Float64 {
-                    vals: fvals,
-                    valid: new_valid,
-                    was_int: Some(wi),
-                };
-            }
-            Self::Variant { views, valid, .. } => {
-                views.push(variant_enc::f64_view(f));
-                mark_valid(valid);
-            }
-            _ => {
-                self.promote_to_variant(row_idx, budget)?;
-                if let Self::Variant { views, valid, .. } = self {
-                    views.push(variant_enc::f64_view(f));
-                    mark_valid(valid);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn push_str(
-        &mut self,
-        row_idx: usize,
-        bytes: &[u8],
-        cap: usize,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), SqliteError> {
-        match self {
-            Self::AllNull => {
-                let mut views = Vec::with_capacity(cap.max(row_idx + 1));
-                views.resize(row_idx, StringView::EMPTY);
-                let mut buf = Vec::new();
-                let mut buffers = BufferBackingList::Empty;
-                append_view_bytes(bytes, &mut views, &mut buf, &mut buffers, budget)?;
-                *self = Self::Utf8 {
-                    views,
-                    buf,
-                    buffers,
-                    valid: all_null_then_valid(row_idx),
-                };
-            }
-            Self::Utf8 {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => {
-                append_view_bytes(bytes, views, buf, buffers, budget)?;
-                mark_valid(valid);
-            }
-            Self::Variant {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => {
-                append_variant_str(bytes, views, buf, buffers, budget)?;
-                mark_valid(valid);
-            }
-            _ => {
-                self.promote_to_variant(row_idx, budget)?;
-                if let Self::Variant {
-                    views,
-                    buf,
-                    buffers,
-                    valid,
-                } = self
-                {
-                    append_variant_str(bytes, views, buf, buffers, budget)?;
-                    mark_valid(valid);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn push_blob(
-        &mut self,
-        row_idx: usize,
-        bytes: &[u8],
-        cap: usize,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<(), SqliteError> {
-        match self {
-            Self::AllNull => {
-                let mut views = Vec::with_capacity(cap.max(row_idx + 1));
-                views.resize(row_idx, StringView::EMPTY);
-                let mut buf = Vec::new();
-                let mut buffers = BufferBackingList::Empty;
-                append_view_bytes(bytes, &mut views, &mut buf, &mut buffers, budget)?;
-                *self = Self::Binary {
-                    views,
-                    buf,
-                    buffers,
-                    valid: all_null_then_valid(row_idx),
-                };
-            }
-            Self::Binary {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => {
-                append_view_bytes(bytes, views, buf, buffers, budget)?;
-                mark_valid(valid);
-            }
-            Self::Variant {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => {
-                append_variant_binary(bytes, views, buf, buffers, budget)?;
-                mark_valid(valid);
-            }
-            _ => {
-                self.promote_to_variant(row_idx, budget)?;
-                if let Self::Variant {
-                    views,
-                    buf,
-                    buffers,
-                    valid,
-                } = self
-                {
-                    append_variant_binary(bytes, views, buf, buffers, budget)?;
-                    mark_valid(valid);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(
-        self,
-        rows: usize,
-        budget: Option<&Arc<dyn BudgetAccount>>,
-    ) -> Result<ColumnVector<'static>, SqliteError> {
-        match self {
-            Self::AllNull => Ok(ColumnVector::new(
-                LogicalType::Null,
-                ColumnData::Constant {
-                    value: ScalarValue::Null,
-                    len: rows,
-                },
-            )),
-            Self::Int64 { vals, valid, .. } => Ok(ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vals),
-                valid,
-            )),
-            Self::Float64 { vals, valid, .. } => Ok(ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vals),
-                valid,
-            )),
-            Self::Utf8 {
-                views,
-                buf,
-                mut buffers,
-                valid,
-            } => {
-                if !buf.is_empty() {
-                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
-                        .ok_or(SqliteError::OutOfMemory)?;
-                    let _ = buffers.push(bk);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::StringView { views, buffers },
-                    valid,
-                ))
-            }
-            Self::Binary {
-                views,
-                buf,
-                mut buffers,
-                valid,
-            } => {
-                if !buf.is_empty() {
-                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
-                        .ok_or(SqliteError::OutOfMemory)?;
-                    let _ = buffers.push(bk);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Binary,
-                    ColumnData::StringView { views, buffers },
-                    valid,
-                ))
-            }
-            Self::Variant {
-                views,
-                buf,
-                mut buffers,
-                valid,
-            } => {
-                if !buf.is_empty() {
-                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
-                        .ok_or(SqliteError::OutOfMemory)?;
-                    let _ = buffers.push(bk);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Variant,
-                    ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                        VariantMeta::empty(),
-                        views,
-                        buffers,
-                    ))),
-                    valid,
-                ))
-            }
+fn map_pack_err(err: PackError) -> SqliteError {
+    match err {
+        PackError::OutOfMemory => SqliteError::OutOfMemory,
+        PackError::LimitExceeded => {
+            SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into())
         }
     }
 }
@@ -777,25 +146,19 @@ enum DirectCol {
         valid: Option<ValidityBitmap>,
     },
     Utf8 {
-        views: Vec<StringView>,
-        buf: Vec<u8>,
-        buffers: BufferBackingList<'static>,
+        packer: StringViewPacker,
         valid: Option<ValidityBitmap>,
     },
     Binary {
-        views: Vec<StringView>,
-        buf: Vec<u8>,
-        buffers: BufferBackingList<'static>,
+        packer: StringViewPacker,
         valid: Option<ValidityBitmap>,
     },
     Variant {
-        views: Vec<StringView>,
-        buf: Vec<u8>,
-        buffers: BufferBackingList<'static>,
+        packer: StringViewPacker,
         valid: Option<ValidityBitmap>,
     },
     Adaptive {
-        inner: AdaptiveCol,
+        inner: AdaptiveColStorage,
         cap: usize,
     },
 }
@@ -812,21 +175,15 @@ impl DirectCol {
                 valid: None,
             },
             LogicalType::Utf8 => Self::Utf8 {
-                views: Vec::with_capacity(cap),
-                buf: Vec::new(),
-                buffers: BufferBackingList::Empty,
+                packer: StringViewPacker::with_capacity(cap, PACK_GROWTH),
                 valid: None,
             },
             LogicalType::Binary => Self::Binary {
-                views: Vec::with_capacity(cap),
-                buf: Vec::new(),
-                buffers: BufferBackingList::Empty,
+                packer: StringViewPacker::with_capacity(cap, PACK_GROWTH),
                 valid: None,
             },
             _ => Self::Variant {
-                views: Vec::with_capacity(cap),
-                buf: Vec::new(),
-                buffers: BufferBackingList::Empty,
+                packer: StringViewPacker::with_capacity(cap, PACK_GROWTH),
                 valid: None,
             },
         }
@@ -835,7 +192,7 @@ impl DirectCol {
     #[inline]
     fn new_adaptive(cap: usize) -> Self {
         Self::Adaptive {
-            inner: AdaptiveCol::AllNull,
+            inner: AdaptiveColStorage::AllNull,
             cap,
         }
     }
@@ -872,48 +229,35 @@ impl DirectCol {
                     mark_null(valid, row_idx);
                 }
             },
-            Self::Utf8 {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => match default {
+            Self::Utf8 { packer, valid } => match default {
                 SqliteValue::Text(s) => {
-                    append_view_bytes(s.as_bytes(), views, buf, buffers, budget)?;
+                    packer
+                        .push_bytes(s.as_bytes(), budget)
+                        .map_err(map_pack_err)?;
                     mark_valid(valid);
                 }
                 _ => {
-                    views.push(StringView::EMPTY);
+                    packer.push_empty();
                     mark_null(valid, row_idx);
                 }
             },
-            Self::Binary {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => match default {
+            Self::Binary { packer, valid } => match default {
                 SqliteValue::Blob(b) => {
-                    append_view_bytes(b, views, buf, buffers, budget)?;
+                    packer.push_bytes(b, budget).map_err(map_pack_err)?;
                     mark_valid(valid);
                 }
                 _ => {
-                    views.push(StringView::EMPTY);
+                    packer.push_empty();
                     mark_null(valid, row_idx);
                 }
             },
-            Self::Variant {
-                views,
-                buf,
-                buffers,
-                valid,
-            } => match default {
+            Self::Variant { packer, valid } => match default {
                 SqliteValue::Null => {
-                    views.push(VariantColumn::null_view());
+                    packer.views.push(VariantColumn::null_view());
                     mark_null(valid, row_idx);
                 }
                 SqliteValue::Integer(v) => {
-                    views.push(if is_real_affinity {
+                    packer.views.push(if is_real_affinity {
                         variant_enc::f64_view(*v as f64)
                     } else {
                         variant_enc::int64_view(*v)
@@ -921,15 +265,19 @@ impl DirectCol {
                     mark_valid(valid);
                 }
                 SqliteValue::Float(f) => {
-                    views.push(variant_enc::f64_view(*f));
+                    packer.views.push(variant_enc::f64_view(*f));
                     mark_valid(valid);
                 }
                 SqliteValue::Text(s) => {
-                    append_variant_str(s.as_bytes(), views, buf, buffers, budget)?;
+                    packer
+                        .push_variant_str(s.as_bytes(), budget)
+                        .map_err(map_pack_err)?;
                     mark_valid(valid);
                 }
                 SqliteValue::Blob(b) => {
-                    append_variant_binary(b, views, buf, buffers, budget)?;
+                    packer
+                        .push_variant_binary(b, budget)
+                        .map_err(map_pack_err)?;
                     mark_valid(valid);
                 }
             },
@@ -937,14 +285,24 @@ impl DirectCol {
                 SqliteValue::Null => inner.push_null(row_idx),
                 SqliteValue::Integer(v) => {
                     if is_real_affinity {
-                        inner.push_float(row_idx, *v as f64, *cap, budget)?;
+                        inner
+                            .push_float(row_idx, *v as f64, *cap, PACK_GROWTH, budget)
+                            .map_err(map_pack_err)?;
                     } else {
-                        inner.push_int(row_idx, *v, *cap, budget)?;
+                        inner
+                            .push_int(row_idx, *v, *cap, PACK_GROWTH, budget)
+                            .map_err(map_pack_err)?;
                     }
                 }
-                SqliteValue::Float(f) => inner.push_float(row_idx, *f, *cap, budget)?,
-                SqliteValue::Text(s) => inner.push_str(row_idx, s.as_bytes(), *cap, budget)?,
-                SqliteValue::Blob(b) => inner.push_blob(row_idx, b, *cap, budget)?,
+                SqliteValue::Float(f) => inner
+                    .push_float(row_idx, *f, *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?,
+                SqliteValue::Text(s) => inner
+                    .push_str(row_idx, s.as_bytes(), *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?,
+                SqliteValue::Blob(b) => inner
+                    .push_blob(row_idx, b, *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?,
             },
         }
         Ok(())
@@ -965,12 +323,14 @@ impl DirectCol {
                 vals.push(rowid as f64);
                 mark_valid(valid);
             }
-            Self::Variant { views, valid, .. } => {
-                views.push(variant_enc::int64_view(rowid));
+            Self::Variant { packer, valid } => {
+                packer.views.push(variant_enc::int64_view(rowid));
                 mark_valid(valid);
             }
             Self::Adaptive { inner, cap } => {
-                inner.push_int(row_idx, rowid, *cap, budget)?;
+                inner
+                    .push_int(row_idx, rowid, *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?;
             }
             _ => {
                 return Err(SqliteError::Corrupt(
@@ -999,20 +359,30 @@ impl DirectCol {
             (Self::Adaptive { inner, cap }, 1..=6 | 8 | 9) => {
                 let v = decode_signed_be(st, data);
                 if is_real_affinity {
-                    inner.push_float(row_idx, v as f64, *cap, budget)?;
+                    inner
+                        .push_float(row_idx, v as f64, *cap, PACK_GROWTH, budget)
+                        .map_err(map_pack_err)?;
                 } else {
-                    inner.push_int(row_idx, v, *cap, budget)?;
+                    inner
+                        .push_int(row_idx, v, *cap, PACK_GROWTH, budget)
+                        .map_err(map_pack_err)?;
                 }
             }
             (Self::Adaptive { inner, cap }, 7) => {
-                inner.push_float(row_idx, decode_f64_be(data), *cap, budget)?;
+                inner
+                    .push_float(row_idx, decode_f64_be(data), *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?;
             }
             (Self::Adaptive { inner, cap }, n) if n >= 13 && (n & 1) == 1 => {
                 let s = decode_text_into(data, encoding, utf16_scratch)?;
-                inner.push_str(row_idx, s.as_bytes(), *cap, budget)?;
+                inner
+                    .push_str(row_idx, s.as_bytes(), *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?;
             }
             (Self::Adaptive { inner, cap }, n) if n >= 12 && (n & 1) == 0 => {
-                inner.push_blob(row_idx, data, *cap, budget)?;
+                inner
+                    .push_blob(row_idx, data, *cap, PACK_GROWTH, budget)
+                    .map_err(map_pack_err)?;
             }
             (Self::Int64 { vals, valid }, 0) => {
                 vals.push(0);
@@ -1034,79 +404,55 @@ impl DirectCol {
                 vals.push(decode_signed_be(st, data) as f64);
                 mark_valid(valid);
             }
-            (Self::Utf8 { views, valid, .. }, 0) => {
-                views.push(StringView::EMPTY);
+            (Self::Utf8 { packer, valid }, 0) => {
+                packer.push_empty();
                 mark_null(valid, row_idx);
             }
-            (
-                Self::Utf8 {
-                    views,
-                    buf,
-                    buffers,
-                    valid,
-                },
-                n,
-            ) if n >= 13 && (n & 1) == 1 => {
+            (Self::Utf8 { packer, valid }, n) if n >= 13 && (n & 1) == 1 => {
                 let s = decode_text_into(data, encoding, utf16_scratch)?;
-                append_view_bytes(s.as_bytes(), views, buf, buffers, budget)?;
+                packer
+                    .push_bytes(s.as_bytes(), budget)
+                    .map_err(map_pack_err)?;
                 mark_valid(valid);
             }
-            (Self::Binary { views, valid, .. }, 0) => {
-                views.push(StringView::EMPTY);
+            (Self::Binary { packer, valid }, 0) => {
+                packer.push_empty();
                 mark_null(valid, row_idx);
             }
-            (
-                Self::Binary {
-                    views,
-                    buf,
-                    buffers,
-                    valid,
-                },
-                n,
-            ) if n >= 12 && (n & 1) == 0 => {
-                append_view_bytes(data, views, buf, buffers, budget)?;
+            (Self::Binary { packer, valid }, n) if n >= 12 && (n & 1) == 0 => {
+                packer.push_bytes(data, budget).map_err(map_pack_err)?;
                 mark_valid(valid);
             }
-            (Self::Variant { views, valid, .. }, 0) => {
-                views.push(VariantColumn::null_view());
+            (Self::Variant { packer, valid }, 0) => {
+                packer.views.push(VariantColumn::null_view());
                 mark_null(valid, row_idx);
             }
-            (Self::Variant { views, valid, .. }, 1..=6 | 8 | 9) => {
+            (Self::Variant { packer, valid }, 1..=6 | 8 | 9) => {
                 let v = decode_signed_be(st, data);
-                views.push(if is_real_affinity {
+                packer.views.push(if is_real_affinity {
                     variant_enc::f64_view(v as f64)
                 } else {
                     variant_enc::int64_view(v)
                 });
                 mark_valid(valid);
             }
-            (Self::Variant { views, valid, .. }, 7) => {
-                views.push(variant_enc::f64_view(decode_f64_be(data)));
+            (Self::Variant { packer, valid }, 7) => {
+                packer
+                    .views
+                    .push(variant_enc::f64_view(decode_f64_be(data)));
                 mark_valid(valid);
             }
-            (
-                Self::Variant {
-                    views,
-                    buf,
-                    buffers,
-                    valid,
-                },
-                n,
-            ) if n >= 12 && (n & 1) == 0 => {
-                append_variant_binary(data, views, buf, buffers, budget)?;
+            (Self::Variant { packer, valid }, n) if n >= 12 && (n & 1) == 0 => {
+                packer
+                    .push_variant_binary(data, budget)
+                    .map_err(map_pack_err)?;
                 mark_valid(valid);
             }
-            (
-                Self::Variant {
-                    views,
-                    buf,
-                    buffers,
-                    valid,
-                },
-                n,
-            ) if n >= 13 && (n & 1) == 1 => {
+            (Self::Variant { packer, valid }, n) if n >= 13 && (n & 1) == 1 => {
                 let s = decode_text_into(data, encoding, utf16_scratch)?;
-                append_variant_str(s.as_bytes(), views, buf, buffers, budget)?;
+                packer
+                    .push_variant_str(s.as_bytes(), budget)
+                    .map_err(map_pack_err)?;
                 mark_valid(valid);
             }
             (_, other) => {
@@ -1130,72 +476,26 @@ impl DirectCol {
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<ColumnVector<'static>, SqliteError> {
         match self {
-            Self::Adaptive { inner, .. } => inner.finish(rows, budget),
+            Self::Adaptive { inner, .. } => inner.finish(rows, budget).map_err(map_pack_err),
             Self::Int64 { vals, valid } => Ok(ColumnVector::with_validity(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vals),
                 valid,
             )),
-            Self::Float64 { vals, valid, .. } => Ok(ColumnVector::with_validity(
+            Self::Float64 { vals, valid } => Ok(ColumnVector::with_validity(
                 LogicalType::Float64,
                 ColumnData::FlatF64(vals),
                 valid,
             )),
-            Self::Utf8 {
-                views,
-                buf,
-                mut buffers,
-                valid,
-            } => {
-                if !buf.is_empty() {
-                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
-                        .ok_or(SqliteError::OutOfMemory)?;
-                    let _ = buffers.push(bk);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::StringView { views, buffers },
-                    valid,
-                ))
-            }
-            Self::Binary {
-                views,
-                buf,
-                mut buffers,
-                valid,
-            } => {
-                if !buf.is_empty() {
-                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
-                        .ok_or(SqliteError::OutOfMemory)?;
-                    let _ = buffers.push(bk);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Binary,
-                    ColumnData::StringView { views, buffers },
-                    valid,
-                ))
-            }
-            Self::Variant {
-                views,
-                buf,
-                mut buffers,
-                valid,
-            } => {
-                if !buf.is_empty() {
-                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
-                        .ok_or(SqliteError::OutOfMemory)?;
-                    let _ = buffers.push(bk);
-                }
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Variant,
-                    ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                        VariantMeta::empty(),
-                        views,
-                        buffers,
-                    ))),
-                    valid,
-                ))
-            }
+            Self::Utf8 { packer, valid } => packer
+                .into_column_vector(LogicalType::Utf8, valid, budget)
+                .map_err(map_pack_err),
+            Self::Binary { packer, valid } => packer
+                .into_column_vector(LogicalType::Binary, valid, budget)
+                .map_err(map_pack_err),
+            Self::Variant { packer, valid } => packer
+                .into_variant_column(valid, budget)
+                .map_err(map_pack_err),
         }
     }
 }

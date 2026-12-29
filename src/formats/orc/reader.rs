@@ -15,10 +15,10 @@ use crate::model::MAX_SCALAR_LEN;
 use crate::model::SourceError;
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnPredicate, ColumnVector,
-    DictKeys, DynamicFilter, DynamicFilterSlot, LogicalType, MorselSource, OwnedBatch,
+    DynamicFilter, DynamicFilterSlot, LogicalType, MAX_VARIANT_DEPTH, MorselSource, OwnedBatch,
     ScanPredicate, SelectivityGate, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap,
     VariantColumn, VariantMeta, VariantSubtreeEncoder, VectorBatch, apply_dynamic_filters_to_batch,
-    eval_column_predicate, variant_enc,
+    encode_col_row_into, eval_column_predicate, variant_enc,
 };
 
 use super::OrcError;
@@ -328,7 +328,7 @@ impl OrcSource {
 
             let mut batch_cols = Vec::with_capacity(cols.len());
             for col in cols {
-                batch_cols.push(slice_column_range(col, start, end));
+                batch_cols.push(col.slice_range(start, end));
             }
             out.columns = batch_cols;
             out.raw_len = len;
@@ -1467,7 +1467,7 @@ impl<'a> StripeDecodeCtx<'a> {
                 ColumnData::Struct { .. } | ColumnData::List { .. } | ColumnData::Variant(_)
             ) {
                 subtree_enc.reset(false);
-                encode_col_row_into_variant(&mut subtree_enc, child, ci, 0);
+                encode_col_row_into(&mut subtree_enc, child, ci, 0, MAX_VARIANT_DEPTH, false);
                 meta_enc.clear();
                 row_enc.clear();
                 if subtree_enc.finish_into(&mut meta_enc, &mut row_enc) && !row_enc.is_empty() {
@@ -1502,96 +1502,6 @@ impl<'a> StripeDecodeCtx<'a> {
             ColumnData::Variant(Box::new(vcol)),
             validity,
         ))
-    }
-}
-
-fn encode_col_row_into_variant(
-    enc: &mut VariantSubtreeEncoder,
-    col: &ColumnVector<'_>,
-    row: usize,
-    depth: usize,
-) {
-    if depth >= 128 {
-        enc.mark_failed();
-        return;
-    }
-    if !col.is_valid(row) {
-        enc.push_scalar_with(variant_enc::encode_null);
-        return;
-    }
-    match &col.data {
-        ColumnData::Struct { fields, .. } => {
-            if enc.open_container(true) {
-                for (name, fcol) in fields {
-                    enc.push_key(name.as_bytes());
-                    encode_col_row_into_variant(enc, fcol, row, depth + 1);
-                }
-                enc.close_container();
-            }
-        }
-        ColumnData::List { offsets, values } => {
-            if enc.open_container(false) {
-                for idx in offsets[row] as usize..offsets[row + 1] as usize {
-                    encode_col_row_into_variant(enc, values, idx, depth + 1);
-                }
-                enc.close_container();
-            }
-        }
-        ColumnData::Variant(vc) => {
-            let raw = vc.raw_value(row);
-            let meta = vc.meta_for_row(row);
-            if let Some(vr) = crate::model::columnar::VariantRef::decode(meta, raw) {
-                encode_variant_ref_into(enc, vr, meta, raw, depth);
-            } else {
-                enc.push_scalar_with(variant_enc::encode_null);
-            }
-        }
-        _ => {
-            let scalar = col.slice_row_typed_scalar(row);
-            enc.push_scalar_with(|o| variant_enc::encode_scalar(o, &scalar));
-        }
-    }
-}
-
-fn encode_variant_ref_into(
-    enc: &mut VariantSubtreeEncoder,
-    vr: crate::model::columnar::VariantRef<'_>,
-    meta: &[u8],
-    raw: &[u8],
-    depth: usize,
-) {
-    use crate::model::columnar::VariantRef;
-    if depth >= 128 {
-        enc.mark_failed();
-        return;
-    }
-    match vr {
-        VariantRef::Array(arr) => {
-            if enc.open_container(false) {
-                for i in 0..arr.len() {
-                    if let Some(sub_raw) = arr.get_raw(i)
-                        && let Some(sub) = VariantRef::decode(meta, sub_raw)
-                    {
-                        encode_variant_ref_into(enc, sub, meta, sub_raw, depth + 1);
-                    }
-                }
-                enc.close_container();
-            }
-        }
-        VariantRef::Object(obj) => {
-            if enc.open_container(true) {
-                for i in 0..obj.len() {
-                    if let (Some(k), Some((_, sub_raw))) = (obj.get_key_at(i), obj.get_raw_at(i))
-                        && let Some(sub) = VariantRef::decode(meta, sub_raw)
-                    {
-                        enc.push_key(k);
-                        encode_variant_ref_into(enc, sub, meta, sub_raw, depth + 1);
-                    }
-                }
-                enc.close_container();
-            }
-        }
-        _ => enc.push_scalar_with(|o| o.extend_from_slice(raw)),
     }
 }
 
@@ -1674,7 +1584,12 @@ fn expand_struct_child(
         }
     }
     if !data_valid {
-        return empty_null_col(child.logical_type, rows, lease);
+        return ColumnVector::try_all_null(
+            child.logical_type,
+            rows,
+            &mut |bytes| lease.borrow_mut().grow(bytes),
+            || OrcError::OutOfMemory,
+        );
     }
     // Emit zero/empty default payloads for NULL struct rows so a large string/list/struct at
     // child row 0 is never amplified across NULL parent rows.
@@ -1830,171 +1745,8 @@ fn expand_struct_child(
     Ok(make_col_vec(lt, data, Some(final_valid)))
 }
 
-fn empty_null_col(
-    lt: LogicalType,
-    rows: usize,
-    lease: &core::cell::RefCell<BudgetLease>,
-) -> Result<ColumnVector<'static>, OrcError> {
-    let bm = ValidityBitmap::all_null(rows);
-    let data = match &lt {
-        LogicalType::Bool => ColumnData::FlatBool(try_alloc_vec(rows, 0u8, lease)?),
-        LogicalType::Int32 | LogicalType::Date32 => {
-            ColumnData::FlatI32(try_alloc_vec(rows, 0i32, lease)?)
-        }
-        LogicalType::Int64 | LogicalType::Timestamp64 { .. } => {
-            ColumnData::FlatI64(try_alloc_vec(rows, 0i64, lease)?)
-        }
-        LogicalType::UInt64 => ColumnData::FlatU64(try_alloc_vec(rows, 0u64, lease)?),
-        LogicalType::Float64 => ColumnData::FlatF64(try_alloc_vec(rows, 0.0f64, lease)?),
-        LogicalType::Decimal { precision, .. } if *precision <= 9 => {
-            ColumnData::FlatI32(try_alloc_vec(rows, 0i32, lease)?)
-        }
-        LogicalType::Decimal { precision, .. } if *precision <= 18 => {
-            ColumnData::FlatI64(try_alloc_vec(rows, 0i64, lease)?)
-        }
-        LogicalType::Decimal { .. } => ColumnData::FlatI128(try_alloc_vec(rows, 0i128, lease)?),
-        LogicalType::Utf8 | LogicalType::Binary => {
-            let bytes = rows
-                .checked_mul(core::mem::size_of::<StringView>())
-                .ok_or(OrcError::OutOfMemory)?;
-            lease.borrow_mut().grow(bytes)?;
-            let mut views = Vec::new();
-            views
-                .try_reserve_exact(rows)
-                .map_err(|_| OrcError::OutOfMemory)?;
-            views.resize(rows, StringView::new_inline(&[]));
-            ColumnData::StringView {
-                views,
-                buffers: BufferBackingList::default(),
-            }
-        }
-        LogicalType::Dict { value_type, .. } => {
-            return empty_null_col(*value_type.clone(), rows, lease);
-        }
-        LogicalType::List(inner) => ColumnData::List {
-            offsets: try_alloc_vec(rows + 1, 0u32, lease)?,
-            values: Box::new(empty_null_col(*inner.clone(), 0, lease)?),
-        },
-        LogicalType::Struct(fields) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for (n, f) in fields.iter() {
-                out.push((n.clone(), empty_null_col(f.clone(), rows, lease)?));
-            }
-            ColumnData::Struct {
-                fields: out,
-                len: rows,
-            }
-        }
-        LogicalType::Variant => {
-            let bytes = rows
-                .checked_mul(core::mem::size_of::<StringView>())
-                .ok_or(OrcError::OutOfMemory)?;
-            lease.borrow_mut().grow(bytes)?;
-            let mut views = Vec::new();
-            views
-                .try_reserve_exact(rows)
-                .map_err(|_| OrcError::OutOfMemory)?;
-            views.resize(rows, VariantColumn::null_view());
-            ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                VariantMeta::from_shared(VARIANT_EMPTY_METADATA),
-                views,
-                BufferBackingList::default(),
-            )))
-        }
-        LogicalType::Null => ColumnData::Constant {
-            value: crate::model::columnar::ScalarValue::Null,
-            len: rows,
-        },
-    };
-    Ok(make_col_vec(lt, data, Some(bm)))
-}
-
 fn gather_col(col: &ColumnVector<'static>, sel: &[u32]) -> ColumnVector<'static> {
     let mut c = col.clone();
     c.compact_by_sel(sel);
     c
-}
-
-fn slice_column_range(
-    col: &ColumnVector<'static>,
-    start: usize,
-    end: usize,
-) -> ColumnVector<'static> {
-    let len = end - start;
-    if start == 0 && end == col.len() {
-        return col.clone();
-    }
-    let validity = col
-        .validity()
-        .map(|bm| {
-            let mut out = ValidityBitmap::with_capacity(len);
-            for r in start..end {
-                out.push(bm.is_valid(r));
-            }
-            if out.all_are_valid() {
-                return ValidityBitmap::all_valid(0);
-            }
-            out
-        })
-        .filter(|bm| !bm.is_empty());
-    let data = match &col.data {
-        ColumnData::FlatBool(v) => ColumnData::FlatBool(v[start..end].to_vec()),
-        ColumnData::FlatI32(v) => ColumnData::FlatI32(v[start..end].to_vec()),
-        ColumnData::FlatI64(v) => ColumnData::FlatI64(v[start..end].to_vec()),
-        ColumnData::FlatU64(v) => ColumnData::FlatU64(v[start..end].to_vec()),
-        ColumnData::FlatI128(v) => ColumnData::FlatI128(v[start..end].to_vec()),
-        ColumnData::FlatF64(v) => ColumnData::FlatF64(v[start..end].to_vec()),
-        ColumnData::StringView { views, buffers } => ColumnData::StringView {
-            views: views[start..end].to_vec(),
-            buffers: buffers.clone(),
-        },
-        ColumnData::Dictionary { keys, values } => {
-            let sub_keys = match keys {
-                DictKeys::U16(v) => DictKeys::U16(v[start..end].to_vec()),
-                DictKeys::U32(v) => DictKeys::U32(v[start..end].to_vec()),
-            };
-            ColumnData::Dictionary {
-                keys: sub_keys,
-                values: Arc::clone(values),
-            }
-        }
-        ColumnData::Struct { fields, .. } => ColumnData::Struct {
-            fields: fields
-                .iter()
-                .map(|(n, f)| (n.clone(), slice_column_range(f, start, end)))
-                .collect(),
-            len,
-        },
-        ColumnData::List { offsets, values } => {
-            let base = offsets[start] as usize;
-            let top = offsets[end] as usize;
-            let sub_off = offsets[start..=end]
-                .iter()
-                .map(|&o| o - offsets[start])
-                .collect();
-            ColumnData::List {
-                offsets: sub_off,
-                values: Box::new(slice_column_range(values, base, top)),
-            }
-        }
-        ColumnData::Variant(vc) => {
-            let metadata = match &vc.metadata {
-                VariantMeta::Shared(a) => VariantMeta::Shared(Arc::clone(a)),
-                VariantMeta::PerRow { views, buffers } => VariantMeta::PerRow {
-                    views: views[start..end].to_vec(),
-                    buffers: buffers.clone(),
-                },
-            };
-            ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                metadata,
-                vc.values[start..end].to_vec(),
-                vc.buffers.clone(),
-            )))
-        }
-        ColumnData::Constant { value, .. } => ColumnData::Constant {
-            value: value.clone(),
-            len,
-        },
-    };
-    make_col_vec(col.logical_type.clone(), data, validity)
 }

@@ -822,6 +822,7 @@ pub mod variant_enc {
             return;
         }
         match val {
+            ScalarValue::Timestamp64 { ticks, .. } => encode_i64(out, *ticks),
             ScalarValue::List(items) => {
                 let encoded: Vec<Vec<u8>> = items
                     .iter()

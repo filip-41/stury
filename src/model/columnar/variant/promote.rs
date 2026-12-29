@@ -5,15 +5,16 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::super::builders::F64_EXACT_INT_LIMIT;
 use super::super::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
     LogicalType, ScalarValue, StringView, ValidityBitmap,
 };
 use super::column::flush_pack_buf;
 use super::{
-    F64_EXACT_INT_LIMIT, MAX_VARIANT_DEPTH, NumericDriftMode, VARIANT_EMPTY_METADATA,
-    VariantColumn, VariantMeta, VariantMetadata, VariantRef, VariantSubtreeEncoder,
-    decode_variant_framed, pack_variant_view, variant_enc,
+    MAX_VARIANT_DEPTH, NumericDriftMode, VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta,
+    VariantMetadata, VariantRef, VariantSubtreeEncoder, decode_variant_framed, pack_variant_view,
+    variant_enc,
 };
 
 /// Zero-allocation scalar payload passed into [`write_variant_scalar_inline`].
@@ -59,10 +60,15 @@ macro_rules! enc_container {
     };
 }
 
-fn append_col_row_bytes(col: &ColumnVector<'_>, row: usize, out: &mut Vec<u8>) {
+fn append_col_row_bytes(
+    col: &ColumnVector<'_>,
+    row: usize,
+    strict_decode: bool,
+    out: &mut Vec<u8>,
+) -> bool {
     if !col.is_valid(row) {
         variant_enc::encode_null(out);
-        return;
+        return true;
     }
     let dec = col.decode();
     let idx = dec.encoding.map_row(row);
@@ -71,27 +77,49 @@ fn append_col_row_bytes(col: &ColumnVector<'_>, row: usize, out: &mut Vec<u8>) {
             [] => variant_enc::encode_null(out),
             raw => out.extend_from_slice(raw),
         }
-        return;
+        return true;
     }
     if let Some(view) = dec.row_view(row) {
-        if !variant_enc::encode_value_view(out, view) {
-            if matches!(
-                view,
+        if variant_enc::encode_value_view(out, view) {
+            return true;
+        }
+        if !strict_decode {
+            match view {
+                crate::model::value_view::ValueView::Timestamp64 { ticks, .. } => {
+                    variant_enc::encode_i64(out, ticks);
+                    return true;
+                }
                 crate::model::value_view::ValueView::List(_)
-                    | crate::model::value_view::ValueView::Struct(_)
-            ) {
-                variant_enc::encode_scalar(out, &col.slice_row_typed_scalar(row));
-            } else {
-                variant_enc::encode_null(out);
+                | crate::model::value_view::ValueView::Struct(_) => {
+                    variant_enc::encode_scalar(out, &col.slice_row_typed_scalar(row));
+                    return true;
+                }
+                _ => {
+                    variant_enc::encode_null(out);
+                    return true;
+                }
             }
         }
-        return;
+        return false;
     }
-    variant_enc::encode_scalar(out, &col.slice_row_typed_scalar(row));
+    let sv = col.slice_row_typed_scalar(row);
+    if strict_decode {
+        variant_enc::encode_value_view(out, sv.as_view())
+    } else {
+        variant_enc::encode_scalar(out, &sv);
+        true
+    }
 }
 
-fn encode_variant_raw_into(enc: &mut VariantSubtreeEncoder, meta: &[u8], raw: &[u8], depth: usize) {
-    if depth >= MAX_VARIANT_DEPTH {
+fn encode_variant_raw_into(
+    enc: &mut VariantSubtreeEncoder,
+    meta: &[u8],
+    raw: &[u8],
+    depth: usize,
+    max_depth: usize,
+    strict_decode: bool,
+) {
+    if depth >= max_depth {
         enc.mark_failed();
         return;
     }
@@ -99,7 +127,18 @@ fn encode_variant_raw_into(enc: &mut VariantSubtreeEncoder, meta: &[u8], raw: &[
         Some(VariantRef::Array(arr)) => enc_container!(enc, false, {
             for i in 0..arr.len() {
                 match arr.get_raw(i) {
-                    Some(elem) => encode_variant_raw_into(enc, meta, elem, depth + 1),
+                    Some(elem) => encode_variant_raw_into(
+                        enc,
+                        meta,
+                        elem,
+                        depth + 1,
+                        max_depth,
+                        strict_decode,
+                    ),
+                    None if strict_decode => {
+                        enc.mark_failed();
+                        break;
+                    }
                     None => enc.push_scalar_with(variant_enc::encode_null),
                 }
             }
@@ -111,47 +150,71 @@ fn encode_variant_raw_into(enc: &mut VariantSubtreeEncoder, meta: &[u8], raw: &[
                     && let Some(k) = pm.get_key(fid)
                 {
                     enc.push_key(k);
-                    encode_variant_raw_into(enc, meta, vraw, depth + 1);
+                    encode_variant_raw_into(enc, meta, vraw, depth + 1, max_depth, strict_decode);
+                } else if strict_decode {
+                    enc.mark_failed();
+                    break;
                 }
             }
         }),
         Some(_) => enc.push_scalar_with(|o| o.extend_from_slice(raw)),
+        None if strict_decode => enc.mark_failed(),
         None => enc.push_scalar_with(variant_enc::encode_null),
     }
 }
 
-fn encode_scalar_into(enc: &mut VariantSubtreeEncoder, val: &ScalarValue, depth: usize) {
-    if depth >= MAX_VARIANT_DEPTH {
+pub(crate) fn encode_scalar_into(
+    enc: &mut VariantSubtreeEncoder,
+    val: &ScalarValue,
+    depth: usize,
+    max_depth: usize,
+    strict_decode: bool,
+) {
+    if depth >= max_depth {
         enc.mark_failed();
         return;
     }
     match val {
         ScalarValue::Variant(b) => match decode_variant_framed(b) {
-            Some((meta, raw)) => encode_variant_raw_into(enc, meta, raw, depth),
+            Some((meta, raw)) => {
+                encode_variant_raw_into(enc, meta, raw, depth, max_depth, strict_decode)
+            }
+            None if strict_decode => enc.mark_failed(),
             None => enc.push_scalar_with(variant_enc::encode_null),
         },
         ScalarValue::List(items) => enc_container!(enc, false, {
             for it in items {
-                encode_scalar_into(enc, it, depth + 1);
+                encode_scalar_into(enc, it, depth + 1, max_depth, strict_decode);
             }
         }),
         ScalarValue::Struct(fields) => enc_container!(enc, true, {
             for (name, v) in fields {
                 enc.push_key(name.as_bytes());
-                encode_scalar_into(enc, v, depth + 1);
+                encode_scalar_into(enc, v, depth + 1, max_depth, strict_decode);
             }
         }),
+        _ if strict_decode => {
+            let mut ok = true;
+            enc.push_scalar_with(|o| {
+                ok = variant_enc::encode_value_view(o, val.as_view());
+            });
+            if !ok {
+                enc.mark_failed();
+            }
+        }
         _ => enc.push_scalar_with(|o| variant_enc::encode_scalar(o, val)),
     }
 }
 
-fn encode_col_row_into(
+pub(crate) fn encode_col_row_into(
     enc: &mut VariantSubtreeEncoder,
     col: &ColumnVector<'_>,
     row: usize,
     depth: usize,
+    max_depth: usize,
+    strict_decode: bool,
 ) {
-    if depth >= MAX_VARIANT_DEPTH {
+    if depth >= max_depth {
         enc.mark_failed();
         return;
     }
@@ -163,22 +226,35 @@ fn encode_col_row_into(
         ColumnData::Struct { fields, .. } => enc_container!(enc, true, {
             for (name, fcol) in fields {
                 enc.push_key(name.as_bytes());
-                encode_col_row_into(enc, fcol, row, depth + 1);
+                encode_col_row_into(enc, fcol, row, depth + 1, max_depth, strict_decode);
             }
         }),
         ColumnData::List { offsets, values } => enc_container!(enc, false, {
             for idx in offsets[row] as usize..offsets[row + 1] as usize {
-                encode_col_row_into(enc, values, idx, depth + 1);
+                encode_col_row_into(enc, values, idx, depth + 1, max_depth, strict_decode);
             }
         }),
-        ColumnData::Variant(v) => {
-            encode_variant_raw_into(enc, v.metadata.meta_for_row(row), v.raw_value(row), depth);
-        }
+        ColumnData::Variant(v) => encode_variant_raw_into(
+            enc,
+            v.metadata.meta_for_row(row),
+            v.raw_value(row),
+            depth,
+            max_depth,
+            strict_decode,
+        ),
         ColumnData::Dictionary { keys, values } => {
-            encode_col_row_into(enc, values, keys.get(row), depth);
+            encode_col_row_into(enc, values, keys.get(row), depth, max_depth, strict_decode);
         }
-        ColumnData::Constant { value, .. } => encode_scalar_into(enc, value, depth),
-        _ => enc.push_scalar_with(|o| append_col_row_bytes(col, row, o)),
+        ColumnData::Constant { value, .. } => {
+            encode_scalar_into(enc, value, depth, max_depth, strict_decode)
+        }
+        _ => {
+            let mut ok = true;
+            enc.push_scalar_with(|o| ok = append_col_row_bytes(col, row, strict_decode, o));
+            if strict_decode && !ok {
+                enc.mark_failed();
+            }
+        }
     }
 }
 
@@ -270,11 +346,13 @@ fn encode_col_to_variant<'src>(
         if skip_row == Some(r) || !col.is_valid(r) {
             p.vc.push_null_row();
         } else if use_subtree {
-            p.push_subtree(r, |e| encode_col_row_into(e, col, r, 0));
+            p.push_subtree(r, |e| {
+                encode_col_row_into(e, col, r, 0, MAX_VARIANT_DEPTH, false)
+            });
         } else {
             let mut raw = core::mem::take(&mut p.scratch);
             raw.clear();
-            append_col_row_bytes(col, r, &mut raw);
+            append_col_row_bytes(col, r, false, &mut raw);
             p.push_raw(r, None, &raw);
             p.scratch = raw;
         }
@@ -296,7 +374,9 @@ pub(crate) fn variant_column_from_scalars(scalars: &[ScalarValue]) -> VariantCol
                 None => p.vc.push_null_row(),
             },
             other if scalar_uses_subtree_encoder(other) => {
-                p.push_subtree(r, |e| encode_scalar_into(e, other, 0));
+                p.push_subtree(r, |e| {
+                    encode_scalar_into(e, other, 0, MAX_VARIANT_DEPTH, false)
+                });
             }
             other => {
                 let mut raw = core::mem::take(&mut p.scratch);
@@ -731,7 +811,7 @@ fn col_to_variant_column<'src>(
         if scalar_uses_subtree_encoder(value) {
             let (mut enc, mut meta, mut raw) =
                 (VariantSubtreeEncoder::new(), Vec::new(), Vec::new());
-            encode_scalar_into(&mut enc, value, 0);
+            encode_scalar_into(&mut enc, value, 0, MAX_VARIANT_DEPTH, false);
             return if enc.finish_into(&mut meta, &mut raw) {
                 pack_const(meta, &raw, *len)
             } else {

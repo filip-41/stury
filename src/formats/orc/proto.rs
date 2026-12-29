@@ -470,68 +470,55 @@ impl<'a> PbReader<'a> {
             .ok_or(OrcError::Corrupt("truncated protobuf fixed64"))
     }
 
+    fn read_packed_varint<T: TryFrom<u64>>(
+        &mut self,
+        wire: u8,
+        out: &mut Vec<T>,
+        cap: usize,
+        err_msg: &'static str,
+    ) -> Result<(), OrcError> {
+        let push = |out: &mut Vec<T>, raw: u64| -> Result<(), OrcError> {
+            if out.len() >= cap {
+                return Err(OrcError::Corrupt("ORC metadata list exceeds limit"));
+            }
+            out.push(T::try_from(raw).map_err(|_| OrcError::Corrupt(err_msg))?);
+            Ok(())
+        };
+        match wire {
+            0 => {
+                let v = self.read_varint()?;
+                push(out, v)
+            }
+            2 => {
+                let mut sr = PbReader::new(self.read_bytes()?);
+                while !sr.is_eof() {
+                    let v = sr.read_varint()?;
+                    push(out, v)?;
+                }
+                Ok(())
+            }
+            _ => Err(OrcError::Corrupt(err_msg)),
+        }
+    }
+
+    #[inline]
     fn read_packed_u32(
         &mut self,
         wire: u8,
         out: &mut Vec<u32>,
         cap: usize,
     ) -> Result<(), OrcError> {
-        match wire {
-            0 => {
-                if out.len() >= cap {
-                    return Err(OrcError::Corrupt("ORC metadata list exceeds limit"));
-                }
-                let v = u32::try_from(self.read_varint()?)
-                    .map_err(|_| OrcError::Corrupt("protobuf uint32 overflow"))?;
-                out.push(v);
-                Ok(())
-            }
-            2 => {
-                let mut sr = PbReader::new(self.read_bytes()?);
-                while !sr.is_eof() {
-                    if out.len() >= cap {
-                        return Err(OrcError::Corrupt("ORC metadata list exceeds limit"));
-                    }
-                    let v = u32::try_from(sr.read_varint()?)
-                        .map_err(|_| OrcError::Corrupt("protobuf uint32 overflow"))?;
-                    out.push(v);
-                }
-                Ok(())
-            }
-            _ => Err(OrcError::Corrupt(
-                "unexpected protobuf wire type for uint32",
-            )),
-        }
+        self.read_packed_varint(wire, out, cap, "invalid protobuf uint32")
     }
 
+    #[inline]
     fn read_packed_u64(
         &mut self,
         wire: u8,
         out: &mut Vec<u64>,
         cap: usize,
     ) -> Result<(), OrcError> {
-        match wire {
-            0 => {
-                if out.len() >= cap {
-                    return Err(OrcError::Corrupt("ORC metadata list exceeds limit"));
-                }
-                out.push(self.read_varint()?);
-                Ok(())
-            }
-            2 => {
-                let mut sr = PbReader::new(self.read_bytes()?);
-                while !sr.is_eof() {
-                    if out.len() >= cap {
-                        return Err(OrcError::Corrupt("ORC metadata list exceeds limit"));
-                    }
-                    out.push(sr.read_varint()?);
-                }
-                Ok(())
-            }
-            _ => Err(OrcError::Corrupt(
-                "unexpected protobuf wire type for uint64",
-            )),
-        }
+        self.read_packed_varint(wire, out, cap, "invalid protobuf uint64")
     }
 
     #[inline]

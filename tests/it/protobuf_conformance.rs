@@ -469,3 +469,20 @@ fn cli_proto_roundtrip_and_zero_default_omission() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn extract_proto_imports_handles_modifiers_concat_and_non_string() {
+    use stury::formats::protobuf::extract_proto_imports;
+    let src = r#"
+        syntax = "proto3";
+        import "a.proto";
+        import public "b/" "c.proto";
+        import weak "d.proto";
+        import import "e.proto";
+        import not_a_string;
+        import public
+        message M {}
+    "#;
+    let imports = extract_proto_imports(src, 16).unwrap();
+    assert_eq!(imports, vec!["a.proto", "b/c.proto", "d.proto", "e.proto"]);
+}

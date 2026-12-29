@@ -24,7 +24,7 @@ use crate::model::{
     SourceErrorKind, node_flags, unescape_json_string,
 };
 
-const F64_EXACT_INT_LIMIT: u64 = 1u64 << 53;
+use super::builders::F64_EXACT_INT_LIMIT;
 const MAX_TRIE_ENTRIES: usize = 0x7FFE;
 const NO_MATCH: u16 = 0xFFFF;
 const NODE_BIT: u16 = 0x8000;

@@ -481,116 +481,29 @@ pub fn parse_proto_named_with_resolver(
     Ok(builder.schema)
 }
 
-/// Strips `//` and `/* ... */` comments from a `.proto` source while preserving string literals.
-fn strip_proto_comments(src: &str) -> String {
-    let b = src.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
-            out.push(b' ');
-        } else if matches!(b[i], b'"' | b'\'') {
-            let q = b[i];
-            out.push(q);
-            i += 1;
-            while i < b.len() {
-                let c = b[i];
-                out.push(c);
-                i += 1;
-                if c == b'\\' && i < b.len() {
-                    out.push(b[i]);
-                    i += 1;
-                } else if c == q {
-                    break;
-                }
-            }
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
-}
-
-/// Extracts all `import [public|weak] "..."` paths from a `.proto` source after stripping comments.
+/// Extracts all `import [public|weak] "..."` paths from a `.proto` source using the main `Lexer`.
 pub fn extract_proto_imports(src: &str, max_queue: usize) -> Result<Vec<String>, ProtobufError> {
-    let clean = strip_proto_comments(src);
-    let b = clean.as_bytes();
+    let mut lex = Lexer::new(src);
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < b.len() {
-        if matches!(b[i], b'"' | b'\'') {
-            let q = b[i];
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i += 2;
-                } else if b[i] == q {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
+    while let Some(tok) = lex.next()? {
+        if !matches!(tok, Tok::Ident(ref s) if s == "import") {
             continue;
         }
-        if b[i..].starts_with(b"import")
-            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-            && b.get(i + 6)
-                .is_some_and(|&c| c.is_ascii_whitespace() || matches!(c, b'"' | b'\''))
-        {
-            i += 6;
-            while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if b[i..].starts_with(b"public")
-                && b.get(i + 6)
-                    .is_some_and(|&c| c.is_ascii_whitespace() || matches!(c, b'"' | b'\''))
-            {
-                i += 6;
-            } else if b[i..].starts_with(b"weak")
-                && b.get(i + 4)
-                    .is_some_and(|&c| c.is_ascii_whitespace() || matches!(c, b'"' | b'\''))
-            {
-                i += 4;
-            }
-            while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if let Some(&q @ (b'"' | b'\'')) = b.get(i) {
-                let start = i + 1;
-                i += 1;
-                while i < b.len() && b[i] != q {
-                    if b[i] == b'\\' {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
+        if matches!(lex.peek()?.and_then(Tok::as_ident), Some("public" | "weak")) {
+            lex.next()?;
+        }
+        if matches!(lex.peek()?, Some(Tok::Str(_))) {
+            let bytes = lex.expect_bytes()?;
+            if let Ok(path) = String::from_utf8(bytes) {
+                if out.len() >= max_queue {
+                    return Err(ProtobufError::LimitExceeded(
+                        lex.pos as u64,
+                        "too many queued proto imports",
+                    ));
                 }
-                if i < b.len() {
-                    if out.len() >= max_queue {
-                        return Err(ProtobufError::LimitExceeded(
-                            i as u64,
-                            "too many queued proto imports",
-                        ));
-                    }
-                    out.push(clean[start..i].to_string());
-                    i += 1;
-                    continue;
-                }
+                out.push(path);
             }
         }
-        i += 1;
     }
     Ok(out)
 }

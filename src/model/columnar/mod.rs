@@ -12,6 +12,8 @@ mod batch;
 #[cfg(feature = "__columnar")]
 mod bitmap;
 #[cfg(feature = "__columnar")]
+pub(crate) mod builders;
+#[cfg(feature = "__columnar")]
 pub(crate) mod decoded;
 #[cfg(feature = "__columnar")]
 mod dynamic_filter;
@@ -85,7 +87,9 @@ pub use predicate::{
 };
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
-pub(crate) use predicate::{cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match};
+pub(crate) use predicate::{
+    cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match, eval_stats_op_may_match,
+};
 #[cfg(feature = "__columnar")]
 pub use project_sink::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
