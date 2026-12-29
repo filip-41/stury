@@ -56,10 +56,18 @@ pub use infer::infer_batches;
 #[cfg(feature = "schema-tools")]
 pub use infer::{
     DEFAULT_INFER_SEED, DEFAULT_MAX_ACTIVE_PATHS, DEFAULT_MAX_BYTES, InferOptions, PathStats,
-    SchemaInferrer, infer_json, infer_json_two_pass, infer_ndjson_two_pass, infer_tape,
+    PathStatsSnapshot, SchemaInferrer, infer_json, infer_json_two_pass, infer_ndjson_two_pass,
+    infer_tape,
 };
-#[cfg(any(test, feature = "fmt-xml"))]
+#[cfg(any(
+    test,
+    feature = "fmt-xml",
+    feature = "schema-tools",
+    all(feature = "cst", feature = "fmt-json")
+))]
 pub(crate) use ir::Constraint;
+#[cfg(feature = "schema-tools")]
+pub(crate) use ir::SchemaType;
 pub use ir::{
     Decimal128, ExecTier, NodeMeta, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId,
     StringFormat, SymbolId, SymbolPool,

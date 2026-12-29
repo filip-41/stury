@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "cst", feature = "fmt-json"))]
+pub mod anonymize;
 #[cfg(feature = "cst")]
 pub mod diff;
 #[cfg(feature = "cst")]
@@ -15,3 +17,5 @@ pub mod query;
 pub mod schema;
 #[cfg(feature = "dbsty")]
 pub mod store;
+#[cfg(feature = "schema-tools")]
+pub mod synth;

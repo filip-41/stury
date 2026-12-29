@@ -140,6 +140,30 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 ));
             }
         }
+        Subcommand::Anonymize => {
+            ban!("'anonymize'":
+                o.in_place => "--in-place";
+                o.check => "--check";
+                o.diff_preview => "--diff";
+            );
+            deny! {
+                o.anon_emit_map => "--emit-map is refused: reversible mapping vaults are not supported by stury anonymize";
+            }
+        }
+        Subcommand::Synth => {
+            ban!("'synth'":
+                o.in_place => "--in-place";
+                o.check => "--check";
+                o.diff_preview => "--diff";
+            );
+            conflicts! {
+                o.schema_path.is_some() && o.synth_sketch.is_some() => ("--schema", "--sketch");
+                o.schema_path.is_some() && o.synth_sample.is_some() => ("--schema", "--sample");
+                o.synth_sketch.is_some() && o.synth_sample.is_some() => ("--sketch", "--sample");
+                o.synth_emit_sketch.is_some() && o.schema_path.is_some() => ("--emit-sketch", "--schema");
+                o.synth_emit_sketch.is_some() && o.synth_sketch.is_some() => ("--emit-sketch", "--sketch");
+            }
+        }
         Subcommand::Db(None) => {
             return Err(uerr(
                 "db requires a subcommand (init, import, export, search, get, delete, drop, compact, verify, status, index)",
@@ -253,6 +277,27 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             || o.merge_enable_lua || o.merge_formats.is_some() || o.merge_driver_name.is_some()
             || o.merge_stury_bin.is_some())
             => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--ours/--theirs/--git/--install-git/--uninstall-git/--global/--repo-attributes/--dry-run/--enable-xml/--enable-lua/--formats/--driver-name/--stury-bin are only supported with 'merge'";
+        o.subcommand != Subcommand::Anonymize && (o.anon_key_env.is_some()
+            || o.anon_key_file.is_some() || o.anon_secret_key.is_some()
+            || o.anon_salt_key.is_some() || !o.anon_rules.is_empty()
+            || o.anon_rules_file.is_some() || o.anon_per_field
+            || o.anon_preserve_prefix.is_some() || o.anon_full_ip_space
+            || o.anon_phone_full_hash || o.anon_per_entity_shift.is_some()
+            || o.anon_detect || o.anon_detect_only || o.anon_emit_map
+            || o.anon_report_file.is_some())
+            => "--key-env/--key-file/--secret-key/--salt-key/--rule/--rules/--per-field/--preserve-prefix/--full-ip-space/--phone-full-hash/--per-entity-shift/--detect/--detect-only/--emit-map/--report-file are only supported with 'anonymize'";
+        o.subcommand != Subcommand::Synth && (o.synth_sample.is_some()
+            || o.synth_sketch.is_some() || o.synth_emit_sketch.is_some()
+            || o.synth_include_kll || o.synth_include_categories
+            || o.synth_rows.is_some() || o.synth_max_rows.is_some()
+            || o.synth_max_output_bytes.is_some() || o.synth_max_array_len.is_some()
+            || o.synth_max_map_entries.is_some() || o.synth_max_string_len.is_some()
+            || o.synth_max_pattern_steps.is_some() || o.synth_max_ref_expansions.is_some()
+            || o.synth_fallback_pattern.is_some())
+            => "--sample/--sketch/--emit-sketch/--include-kll/--include-categories/--rows/--max-rows/--max-output-bytes/--max-array-len/--max-map-entries/--max-string-len/--max-pattern-steps/--max-ref-expansions/--fallback-pattern are only supported with 'synth'";
+        !matches!(o.subcommand, Subcommand::Anonymize | Subcommand::Synth)
+            && o.seed.is_some()
+            => "--seed is only supported with 'anonymize' or 'synth'";
         o.canonical_jcs && o.to.is_some_and(|t| t != OutputFormat::Format(FormatId::Json))
             => "--canonical-jcs requires JSON output (--to json or --to json:jcs)";
         o.all_sheets && o.sheet.is_some() => "--all-sheets and --sheet cannot be combined";
@@ -366,9 +411,13 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         Subcommand::Db(Some(DbSubcmd::Index(Some(DbIndexSubcmd::Create))))
     );
     deny! {
-        o.schema_path.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Lsp) => "--schema is only supported with 'check'/'validate' or 'lsp'";
+        o.schema_path.is_some()
+            && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Lsp | Subcommand::Anonymize | Subcommand::Synth)
+            => "--schema is only supported with 'check'/'validate', 'lsp', 'anonymize', or 'synth'";
         !is_schema && has_sf => "schema option requires 'stury schema <subcmd>'";
-        o.schema_json.is_some() && !is_schema && !(o.subcommand == Subcommand::Validate && o.schema_path.is_some()) => "--format requires 'check --schema' or 'schema'";
+        o.schema_json.is_some()
+            && !(is_schema || (o.subcommand == Subcommand::Validate && o.schema_path.is_some()))
+            => "--format requires 'check --schema' or 'schema'";
         o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)) | Subcommand::Outline) => "--budget/--budget-bytes is only supported with 'outline' or 'db compact'";
         (o.search_limit.is_some() || o.search_require_all) && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Search))) => "--limit/--require-all are only supported with 'db search'";
         o.budget_tokens.is_some() && o.subcommand != Subcommand::Outline => "--budget-tokens is only supported with 'outline'";

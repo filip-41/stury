@@ -923,13 +923,14 @@ impl CollapsingStore {
             r.u32("").ok()? as i32,
             r.u32("").ok()? as usize,
         );
-        if len > DDSKETCH_MAX_BINS || len > r.remaining() / 8 {
+        if !(8..=DDSKETCH_MAX_BINS).contains(&max_bins) || len > max_bins || len > r.remaining() / 8
+        {
             return None;
         }
         let counts: Vec<u64> = (0..len).map(|_| r.u64("").ok()).collect::<Option<_>>()?;
         let total = counts.iter().copied().fold(0u64, u64::saturating_add);
         Some(Self {
-            max_bins: max_bins.max(8),
+            max_bins,
             offset,
             counts,
             total,
@@ -1024,14 +1025,17 @@ impl DdSketch {
             return None;
         }
         let rank = ((q.clamp(0.0, 1.0) * (total as f64)) as u64).clamp(1, total);
-        if rank <= self.neg.total {
-            return Some(-self.index_to_value(self.neg.key_at_rank(self.neg.total - rank + 1)));
-        }
-        let after_neg = rank - self.neg.total;
-        if after_neg <= self.zero_count {
-            return Some(0.0);
-        }
-        Some(self.index_to_value(self.pos.key_at_rank(after_neg - self.zero_count)))
+        let val = if rank <= self.neg.total {
+            -self.index_to_value(self.neg.key_at_rank(self.neg.total - rank + 1))
+        } else {
+            let after_neg = rank - self.neg.total;
+            if after_neg <= self.zero_count {
+                0.0
+            } else {
+                self.index_to_value(self.pos.key_at_rank(after_neg - self.zero_count))
+            }
+        };
+        val.is_finite().then_some(val)
     }
 
     /// Returns estimated heap bytes occupied by this sketch.
@@ -1049,7 +1053,11 @@ impl DdSketch {
     }
 
     fn decode_reader(r: &mut LeCursor<'_>) -> Option<Self> {
-        let mut out = Self::new(f64::from_bits(r.u64("").ok()?));
+        let alpha = f64::from_bits(r.u64("").ok()?);
+        if !(alpha.is_finite() && alpha > 1e-6 && alpha < 0.99) {
+            return None;
+        }
+        let mut out = Self::new(alpha);
         out.zero_count = r.u64("").ok()?;
         out.pos = CollapsingStore::decode(r)?;
         out.neg = CollapsingStore::decode(r)?;
@@ -1193,5 +1201,56 @@ mod tests {
         sat.zero_count = u64::MAX;
         sat.update(5.0);
         assert_eq!(sat.count(), u64::MAX);
+    }
+
+    #[test]
+    fn ddsketch_decode_rejects_oom_bombs_bad_alpha_and_nonfinite_quantile() {
+        let encode_raw = |alpha: f64, pos_max_bins: u32, pos_offset: i32, pos_counts: &[u64]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&alpha.to_bits().to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&pos_max_bins.to_le_bytes());
+            buf.extend_from_slice(&pos_offset.to_le_bytes());
+            buf.extend_from_slice(&(pos_counts.len() as u32).to_le_bytes());
+            for &c in pos_counts {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            // empty neg store
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf
+        };
+
+        // Invalid max_bins (< 8, > DDSKETCH_MAX_BINS, or len > max_bins).
+        assert!(DdSketch::decode(&encode_raw(0.01, 0, 0, &[])).is_none());
+        assert!(DdSketch::decode(&encode_raw(0.01, 7, 0, &[])).is_none());
+        assert!(DdSketch::decode(&encode_raw(0.01, u32::MAX, 0, &[])).is_none());
+        assert!(
+            DdSketch::decode(&encode_raw(0.01, (DDSKETCH_MAX_BINS as u32) + 1, 0, &[])).is_none()
+        );
+        assert!(DdSketch::decode(&encode_raw(0.01, 8, 0, &[1; 9])).is_none());
+
+        // Invalid alpha values must be rejected, not silently rewritten to 0.01.
+        for bad_alpha in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.01,
+            1e-7,
+            1e-6,
+            0.99,
+            0.999,
+        ] {
+            assert!(
+                DdSketch::decode(&encode_raw(bad_alpha, 8, 0, &[])).is_none(),
+                "bad_alpha={bad_alpha}"
+            );
+        }
+
+        // Valid decode with extreme offset overflowing exp() returns None from quantile().
+        let overflow_sk = DdSketch::decode(&encode_raw(0.01, 8, i32::MAX, &[1])).unwrap();
+        assert_eq!(overflow_sk.quantile(0.5), None);
     }
 }

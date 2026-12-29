@@ -54,6 +54,14 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
         "outline",
         "Budget-bounded structural outline with copyable paths",
     ),
+    (
+        "anonymize",
+        "Keyed deterministic pseudonymization and heuristic sanitization",
+    ),
+    (
+        "synth",
+        "Deterministic synthetic data generation from schemas or sketches",
+    ),
     ("schema", "Infer, impact, migrate, or codegen schemas"),
     (
         "config",
@@ -355,6 +363,108 @@ const FLAGS: &[FlagSpec] = &[
         "Maximum open LSP document size in bytes"
     ),
     flag!("max-docs", Any, "Maximum simultaneously open LSP documents"),
+    flag!(
+        "key-env",
+        Any,
+        "Environment variable containing anonymization key"
+    ),
+    flag!(
+        "key-file",
+        File,
+        "File containing anonymization key (<= 4 KiB)"
+    ),
+    flag!(
+        "secret-key",
+        Any,
+        "Inline anonymization key (warns about shell exposure)"
+    ),
+    flag!(
+        "seed",
+        Any,
+        "Deterministic PRNG seed for synth or seeded-test anonymize"
+    ),
+    flag!("salt-key", Any, "Rotate HMAC scope tag"),
+    flag!("rule", Any, "Inline anonymization rule PATH=CLASS"),
+    flag!("rules", File, "TOML file containing anonymization rules"),
+    flag!("per-field", "Scope HMAC tags per field path"),
+    flag!(
+        "preserve-prefix",
+        Any,
+        "Preserve top N IPv4 CIDR prefix bits"
+    ),
+    flag!(
+        "full-ip-space",
+        "Map IPv4 across full space instead of TEST-NET"
+    ),
+    flag!(
+        "phone-full-hash",
+        "Hash full phone digits instead of NA 555-01xx"
+    ),
+    flag!(
+        "per-entity-shift",
+        Any,
+        "Derive per-entity date shift from field"
+    ),
+    flag!("detect", "Opt-in heuristic PII field detection"),
+    flag!("detect-only", "Emit heuristic PII detection counts only"),
+    flag!("emit-map", "Refused (reversible mapping vault unsupported)"),
+    flag!(
+        "report-file",
+        File,
+        "Write JSON audit report to PATH or '-'"
+    ),
+    flag!(
+        "sample",
+        File,
+        "Sample input file for synth profile inference"
+    ),
+    flag!("sketch", File, "STSP sketch profile input for synth"),
+    flag!(
+        "emit-sketch",
+        File,
+        "Write privacy-aware STSP sketch profile"
+    ),
+    flag!(
+        "include-kll",
+        "Include raw numeric KLL samples in emitted sketch"
+    ),
+    flag!(
+        "include-categories",
+        "Include raw string categories in emitted sketch"
+    ),
+    flag!("rows", Any, "Number of synthetic rows to generate"),
+    flag!("max-rows", Any, "Maximum allowed synthetic rows"),
+    flag!(
+        "max-output-bytes",
+        Any,
+        "Maximum allowed synthetic output bytes"
+    ),
+    flag!("max-array-len", Any, "Maximum generated array length"),
+    flag!(
+        "max-map-entries",
+        Any,
+        "Maximum generated object member count"
+    ),
+    flag!(
+        "max-string-len",
+        Any,
+        "Maximum generated string length in bytes"
+    ),
+    flag!(
+        "max-pattern-steps",
+        Any,
+        "Maximum regex pattern expansion steps"
+    ),
+    flag!(
+        "max-ref-expansions",
+        Any,
+        "Maximum $ref expansions per synthetic row"
+    ),
+    flag!(
+        "fallback-pattern",
+        Any,
+        "Safe ASCII fallback for unsupported regex patterns"
+    ),
     flag!("schema", File, "Schema file for check"),
     flag!("dialect", Any, "Schema dialect (json-schema, sql-ddl, xsd)"),
     flag!("two-pass", "Run two-pass schema inference"),

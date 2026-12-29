@@ -628,7 +628,7 @@ fn hmac<const B: usize, const D: usize>(
 /// Computes the RFC 2104 HMAC-SHA256 digest of `data` using `key`.
 #[must_use]
 pub(crate) fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
-    hmac::<64, 32>(key, data, sha256_bytes)
+    crate::io::checksum::hmac_sha256(key, data)
 }
 
 /// Computes the RFC 2104 HMAC-SHA512 digest of `data` using `key`.

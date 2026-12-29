@@ -120,6 +120,7 @@ impl CstEditDriver for PropertiesCstAdapter {
         fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> { super::parse_properties_cst_with_options(src, self.options()) }
         fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> { super::validate_with_options(bytes, self.options()) }
         fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { super::project_properties_tape_with_options(tree, self.options()) }
+        fn project_tape_all_keys<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> { let mut opts = self.options(); opts.duplicates = crate::model::format::Duplicates::All; super::project_properties_tape_with_options(tree, opts) }
         fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> { root_value_node(tree) }
         fn delete(&self, tree: &mut CstTree, target: ChildId, policy: CommentPolicy) -> Result<DeleteOutcome, EE> { kv_delete_member(tree, target, policy) }
         fn reorder(&self, tree: &mut CstTree, container: ChildId, new_order: &[usize]) -> Result<(), EE> { kv_reorder_members(tree, container, new_order, ensure_node_nl_prop) }

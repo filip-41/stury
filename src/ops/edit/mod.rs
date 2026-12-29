@@ -567,6 +567,22 @@ impl EditSession {
         driver.project_tape(&self.tree)
     }
 
+    /// Projects a [`TreeTape`], optional [`TreeFacts`], and [`TapeProvenance`] map from the live
+    /// CST while retaining all duplicate keys (for formats that otherwise deduplicate on projection).
+    pub fn project_tape_all_keys(
+        &self,
+    ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+        #[cfg(feature = "fmt-html")]
+        if let Some(ref hs) = self.html {
+            let (tape, facts) = crate::formats::html::parse_html(hs.editor.source())
+                .map_err(|_| EditError::SyntaxError)?;
+            let prov = crate::formats::html::cst::build_html_tape_provenance(&tape, &self.tree);
+            return Ok((tape, facts, prov));
+        }
+        let driver = self.driver.ok_or(EditError::InvalidTarget)?;
+        driver.project_tape_all_keys(&self.tree)
+    }
+
     /// Resolves a [`TapeProvenance`] handle to a live CST [`ChildId`] for read-only inspection.
     pub fn resolve_provenance(&self, entry: TapeProvenance) -> Result<ChildId, EditError> {
         path::resolve_provenance_read(&self.tree, entry)

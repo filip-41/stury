@@ -1,6 +1,7 @@
 //! Thin `lexopt`-powered CLI shell routing queries, validation, inspection, formatting,
 //! diff/merge, and lossless edits into `stury`.
 
+pub(crate) mod anonymize;
 pub(crate) mod args;
 pub(crate) mod baseline;
 pub(crate) mod cancel;
@@ -34,6 +35,7 @@ pub(crate) mod serve;
 pub(crate) mod sq;
 pub(crate) mod sql;
 pub(crate) mod subcmd;
+pub(crate) mod synth;
 pub(crate) mod table;
 pub(crate) mod walk;
 pub(crate) mod xinclude;
@@ -210,6 +212,8 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Merge => subcmd::run_merge(&opts),
         Subcommand::Inspect => inspect::run_inspect(&opts, cfg.as_ref()),
         Subcommand::Outline => outline::run_outline(&opts, cfg.as_ref()),
+        Subcommand::Anonymize => anonymize::run_anonymize(&opts),
+        Subcommand::Synth => synth::run_synth(&opts),
         Subcommand::Db(Some(db_sub)) => db::run_db(&opts, db_sub),
         Subcommand::Db(None) => unreachable!("validated in args::validate_option_matrix"),
         Subcommand::Schema(Some(schema_sub)) => schema::run_schema(&opts, schema_sub),

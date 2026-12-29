@@ -337,6 +337,8 @@ fn handle_positional(
             "merge" => Some(Subcommand::Merge),
             "inspect" => Some(Subcommand::Inspect),
             "outline" => Some(Subcommand::Outline),
+            "anonymize" => Some(Subcommand::Anonymize),
+            "synth" => Some(Subcommand::Synth),
             "config" => Some(Subcommand::Config(ConfigSubcmd::Show)),
             "db" => Some(Subcommand::Db(None)),
             "schema" => Some(Subcommand::Schema(None)),
@@ -447,7 +449,9 @@ fn handle_positional(
         | Subcommand::Diff
         | Subcommand::Merge
         | Subcommand::Inspect
-        | Subcommand::Outline => o.files.push(s),
+        | Subcommand::Outline
+        | Subcommand::Anonymize
+        | Subcommand::Synth => o.files.push(s),
         Subcommand::Query | Subcommand::Edit | Subcommand::Patch => {
             if o.subcommand == Subcommand::Query && o.repl {
                 o.files.push(s);
@@ -1107,6 +1111,59 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("no-formatting") => o.lsp_no_formatting = true,
             Long("max-doc-bytes") => set_pos!(lsp_max_doc_bytes, "--max-doc-bytes"),
             Long("max-docs") => set_pos!(lsp_max_docs, "--max-docs"),
+            Long("key-env") => set_str!(anon_key_env, "--key-env"),
+            Long("key-file") => set_str!(anon_key_file, "--key-file"),
+            Long("secret-key") => set_str!(anon_secret_key, "--secret-key"),
+            Long("seed") => {
+                let s: u64 = parse_nonneg(&mut p, "--seed")?;
+                o.seed = Some(s);
+            }
+            Long("salt-key") => set_str!(anon_salt_key, "--salt-key"),
+            Long("rule") => o.anon_rules.push(next_val(&mut p, "--rule")?),
+            Long("rules") => set_str!(anon_rules_file, "--rules"),
+            Long("per-field") => o.anon_per_field = true,
+            Long("preserve-prefix") => {
+                let bits: u8 = parse_nonneg(&mut p, "--preserve-prefix")?;
+                if bits > 32 {
+                    return Err(uerr(format!(
+                        "--preserve-prefix: must be in 0..=32, got {bits}"
+                    )));
+                }
+                o.anon_preserve_prefix = Some(bits);
+            }
+            Long("full-ip-space") => o.anon_full_ip_space = true,
+            Long("phone-full-hash") => o.anon_phone_full_hash = true,
+            Long("per-entity-shift") => set_str!(anon_per_entity_shift, "--per-entity-shift"),
+            Long("detect") => o.anon_detect = true,
+            Long("detect-only") => o.anon_detect_only = true,
+            Long("emit-map") => o.anon_emit_map = true,
+            Long("report-file") => set_str!(anon_report_file, "--report-file"),
+            Long("sample") => set_str!(synth_sample, "--sample"),
+            Long("sketch") => set_str!(synth_sketch, "--sketch"),
+            Long("emit-sketch") => set_str!(synth_emit_sketch, "--emit-sketch"),
+            Long("include-kll") => o.synth_include_kll = true,
+            Long("include-categories") => o.synth_include_categories = true,
+            Long("rows") => o.synth_rows = Some(parse_nonneg(&mut p, "--rows")?),
+            Long("max-rows") => o.synth_max_rows = Some(parse_nonneg(&mut p, "--max-rows")?),
+            Long("max-output-bytes") => {
+                o.synth_max_output_bytes = Some(parse_pos(&mut p, "--max-output-bytes")?);
+            }
+            Long("max-array-len") => {
+                o.synth_max_array_len = Some(parse_nonneg(&mut p, "--max-array-len")?);
+            }
+            Long("max-map-entries") => {
+                o.synth_max_map_entries = Some(parse_nonneg(&mut p, "--max-map-entries")?);
+            }
+            Long("max-string-len") => {
+                o.synth_max_string_len = Some(parse_nonneg(&mut p, "--max-string-len")?);
+            }
+            Long("max-pattern-steps") => {
+                o.synth_max_pattern_steps = Some(parse_pos(&mut p, "--max-pattern-steps")?);
+            }
+            Long("max-ref-expansions") => {
+                o.synth_max_ref_expansions = Some(parse_pos(&mut p, "--max-ref-expansions")?);
+            }
+            Long("fallback-pattern") => set_str!(synth_fallback_pattern, "--fallback-pattern"),
             Long(f @ ("budget-bytes" | "budget")) => {
                 let flag = if f == "budget" {
                     "--budget"

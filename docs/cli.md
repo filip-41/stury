@@ -47,13 +47,15 @@ stury db index create <DB_DIR> <TABLE> <NAME> --cols COL[,COL...] [--unique|--se
 stury db index list <DB_DIR> [TABLE]
 stury db index drop <DB_DIR> <NAME>
 
+stury anonymize [OPTIONS] [FILE]
+stury synth [OPTIONS]
 stury config [show|validate|schema] [OPTIONS]
 stury repl [OPTIONS] [FILE]
 stury serve <--stdio|--socket PATH> [OPTIONS]
 stury mcp [OPTIONS]
 stury lsp [--stdio] [--schema PATH] [OPTIONS]
 stury completions <bash|zsh|fish|powershell|elvish> [-o FILE]
-stury help [SUBCOMMAND|config|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|ci|streaming|joins|follow|lsp|exit-codes|all]
+stury help [SUBCOMMAND|anonymize|synth|config|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|ci|streaming|joins|follow|lsp|exit-codes|all]
 stury help <db|schema> <SUBCMD>
 stury -h | --help | -V | --version
 ```
@@ -110,13 +112,15 @@ stury inspect --table warehouse.parquet
 | `inspect` | Zero-scan O(1) metadata and schema inspection (reads footers/headers for Parquet, Arrow IPC, experimental `.sty` and `.dbsty/`, XLSX/ODS, CSV/TSV, and sniffed files). |
 | `outline` | Budget-bounded structural outline with exact copyable paths (`--budget`, `--budget-tokens`, `--max-depth`, `--path-style`, `--json`) across tree, stream, and columnar formats. |
 | `db` | Manage experimental embedded ACID/MVCC `.dbsty/` directory databases (`init`, `import`, `export`, `compact`, `verify`, `status`, `index create|list|drop`). |
+| `anonymize` | Keyed deterministic pseudonymization and heuristic sanitization across CST formats, NDJSON, RFC 7464 JSON-seq, CSV, and TSV (zero ambient entropy). |
+| `synth` | Deterministic synthetic data generation from JSON Schema, privacy-aware `STSP` sketch profiles, or sampled data (parallel order-preserving morsels). |
 | `config` | Inspect effective project configuration (`show`, default), validate `stury.toml` and referenced schemas/baselines (`validate`), or emit its JSON Schema (`schema`). |
 | `repl` | Interactive cancellable multi-language query REPL (equivalent to `stury --repl`). |
 | `serve` | Persistent NDJSON / JSON-RPC 2.0 daemon over `--stdio` or Unix domain `--socket PATH` with bounded LRU caching. |
 | `mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 stdio server exposing 13 `stury_*` tools with workspace-jailed file paths (equivalent to `stury --mcp`). |
 | `lsp` | Lightweight synchronous stdio Language Server Protocol (LSP) server with offline schema diagnostics, hover, document symbols, completion, code actions, and lossless CST formatting. |
 | `completions` | Emit shell completion scripts for `bash`, `zsh`, `fish`, `powershell`, or `elvish`. |
-| `help` | Show focused help for a subcommand, language, or topic (`validate`, `check`, `edit`, `patch`, `rewrite`, `fmt`, `diff`, `merge`, `inspect`, `outline`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `lsp`, `completions`, `formats`, `languages`, `jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`, `ci`, `streaming`, `joins`, `exit-codes`, `all`), plus sub-subcommand help via `stury help db <subcmd>`, `stury help schema <subcmd>`, or `stury <subcmd> <sub-subcmd> --help`. |
+| `help` | Show focused help for a subcommand, language, or topic (`validate`, `check`, `edit`, `patch`, `rewrite`, `fmt`, `diff`, `merge`, `inspect`, `outline`, `anonymize`, `synth`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `lsp`, `completions`, `formats`, `languages`, `jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`, `ci`, `streaming`, `joins`, `exit-codes`, `all`), plus sub-subcommand help via `stury help db <subcmd>`, `stury help schema <subcmd>`, or `stury <subcmd> <sub-subcmd> --help`. |
 
 ### Subcommand details
 
@@ -188,6 +192,11 @@ Manages experimental embedded ACID/MVCC `.dbsty/` directory databases (see [Nati
 - `stury db verify <DB_DIR>` / `stury db status <DB_DIR>`: verify checksums/integrity or inspect tables, versions, and stats (`--to`, `--table`, `-o`).
 - `stury db index create <DB_DIR> <TABLE> <NAME> --cols COL[,COL...] [--unique|--secondary|--search] [--weights W[,W...]]`: create an index (default: `--unique`; `--weights` is only valid with `--search` and takes comma-separated positive numbers in `(0, 4095]` for per-column BM25F weighting).
 - `stury db index list <DB_DIR> [TABLE]` / `stury db index drop <DB_DIR> <NAME>`: list or drop secondary/search indexes.
+
+#### `anonymize` & `synth`
+
+- `stury anonymize [OPTIONS] [FILE]`: keyed deterministic pseudonymization and heuristic sanitization across CST formats, NDJSON, RFC 7464 JSON-seq, CSV, and TSV. Requires an explicit key source (`--key-env`, `--key-file`, `--secret-key`, or non-secret `--seed`) unless running `--detect-only`. Supports inline `--rule PATH=CLASS`, `--rules FILE` (TOML), `--schema FILE`, opt-in `--detect`/`--detect-only`, `--per-field`, `--preserve-prefix`, `--full-ip-space`, `--phone-full-hash`, `--per-entity-shift`, `--dups refuse`, `--salt-key`, and `--report-file PATH|-` (never emits raw values or keys).
+- `stury synth [OPTIONS]`: deterministic synthetic dataset generation from `--schema FILE`, privacy-aware `STSP` `--sketch FILE`, or `--sample FILE`, plus `--emit-sketch FILE` (omits raw KLL samples and category strings unless `--include-kll` / `--include-categories` are passed). Supports `--seed`, `--rows`, `--threads` (order-preserving parallel morsels), `--to ndjson|json|csv|tsv`, `--fallback-pattern`, and amplification caps (`--max-rows`, `--max-output-bytes`, `--max-depth`, `--max-array-len`, `--max-map-entries`, `--max-string-len`, `--max-pattern-steps`, `--max-ref-expansions`).
 
 ## Query languages
 

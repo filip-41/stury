@@ -9,6 +9,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[cfg(all(feature = "cli", feature = "cst", feature = "schema-tools"))]
+mod anonymize_synth;
+
 #[cfg(all(
     feature = "std",
     feature = "fmt-avro",

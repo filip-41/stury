@@ -264,6 +264,43 @@ pub struct PathStats {
     shape_cap: usize,
     flags: u16,
 }
+/// Privacy-aware read-only snapshot exported from a [`PathStats`] accumulator.
+#[derive(Debug, Clone)]
+pub struct PathStatsSnapshot {
+    /// Total value observations recorded at this path.
+    pub total_count: u64,
+    /// Per-JSON-kind observation counts: `[null, bool, int, float, string, array, object]`.
+    pub type_counts: [u64; 7],
+    /// Exact `(min, max)` integer bounds observed (when `type_counts[2] > 0`).
+    pub int_bounds: Option<(i128, i128)>,
+    /// Numeric `(min, max)` bounds observed across ints and floats.
+    pub num_bounds: Option<(f64, f64)>,
+    /// Total binary scalar observations.
+    pub bin_count: u64,
+    /// Minimum and maximum observed string lengths in Unicode scalar values.
+    pub str_len_bounds: Option<(u32, u32)>,
+    /// Sum of observed string lengths in Unicode scalar values.
+    pub total_str_chars: u64,
+    /// Serialized [`UltraLogLog`] sketch registers for distinct string cardinality.
+    pub str_ull_bytes: Vec<u8>,
+    /// Serialized [`DdSketch`] bins for finite numeric distributions (no raw samples).
+    pub dd_sketch_bytes: Option<Vec<u8>>,
+    /// Raw [`FlatKll<f64>`] compactor levels `(level, value)` — only populated on opt-in.
+    pub kll_samples: Option<Vec<Vec<f64>>>,
+    /// Whether `str_top_k` overflowed its bounded capacity.
+    pub str_top_k_overflow: bool,
+    /// Observed string top-k frequency table — only populated on opt-in.
+    pub str_top_k: Option<BTreeMap<String, u64>>,
+    /// Bitmask of universally matched RFC string formats (`FMTS` ordering).
+    pub format_mask: u16,
+    /// Matched RFC string formats derived from `format_mask`.
+    pub detected_formats: Vec<StringFormat>,
+    /// Observed direct child property presence counts for object paths.
+    pub prop_presence: BTreeMap<String, u64>,
+    /// Whether property tracking overflowed its bounded capacity.
+    pub prop_overflow: bool,
+}
+
 impl PathStats {
     /// Creates an empty [`PathStats`] monoid identity element configured by `opts`.
     #[must_use]
@@ -309,6 +346,71 @@ impl PathStats {
             .filter(|d| d.count() > 0)
             .and_then(|d| d.quantile(q))
             .or_else(|| self.num_kll.as_ref().map(|k| k.quantile(q, f64_kll_key)))
+    }
+    /// Returns observed `(min, max)` string lengths in Unicode scalar values, if any string was seen.
+    #[must_use]
+    pub const fn str_len_bounds(&self) -> Option<(u32, u32)> {
+        if self.type_counts[4] == 0 || self.lens[0].0 == u32::MAX {
+            None
+        } else {
+            Some(self.lens[0])
+        }
+    }
+    /// Returns the list of RFC string formats matched by every observed string at this path.
+    #[must_use]
+    pub fn detected_formats(&self) -> Vec<StringFormat> {
+        if self.type_counts[4] == 0 {
+            return Vec::new();
+        }
+        FMTS.iter()
+            .enumerate()
+            .filter_map(|(i, &fmt)| ((self.format_mask & (1u16 << i)) != 0).then_some(fmt))
+            .collect()
+    }
+    /// Returns `true` if string top-k tracking overflowed its bounded capacity.
+    #[must_use]
+    pub const fn str_top_k_overflow(&self) -> bool {
+        (self.flags & F_TOPK_OVF) != 0
+    }
+    /// Returns a privacy-aware [`PathStatsSnapshot`] omitting raw KLL samples and category
+    /// strings unless `include_kll` / `include_categories` are explicitly requested.
+    #[must_use]
+    pub fn snapshot(&self, include_categories: bool, include_kll: bool) -> PathStatsSnapshot {
+        let mut str_ull_bytes = Vec::new();
+        self.str_ull.encode(&mut str_ull_bytes);
+        let dd_sketch_bytes = self.num_dd.as_ref().filter(|d| d.count() > 0).map(|d| {
+            let mut buf = Vec::new();
+            d.encode(&mut buf);
+            buf
+        });
+        let kll_samples = if include_kll {
+            self.num_kll.as_ref().map(|k| k.map_levels(|v| v))
+        } else {
+            None
+        };
+        let str_top_k = if include_categories && !self.str_top_k.is_empty() {
+            Some(self.str_top_k.clone())
+        } else {
+            None
+        };
+        PathStatsSnapshot {
+            total_count: self.total_count,
+            type_counts: self.type_counts,
+            int_bounds: self.int_bounds,
+            num_bounds: self.num_bounds,
+            bin_count: self.bin_count,
+            str_len_bounds: self.str_len_bounds(),
+            total_str_chars: self.total_str_chars,
+            str_ull_bytes,
+            dd_sketch_bytes,
+            kll_samples,
+            str_top_k_overflow: self.str_top_k_overflow(),
+            str_top_k,
+            format_mask: self.format_mask,
+            detected_formats: self.detected_formats(),
+            prop_presence: self.prop_presence.clone(),
+            prop_overflow: (self.flags & F_PROP_OVF) != 0,
+        }
     }
     /// Returns an estimate of heap bytes occupied by this [`PathStats`] node.
     #[must_use]
@@ -609,6 +711,23 @@ impl SchemaInferrer {
             })
             .collect();
         self.paths.get(&key)
+    }
+    /// Exports a privacy-aware snapshot of all tracked paths in deterministic order.
+    #[must_use]
+    pub fn snapshot(
+        &self,
+        include_categories: bool,
+        include_kll: bool,
+    ) -> Vec<(String, PathStatsSnapshot)> {
+        self.paths
+            .iter()
+            .map(|(k, v)| {
+                (
+                    format_path_key(k),
+                    v.snapshot(include_categories, include_kll),
+                )
+            })
+            .collect()
     }
     fn under_budget(&self) -> bool {
         self.paths.len() < self.opts.max_active_paths && self.estimated_bytes < self.opts.max_bytes
@@ -2063,6 +2182,31 @@ pub fn infer_batches(
     inf.finish()
 }
 // MDL math, clustering, pointer parsing, and format detectors.
+fn format_path_key(key: &[PathSeg]) -> String {
+    let mut out = String::new();
+    for seg in key {
+        out.push('/');
+        match seg {
+            PathSeg::Prop(p) => {
+                for ch in p.chars() {
+                    match ch {
+                        '~' => out.push_str("~0"),
+                        '/' => out.push_str("~1"),
+                        other => out.push(other),
+                    }
+                }
+            }
+            PathSeg::Elem => out.push('*'),
+            PathSeg::MapVal => out.push_str("{*}"),
+            PathSeg::TupleIdx(i) => {
+                out.push('[');
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{i}"));
+                out.push(']');
+            }
+        }
+    }
+    out
+}
 fn parse_ptr_segs(ptr: &str) -> Vec<String> {
     if ptr.is_empty() || ptr == "#" {
         return Vec::new();

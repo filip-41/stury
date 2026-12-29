@@ -1,5 +1,5 @@
-//! IEEE 802.3 CRC-32, Castagnoli CRC-32C, xxHash32, xxHash64, and FIPS 180-4 SHA-256 checksums
-//! (`no_std`, `#![forbid(unsafe_code)]`).
+//! IEEE 802.3 CRC-32, Castagnoli CRC-32C, xxHash32, xxHash64, FIPS 180-4 SHA-256, and RFC 2104
+//! HMAC-SHA256 checksums (`no_std`, `#![forbid(unsafe_code)]`).
 //!
 //! IEEE CRC-32 uses `zlib-rs` hardware acceleration on native targets when `io-gzip` is enabled
 //! and falls back to a pure-Rust slicing-by-8 lookup table on WebAssembly, Miri, or builds
@@ -601,6 +601,68 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
+/// Zero-allocation streaming RFC 2104 HMAC-SHA256 authenticator (`no_std`, zero `unsafe`).
+#[derive(Clone, Copy)]
+pub struct HmacSha256 {
+    inner: Sha256,
+    outer_pad: [u8; 64],
+}
+
+impl core::fmt::Debug for HmacSha256 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HmacSha256")
+            .field("state", &"<redacted>")
+            .finish()
+    }
+}
+
+impl HmacSha256 {
+    /// Initializes a new [`HmacSha256`] state from `key`.
+    #[must_use]
+    pub fn new(key: &[u8]) -> Self {
+        let mut k_block = [0u8; 64];
+        if key.len() > 64 {
+            k_block[..32].copy_from_slice(&sha256(key));
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0u8; 64];
+        let mut outer_pad = [0u8; 64];
+        for i in 0..64 {
+            ipad[i] = k_block[i] ^ 0x36;
+            outer_pad[i] = k_block[i] ^ 0x5c;
+        }
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        Self { inner, outer_pad }
+    }
+
+    /// Feeds `data` into the running HMAC-SHA256 computation.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// Finalizes and returns the 32-byte RFC 2104 HMAC-SHA256 tag.
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        let inner_digest = self.inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(&self.outer_pad);
+        outer.update(&inner_digest);
+        outer.finalize()
+    }
+}
+
+/// Computes the one-shot RFC 2104 HMAC-SHA256 tag of `data` under `key`.
+#[inline]
+#[must_use]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new(key);
+    mac.update(data);
+    mac.finalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,6 +800,53 @@ mod tests {
             h.update(&data[..split]);
             h.update(&data[split..]);
             assert_eq!(h.finalize(), whole, "split={split}");
+        }
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_vectors_and_streaming() {
+        // RFC 4231 Test Case 1
+        let k1 = [0x0bu8; 20];
+        #[rustfmt::skip]
+        assert_eq!(hmac_sha256(&k1, b"Hi There"), [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+            0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+        ]);
+        // RFC 4231 Test Case 2 ("Jefe")
+        #[rustfmt::skip]
+        assert_eq!(hmac_sha256(b"Jefe", b"what do ya want for nothing?"), [
+            0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+            0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+        ]);
+        // RFC 4231 Test Case 3
+        let k3 = [0xaau8; 20];
+        let d3 = [0xddu8; 50];
+        #[rustfmt::skip]
+        assert_eq!(hmac_sha256(&k3, &d3), [
+            0x77, 0x3e, 0xa9, 0x1e, 0x36, 0x80, 0x0e, 0x46, 0x85, 0x4d, 0xb8, 0xeb, 0xd0, 0x91, 0x81, 0xa7,
+            0x29, 0x59, 0x09, 0x8b, 0x3e, 0xf8, 0xc1, 0x22, 0xd9, 0x63, 0x55, 0x14, 0xce, 0xd5, 0x65, 0xfe,
+        ]);
+        // RFC 4231 Test Case 6 (key > 64 bytes)
+        let k6 = [0xaau8; 131];
+        #[rustfmt::skip]
+        assert_eq!(hmac_sha256(&k6, b"Test Using Larger Than Block-Size Key - Hash Key First"), [
+            0x60, 0xe4, 0x31, 0x59, 0x1e, 0xe0, 0xb6, 0x7f, 0x0d, 0x8a, 0x26, 0xaa, 0xcb, 0xf5, 0xb7, 0x7f,
+            0x8e, 0x0b, 0xc6, 0x21, 0x37, 0x28, 0xc5, 0x14, 0x05, 0x46, 0x04, 0x0f, 0x0e, 0xe3, 0x7f, 0x54,
+        ]);
+        // RFC 4231 Test Case 7 (key > 64 bytes and data > 64 bytes)
+        let d7 = b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+        #[rustfmt::skip]
+        assert_eq!(hmac_sha256(&k6, d7), [
+            0x9b, 0x09, 0xff, 0xa7, 0x1b, 0x94, 0x2f, 0xcb, 0x27, 0x63, 0x5f, 0xbc, 0xd5, 0xb0, 0xe9, 0x44,
+            0xbf, 0xdc, 0x63, 0x64, 0x4f, 0x07, 0x13, 0x93, 0x8a, 0x7f, 0x51, 0x53, 0x5c, 0x3a, 0x35, 0xe2,
+        ]);
+        // Streaming parity across split boundaries.
+        let whole = hmac_sha256(&k6, d7);
+        for split in [0, 1, 17, 63, 64, 65, 128, d7.len()] {
+            let mut mac = HmacSha256::new(&k6);
+            mac.update(&d7[..split]);
+            mac.update(&d7[split..]);
+            assert_eq!(mac.finalize(), whole, "split={split}");
         }
     }
 }

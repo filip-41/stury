@@ -37,9 +37,9 @@ LOCAL DB & SERVERS:
   repl              Interactive cancellable query REPL (also: stury --repl)
   serve|mcp|lsp     JSON-RPC daemon (--stdio/--socket), MCP (--mcp), and stdio LSP
 TOOLING:
+  anonymize|synth   Keyed pseudonymization and deterministic synthetic data generation
   config            Inspect, validate, or emit JSON Schema for stury.toml
-  completions       Generate shell completions (bash, zsh, fish, powershell, elvish)
-  help              Show focused help for any subcommand, language, topic, or guide
+  completions|help  Generate shell completions or show focused help for any topic
 
 COMMON OPTIONS:
   --jq | --sq | --sql | --jsonpath | --xpath | --css | --peg  Select query language (default: jq)
@@ -59,8 +59,8 @@ COMMON OPTIONS:
   -h/--help, -V/--version          Show help or print version and ISA tier
 
 MORE HELP: Run 'stury <subcommand> --help' (or 'stury help <db|schema> <subcmd>').
-  Subcommands: validate|check fmt edit patch rewrite diff merge inspect outline schema config db
-               repl serve mcp lsp completions
+  Subcommands: validate|check fmt edit patch rewrite diff merge inspect outline anonymize synth
+               schema config db repl serve mcp lsp completions
   Languages:   languages jq sq sql jsonpath xpath css peg
   Topics:      formats follow ci streaming joins exit-codes all
 ";
@@ -82,6 +82,8 @@ USAGE:
   stury merge [OPTIONS] BASE OURS THEIRS
   stury inspect [OPTIONS] [FILE...]
   stury outline [OPTIONS] [FILE...]
+  stury anonymize [OPTIONS] [FILE]
+  stury synth [OPTIONS]
   stury config [show|validate|schema] [OPTIONS]
   stury db <init|import|export|search|get|delete|drop|compact|verify|status|index> [OPTIONS] ...
   stury repl [OPTIONS] [FILE]
@@ -306,6 +308,8 @@ pub(crate) const HELP_TOPICS: &[&str] = &[
     "merge",
     "inspect",
     "outline",
+    "anonymize",
+    "synth",
     "config",
     "db",
     "schema",
@@ -342,6 +346,8 @@ pub(crate) enum HelpTopic {
     Merge,
     Inspect,
     Outline,
+    Anonymize,
+    Synth,
     Config,
     Db,
     DbInit,
@@ -393,6 +399,8 @@ pub(crate) fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "merge" => Some(HelpTopic::Merge),
         "inspect" => Some(HelpTopic::Inspect),
         "outline" => Some(HelpTopic::Outline),
+        "anonymize" => Some(HelpTopic::Anonymize),
+        "synth" => Some(HelpTopic::Synth),
         "config" => Some(HelpTopic::Config),
         "db" => Some(HelpTopic::Db),
         "schema" => Some(HelpTopic::Schema),
@@ -1756,6 +1764,95 @@ EXIT CODES:
 
 SEE ALSO:
   stury help sql, stury help sq, stury help db, stury help exit-codes
+"
+        }
+        Some(HelpTopic::Anonymize) => {
+            "\
+stury anonymize - keyed deterministic pseudonymization and heuristic sanitization
+
+USAGE:
+  stury anonymize [OPTIONS] [FILE]
+
+KEY SOURCES (required unless --detect-only; never uses ambient OS entropy):
+  --key-env VAR          Read key from env var VAR ('hex:<digits>' or raw UTF-8)
+  --key-file PATH        Read key from file (<= 4 KiB; warns on mode & 0o077 != 0)
+  --secret-key VAL       Pass key inline (warns about shell-history/ps exposure)
+  --seed N               Deterministic non-secret test key (emits mode=\"seeded-test\")
+
+RULES & OPTIONS:
+  --rule PATH=CLASS      Inline rule (repeatable; email|ipv4|ipv6|uuid|phone|phone-full|
+                         string-shape|token|numeric-bucket:W|numeric-jitter:R|
+                         date-shift:DAYS|redact|drop|keep)
+  --rules FILE           Load [[rule]] definitions from TOML file
+  --schema FILE          Derive rules from JSON Schema format annotations
+  --detect / --detect-only  Opt-in heuristic detection (zero raw values emitted)
+  --per-field            Scope HMAC tags to each field path
+  --preserve-prefix N    Preserve top N bits of IPv4 addresses (0..=32)
+  --full-ip-space        Map IPv4 across full space instead of RFC 5737 TEST-NET
+  --phone-full-hash      Hash all non-country-code phone digits instead of NA 555-01xx
+  --per-entity-shift COL Derive per-entity date shifts from COL
+  --dups refuse          Refuse duplicate object keys
+  --salt-key TAG         Rotate HMAC scope tag (breaks cross-run linkage)
+  --report-file PATH|-   Write structured JSON audit report (zero raw values or keys)
+  -o/--output FILE       Write anonymized output atomically to FILE
+
+EXAMPLES:
+  export STURY_ANON_KEY=\"hex:$(openssl rand -hex 32)\"
+  stury anonymize --key-env STURY_ANON_KEY --rule email=email --rule user.ip=ipv4 events.ndjson
+  stury anonymize --detect-only users.json
+  stury anonymize --seed 42 --rules rules.toml --report-file audit.json cfg.yaml
+
+EXIT CODES:
+  0    Success
+  2    CLI usage error, invalid/missing key, invalid rule, or --emit-map refusal
+  5    Parse, duplicate-key (--dups refuse), CST edit, or memory-budget error
+  130  Interrupted by SIGINT / Ctrl-C
+"
+        }
+        Some(HelpTopic::Synth) => {
+            "\
+stury synth - deterministic synthetic data generation from schemas or sketch profiles
+
+USAGE:
+  stury synth [OPTIONS]
+
+SOURCES:
+  --schema FILE          Generate rows matching JSON Schema
+  --sketch FILE          Generate rows from a privacy-aware STSP sketch profile
+  --sample FILE          Infer distribution profile and generate rows
+  --emit-sketch FILE     Infer from --sample/FILE and write STSP sketch profile
+
+PRIVACY DEFAULTS (--emit-sketch):
+  Omits raw FlatKll<f64> samples and str_top_k strings by default.
+  --include-kll          Opt in to embedding raw numeric KLL samples (warns on stderr)
+  --include-categories   Opt in to embedding raw string category counts (warns on stderr)
+
+GENERATION & GUARDRAILS:
+  --seed N               Deterministic SplitMix64 seed (identical across --threads)
+  --rows N               Number of rows to generate (default: 10)
+  --threads N            Parallel morsel threads (order-preserving deterministic)
+  --to ndjson|json|csv|tsv  Output format (default: ndjson)
+  --fallback-pattern STR Safe ASCII fallback when regex pattern is unsupported
+  --max-rows N           Row cap (default: 10000000)
+  --max-output-bytes N   Byte cap (default: 1 GiB)
+  --max-depth N          Nesting depth cap (default: 32, max: 64)
+  --max-array-len N      Array length cap (default: 64, max: 4096)
+  --max-map-entries N    Object member cap (default: 64, max: 4096)
+  --max-string-len N     String byte length cap (default: 256, max: 65536)
+  --max-pattern-steps N  Pattern step cap (default: 1024)
+  --max-ref-expansions N Per-row $ref expansion cap (default: 512)
+  -o/--output FILE       Write output atomically to FILE
+
+EXAMPLES:
+  stury synth --schema user.schema.json --rows 1000 --seed 42 --threads 4 -o users.ndjson
+  stury synth --sample events.ndjson --emit-sketch events.stsp
+  stury synth --sketch events.stsp --rows 500 --to csv -o synth.csv
+
+EXIT CODES:
+  0    Success
+  2    CLI usage error, invalid schema/profile, or --rows exceeding --max-rows
+  5    Output byte cap, $ref expansion cap, or unsupported regex pattern error
+  130  Interrupted by SIGINT / Ctrl-C
 "
         }
         Some(HelpTopic::ExitCodes) => HELP_EXIT_CODES,
