@@ -2061,8 +2061,7 @@ fn execute_range_generic(
         } else {
             l_end = l_items.len();
         }
-        let r_end;
-        if has_eq {
+        let r_end = if has_eq {
             let (lb, lp) = l_items[li].0.unpack();
             let l_batch = l_arena.batch(lb);
             ri = gallop_advance_ge(&r_items, ri, |r_item| {
@@ -2117,10 +2116,10 @@ fn execute_range_generic(
                     re += 1;
                 }
             }
-            r_end = re;
+            re
         } else {
-            r_end = r_items.len();
-        }
+            r_items.len()
+        };
 
         if ri < r_end {
             let l_grp = &l_items[li..l_end];

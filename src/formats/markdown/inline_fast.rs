@@ -717,13 +717,11 @@ impl InlineScratch {
                 if jumped > i + 1 {
                     if jumped >= chunk_end {
                         pos = jumped;
-                        mask = 0;
                         break;
                     }
                     let shift = jumped - pos;
                     if shift >= 64 {
                         pos = jumped;
-                        mask = 0;
                         break;
                     }
                     mask &= !((1u64 << shift) - 1);

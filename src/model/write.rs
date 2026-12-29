@@ -2817,8 +2817,12 @@ fn write_tape_json_iter(
                     _ => unreachable!(),
                 }
             }
-            act @ (TapeAct::Elem(idx, depth) | TapeAct::DocMulti(idx, depth)) => {
-                let is_doc = matches!(act, TapeAct::DocMulti(..));
+            act @ (TapeAct::Elem(..) | TapeAct::DocMulti(..)) => {
+                let (idx, depth, is_doc) = match act {
+                    TapeAct::Elem(idx, depth) => (idx, depth, false),
+                    TapeAct::DocMulti(idx, depth) => (idx, depth, true),
+                    _ => unreachable!(),
+                };
                 if !strict && depth > MAX_JSON_WRITE_DEPTH {
                     return Err(WriteError::UnsupportedValue(
                         "JSON nesting depth limit exceeded",

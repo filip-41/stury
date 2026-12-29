@@ -463,7 +463,7 @@ pub fn parse_key_spec(raw: &str) -> Result<Vec<u8>, AnonymizeError> {
         }
         let mut out = Vec::with_capacity(hex_part.len() / 2);
         let bytes = hex_part.as_bytes();
-        for chunk in bytes.chunks_exact(2) {
+        for chunk in bytes.as_chunks::<2>().0 {
             let hi = hex_val(chunk[0]).ok_or_else(|| {
                 AnonymizeError::InvalidKey(String::from("hex: key contains non-hex digit"))
             })?;
@@ -492,7 +492,7 @@ const fn hex_val(b: u8) -> Option<u8> {
 pub fn derive_seed_key(seed: u64) -> [u8; 32] {
     let mut rng = SplitMix64::new(seed ^ 0x517c_c1b7_2722_0a95);
     let mut key = [0u8; 32];
-    for chunk in key.chunks_exact_mut(8) {
+    for chunk in key.as_chunks_mut::<8>().0 {
         chunk.copy_from_slice(&rng.next_word().to_le_bytes());
     }
     key
@@ -1060,7 +1060,7 @@ impl Anonymizer {
     /// Creates a new [`Anonymizer`] drawing 32 bytes from an injected [`Rng`].
     pub fn from_rng(rng: &mut dyn Rng, opts: AnonymizeOptions) -> Self {
         let mut key = [0u8; 32];
-        for chunk in key.chunks_exact_mut(8) {
+        for chunk in key.as_chunks_mut::<8>().0 {
             chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
         }
         let key_fp = key_fingerprint(&key);

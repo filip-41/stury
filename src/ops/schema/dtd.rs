@@ -946,6 +946,7 @@ mod tests {
         }
         impl CancelToken for CancelAfter {
             fn is_cancelled(&self) -> bool {
+                #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
                 self.left
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                     .is_err()

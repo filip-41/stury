@@ -1473,6 +1473,7 @@ mod tests {
     impl stury::host::CancelToken for CancelAfter {
         fn is_cancelled(&self) -> bool {
             use std::sync::atomic::Ordering;
+            #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
             self.0
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .is_err()

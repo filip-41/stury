@@ -83,6 +83,7 @@ pub(crate) fn reset() {
             CANCEL.cancel();
             return;
         }
+        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
         let _ = SIGNAL_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
             (!is_terminated() && c > 0).then_some(0)
         });

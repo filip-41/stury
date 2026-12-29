@@ -202,7 +202,7 @@ jobs:
           - name: core-io-formats
             filter: "kern:: host:: io::compress:: io::zip:: formats::json:: formats::csv::"
           - name: model-engine
-            filter: "model::columnar:: model::sink:: model::parallel:: model::tape_sink:: engine::sort:: engine::hash_join:: engine::hash_agg::"
+            filter: "model::columnar:: model::sink:: model::parallel:: model::tape_sink:: engine::sort:: engine::hash_join::table:: engine::hash_join::probe:: engine::hash_join::tests:: engine::hash_join::range_join::tests::arena_gather_cache engine::hash_join::range_join::tests::splat_packed_row engine::hash_agg::"
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:

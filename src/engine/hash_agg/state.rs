@@ -1897,10 +1897,8 @@ impl GroupAggStates {
                         {
                             let g = gid as usize;
                             dst[g].reserve(b.len() / 8);
-                            for ch in b.chunks_exact(8) {
-                                dst[g].push(f64::from_bits(u64::from_le_bytes(
-                                    ch.try_into().unwrap(),
-                                )));
+                            for &ch in b.as_chunks::<8>().0 {
+                                dst[g].push(f64::from_bits(u64::from_le_bytes(ch)));
                             }
                         }
                     }

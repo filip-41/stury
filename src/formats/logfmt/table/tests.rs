@@ -1560,14 +1560,14 @@ fn projected_reader_17_to_64_cols_with_long_name_and_predicate() {
                     ScalarValue::Int64(exp_c1),
                     "ncols={ncols} dup={dup:?} row={r} col=1"
                 );
-                for c in 2..ncols {
+                for (c, col) in batch.columns.iter().enumerate().take(ncols).skip(2) {
                     let exp = if c == long_idx {
                         exp_long.map_or(ScalarValue::Null, |s| ScalarValue::Utf8(String::from(s)))
                     } else {
                         ScalarValue::Int64(base + c as i64)
                     };
                     assert_eq!(
-                        batch.columns[c].slice_row_typed_scalar(r),
+                        col.slice_row_typed_scalar(r),
                         exp,
                         "ncols={ncols} dup={dup:?} row={r} col={c}"
                     );

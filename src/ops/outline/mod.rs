@@ -1245,7 +1245,7 @@ mod tests {
         }
 
         // Bailout on `\n`/`\r` quote or delimiter bytes.
-        for b in [b'\n', b'\r'] {
+        for b in *b"\n\r" {
             let quote_opts = ReadOptions {
                 csv_quote: Some(b),
                 ..Default::default()
