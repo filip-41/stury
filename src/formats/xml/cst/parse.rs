@@ -57,6 +57,7 @@ pub(crate) type Span = (usize, usize);
 pub(crate) type OpenFrame<E> = (Span, bool, E);
 pub(crate) type ParsedAttr<E> = (Span, Span, u8, E);
 
+#[cfg_attr(not(feature = "cst"), allow(dead_code))]
 pub(crate) struct TagHead {
     pub(crate) lt: usize,
     pub(crate) name: Span,
@@ -76,6 +77,7 @@ pub(crate) const TH_COL: u8 = 8;
 pub(crate) const TH_EPRES: u8 = 16;
 pub(crate) const TH_APRES: u8 = 32;
 
+#[cfg_attr(not(feature = "cst"), allow(dead_code))]
 pub(crate) enum DocEv {
     Start(bool),
     Decl(usize, usize),
@@ -86,6 +88,7 @@ pub(crate) enum DocEv {
     Pi(usize, usize, usize, usize, bool, bool),
 }
 
+#[cfg_attr(not(feature = "cst"), allow(dead_code))]
 pub(crate) enum TrailEv {
     Lf(usize),
     Mark,
@@ -96,6 +99,7 @@ pub(crate) enum TrailEv {
     Finish(usize),
 }
 
+#[cfg_attr(not(feature = "cst"), allow(dead_code))]
 pub(crate) enum ContEv {
     Ws(usize),
     Text(usize, usize, bool, bool, bool),

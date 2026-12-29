@@ -8,7 +8,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::fmt::Write as _;
 use std::io::{self, BufReader};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -20,7 +19,7 @@ use stury::host::{CancelToken, InlineExecutor};
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 use stury::model::format::FormatId as F;
-use stury::model::write::write_json_escaped_str;
+use stury::model::write::{WriteOptions, write_json_escaped_str, write_tape_json_at};
 use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape, node_flags};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
 use stury::ops::schema::{
@@ -37,8 +36,8 @@ use super::input::{Res, s_obj, sb, sf, ss};
 use super::io::{detect_format_from_path, read_file_bounded};
 use super::jsonrpc::{
     RPC_INVALID_PARAMS, RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR,
-    RPC_REQUEST_CANCELLED, RpcRead, read_rpc_message, rpc_err, rpc_notify, rpc_ok,
-    write_content_length,
+    RPC_REQUEST_CANCELLED, RpcRead, read_rpc_message, rpc_err, rpc_notify, rpc_ok, s_bool, s_get,
+    s_i64, s_str, s_usize, write_content_length,
 };
 
 const DEFAULT_MAX_DOC_BYTES: usize = 8 * 1024 * 1024;
@@ -1048,7 +1047,7 @@ pub(crate) fn run_lsp(o: &CliOptions) -> Res {
     let max_req = o
         .serve_max_request_bytes
         .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
-    let (tx, rx) = mpsc::channel::<ReaderEvent>();
+    let (tx, rx) = mpsc::sync_channel::<ReaderEvent>(16);
 
     // Spawn stdin reader thread. NEVER call `.join()` on exit so blocked stdin reads cannot hang shutdown.
     let _reader = thread::spawn(move || {
@@ -1105,39 +1104,6 @@ pub(crate) fn run_lsp(o: &CliOptions) -> Res {
             }
             Err(RecvTimeoutError::Timeout) => state.flush_due_diagnostics(&mut out),
         }
-    }
-}
-
-fn s_get<'a>(v: &'a SV, key: &str) -> Option<&'a SV> {
-    let SV::Struct(fs) = v else { return None };
-    fs.iter()
-        .rev()
-        .find_map(|(k, val)| (k.as_ref() == key).then_some(val))
-}
-
-fn s_str<'a>(v: &'a SV, key: &str) -> Option<&'a str> {
-    match s_get(v, key)? {
-        SV::Utf8(s) => Some(s),
-        _ => None,
-    }
-}
-
-fn s_i64(v: &SV, key: &str) -> Option<i64> {
-    match s_get(v, key)? {
-        SV::Int64(n) => Some(*n),
-        SV::UInt64(n) => i64::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
-fn s_usize(v: &SV, key: &str) -> Option<usize> {
-    s_i64(v, key).and_then(|n| usize::try_from(n).ok())
-}
-
-fn s_bool(v: &SV, key: &str) -> Option<bool> {
-    match s_get(v, key)? {
-        SV::Bool(b) => Some(*b),
-        _ => None,
     }
 }
 
@@ -1457,135 +1423,21 @@ fn inspect_tape_for_sort(tape: &TreeTape<'_>) -> Option<bool> {
     Some(any_unsorted)
 }
 
-fn write_tape_string_node(tape: &TreeTape<'_>, idx: usize, out: &mut Vec<u8>) {
-    let n = tape.nodes()[idx];
-    let raw = tape.raw_bytes(n).unwrap_or(&[]);
-    if (n.flags() & node_flags::NEEDS_DECODE) != 0 && (n.flags() & node_flags::IN_ARENA) == 0 {
-        out.push(b'"');
-        out.extend_from_slice(raw);
-        out.push(b'"');
-    } else {
-        write_json_escaped_str(raw, false, out);
-    }
-}
-
 /// Checks duplicate keys and sortedness directly on `tape`, returning compact sorted JSON only
 /// if no object has duplicate keys and at least one object is unsorted.
-///
-/// Preserves exact raw RFC 8259 number and string text without depth truncation.
 fn sort_json_tape_if_unsorted(tape: &TreeTape<'_>) -> Option<String> {
     if !inspect_tape_for_sort(tape)? {
         return None;
     }
-    let nodes = tape.nodes();
-    if nodes.is_empty() {
-        return None;
-    }
-
-    enum EmitTask {
-        Node(usize),
-        Key(usize),
-        Bytes(&'static [u8]),
-    }
-
     let mut out = Vec::new();
-    let mut stack = vec![EmitTask::Node(0)];
-    let mut key_buf = Vec::new();
-    let mut arena = Vec::new();
-    let mut members: Vec<(usize, usize, usize, usize)> = Vec::new();
-
-    while let Some(task) = stack.pop() {
-        match task {
-            EmitTask::Bytes(bs) => out.extend_from_slice(bs),
-            EmitTask::Key(ki) => {
-                let kn = nodes[ki];
-                if kn.kind() == Some(NodeKind::String) {
-                    write_tape_string_node(tape, ki, &mut out);
-                } else {
-                    let kb = tape.decode_key_bytes(kn, &mut key_buf);
-                    write_json_escaped_str(kb, false, &mut out);
-                }
-            }
-            EmitTask::Node(idx) => {
-                let n = nodes[idx];
-                match n.kind() {
-                    Some(NodeKind::Null) => out.extend_from_slice(b"null"),
-                    Some(NodeKind::True) => out.extend_from_slice(b"true"),
-                    Some(NodeKind::False) => out.extend_from_slice(b"false"),
-                    Some(NodeKind::Number) => {
-                        out.extend_from_slice(tape.raw_bytes(n).unwrap_or(b"0"));
-                    }
-                    Some(NodeKind::String) => write_tape_string_node(tape, idx, &mut out),
-                    Some(NodeKind::Int) => {
-                        let mut s = String::new();
-                        let _ = write!(&mut s, "{}", n.lo() as i64);
-                        out.extend_from_slice(s.as_bytes());
-                    }
-                    Some(NodeKind::Uint) => {
-                        let mut s = String::new();
-                        let _ = write!(&mut s, "{}", n.lo());
-                        out.extend_from_slice(s.as_bytes());
-                    }
-                    Some(NodeKind::Float) => {
-                        let f = f64::from_bits(n.lo());
-                        if f.is_finite() {
-                            let mut s = String::new();
-                            let _ = write!(&mut s, "{f}");
-                            out.extend_from_slice(s.as_bytes());
-                        } else {
-                            out.extend_from_slice(b"null");
-                        }
-                    }
-                    Some(NodeKind::Array) => {
-                        out.push(b'[');
-                        let mut cur = idx + 1;
-                        let end = tape.next_sibling(idx).min(nodes.len());
-                        let mut elems = Vec::new();
-                        while cur < end {
-                            elems.push(cur);
-                            cur = tape.next_sibling(cur);
-                        }
-                        stack.push(EmitTask::Bytes(b"]"));
-                        for (pos, ei) in elems.into_iter().enumerate().rev() {
-                            stack.push(EmitTask::Node(ei));
-                            if pos > 0 {
-                                stack.push(EmitTask::Bytes(b","));
-                            }
-                        }
-                    }
-                    Some(NodeKind::Object) => {
-                        out.push(b'{');
-                        arena.clear();
-                        members.clear();
-                        let mut cur = idx + 1;
-                        let end = tape.next_sibling(idx).min(nodes.len());
-                        while cur < end {
-                            let val_idx = tape.next_sibling(cur);
-                            if val_idx >= end {
-                                break;
-                            }
-                            let kb = tape.decode_key_bytes(nodes[cur], &mut key_buf);
-                            let start = arena.len();
-                            arena.extend_from_slice(kb);
-                            let finish = arena.len();
-                            members.push((cur, val_idx, start, finish));
-                            cur = tape.next_sibling(val_idx);
-                        }
-                        members.sort_by(|a, b| arena[a.2..a.3].cmp(&arena[b.2..b.3]));
-                        stack.push(EmitTask::Bytes(b"}"));
-                        for (pos, &(ki, vi, _, _)) in members.iter().enumerate().rev() {
-                            stack.push(EmitTask::Node(vi));
-                            stack.push(EmitTask::Bytes(b":"));
-                            stack.push(EmitTask::Key(ki));
-                            if pos > 0 {
-                                stack.push(EmitTask::Bytes(b","));
-                            }
-                        }
-                    }
-                    _ => out.extend_from_slice(b"null"),
-                }
-            }
-        }
+    let opts = WriteOptions {
+        compact: true,
+        sort_keys: true,
+        ..Default::default()
+    };
+    write_tape_json_at(tape, 0, &opts, &mut out).ok()?;
+    if out.ends_with(b"\n") {
+        out.pop();
     }
     String::from_utf8(out).ok()
 }
@@ -1672,8 +1524,10 @@ mod tests {
 
     #[test]
     fn cancelled_ids_fifo_capped_and_sort_keys_skips_duplicates() {
-        let mut o = CliOptions::default();
-        o.lsp_no_formatting = true;
+        let o = CliOptions {
+            lsp_no_formatting: true,
+            ..CliOptions::default()
+        };
         let mut st = LspState::new(&o, None);
         for i in 0..(MAX_CANCELLED_IDS + 5) {
             st.insert_cancelled_id(format!("i:{i}"));
@@ -1758,8 +1612,10 @@ mod tests {
 
     #[test]
     fn missing_method_with_id_returns_invalid_request() {
-        let mut o = CliOptions::default();
-        o.lsp_no_formatting = true;
+        let o = CliOptions {
+            lsp_no_formatting: true,
+            ..CliOptions::default()
+        };
         let mut st = LspState::new(&o, None);
         let mut out = Vec::new();
         st.handle_message(br#"{"jsonrpc":"2.0","id":7}"#, &mut out);
@@ -1770,8 +1626,10 @@ mod tests {
 
     #[test]
     fn completion_escapes_json_keys_and_leaves_yaml_raw() {
-        let mut o = CliOptions::default();
-        o.lsp_no_formatting = true;
+        let o = CliOptions {
+            lsp_no_formatting: true,
+            ..CliOptions::default()
+        };
         let mut st = LspState::new(&o, None);
         st.docs.insert(
             "file:///a.json".into(),

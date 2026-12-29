@@ -35,6 +35,39 @@ pub(crate) enum RpcRead {
     Err(String, RpcFraming),
 }
 
+pub(crate) fn s_get<'a>(v: &'a SV, key: &str) -> Option<&'a SV> {
+    let SV::Struct(fs) = v else { return None };
+    fs.iter()
+        .rev()
+        .find_map(|(k, val)| (k.as_ref() == key).then_some(val))
+}
+
+pub(crate) fn s_str<'a>(v: &'a SV, key: &str) -> Option<&'a str> {
+    match s_get(v, key)? {
+        SV::Utf8(s) => Some(s),
+        _ => None,
+    }
+}
+
+pub(crate) fn s_i64(v: &SV, key: &str) -> Option<i64> {
+    match s_get(v, key)? {
+        SV::Int64(n) => Some(*n),
+        SV::UInt64(n) => i64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn s_usize(v: &SV, key: &str) -> Option<usize> {
+    s_i64(v, key).and_then(|n| usize::try_from(n).ok())
+}
+
+pub(crate) fn s_bool(v: &SV, key: &str) -> Option<bool> {
+    match s_get(v, key)? {
+        SV::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
 pub(crate) fn rpc_ok(id: SV, result: SV) -> String {
     compact_json_scalar(&s_obj(vec![
         ss("jsonrpc", "2.0"),

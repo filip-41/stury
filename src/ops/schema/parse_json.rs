@@ -1056,7 +1056,7 @@ impl JsonSchemaLoader<'_> {
             }
         }
         let (meta, has_meta) = self.extract_meta(val, name_hint)?;
-        let mut out_node = if parts.is_empty() {
+        let out_node = if parts.is_empty() {
             let kind = if has_explicit_type {
                 NodeKind::TypeGuard
             } else {
@@ -1094,9 +1094,6 @@ impl JsonSchemaLoader<'_> {
             let (s, l) = self.doc.push_node_list(&parts)?;
             SchemaNode::new(NodeKind::AllOf, type_mask, s, l).with_flags(node_flags::SYNTH_ALL_OF)
         };
-        if has_meta {
-            out_node.flags |= node_flags::HAS_META_ANNOT;
-        }
         if (has_meta || meta.name_hint.is_some())
             && let Some(&li) = self.loaded_docs[ctx.doc_idx].by_pointer.get(pointer)
             && let Some(&nid) = self.compiled_map.get(&(ctx.doc_idx, li))

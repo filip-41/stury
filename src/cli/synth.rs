@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::io::{self as stdio, Write};
 use std::sync::Mutex;
 
@@ -26,7 +27,35 @@ use super::args::{CliOptions, OutputFormat};
 use super::diag::{CliError, EXIT_OK, EXIT_RUNTIME};
 use super::input::{Res, map_write_err};
 use super::io::{open_input_cli, read_file_bounded};
-use super::out::OutWriter;
+use super::out::{OutWriter, push_csv_field};
+
+fn infer_profile_from_sample(
+    o: &CliOptions,
+    sample_path: Option<&str>,
+    seed: u64,
+    include_categories: bool,
+    include_kll: bool,
+    ctx: &str,
+) -> Result<SynthProfile, CliError> {
+    let mut src = open_input_cli(sample_path, o)?;
+    let fmt = src.detect_format(o.from, sample_path);
+    let bytes = src.read_all_bounded(o.max_memory)?;
+    let mut infer_opts = InferOptions::default();
+    infer_opts.seed = seed;
+    let mut inf = SchemaInferrer::new(infer_opts);
+    if fmt == FormatId::Ndjson {
+        inf.observe_ndjson(&bytes)
+            .map_err(|e| CliError::runtime(format!("stury: synth {ctx} failed: {e}")))?;
+    } else {
+        inf.observe_json(&bytes)
+            .map_err(|e| CliError::runtime(format!("stury: synth {ctx} failed: {e}")))?;
+    }
+    Ok(SynthProfile::from_inferrer(
+        &inf,
+        include_categories,
+        include_kll,
+    ))
+}
 
 /// Executes `stury synth`.
 pub(crate) fn run_synth(o: &CliOptions) -> Res {
@@ -46,19 +75,7 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
             .synth_sample
             .as_deref()
             .or_else(|| o.files.first().map(String::as_str));
-        let mut src = open_input_cli(sample_path, o)?;
-        let fmt = src.detect_format(o.from, sample_path);
-        let bytes = src.read_all_bounded(o.max_memory)?;
-        let mut infer_opts = InferOptions::default();
-        infer_opts.seed = o.seed.unwrap_or(0x57_55_52_59);
-        let mut inf = SchemaInferrer::new(infer_opts);
-        if fmt == FormatId::Ndjson {
-            inf.observe_ndjson(&bytes)
-                .map_err(|e| CliError::runtime(format!("stury: synth infer failed: {e}")))?;
-        } else {
-            inf.observe_json(&bytes)
-                .map_err(|e| CliError::runtime(format!("stury: synth infer failed: {e}")))?;
-        }
+        let seed = o.seed.unwrap_or(0x57_55_52_59);
         if o.synth_include_kll {
             let _ = writeln!(
                 stdio::stderr().lock(),
@@ -71,8 +88,14 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
                 "stury: warning: --include-categories embeds raw string values in the sketch file"
             );
         }
-        let prof =
-            SynthProfile::from_inferrer(&inf, o.synth_include_categories, o.synth_include_kll);
+        let prof = infer_profile_from_sample(
+            o,
+            sample_path,
+            seed,
+            o.synth_include_categories,
+            o.synth_include_kll,
+            "infer",
+        )?;
         let encoded = prof.encode();
         std::fs::write(emit_path, &encoded).map_err(|e| {
             CliError::runtime(format!("stury: failed to write sketch '{emit_path}': {e}"))
@@ -134,21 +157,14 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
             .map_err(|e| CliError::usage(format!("stury: --sketch '{skp}': {e}")))?;
         SynthSource::Profile(&profile)
     } else if let Some(ref smp) = o.synth_sample {
-        let mut src = open_input_cli(Some(smp), o)?;
-        let fmt = src.detect_format(o.from, Some(smp));
-        let bytes = src.read_all_bounded(o.max_memory)?;
-        let mut infer_opts = InferOptions::default();
-        infer_opts.seed = opts.seed;
-        let mut inf = SchemaInferrer::new(infer_opts);
-        if fmt == FormatId::Ndjson {
-            inf.observe_ndjson(&bytes)
-                .map_err(|e| CliError::runtime(format!("stury: synth sample failed: {e}")))?;
-        } else {
-            inf.observe_json(&bytes)
-                .map_err(|e| CliError::runtime(format!("stury: synth sample failed: {e}")))?;
-        }
-        profile =
-            SynthProfile::from_inferrer(&inf, o.synth_include_categories, o.synth_include_kll);
+        profile = infer_profile_from_sample(
+            o,
+            Some(smp),
+            opts.seed,
+            o.synth_include_categories,
+            o.synth_include_kll,
+            "sample",
+        )?;
         SynthSource::Profile(&profile)
     } else {
         return Err(CliError::usage(
@@ -180,23 +196,18 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
         }
     }
 
-    let delim = if out_fmt == FormatId::Tsv { '\t' } else { ',' };
-    let mut csv_headers: Option<Vec<String>> = if matches!(out_fmt, FormatId::Csv | FormatId::Tsv) {
-        prepared.csv_headers()
+    let delim = if out_fmt == FormatId::Tsv {
+        b'\t'
     } else {
-        None
+        b','
     };
-    let mut csv_header_emitted = false;
-    if let Some(ref hdr) = csv_headers {
-        let mut line = String::new();
-        for (i, k) in hdr.iter().enumerate() {
-            if i > 0 {
-                line.push(delim);
-            }
-            push_csv_cell(&mut line, k, delim);
-        }
-        line.push('\n');
-        emitted_bytes = emitted_bytes.saturating_add(line.len() as u64);
+    let initial_headers = matches!(out_fmt, FormatId::Csv | FormatId::Tsv)
+        .then(|| prepared.csv_headers())
+        .flatten();
+    let mut csv_state = CsvRowScratch::new(initial_headers);
+    if csv_state.headers.is_some() {
+        csv_state.write_header(delim);
+        emitted_bytes = emitted_bytes.saturating_add(csv_state.line_buf.len() as u64);
         if emitted_bytes > limits.max_output_bytes {
             return Err(CliError::with_code(
                 EXIT_RUNTIME,
@@ -206,11 +217,22 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
                 ),
             ));
         }
-        if let Err(e) = out.write_all(line.as_bytes()) {
+        if let Err(e) = out.write_all(&csv_state.line_buf) {
             return map_write_err(WriteError::Io(e));
         }
-        csv_header_emitted = true;
+        csv_state.header_emitted = true;
     }
+
+    let check_cap = |emitted: u64, limit: u64| -> Result<(), CliError> {
+        if emitted > limit {
+            Err(CliError::with_code(
+                EXIT_RUNTIME,
+                format!("stury: synth output exceeded --max-output-bytes ({limit})"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
 
     let mut row_start = 0u64;
     while row_start < rows {
@@ -222,39 +244,39 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
 
         for (i, row_bytes) in morsel_rows.into_iter().enumerate() {
             let global_idx = row_start + i as u64;
-            let line = match out_fmt {
+            match out_fmt {
                 FormatId::Json => {
-                    let mut v = Vec::with_capacity(row_bytes.len() + 1);
-                    if global_idx > 0 {
-                        v.push(b',');
+                    let prefix_len = u64::from(global_idx > 0);
+                    emitted_bytes =
+                        emitted_bytes.saturating_add(prefix_len + row_bytes.len() as u64);
+                    check_cap(emitted_bytes, limits.max_output_bytes)?;
+                    if global_idx > 0
+                        && let Err(e) = out.write_all(b",")
+                    {
+                        return map_write_err(WriteError::Io(e));
                     }
-                    v.extend_from_slice(&row_bytes);
-                    v
+                    if let Err(e) = out.write_all(&row_bytes) {
+                        return map_write_err(WriteError::Io(e));
+                    }
                 }
-                FormatId::Csv | FormatId::Tsv => format_json_row_delimited(
-                    &row_bytes,
-                    &mut csv_headers,
-                    &mut csv_header_emitted,
-                    delim,
-                )?,
+                FormatId::Csv | FormatId::Tsv => {
+                    csv_state.format_row(&row_bytes, delim)?;
+                    emitted_bytes = emitted_bytes.saturating_add(csv_state.line_buf.len() as u64);
+                    check_cap(emitted_bytes, limits.max_output_bytes)?;
+                    if let Err(e) = out.write_all(&csv_state.line_buf) {
+                        return map_write_err(WriteError::Io(e));
+                    }
+                }
                 _ => {
-                    let mut v = row_bytes;
-                    v.push(b'\n');
-                    v
+                    emitted_bytes = emitted_bytes.saturating_add(row_bytes.len() as u64 + 1);
+                    check_cap(emitted_bytes, limits.max_output_bytes)?;
+                    if let Err(e) = out
+                        .write_all(&row_bytes)
+                        .and_then(|()| out.write_all(b"\n"))
+                    {
+                        return map_write_err(WriteError::Io(e));
+                    }
                 }
-            };
-            emitted_bytes = emitted_bytes.saturating_add(line.len() as u64);
-            if emitted_bytes > limits.max_output_bytes {
-                return Err(CliError::with_code(
-                    EXIT_RUNTIME,
-                    format!(
-                        "stury: synth output exceeded --max-output-bytes ({})",
-                        limits.max_output_bytes
-                    ),
-                ));
-            }
-            if let Err(e) = out.write_all(&line) {
-                return map_write_err(WriteError::Io(e));
             }
         }
         row_start += count as u64;
@@ -360,115 +382,199 @@ fn generate_morsel(
     Ok((all_rows, total_fb))
 }
 
-fn format_json_row_delimited(
-    row_bytes: &[u8],
-    headers: &mut Option<Vec<String>>,
-    header_emitted: &mut bool,
-    delim: char,
-) -> Result<Vec<u8>, CliError> {
-    let tape = stury::formats::json::build(row_bytes)
-        .map_err(|e| CliError::runtime(format!("stury: synth internal JSON error: {e}")))?;
-    let mut map = std::collections::BTreeMap::new();
-    let json_opts = WriteOptions {
-        compact: true,
-        join_output: true,
-        ..Default::default()
-    };
-    if let Some(root) = tape.nodes().first()
-        && root.kind() == Some(stury::model::NodeKind::Object)
-    {
-        let end = tape.next_sibling(0);
-        let mut cur = 1usize;
-        while cur < end {
-            let kn = tape.nodes()[cur];
-            let k = tape_node_str(&tape, kn);
-            let vn = tape.nodes()[cur + 1];
-            let v = match vn.kind() {
-                Some(stury::model::NodeKind::Null) => String::new(),
-                Some(stury::model::NodeKind::False) => String::from("false"),
-                Some(stury::model::NodeKind::True) => String::from("true"),
-                Some(stury::model::NodeKind::String) => tape_node_str(&tape, vn),
-                Some(stury::model::NodeKind::Object | stury::model::NodeKind::Array) => {
-                    let mut buf = Vec::new();
-                    write_tape_json_at(&tape, cur + 1, &json_opts, &mut buf)
-                        .map_err(map_write_err_to_cli)?;
-                    String::from_utf8(buf).unwrap_or_default()
-                }
-                _ => {
-                    let mut raw = String::new();
-                    if let Some(b) = tape.raw_bytes(vn)
-                        && let Ok(t) = std::str::from_utf8(b)
-                    {
-                        raw.push_str(t);
-                    }
-                    raw
-                }
-            };
-            map.insert(k, v);
-            cur = tape.next_sibling(cur + 1);
+struct CsvRowScratch {
+    headers: Option<Vec<String>>,
+    header_idx: HashMap<String, usize>,
+    header_emitted: bool,
+    key_buf: Vec<u8>,
+    cell_arena: Vec<u8>,
+    cells: Vec<Option<(usize, usize)>>,
+    line_buf: Vec<u8>,
+}
+
+impl CsvRowScratch {
+    fn new(headers: Option<Vec<String>>) -> Self {
+        let (header_idx, cells) = match headers {
+            Some(ref h) => (
+                h.iter().enumerate().map(|(i, k)| (k.clone(), i)).collect(),
+                vec![None; h.len()],
+            ),
+            None => (HashMap::new(), Vec::new()),
+        };
+        Self {
+            headers,
+            header_idx,
+            header_emitted: false,
+            key_buf: Vec::new(),
+            cell_arena: Vec::new(),
+            cells,
+            line_buf: Vec::new(),
         }
     }
-    let mut out = String::new();
-    let hdr = match headers {
-        Some(h) => h,
-        None => {
-            let h: Vec<String> = map.keys().cloned().collect();
-            headers.insert(h)
-        }
-    };
-    if !*header_emitted {
-        for (i, k) in hdr.iter().enumerate() {
-            if i > 0 {
-                out.push(delim);
+
+    fn write_header(&mut self, delim: u8) {
+        self.line_buf.clear();
+        if let Some(ref hdr) = self.headers {
+            for (i, k) in hdr.iter().enumerate() {
+                if i > 0 {
+                    self.line_buf.push(delim);
+                }
+                push_csv_field(k, delim, &mut self.line_buf);
             }
-            push_csv_cell(&mut out, k, delim);
         }
-        out.push('\n');
-        *header_emitted = true;
+        self.line_buf.push(b'\n');
     }
-    for (i, k) in hdr.iter().enumerate() {
-        if i > 0 {
-            out.push(delim);
+
+    fn decode_val_into_arena(
+        tape: &stury::model::TreeTape<'_>,
+        idx: usize,
+        json_opts: &WriteOptions,
+        arena: &mut Vec<u8>,
+    ) -> Result<(usize, usize), CliError> {
+        let start = arena.len();
+        let vn = tape.nodes()[idx];
+        match vn.kind() {
+            Some(stury::model::NodeKind::Null) => {}
+            Some(stury::model::NodeKind::False) => arena.extend_from_slice(b"false"),
+            Some(stury::model::NodeKind::True) => arena.extend_from_slice(b"true"),
+            Some(stury::model::NodeKind::String) => {
+                if let Some(raw) = tape.raw_bytes(vn) {
+                    if (vn.flags() & stury::model::node_flags::NEEDS_DECODE) != 0 {
+                        if stury::model::unescape_json_string(raw, arena).is_err() {
+                            arena.truncate(start);
+                            arena.extend_from_slice(raw);
+                        }
+                    } else {
+                        arena.extend_from_slice(raw);
+                    }
+                }
+            }
+            Some(stury::model::NodeKind::Object | stury::model::NodeKind::Array) => {
+                write_tape_json_at(tape, idx, json_opts, arena).map_err(map_write_err_to_cli)?;
+            }
+            _ => {
+                if let Some(b) = tape.raw_bytes(vn) {
+                    arena.extend_from_slice(b);
+                }
+            }
         }
-        let v = map.get(k).map_or("", String::as_str);
-        push_csv_cell(&mut out, v, delim);
+        Ok((start, arena.len()))
     }
-    out.push('\n');
-    Ok(out.into_bytes())
+
+    fn format_row(&mut self, row_bytes: &[u8], delim: u8) -> Result<(), CliError> {
+        let tape = stury::formats::json::build(row_bytes)
+            .map_err(|e| CliError::runtime(format!("stury: synth internal JSON error: {e}")))?;
+        let json_opts = WriteOptions {
+            compact: true,
+            join_output: true,
+            ..Default::default()
+        };
+        self.cell_arena.clear();
+        self.line_buf.clear();
+
+        let is_obj = tape
+            .nodes()
+            .first()
+            .is_some_and(|r| r.kind() == Some(stury::model::NodeKind::Object));
+
+        if self.headers.is_none() {
+            let mut entries: Vec<(String, (usize, usize))> = Vec::new();
+            if is_obj {
+                let end = tape.next_sibling(0);
+                let mut cur = 1usize;
+                while cur < end {
+                    let kn = tape.nodes()[cur];
+                    let key = decode_tape_key_str(&tape, kn, &mut self.key_buf).to_owned();
+                    let span = Self::decode_val_into_arena(
+                        &tape,
+                        cur + 1,
+                        &json_opts,
+                        &mut self.cell_arena,
+                    )?;
+                    entries.push((key, span));
+                    cur = tape.next_sibling(cur + 1);
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.dedup_by(|a, b| {
+                if a.0 == b.0 {
+                    b.1 = a.1;
+                    true
+                } else {
+                    false
+                }
+            });
+            let mut hdr = Vec::with_capacity(entries.len());
+            self.cells.clear();
+            self.cells.reserve(entries.len());
+            for (i, (k, span)) in entries.into_iter().enumerate() {
+                self.header_idx.insert(k.clone(), i);
+                hdr.push(k);
+                self.cells.push(Some(span));
+            }
+            self.headers = Some(hdr);
+        } else {
+            self.cells.fill(None);
+            if is_obj {
+                let end = tape.next_sibling(0);
+                let mut cur = 1usize;
+                while cur < end {
+                    let kn = tape.nodes()[cur];
+                    let key = decode_tape_key_str(&tape, kn, &mut self.key_buf);
+                    if let Some(&col) = self.header_idx.get(key) {
+                        let span = Self::decode_val_into_arena(
+                            &tape,
+                            cur + 1,
+                            &json_opts,
+                            &mut self.cell_arena,
+                        )?;
+                        self.cells[col] = Some(span);
+                    }
+                    cur = tape.next_sibling(cur + 1);
+                }
+            }
+        }
+
+        if !self.header_emitted {
+            self.write_header(delim);
+            self.header_emitted = true;
+        }
+        for (i, cell) in self.cells.iter().enumerate() {
+            if i > 0 {
+                self.line_buf.push(delim);
+            }
+            if let Some(&(lo, hi)) = cell.as_ref()
+                && let Ok(s) = std::str::from_utf8(&self.cell_arena[lo..hi])
+            {
+                push_csv_field(s, delim, &mut self.line_buf);
+            }
+        }
+        self.line_buf.push(b'\n');
+        Ok(())
+    }
+}
+
+fn decode_tape_key_str<'a>(
+    tape: &'a stury::model::TreeTape<'_>,
+    node: stury::model::Node,
+    scratch: &'a mut Vec<u8>,
+) -> &'a str {
+    let Some(raw) = tape.raw_bytes(node) else {
+        return "";
+    };
+    if (node.flags() & stury::model::node_flags::NEEDS_DECODE) != 0 {
+        scratch.clear();
+        if stury::model::unescape_json_string(raw, scratch).is_ok()
+            && let Ok(s) = std::str::from_utf8(scratch)
+        {
+            return s;
+        }
+    }
+    std::str::from_utf8(raw).unwrap_or("")
 }
 
 fn map_write_err_to_cli(e: WriteError) -> CliError {
     CliError::runtime(format!("stury: synth CSV serialization error: {e}"))
-}
-
-fn tape_node_str(tape: &stury::model::TreeTape<'_>, node: stury::model::Node) -> String {
-    let Some(raw) = tape.raw_bytes(node) else {
-        return String::new();
-    };
-    if (node.flags() & stury::model::node_flags::NEEDS_DECODE) != 0 {
-        let mut scratch = Vec::new();
-        if stury::model::unescape_json_string(raw, &mut scratch).is_ok()
-            && let Ok(s) = std::str::from_utf8(&scratch)
-        {
-            return s.to_owned();
-        }
-    }
-    std::str::from_utf8(raw).unwrap_or("").to_owned()
-}
-
-fn push_csv_cell(out: &mut String, s: &str, delim: char) {
-    if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        out.push('"');
-        for ch in s.chars() {
-            if ch == '"' {
-                out.push('"');
-            }
-            out.push(ch);
-        }
-        out.push('"');
-    } else {
-        out.push_str(s);
-    }
 }
 
 fn map_synth_err(e: SynthError) -> CliError {

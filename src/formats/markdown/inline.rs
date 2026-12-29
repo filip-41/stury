@@ -119,13 +119,6 @@ struct Tok<'a> {
     next: usize,
 }
 
-/// Parses `input` into inline nodes with guaranteed linear-time behavior.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn parse_inline<'a>(input: &'a str, max_depth: usize) -> Vec<InlineNode<'a>> {
-    parse_inline_inner(input, max_depth, false, None)
-}
-
 /// Parses `input` into inline nodes resolving CommonMark reference links from `refs`.
 pub(crate) fn parse_inline_with_refs<'a>(
     input: &'a str,

@@ -18,7 +18,7 @@ mod filter;
 mod hash_agg;
 #[cfg(feature = "query-core")]
 mod hash_join;
-#[cfg(feature = "__regex")]
+#[cfg(any(feature = "query-nav", feature = "query-peg"))]
 pub(crate) mod iregexp_syntax;
 #[cfg(feature = "query-nav")]
 pub mod nav;

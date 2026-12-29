@@ -406,6 +406,7 @@ pub fn validate_json_bytes_with_cancel(
     validate_json_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
 }
 
+#[cfg(feature = "schema-tools")]
 pub(crate) fn validate_json_node(
     doc: &SchemaDoc,
     root: SchemaNodeId,
@@ -523,7 +524,7 @@ pub fn validate_xml_bytes_with_cancel(
     validate_xml_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
 }
 
-#[cfg(feature = "fmt-xml")]
+#[cfg(all(feature = "schema-tools", feature = "fmt-xml"))]
 pub(crate) fn validate_xml_node(
     doc: &SchemaDoc,
     root: SchemaNodeId,

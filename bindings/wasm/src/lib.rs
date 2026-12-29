@@ -22,7 +22,7 @@ use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::lang::sq::CompiledSq;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags, FormatId};
-use stury::model::write::WriteOptions;
+use stury::model::write::{WriteOptions, format_scalar_json, write_json_escaped_str};
 use stury::ops::diff::{ConflictStrategy, MergeOptions, MergeResult, merge_cst};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes};
 use stury::ops::query::{NdjsonTableSource, QueryEngine, SqRunOptions};
@@ -43,120 +43,22 @@ pub const MAX_CAP_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum container nesting depth (`128`).
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
+fn push_escaped_str(out: &mut String, s: &str) {
+    let mut buf = Vec::with_capacity(s.len() + 2);
+    write_json_escaped_str(s.as_bytes(), false, &mut buf);
+    if let Ok(escaped) = core::str::from_utf8(&buf) {
+        out.push_str(escaped);
+    }
+}
+
 fn err_json(code: &str, msg: &str) -> JsValue {
     let mut out = String::with_capacity(code.len() + msg.len() + 32);
     out.push_str("{\"code\":");
-    push_json_str(&mut out, code);
+    push_escaped_str(&mut out, code);
     out.push_str(",\"message\":");
-    push_json_str(&mut out, msg);
+    push_escaped_str(&mut out, msg);
     out.push('}');
     JsValue::from_str(&out)
-}
-
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn push_json_scalar(out: &mut String, v: &ScalarValue) {
-    match v {
-        ScalarValue::Null | ScalarValue::Absent => out.push_str("null"),
-        ScalarValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        ScalarValue::Int32(n) => {
-            let _ = write!(out, "{n}");
-        }
-        ScalarValue::Int64(n) => {
-            let _ = write!(out, "{n}");
-        }
-        ScalarValue::UInt64(n) => {
-            let _ = write!(out, "{n}");
-        }
-        ScalarValue::Int128(n) => {
-            let _ = write!(out, "{n}");
-        }
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            stury::model::write::format_decimal128(*value, *scale, out);
-        }
-        ScalarValue::Date32(days) => {
-            let (y, m, d) = stury::model::datetime::civil_from_days_i64(i64::from(*days));
-            let _ = write!(out, "\"{y:04}-{m:02}-{d:02}\"");
-        }
-        ScalarValue::Timestamp64 { ticks, unit, tz_id } => {
-            use stury::model::columnar::TimeUnit;
-            let (div, frac_digits): (i128, usize) = match unit {
-                TimeUnit::Second => (1, 0),
-                TimeUnit::Millisecond => (1_000, 3),
-                TimeUnit::Microsecond => (1_000_000, 6),
-                TimeUnit::Nanosecond => (1_000_000_000, 9),
-            };
-            let t = i128::from(*ticks);
-            let secs = t.div_euclid(div);
-            let frac = t.rem_euclid(div);
-            let days = secs.div_euclid(86_400) as i64;
-            let sod = secs.rem_euclid(86_400) as u64;
-            let (y, m, d) = stury::model::datetime::civil_from_days_i64(days);
-            let (hh, mm, ss) = (sod / 3_600, (sod % 3_600) / 60, sod % 60);
-            let _ = write!(out, "\"{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}");
-            if frac_digits > 0 && frac != 0 {
-                let _ = write!(out, ".{frac:0frac_digits$}");
-            }
-            if *tz_id != 0 {
-                out.push('Z');
-            }
-            out.push('"');
-        }
-        ScalarValue::Float64(f) => {
-            if f.is_finite() {
-                let _ = write!(out, "{f}");
-            } else {
-                out.push_str("null");
-            }
-        }
-        ScalarValue::Utf8(s) => push_json_str(out, s),
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
-            out.push('"');
-            for byte in b.iter() {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push('"');
-        }
-        ScalarValue::List(xs) => {
-            out.push('[');
-            for (i, x) in xs.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_json_scalar(out, x);
-            }
-            out.push(']');
-        }
-        ScalarValue::Struct(fs) => {
-            out.push('{');
-            for (i, (k, val)) in fs.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_json_str(out, k);
-                out.push(':');
-                push_json_scalar(out, val);
-            }
-            out.push('}');
-        }
-        _ => out.push_str("null"),
-    }
 }
 
 fn map_stury_err(err: &stury::Error) -> JsValue {
@@ -285,7 +187,7 @@ fn encode_scalars(
                 out.push(b'\n');
             }
             let mut s = String::new();
-            push_json_scalar(&mut s, v);
+            format_scalar_json(v, &mut s);
             if out.len().saturating_add(s.len()) > cap {
                 return Err(err_json(
                     "limit",
@@ -305,7 +207,7 @@ fn encode_scalars(
     let mut ndjson = Vec::new();
     for v in values {
         let mut s = String::new();
-        push_json_scalar(&mut s, v);
+        format_scalar_json(v, &mut s);
         if ndjson.len().saturating_add(s.len()).saturating_add(1) > cap {
             return Err(err_json(
                 "limit",
@@ -436,14 +338,14 @@ impl CompiledQuery {
                         ScalarValue::List(xs) => {
                             for x in &xs {
                                 let mut s = String::new();
-                                push_json_scalar(&mut s, x);
+                                format_scalar_json(x, &mut s);
                                 buf.extend_from_slice(s.as_bytes());
                                 buf.push(b'\n');
                             }
                         }
                         other => {
                             let mut s = String::new();
-                            push_json_scalar(&mut s, &other);
+                            format_scalar_json(&other, &mut s);
                             buf.extend_from_slice(s.as_bytes());
                             buf.push(b'\n');
                         }
@@ -614,9 +516,9 @@ fn validation_report_json(rep: &stury::ops::schema::ValidationReport) -> String 
             .get(i)
             .map_or(d.rule_id, |f| f.message.as_str());
         out.push_str("{\"pointer\":");
-        push_json_str(&mut out, &d.instance_path);
+        push_escaped_str(&mut out, &d.instance_path);
         out.push_str(",\"message\":");
-        push_json_str(&mut out, msg);
+        push_escaped_str(&mut out, msg);
         out.push('}');
     }
     out.push_str("]}");
@@ -677,7 +579,7 @@ pub fn sniff_json(input: &[u8]) -> String {
     let s = stury::sniff(input);
     let mut out = String::from("{\"format\":");
     match s.format {
-        Some(f) => push_json_str(&mut out, f.name()),
+        Some(f) => push_escaped_str(&mut out, f.name()),
         None => out.push_str("null"),
     }
     let _ = write!(out, ",\"confidence\":\"{:?}\"", s.confidence);
@@ -842,21 +744,21 @@ pub fn merge_bytes(
     match res {
         MergeResult::Clean(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
-            push_json_str(&mut out, &text);
+            push_escaped_str(&mut out, &text);
             out.push_str(",\"has_conflicts\":false,\"conflicts\":[]}");
         }
         MergeResult::Conflicts { output, conflicts } => {
             let text = String::from_utf8_lossy(&output);
-            push_json_str(&mut out, &text);
+            push_escaped_str(&mut out, &text);
             out.push_str(",\"has_conflicts\":true,\"conflicts\":[");
             for (i, c) in conflicts.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 out.push_str("{\"pointer\":");
-                push_json_str(&mut out, &c.path);
+                push_escaped_str(&mut out, &c.path);
                 out.push_str(",\"kind\":");
-                push_json_str(&mut out, &format!("{:?}", c.kind));
+                push_escaped_str(&mut out, &format!("{:?}", c.kind));
                 out.push('}');
             }
             out.push_str("]}");
@@ -1017,22 +919,22 @@ pub fn schema_diff_json(
     };
     let rep = analyze_impact(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
     let mut out = String::from("{\"mode\":");
-    push_json_str(&mut out, &format!("{:?}", rep.mode));
+    push_escaped_str(&mut out, &format!("{:?}", rep.mode));
     out.push_str(",\"verdict\":");
-    push_json_str(&mut out, &format!("{:?}", rep.verdict));
+    push_escaped_str(&mut out, &format!("{:?}", rep.verdict));
     out.push_str(",\"findings\":[");
     for (i, f) in rep.findings.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str("{\"pointer\":");
-        push_json_str(&mut out, &f.pointer);
+        push_escaped_str(&mut out, &f.pointer);
         out.push_str(",\"change_kind\":");
-        push_json_str(&mut out, &f.change_kind);
+        push_escaped_str(&mut out, &f.change_kind);
         out.push_str(",\"classification\":");
-        push_json_str(&mut out, &format!("{:?}", f.classification));
+        push_escaped_str(&mut out, &format!("{:?}", f.classification));
         out.push_str(",\"summary\":");
-        push_json_str(&mut out, &f.summary);
+        push_escaped_str(&mut out, &f.summary);
         out.push('}');
     }
     out.push_str("]}");

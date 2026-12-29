@@ -119,7 +119,7 @@ pub(crate) fn try_format_json_cst(
     Ok(Some(out))
 }
 
-/// Formats `bytes` losslessly via the Layer-5 CST driver's [`CstEditDriver::reflow_root`].
+/// Formats `bytes` losslessly via the Layer-5 CST driver's `CstEditDriver::reflow_root`.
 ///
 /// Only formats with verified lossless `reflow_root` implementations (`Json`, `Jsonc`, `Json5`,
 /// `Yaml`, `Xml`) are allowlisted; unsupported formats and [`EditError::LayoutConflict`] return

@@ -16,10 +16,10 @@ use crate::host::{ByteWrite, IoError};
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-binary",
-    feature = "__columnar"
+    feature = "fmt-binary"
 ))]
 use crate::model::NodeRole;
+use crate::model::datetime::civil_from_days_i64;
 #[cfg(feature = "fmt-config")]
 use crate::model::facts::FactStyle;
 #[cfg(any(feature = "fmt-xml", feature = "fmt-html"))]
@@ -185,49 +185,6 @@ impl Default for WriteOptions {
             show_tags: false,
         }
     }
-}
-
-/// Howard Hinnant `days_from_civil` in full `i128` range (zero overflow for any `i64` inputs).
-#[inline]
-#[must_use]
-#[allow(dead_code)]
-pub(crate) const fn days_from_civil_i128(year: i64, month: i64, day: i64) -> i128 {
-    let adj_m = month as i128 - 1;
-    let y = year as i128 + adj_m.div_euclid(12);
-    let m = (adj_m.rem_euclid(12) + 1) as u32;
-    let y1 = y - if m <= 2 { 1 } else { 0 };
-    let era = if y1 >= 0 { y1 } else { y1 - 399 } / 400;
-    let yoe = (y1 - era * 400) as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5;
-    era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i128 + day as i128 - 1 - 719_468
-}
-
-/// Howard Hinnant `days_from_civil` for valid proleptic Gregorian `(year, month 1..=12, day)`.
-#[inline]
-#[must_use]
-#[allow(dead_code)]
-pub(crate) const fn days_from_civil_i64(year: i64, month: u32, day: u32) -> i64 {
-    days_from_civil_i128(year, month as i64, day as i64) as i64
-}
-
-/// Howard Hinnant `civil_from_days` in pure `no_std` for ISO-8601 date/timestamp rendering.
-#[inline]
-#[must_use]
-#[allow(dead_code)]
-pub(crate) const fn civil_from_days_i64(z: i64) -> (i64, u32, u32) {
-    let z = z as i128 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (
-        (yoe as i128 + era * 400 + if m <= 2 { 1 } else { 0 }) as i64,
-        m,
-        d,
-    )
 }
 
 const DIGIT_PAIRS: &[u8; 200] = b"\
@@ -3284,8 +3241,7 @@ pub(crate) fn write_scalar_json(
 
 /// Formats a [`ScalarValue`] as compact RFC 8259 JSON into `out`.
 #[cfg(feature = "__columnar")]
-#[allow(dead_code)]
-pub(crate) fn format_scalar_json(val: &ScalarValue, out: &mut String) {
+pub fn format_scalar_json(val: &ScalarValue, out: &mut String) {
     let mut bytes = Vec::new();
     let mut sink = JsonSink::compact_to(&mut bytes, false);
     if write_scalar_json(val, 0, &mut sink).is_ok()
@@ -3540,15 +3496,6 @@ impl BatchColLayout {
         }
         Ok(rebuilt)
     }
-}
-
-/// Decodes a framed Parquet VARIANT byte slice into an owned [`ScalarValue`].
-#[cfg(feature = "__columnar")]
-#[allow(dead_code)]
-pub(crate) fn variant_to_scalar(raw: &[u8]) -> ScalarValue {
-    decode_variant_framed(raw)
-        .and_then(|(m, v)| VariantRef::decode(m, v).map(|vr| vr.to_scalar(v, true)))
-        .unwrap_or(ScalarValue::Null)
 }
 
 /// Unwraps nested dictionary encodings on `(col, row)`, returning `Ok(None)` for null cells.

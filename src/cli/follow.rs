@@ -42,6 +42,117 @@ fn file_id_of(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
+pub(super) struct CarryBuf {
+    mode: FollowMode,
+    pub(super) buf: Vec<u8>,
+    pos: usize,
+}
+
+impl CarryBuf {
+    pub(super) fn new(mode: FollowMode) -> Self {
+        Self {
+            mode,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    fn find_delim(&self, slice: &[u8]) -> Option<usize> {
+        if self.mode == FollowMode::Rfc7464 {
+            match (memchr::memchr(b'\n', slice), memchr::memchr(0x1E, slice)) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            memchr::memchr(b'\n', slice)
+        }
+    }
+
+    pub(super) fn push_checked(
+        &mut self,
+        slice: &[u8],
+        label: &str,
+        max_carry: usize,
+    ) -> Result<(), E> {
+        let (mut seg_start, mut carry_prefix) = (0usize, self.buf.len().saturating_sub(self.pos));
+        while seg_start < slice.len() {
+            let rem = &slice[seg_start..];
+            let d = self.find_delim(rem);
+            let rec_len = carry_prefix.saturating_add(d.unwrap_or(rem.len()));
+            if rec_len > max_carry {
+                return Err(E::runtime(format!(
+                    "stury: {label}: record exceeds --max-memory ({max_carry} bytes)"
+                )));
+            }
+            match d {
+                Some(pos) => {
+                    seg_start += pos + 1;
+                    carry_prefix = 0;
+                }
+                None => break,
+            }
+        }
+        self.buf.extend_from_slice(slice);
+        Ok(())
+    }
+
+    pub(super) fn next_record_range(&mut self) -> Option<(usize, usize)> {
+        if self.mode == FollowMode::Rfc7464 {
+            while self.buf.get(self.pos) == Some(&0x1E) {
+                self.pos += 1;
+            }
+        }
+        let d = self.find_delim(&self.buf[self.pos..])?;
+        let start = self.pos;
+        let mut end = start + d;
+        if self.mode != FollowMode::Rfc7464 && end > start && self.buf[end - 1] == b'\r' {
+            end -= 1;
+        }
+        self.pos = start + d + 1;
+        Some((start, end))
+    }
+
+    pub(super) fn take_remaining(&mut self) -> Option<Vec<u8>> {
+        if self.mode == FollowMode::Rfc7464 {
+            while self.buf.get(self.pos) == Some(&0x1E) {
+                self.pos += 1;
+            }
+        }
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            return None;
+        }
+        let mut end = self.buf.len();
+        if self.mode != FollowMode::Rfc7464 && end > self.pos && self.buf[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let out = self.buf[self.pos..end].to_vec();
+        self.buf.clear();
+        self.pos = 0;
+        Some(out)
+    }
+
+    pub(super) fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let rem = self.buf.len().saturating_sub(self.pos);
+        if rem == 0 {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+        }
+        self.pos = 0;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.buf.clear();
+        self.pos = 0;
+    }
+}
+
 pub(super) struct TrackedFile {
     path: String,
     file: File,
@@ -49,8 +160,7 @@ pub(super) struct TrackedFile {
     #[cfg(unix)]
     id: (u64, u64),
     pub(super) mode: FollowMode,
-    pub(super) carry: Vec<u8>,
-    carry_pos: usize,
+    pub(super) carry: CarryBuf,
 }
 
 impl TrackedFile {
@@ -87,20 +197,8 @@ impl TrackedFile {
             #[cfg(unix)]
             id: file_id_of(&meta),
             mode,
-            carry: Vec::new(),
-            carry_pos: 0,
+            carry: CarryBuf::new(mode),
         })
-    }
-
-    fn find_delim(&self, slice: &[u8]) -> Option<usize> {
-        if self.mode == FollowMode::Rfc7464 {
-            match (memchr::memchr(b'\n', slice), memchr::memchr(0x1E, slice)) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        } else {
-            memchr::memchr(b'\n', slice)
-        }
     }
 
     pub(super) fn read_chunk(&mut self, tmp: &mut [u8], max_carry: usize) -> Result<usize, E> {
@@ -109,28 +207,7 @@ impl TrackedFile {
                 Ok(0) => return Ok(0),
                 Ok(n) => {
                     self.pos = self.pos.saturating_add(n as u64);
-                    let slice = &tmp[..n];
-                    let (mut seg_start, mut carry_prefix) =
-                        (0usize, self.carry.len().saturating_sub(self.carry_pos));
-                    while seg_start < slice.len() {
-                        let rem = &slice[seg_start..];
-                        let d = self.find_delim(rem);
-                        let rec_len = carry_prefix.saturating_add(d.unwrap_or(rem.len()));
-                        if rec_len > max_carry {
-                            return Err(E::runtime(format!(
-                                "stury: {}: followed record exceeds --max-memory ({max_carry} bytes)",
-                                self.path
-                            )));
-                        }
-                        match d {
-                            Some(pos) => {
-                                seg_start += pos + 1;
-                                carry_prefix = 0;
-                            }
-                            None => break,
-                        }
-                    }
-                    self.carry.extend_from_slice(slice);
+                    self.carry.push_checked(&tmp[..n], &self.path, max_carry)?;
                     return Ok(n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted && !cancel::is_cancelled() => {}
@@ -143,61 +220,20 @@ impl TrackedFile {
     }
 
     pub(super) fn next_record_range(&mut self) -> Option<(usize, usize)> {
-        if self.mode == FollowMode::Rfc7464 {
-            while self.carry.get(self.carry_pos) == Some(&0x1E) {
-                self.carry_pos += 1;
-            }
-        }
-        let d = self.find_delim(&self.carry[self.carry_pos..])?;
-        let start = self.carry_pos;
-        let mut end = start + d;
-        if self.mode != FollowMode::Rfc7464 && end > start && self.carry[end - 1] == b'\r' {
-            end -= 1;
-        }
-        self.carry_pos = start + d + 1;
-        Some((start, end))
+        self.carry.next_record_range()
     }
 
     pub(super) fn take_remaining(&mut self) -> Option<Vec<u8>> {
-        if self.mode == FollowMode::Rfc7464 {
-            while self.carry.get(self.carry_pos) == Some(&0x1E) {
-                self.carry_pos += 1;
-            }
-        }
-        if self.carry_pos >= self.carry.len() {
-            self.carry.clear();
-            self.carry_pos = 0;
-            return None;
-        }
-        let mut end = self.carry.len();
-        if self.mode != FollowMode::Rfc7464 && end > self.carry_pos && self.carry[end - 1] == b'\r'
-        {
-            end -= 1;
-        }
-        let out = self.carry[self.carry_pos..end].to_vec();
-        self.carry.clear();
-        self.carry_pos = 0;
-        Some(out)
+        self.carry.take_remaining()
     }
 
     pub(super) fn compact_carry(&mut self) {
-        if self.carry_pos == 0 {
-            return;
-        }
-        let rem = self.carry.len().saturating_sub(self.carry_pos);
-        if rem == 0 {
-            self.carry.clear();
-        } else {
-            self.carry.copy_within(self.carry_pos.., 0);
-            self.carry.truncate(rem);
-        }
-        self.carry_pos = 0;
+        self.carry.compact();
     }
 
     fn reset_state(&mut self) {
         self.pos = 0;
         self.carry.clear();
-        self.carry_pos = 0;
     }
 
     pub(super) fn check_truncate(&mut self) -> bool {
@@ -325,9 +361,9 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
             while let Some((start, end)) = tf.next_record_range() {
                 cancel::check_cancelled()?;
                 let raw_rec = if tf.mode == FollowMode::Rfc7464 {
-                    tf.carry[start..end].trim_ascii()
+                    tf.carry.buf[start..end].trim_ascii()
                 } else {
-                    &tf.carry[start..end]
+                    &tf.carry.buf[start..end]
                 };
                 if tf.mode != FollowMode::RawLines && raw_rec.iter().all(u8::is_ascii_whitespace) {
                     continue;

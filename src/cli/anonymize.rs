@@ -11,7 +11,7 @@ use std::io::{self as stdio, Write};
 
 use stury::host::ByteWrite;
 use stury::model::format::{CapFlags, FormatId};
-use stury::model::write::WriteError;
+use stury::model::write::{WriteError, write_json_escaped_str};
 use stury::ops::anonymize::{
     AnonMode, AnonRule, AnonymizeError, AnonymizeOptions, AnonymizeReport, Anonymizer,
     derive_seed_key, format_rule_path, parse_key_spec, parse_rules_toml, rules_from_schema,
@@ -23,7 +23,7 @@ use super::args::{CliDupsPolicy, CliOptions, OutputFormat};
 use super::diag::{CliError, EXIT_OK, EXIT_RUNTIME};
 use super::input::{Res, map_write_err};
 use super::io::{open_input_cli, read_file_bounded};
-use super::out::OutWriter;
+use super::out::{OutWriter, push_csv_field};
 
 const MAX_KEY_FILE_BYTES: usize = 4_096;
 
@@ -59,23 +59,24 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
                 fmt.name()
             )));
         };
-        let mut json = String::from("{\"findings\":[");
+        let mut json = Vec::from(b"{\"findings\":[");
         for (i, f) in findings.iter().enumerate() {
             if i > 0 {
-                json.push(',');
+                json.push(b',');
             }
-            json.push_str("{\"path\":");
-            push_json_str(&mut json, &f.path);
-            json.push_str(",\"class\":");
-            push_json_str(&mut json, f.suggested_class.name());
-            json.push_str(&format!(
+            json.extend_from_slice(b"{\"path\":");
+            write_json_escaped_str(f.path.as_bytes(), false, &mut json);
+            json.extend_from_slice(b",\"class\":");
+            write_json_escaped_str(f.suggested_class.name().as_bytes(), false, &mut json);
+            let _ = write!(
+                json,
                 ",\"inspected\":{},\"matched\":{},\"name_hint\":{}}}",
                 f.inspected, f.matched, f.name_hint
-            ));
+            );
         }
-        json.push_str("]}\n");
+        json.extend_from_slice(b"]}\n");
         let mut out = OutWriter::for_options(o)?;
-        if let Err(e) = out.write_all(json.as_bytes()) {
+        if let Err(e) = out.write_all(&json) {
             return map_write_err(WriteError::Io(e));
         }
         if let Err(e) = out.flush_final() {
@@ -345,7 +346,6 @@ fn anonymize_delimited(
     dups_refuse: bool,
 ) -> Result<(Vec<u8>, AnonymizeReport), CliError> {
     let delim_byte = if fmt == FormatId::Tsv { b'\t' } else { b',' };
-    let delim = delim_byte as char;
     if input.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok((Vec::new(), anon.empty_report()));
     }
@@ -408,38 +408,27 @@ fn anonymize_delimited(
                 .is_some_and(|r| r.class == stury::ops::anonymize::AnonClass::Drop)
         })
         .collect();
-    let mut out = String::new();
+    let mut out = Vec::new();
     let kept_headers: Vec<&str> = headers
         .iter()
         .enumerate()
         .filter_map(|(i, h)| (!drop_mask[i]).then_some(h.as_str()))
         .collect();
-    push_csv_line(&mut out, kept_headers.into_iter(), delim);
+    push_csv_line(&mut out, kept_headers.into_iter(), delim_byte);
     for row in &new_rows {
-        push_csv_line(&mut out, row.iter().map(String::as_str), delim);
+        push_csv_line(&mut out, row.iter().map(String::as_str), delim_byte);
     }
-    Ok((out.into_bytes(), report))
+    Ok((out, report))
 }
 
-fn push_csv_line<'a>(out: &mut String, fields: impl Iterator<Item = &'a str>, delim: char) {
+fn push_csv_line<'a>(out: &mut Vec<u8>, fields: impl Iterator<Item = &'a str>, delim: u8) {
     for (i, f) in fields.enumerate() {
         if i > 0 {
             out.push(delim);
         }
-        if f.contains(delim) || f.contains('"') || f.contains('\n') || f.contains('\r') {
-            out.push('"');
-            for ch in f.chars() {
-                if ch == '"' {
-                    out.push('"');
-                }
-                out.push(ch);
-            }
-            out.push('"');
-        } else {
-            out.push_str(f);
-        }
+        push_csv_field(f, delim, out);
     }
-    out.push('\n');
+    out.push(b'\n');
 }
 
 fn write_report(dest: &str, report: &AnonymizeReport) -> Result<(), CliError> {
@@ -469,22 +458,4 @@ fn map_anon_err(e: AnonymizeError) -> CliError {
             CliError::with_code(EXIT_RUNTIME, format!("stury: {e}"))
         }
     }
-}
-
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }

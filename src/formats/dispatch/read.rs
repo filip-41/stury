@@ -56,7 +56,7 @@ pub(super) fn ed(fmt: F, e: crate::model::diag::EditError) -> SourceError {
 }
 
 #[cfg(any(
-    feature = "cst",
+    all(feature = "fmt-json", feature = "cst"),
     feature = "fmt-xml",
     feature = "fmt-yaml",
     feature = "fmt-config"

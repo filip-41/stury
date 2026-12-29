@@ -123,10 +123,7 @@ impl SchemaType {
 
 #[allow(dead_code)]
 pub(crate) mod node_flags {
-    pub(crate) const HAS_META_ANNOT: u32 = 1 << 0;
     pub(crate) const CONTAINS_ANNOTATES: u32 = 1 << 1;
-    pub(crate) const NILLABLE: u32 = 1 << 2;
-    pub(crate) const FORMAT_ASSERT: u32 = 1 << 3;
     pub(crate) const UNIQUE_COLUMN: u32 = 1 << 4;
     pub(crate) const PRIMARY_KEY: u32 = 1 << 5;
     pub(crate) const IS_RESOURCE_ROOT: u32 = 1 << 6;
@@ -1221,8 +1218,6 @@ mod xsd_types {
         pub(crate) is_all_group: bool,
         pub(crate) nullable: bool,
         pub(crate) accept_positions: Vec<u16>,
-        #[cfg_attr(not(test), allow(dead_code))]
-        pub(crate) accept_ops: Vec<(u16, Vec<(u8, CounterOp)>)>,
         pub(crate) counters: Vec<CounterBound>,
         pub(crate) transitions: Vec<GlushkovTransition>,
         pub(crate) all_items: Vec<(QNameId, SchemaNodeId, u32, Option<u32>)>,
@@ -1443,14 +1438,9 @@ impl SchemaDoc {
         types: SchemaType,
         spec: StrSpec,
     ) -> Result<SchemaNodeId, SchemaError> {
-        let fl = if spec.assert_format && spec.format.is_some() {
-            node_flags::FORMAT_ASSERT
-        } else {
-            0
-        };
         let idx = to_u32(self.str_specs.len(), "str_specs overflow")?;
         self.str_specs.push(spec);
-        self.push_node(SchemaNode::new(NodeKind::String, types, idx, 0).with_flags(fl))
+        self.push_node(SchemaNode::new(NodeKind::String, types, idx, 0))
     }
     pub(crate) fn push_list_node(
         &mut self,
@@ -2386,8 +2376,6 @@ fn is_num_spec_empty(spec: &NumSpec) -> bool {
 pub(crate) enum RegexDialect {
     Ecma262 = 0,
     Xsd10 = 1,
-    #[cfg_attr(not(test), allow(dead_code))]
-    IRegexp = 2,
     SqlLike = 3,
     SqlILike = 4,
     SqlSimilarTo = 5,
@@ -2516,15 +2504,6 @@ pub(crate) fn normalize_pattern(
         NormalizedPattern::uncompiled(raw, norm, dialect, true, RegexCapability::AnchoredDfa)
     };
     match dialect {
-        RegexDialect::IRegexp => {
-            let body = crate::engine::iregexp_syntax::parse_iregexp(raw, true).map_err(|e| {
-                SchemaError::InvalidRegex {
-                    pattern: String::from(raw),
-                    message: format!("invalid RFC 9485 I-Regexp: {e:?}"),
-                }
-            })?;
-            Ok(anc(format!(r"\A(?:{body})\z")))
-        }
         RegexDialect::Xsd10 => Ok(anc(format!(r"\A(?:{})\z", normalize_xsd10_regex(raw)?))),
         RegexDialect::Ecma262 => normalize_ecma262_regex(raw),
         RegexDialect::SqlLike => Ok(anc(normalize_sql_like(raw, sql_escape, false))),
@@ -3091,11 +3070,6 @@ mod tests {
 
     #[test]
     fn regex_norm_all_dialects() {
-        let mut ir = normalize_pattern("[a-z]+", RegexDialect::IRegexp, None).unwrap();
-        ir.compile_automaton().unwrap();
-        assert!(dfa_matches(&ir, "hello"));
-        assert!(!dfa_matches(&ir, "hello1"));
-
         let mut ecma = normalize_pattern(r"^\d{3}-\w+$", RegexDialect::Ecma262, None).unwrap();
         assert!(ecma.anchored);
         ecma.compile_automaton().unwrap();

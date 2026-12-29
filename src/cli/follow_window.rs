@@ -28,9 +28,9 @@ use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, eval_compiled_with_cancel, scalar_stats,
     write_scalars_to_format,
 };
-use super::follow::{DEFAULT_MAX_CARRY_BYTES, DEFAULT_POLL_MS, FollowMode, TrackedFile};
+use super::follow::{CarryBuf, DEFAULT_MAX_CARRY_BYTES, DEFAULT_POLL_MS, FollowMode, TrackedFile};
 use super::input::{Res, map_write_err, resolve_filter};
-use super::out::{OutWriter, build_write_options, compact_json_scalar};
+use super::out::{OutWriter, build_write_options, compact_json_scalar, push_csv_field};
 use super::table::{TableStyle, write_scalars_as_display_table_styled};
 
 /// Maximum number of sliding panes (`--window / --every`).
@@ -411,107 +411,6 @@ fn spawn_stdin_reader() -> Result<mpsc::Receiver<StdinEvent>, E> {
     Ok(rx)
 }
 
-struct CarryBuf {
-    mode: FollowMode,
-    buf: Vec<u8>,
-    pos: usize,
-}
-
-impl CarryBuf {
-    fn new(mode: FollowMode) -> Self {
-        Self {
-            mode,
-            buf: Vec::new(),
-            pos: 0,
-        }
-    }
-
-    fn find_delim(&self, slice: &[u8]) -> Option<usize> {
-        if self.mode == FollowMode::Rfc7464 {
-            match (memchr::memchr(b'\n', slice), memchr::memchr(0x1E, slice)) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        } else {
-            memchr::memchr(b'\n', slice)
-        }
-    }
-
-    fn push_checked(&mut self, slice: &[u8], max_carry: usize) -> Result<(), E> {
-        let (mut seg_start, mut carry_prefix) = (0usize, self.buf.len().saturating_sub(self.pos));
-        while seg_start < slice.len() {
-            let rem = &slice[seg_start..];
-            let d = self.find_delim(rem);
-            let rec_len = carry_prefix.saturating_add(d.unwrap_or(rem.len()));
-            if rec_len > max_carry {
-                return Err(E::runtime(format!(
-                    "stury: <stdin>: record exceeds --max-memory ({max_carry} bytes)"
-                )));
-            }
-            match d {
-                Some(p) => {
-                    seg_start += p + 1;
-                    carry_prefix = 0;
-                }
-                None => break,
-            }
-        }
-        self.buf.extend_from_slice(slice);
-        Ok(())
-    }
-
-    fn next_record_range(&mut self) -> Option<(usize, usize)> {
-        if self.mode == FollowMode::Rfc7464 {
-            while self.buf.get(self.pos) == Some(&0x1E) {
-                self.pos += 1;
-            }
-        }
-        let d = self.find_delim(&self.buf[self.pos..])?;
-        let start = self.pos;
-        let mut end = start + d;
-        if self.mode != FollowMode::Rfc7464 && end > start && self.buf[end - 1] == b'\r' {
-            end -= 1;
-        }
-        self.pos = start + d + 1;
-        Some((start, end))
-    }
-
-    fn take_remaining(&mut self) -> Option<Vec<u8>> {
-        if self.mode == FollowMode::Rfc7464 {
-            while self.buf.get(self.pos) == Some(&0x1E) {
-                self.pos += 1;
-            }
-        }
-        if self.pos >= self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-            return None;
-        }
-        let mut end = self.buf.len();
-        if self.mode != FollowMode::Rfc7464 && end > self.pos && self.buf[end - 1] == b'\r' {
-            end -= 1;
-        }
-        let out = self.buf[self.pos..end].to_vec();
-        self.buf.clear();
-        self.pos = 0;
-        Some(out)
-    }
-
-    fn compact(&mut self) {
-        if self.pos == 0 {
-            return;
-        }
-        let rem = self.buf.len().saturating_sub(self.pos);
-        if rem == 0 {
-            self.buf.clear();
-        } else {
-            self.buf.copy_within(self.pos.., 0);
-            self.buf.truncate(rem);
-        }
-        self.pos = 0;
-    }
-}
-
 fn parse_record_scalar(
     raw_rec: &[u8],
     mode: FollowMode,
@@ -576,24 +475,6 @@ fn attach_window_meta(
     }
 }
 
-fn csv_escape_field(s: &str, delim: u8, out: &mut Vec<u8>) {
-    let needs_quote = s
-        .bytes()
-        .any(|b| b == delim || b == b'"' || b == b'\n' || b == b'\r');
-    if !needs_quote {
-        out.extend_from_slice(s.as_bytes());
-        return;
-    }
-    out.push(b'"');
-    for b in s.bytes() {
-        if b == b'"' {
-            out.push(b'"');
-        }
-        out.push(b);
-    }
-    out.push(b'"');
-}
-
 fn scalar_to_csv_cell(v: &ScalarValue) -> String {
     match v {
         ScalarValue::Null => String::new(),
@@ -643,7 +524,7 @@ impl WindowEmitter {
                         if i > 0 {
                             buf.push(delim);
                         }
-                        csv_escape_field(name, delim, &mut buf);
+                        push_csv_field(name, delim, &mut buf);
                     }
                     buf.push(b'\n');
                 }
@@ -663,7 +544,7 @@ impl WindowEmitter {
                     buf.push(delim);
                 }
                 if let Some((_, val)) = row_fields.iter().find(|(k, _)| k == col) {
-                    csv_escape_field(&scalar_to_csv_cell(val), delim, &mut buf);
+                    push_csv_field(&scalar_to_csv_cell(val), delim, &mut buf);
                 }
             }
             buf.push(b'\n');
@@ -866,7 +747,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
             let wait = Duration::from_millis(clamp_sleep_ms(poll_ms, rem_ns.max(1)));
             match rx.recv_timeout(wait) {
                 Ok(StdinEvent::Bytes(chunk)) => {
-                    carry.push_checked(&chunk, max_memory)?;
+                    carry.push_checked(&chunk, "<stdin>", max_memory)?;
                     while let Some((start, end)) = carry.next_record_range() {
                         if let Some(sc) = parse_record_scalar(&carry.buf[start..end], mode, o)? {
                             state.push_record(sc)?;
@@ -971,7 +852,7 @@ pub(crate) fn run_follow_window(o: &CliOptions) -> Res {
                 any_activity = true;
             }
             while let Some((start, end)) = tf.next_record_range() {
-                if let Some(sc) = parse_record_scalar(&tf.carry[start..end], tf.mode, o)? {
+                if let Some(sc) = parse_record_scalar(&tf.carry.buf[start..end], tf.mode, o)? {
                     state.push_record(sc)?;
                 }
             }
@@ -1220,10 +1101,12 @@ mod tests {
             "stury-window-cbor-{}.cbor",
             std::process::id()
         ));
-        let mut o = CliOptions::default();
-        o.to = Some(OutputFormat::Format(F::Cbor));
-        o.output_file = Some(out_path.to_str().unwrap().to_owned());
-        o.no_window_meta = true;
+        let o = CliOptions {
+            to: Some(OutputFormat::Format(F::Cbor)),
+            output_file: Some(out_path.to_str().unwrap().to_owned()),
+            no_window_meta: true,
+            ..CliOptions::default()
+        };
         let filter = match compile_query(o.lang, ".", &o) {
             Ok(f) => f,
             Err(_) => panic!("compile_query failed"),

@@ -635,6 +635,25 @@ pub(crate) fn is_batch_only(f: FormatId) -> bool {
     fl.contains(CapFlags::WRITE_BATCH) && !fl.contains(CapFlags::WRITE_TREE)
 }
 
+/// Appends an RFC 4180 CSV/TSV-escaped field using `delim` into `out`.
+pub(super) fn push_csv_field(s: &str, delim: u8, out: &mut Vec<u8>) {
+    let needs_quote = s
+        .bytes()
+        .any(|b| b == delim || b == b'"' || b == b'\n' || b == b'\r');
+    if !needs_quote {
+        out.extend_from_slice(s.as_bytes());
+        return;
+    }
+    out.push(b'"');
+    for b in s.bytes() {
+        if b == b'"' {
+            out.push(b'"');
+        }
+        out.push(b);
+    }
+    out.push(b'"');
+}
+
 /// Serializes any [`ScalarValue`] as compact single-line JSON (without trailing newline).
 pub(crate) fn compact_json_scalar(v: &ScalarValue) -> String {
     let mut buf = Vec::new();

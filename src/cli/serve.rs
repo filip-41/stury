@@ -60,7 +60,7 @@ use super::jsonrpc::{
     MAX_RPC_HEADERS as MAX_MCP_HEADERS, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
     RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR, RPC_REQUEST_TIMEOUT,
     RPC_RESOURCE_NOT_FOUND, RPC_SERVER_OVERLOADED, RpcFraming, RpcRead, parse_cl_header,
-    read_rpc_message, rpc_err, rpc_ok,
+    read_rpc_message, rpc_err, rpc_ok, s_bool as rpc_s_bool, s_get, s_str,
 };
 use super::out::compact_json_scalar;
 use super::parity::merge_patch_to_diff_ops;
@@ -167,18 +167,6 @@ fn format_overload_reply(is_http: bool) -> String {
 fn obj<const N: usize>(fs: [(Box<str>, SV); N]) -> SV {
     s_obj(fs.into())
 }
-fn s_get<'a>(v: &'a SV, key: &str) -> Option<&'a SV> {
-    let SV::Struct(fs) = v else { return None };
-    fs.iter()
-        .rev()
-        .find_map(|(k, v)| (k.as_ref() == key).then_some(v))
-}
-fn s_str<'a>(v: &'a SV, key: &str) -> Option<&'a str> {
-    match s_get(v, key)? {
-        SV::Utf8(s) => Some(s),
-        _ => None,
-    }
-}
 fn opt_bool(v: &SV, key: &str) -> Result<Option<bool>, OpError> {
     match s_get(v, key) {
         None | Some(SV::Null) => Ok(None),
@@ -204,7 +192,7 @@ fn opt_pos_usize(v: &SV, key: &str) -> Result<Option<usize>, OpError> {
         .ok_or_else(|| OpError::invalid(format!("'{key}' must be a positive integer")))
 }
 fn s_bool(v: &SV, key: &str) -> bool {
-    matches!(s_get(v, key), Some(SV::Bool(true)))
+    rpc_s_bool(v, key).unwrap_or(false)
 }
 fn s_u64(v: &SV, key: &str) -> Result<Option<u64>, OpError> {
     match s_get(v, key) {

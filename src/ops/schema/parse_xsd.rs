@@ -26,7 +26,7 @@ use super::ir::{
     SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
     SymbolId, WhiteSpaceMode, XsdAttrUse, XsdAttrUseKind, XsdComplexSpec, XsdContentModel,
     XsdElemSpec, XsdProcessContents, XsdSimpleSpec, XsdSimpleVariety, XsdWildcard, XsdWildcardNs,
-    node_flags, normalize_pattern, to_u32,
+    normalize_pattern, to_u32,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
@@ -639,8 +639,7 @@ impl XsdCompiler<'_> {
             abstract_elem: elem.attr("abstract") == Some("true"),
         });
         Ok((
-            SchemaNode::new(NodeKind::XsdElement, SchemaType::XML_ELEM, idx, 0)
-                .with_flags(if nillable { node_flags::NILLABLE } else { 0 }),
+            SchemaNode::new(NodeKind::XsdElement, SchemaType::XML_ELEM, idx, 0),
             qname,
         ))
     }
@@ -1442,10 +1441,8 @@ pub(crate) fn compile_particle_automaton(
                 counter_ops: ops,
             }),
     );
-    let mut accept_ops = frag.last;
-    accept_ops.sort_by_key(|&(p, _)| p);
-    accept_ops.dedup();
-    let mut accept_positions: Vec<u16> = accept_ops.iter().map(|&(p, _)| p).collect();
+    let mut accept_positions: Vec<u16> = frag.last.into_iter().map(|(p, _)| p).collect();
+    accept_positions.sort_unstable();
     accept_positions.dedup();
     let auto = CountingAutomaton {
         num_positions: b.leaves.len() as u16,
@@ -1453,7 +1450,6 @@ pub(crate) fn compile_particle_automaton(
         is_all_group: false,
         nullable: frag.nullable,
         accept_positions,
-        accept_ops,
         counters: b.counters,
         transitions,
         all_items: Vec::new(),
@@ -2025,7 +2021,6 @@ mod tests {
         };
         let auto = &doc.automata[cx.content_target as usize];
         assert_eq!(auto.accept_positions, vec![2]);
-        assert_eq!(auto.accept_ops, vec![(2, vec![(0, CounterOp::CheckRange)])]);
     }
 
     #[test]
