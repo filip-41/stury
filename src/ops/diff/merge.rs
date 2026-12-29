@@ -13,7 +13,7 @@ use crate::model::cst::SyntaxKind;
 use crate::model::cst::driver::{CstEditDriver, patch_caps};
 use crate::model::cst::editor::{TapeProvenance, TextEdit};
 use crate::model::cst::source::{SourceBuf, SourceEncoding};
-use crate::model::cst::tree::{ChildId, CstTree, NodeId};
+use crate::model::cst::tree::{ChildId, CstTree};
 use crate::model::{NodeKind, TreeTape};
 use crate::ops::diff::patch::{
     PatchOptions, apply_patch_to_session_with_options, apply_patch_value_with_options,
@@ -110,6 +110,8 @@ pub struct MergeOptions<'a> {
     pub edit_options: EditOptions,
     /// Maximum container nesting depth.
     pub max_depth: usize,
+    /// Maximum cumulative nodes added or copied during merge patch lowering.
+    pub max_nodes: usize,
 }
 
 impl Default for MergeOptions<'_> {
@@ -128,6 +130,7 @@ impl Default for MergeOptions<'_> {
             guard_yaml_anchors: true,
             edit_options: EditOptions::default(),
             max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: PatchOptions::default().max_nodes,
         }
     }
 }
@@ -157,6 +160,77 @@ pub enum MergeResult {
     },
 }
 
+fn check_value_duplicate_keys(
+    root: &DiffValue,
+    revision: &'static str,
+    max_depth: usize,
+) -> Result<(), MergeError> {
+    enum Frame<'a> {
+        Arr(&'a [DiffValue], usize, usize),
+        Obj(&'a [(String, DiffValue)], usize, usize),
+    }
+
+    let mut path = String::new();
+    let mut stack = Vec::<Frame<'_>>::new();
+    let mut next = Some(root);
+    let mut ibuf = [0u8; 20];
+
+    loop {
+        if let Some(cur) = next.take() {
+            if stack.len() > max_depth {
+                return Err(MergeError::DepthExceeded);
+            }
+            match cur {
+                DiffValue::Object(entries) => {
+                    let mut seen = BTreeSet::new();
+                    for (k, _) in entries {
+                        if !seen.insert(k.as_str()) {
+                            return Err(MergeError::DuplicateKey {
+                                revision,
+                                path,
+                                key: k.clone(),
+                            });
+                        }
+                    }
+                    if !entries.is_empty() {
+                        stack.push(Frame::Obj(entries, 0, path.len()));
+                    }
+                }
+                DiffValue::Array(items) if !items.is_empty() => {
+                    stack.push(Frame::Arr(items, 0, path.len()));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match stack.last_mut() {
+            None => return Ok(()),
+            Some(Frame::Obj(entries, idx, base_len)) => {
+                path.truncate(*base_len);
+                if *idx < entries.len() {
+                    let (k, v) = &entries[*idx];
+                    *idx += 1;
+                    push_seg(&mut path, k);
+                    next = Some(v);
+                } else {
+                    stack.pop();
+                }
+            }
+            Some(Frame::Arr(items, idx, base_len)) => {
+                path.truncate(*base_len);
+                if *idx < items.len() {
+                    let i = *idx;
+                    *idx += 1;
+                    push_seg(&mut path, fmt_usize(i, &mut ibuf));
+                    next = Some(&items[i]);
+                } else {
+                    stack.pop();
+                }
+            }
+        }
+    }
+}
+
 /// Performs a semantic 3-way merge over `(base, ours, theirs)` [`DiffValue`]s.
 pub fn merge_values(
     base: &DiffValue,
@@ -164,12 +238,17 @@ pub fn merge_values(
     theirs: &DiffValue,
     opts: &MergeOptions<'_>,
 ) -> Result<(DiffValue, Vec<MergeConflict>), MergeError> {
+    if opts.guard_duplicate_keys {
+        check_value_duplicate_keys(base, "base", opts.max_depth)?;
+        check_value_duplicate_keys(ours, "ours", opts.max_depth)?;
+        check_value_duplicate_keys(theirs, "theirs", opts.max_depth)?;
+    }
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(base), Some(ours), Some(theirs), 0)?;
     let (ops, unresolved, _) = plan.finalize(opts.effective_strategy());
     let popts = PatchOptions {
+        max_nodes: opts.max_nodes,
         max_depth: opts.max_depth,
-        ..PatchOptions::default()
     };
     Ok((
         apply_patch_value_with_options(ours, &ops, &popts)?,
@@ -232,16 +311,46 @@ pub fn merge_cst(
     plan.merge_node("", Some(&base_v), Some(&ours_v), Some(&theirs_v), 0)?;
     let (ops, unresolved, touched) = plan.finalize(strategy);
 
-    if check_guards {
-        let guards: BTreeSet<String> = guards.into_iter().collect();
-        if let Some((t, g)) = touched.iter().find_map(|t| {
-            guards
-                .iter()
-                .find(|g| pointer_overlaps(g, t))
-                .map(|g| (t, g))
-        }) {
+    if check_guards && !guards.is_empty() {
+        let guard_set: BTreeSet<String> = guards.into_iter().collect();
+        let find_guard_overlap = |t: &str| -> Option<&str> {
+            if guard_set.contains("") {
+                return Some("");
+            }
+            if t.is_empty() {
+                return guard_set.first().map(String::as_str);
+            }
+            // Check exact match and every ancestor prefix of `t`.
+            for (pos, _) in t.match_indices('/') {
+                if pos > 0
+                    && let Some(g) = guard_set.get(&t[..pos])
+                {
+                    return Some(g.as_str());
+                }
+            }
+            if let Some(g) = guard_set.get(t) {
+                return Some(g.as_str());
+            }
+            // Check strict descendants starting with `"{t}/"`.
+            let prefix = format!("{t}/");
+            if let Some(g) = guard_set
+                .range::<str, _>((
+                    core::ops::Bound::Included(prefix.as_str()),
+                    core::ops::Bound::Unbounded,
+                ))
+                .next()
+                && g.starts_with(prefix.as_str())
+            {
+                return Some(g.as_str());
+            }
+            None
+        };
+        if let Some((t, g)) = touched
+            .iter()
+            .find_map(|t| find_guard_overlap(t).map(|g| (t, g)))
+        {
             return Err(MergeError::YamlAnchorGuard {
-                path: if t.is_empty() { g } else { t }.clone(),
+                path: if t.is_empty() { g } else { t }.into(),
                 reason: "concurrent edit touches a YAML anchor, alias, or merge-key subtree",
             });
         }
@@ -250,8 +359,8 @@ pub fn merge_cst(
     ours_s.set_comment_policy(opts.edit_options.comment_policy);
     ours_s.set_edit_anchors(!check_guards && opts.edit_options.edit_anchors);
     let popts = PatchOptions {
+        max_nodes: opts.max_nodes,
         max_depth: opts.max_depth,
-        ..PatchOptions::default()
     };
     apply_patch_to_session_with_options(&mut ours_s, &ops, &popts)?;
 
@@ -551,7 +660,7 @@ fn project_checked(
     .walk(0)
 }
 
-use crate::model::pointer::{overlaps as pointer_overlaps, push_seg};
+use crate::model::pointer::push_seg;
 
 // Recursive 3-Way Structural Merge Planner
 
@@ -981,27 +1090,47 @@ fn opt_eq(a: Option<&DiffValue>, b: Option<&DiffValue>) -> bool {
 
 // Git-Style Conflict Marker Rendering (zero extra CST parse via live ours_s + edit offset map)
 
-fn remap_offset(orig: usize, edits: &[TextEdit]) -> Option<usize> {
-    let mut delta = 0isize;
+fn remap_token_span(lo: usize, hi: usize, edits: &[TextEdit]) -> Option<(usize, usize)> {
+    if lo >= hi {
+        return None;
+    }
+    let mut lo_delta = 0isize;
+    let mut idx = 0;
     for e in edits {
-        if e.end <= orig {
-            delta += e.replacement.len() as isize - (e.end - e.start) as isize;
-        } else if e.start < orig {
+        if e.end <= lo {
+            lo_delta += e.replacement.len() as isize - (e.end - e.start) as isize;
+            idx += 1;
+        } else if e.start <= lo {
             return None;
         } else {
             break;
         }
     }
-    usize::try_from(orig as isize + delta).ok()
+    let mut hi_delta = lo_delta;
+    for e in &edits[idx..] {
+        if e.end < hi {
+            hi_delta += e.replacement.len() as isize - (e.end - e.start) as isize;
+        } else if e.start < hi {
+            return None;
+        } else {
+            break;
+        }
+    }
+    let rs = lo.checked_add_signed(lo_delta)?;
+    let re = hi.checked_add_signed(hi_delta)?;
+    (rs < re).then_some((rs, re))
 }
 
-fn rendered_node_byte_range(tree: &CstTree, target: NodeId) -> Option<(usize, usize)> {
-    let (ft, lt) = (tree.first_token(target)?, tree.last_token(target)?);
+fn build_token_render_offsets(tree: &CstTree) -> Vec<(usize, usize)> {
     let tlen = |ps: &[crate::model::cst::TriviaPiece]| -> usize {
         ps.iter().map(|p| p.as_span_ref().len() as usize).sum()
     };
-    let (mut pos, mut start, mut end) = (0usize, None, None);
-    let mut stack = vec![ChildId::node(tree.root()).ok()?];
+    let mut offsets = vec![(0usize, 0usize); tree.tokens().len()];
+    let mut pos = 0usize;
+    let Ok(root) = ChildId::node(tree.root()) else {
+        return offsets;
+    };
+    let mut stack = vec![root];
     while let Some(cid) = stack.pop() {
         if let Some(tid) = cid.as_token() {
             let (lead, body, trail) = (
@@ -1009,19 +1138,16 @@ fn rendered_node_byte_range(tree: &CstTree, target: NodeId) -> Option<(usize, us
                 tree.token_bytes(tid).len(),
                 tlen(tree.trailing_trivia(tid)),
             );
-            if tid == ft {
-                start = Some(pos + lead);
-            }
-            if tid == lt {
-                end = Some(pos + lead + body);
-                break;
+            let idx = tid.0 as usize;
+            if idx < offsets.len() {
+                offsets[idx] = (pos + lead, pos + lead + body);
             }
             pos += lead + body + trail;
         } else if let Some(nid) = cid.as_node() {
             stack.extend(tree.children_of(nid).iter().rev().copied());
         }
     }
-    start.zip(end)
+    offsets
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1035,31 +1161,68 @@ fn render_conflict_markers(
     format: FormatId,
     opts: &MergeOptions<'_>,
 ) -> Vec<u8> {
-    let use_native_branch_lines =
-        !matches!(format, FormatId::Json | FormatId::Jsonc | FormatId::Json5);
-    let base_bytes = base_s.tree().source().as_bytes().to_vec();
-    let theirs_bytes = theirs_s.tree().source().as_bytes().to_vec();
-    let branch_slice = |sess: &mut EditSession, bytes: &[u8], path: &str| -> Vec<u8> {
+    let effective_fmt = opts.edit_options.target_format.unwrap_or(format);
+    let cross_spec = effective_fmt != format;
+    let use_native_branch_lines = !cross_spec
+        && opts.array_key.is_none()
+        && !matches!(format, FormatId::Json | FormatId::Jsonc | FormatId::Json5);
+    let base_bytes = if use_native_branch_lines && opts.diff3 {
+        base_s.tree().source().as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let theirs_bytes = if use_native_branch_lines {
+        theirs_s.tree().source().as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut base_offsets: Option<Vec<(usize, usize)>> = None;
+    let mut ours_offsets: Option<Vec<(usize, usize)>> = None;
+    let mut theirs_offsets: Option<Vec<(usize, usize)>> = None;
+    let branch_slice = |sess: &mut EditSession,
+                        bytes: &[u8],
+                        cache: &mut Option<Vec<(usize, usize)>>,
+                        path: &str|
+     -> Vec<u8> {
         if !use_native_branch_lines {
             return Vec::new();
         }
-        locate_conflict_line_range(sess, bytes, &[], path)
+        locate_conflict_line_range(sess, bytes, &[], cache, path)
             .map(|(s, e)| bytes[s..e].to_vec())
             .unwrap_or_default()
     };
     let (mut repls, mut unplaced) = (Vec::new(), Vec::new());
     for c in conflicts {
-        let base_sl = if opts.diff3 {
-            branch_slice(base_s, &base_bytes, &c.path)
+        let placed = if cross_spec {
+            None
+        } else {
+            locate_conflict_line_range(ours_s, src, edits, &mut ours_offsets, &c.path)
+        };
+        let slice_native = placed.is_some() || c.ours.is_none();
+        let mut base_sl = if opts.diff3 && slice_native {
+            branch_slice(base_s, &base_bytes, &mut base_offsets, &c.path)
         } else {
             Vec::new()
         };
-        let theirs_sl = branch_slice(theirs_s, &theirs_bytes, &c.path);
-        match locate_conflict_line_range(ours_s, src, edits, &c.path) {
+        let mut theirs_sl = if slice_native {
+            branch_slice(theirs_s, &theirs_bytes, &mut theirs_offsets, &c.path)
+        } else {
+            Vec::new()
+        };
+        if c.ours.is_none()
+            && opts.diff3
+            && c.base.is_some()
+            && c.theirs.is_some()
+            && base_sl.is_empty() != theirs_sl.is_empty()
+        {
+            base_sl.clear();
+            theirs_sl.clear();
+        }
+        match placed {
             Some((s, e)) => repls.push((
                 s,
                 e,
-                format_marker_block(c, &base_sl, &src[s..e], &theirs_sl, format, opts),
+                format_marker_block(c, &base_sl, &src[s..e], &theirs_sl, effective_fmt, opts),
             )),
             None => unplaced.push((c, base_sl, theirs_sl)),
         }
@@ -1069,9 +1232,9 @@ fn render_conflict_markers(
     for (s, e, block) in repls {
         if s >= cursor {
             out.extend_from_slice(&src[cursor..s]);
-            cursor = e;
         }
         out.extend_from_slice(&block);
+        cursor = cursor.max(e);
     }
     out.extend_from_slice(&src[cursor..]);
     if !unplaced.is_empty() && !out.is_empty() && !out.ends_with(b"\n") {
@@ -1079,7 +1242,12 @@ fn render_conflict_markers(
     }
     for (c, base_sl, theirs_sl) in unplaced {
         out.extend_from_slice(&format_marker_block(
-            c, &base_sl, b"", &theirs_sl, format, opts,
+            c,
+            &base_sl,
+            b"",
+            &theirs_sl,
+            effective_fmt,
+            opts,
         ));
     }
     out
@@ -1089,6 +1257,7 @@ fn locate_conflict_line_range(
     session: &mut EditSession,
     src: &[u8],
     edits: &[TextEdit],
+    offset_cache: &mut Option<Vec<(usize, usize)>>,
     pointer: &str,
 ) -> Option<(usize, usize)> {
     let (_, cur) = resolve_cst_steps(session, &decode_pointer(pointer).ok()?, pointer).ok()?;
@@ -1098,27 +1267,32 @@ fn locate_conflict_line_range(
     } else {
         cur
     };
-    let (lo, hi) = (
-        t.token(t.first_token(target)?)?.span,
-        t.token(t.last_token(target)?)?.span,
-    );
-    let (s, e) = if !lo.is_synth() && !hi.is_synth() {
-        (
-            remap_offset(lo.offset() as usize, edits)?,
-            remap_offset(hi.end(), edits)?,
-        )
+    let (ft, lt) = (t.first_token(target)?, t.last_token(target)?);
+    let (lo, hi) = (t.token(ft)?.span, t.token(lt)?.span);
+    let (s, e) = if !lo.is_synth()
+        && !hi.is_synth()
+        && let Some((rs, re)) = remap_token_span(lo.offset() as usize, hi.end(), edits)
+    {
+        (rs, re)
+    } else if session.format() == FormatId::Html && !edits.is_empty() {
+        return None;
     } else {
-        rendered_node_byte_range(t, target)?
+        let offsets = offset_cache.get_or_insert_with(|| build_token_render_offsets(t));
+        (offsets.get(ft.0 as usize)?.0, offsets.get(lt.0 as usize)?.1)
     };
     let (s, e) = (s.min(src.len()), e.min(src.len()));
     let ls = src[..s]
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |i| i + 1);
-    let le = src[e..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(src.len(), |r| e + r + 1);
+    let le = if e > s && src.get(e - 1) == Some(&b'\n') {
+        e
+    } else {
+        src[e..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(src.len(), |r| e + r + 1)
+    };
     Some((ls, le))
 }
 
@@ -1345,5 +1519,953 @@ mod tests {
         assert!(co.is_empty() && mo == ov);
         let (mt, ct) = merge_values(&bv, &ov, &tv, &favor_theirs).unwrap();
         assert!(ct.is_empty() && mt == tv);
+    }
+
+    #[test]
+    fn merge_values_duplicate_key_guard_and_overlapping_conflict_markers() {
+        let dup = DiffValue::Object(vec![
+            (String::from("a"), DiffValue::Int(1)),
+            (String::from("a"), DiffValue::Int(2)),
+        ]);
+        let clean = DiffValue::Object(vec![(String::from("a"), DiffValue::Int(1))]);
+        assert!(matches!(
+            merge_values(&dup, &clean, &clean, &MergeOptions::default()),
+            Err(MergeError::DuplicateKey {
+                revision: "base",
+                ..
+            })
+        ));
+        assert!(matches!(
+            merge_values(&clean, &dup, &clean, &MergeOptions::default()),
+            Err(MergeError::DuplicateKey {
+                revision: "ours",
+                ..
+            })
+        ));
+        assert!(matches!(
+            merge_values(&clean, &clean, &dup, &MergeOptions::default()),
+            Err(MergeError::DuplicateKey {
+                revision: "theirs",
+                ..
+            })
+        ));
+        let allow_dup = MergeOptions {
+            guard_duplicate_keys: false,
+            ..MergeOptions::default()
+        };
+        assert!(merge_values(&dup, &clean, &clean, &allow_dup).is_ok());
+
+        // Overlapping conflict line ranges (single-line JSON object with two modified keys)
+        // must never duplicate source bytes between markers.
+        let base = br#"{"a": 1, "b": 2}"#;
+        let ours = br#"{"a": 10, "b": 20}"#;
+        let theirs = br#"{"a": 100, "b": 200}"#;
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts { output, conflicts } =
+            merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
+        else {
+            panic!("expected conflicts");
+        };
+        assert_eq!(conflicts.len(), 2);
+        let text = core::str::from_utf8(&output).unwrap();
+        assert_eq!(text.matches("<<<<<<< ours").count(), 2, "{text}");
+        // Ensure no trailing duplicated snippet from the overlapping span.
+        assert!(!text.ends_with(r#"{"a": 10, "b": 20}"#), "{text}");
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn merge_yaml_keyed_markers_do_not_slice_wrong_index() {
+        let base = b"items:\n  - id: 1\n    v: a\n  - id: 2\n    v: b\n";
+        let ours = b"items:\n  - id: 2\n    v: b_ours\n  - id: 1\n    v: a\n";
+        let theirs = b"items:\n  - id: 1\n    v: a\n  - id: 2\n    v: b_theirs\n";
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            array_key: Some("id"),
+            diff3: true,
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts { output, conflicts } =
+            merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
+        else {
+            panic!("expected keyed conflict");
+        };
+        assert_eq!(conflicts.len(), 1);
+        let text = core::str::from_utf8(&output).unwrap();
+        // With array_key set, branch_slice falls back to format_conflict_value
+        // so `theirs` shows `b_theirs` (NOT index 0's `a`).
+        assert!(text.contains("b_theirs"), "{text}");
+        assert!(!text.contains("=======\n    v: a\n"), "{text}");
+    }
+
+    #[test]
+    fn merge_options_max_nodes_triggers_patch_budget_exceeded() {
+        use crate::ops::diff::PatchError;
+
+        let base = DiffValue::Object(vec![(String::from("a"), DiffValue::Int(1))]);
+        let ours = DiffValue::Object(vec![
+            (String::from("a"), DiffValue::Int(1)),
+            (String::from("b"), DiffValue::Int(2)),
+        ]);
+        let theirs = DiffValue::Object(vec![
+            (String::from("a"), DiffValue::Int(1)),
+            (
+                String::from("arr"),
+                DiffValue::Array(vec![
+                    DiffValue::Int(1),
+                    DiffValue::Int(2),
+                    DiffValue::Int(3),
+                    DiffValue::Int(4),
+                ]),
+            ),
+        ]);
+
+        let tight = MergeOptions {
+            max_nodes: 3,
+            ..MergeOptions::default()
+        };
+        assert_eq!(
+            merge_values(&base, &ours, &theirs, &tight),
+            Err(MergeError::Patch(PatchError::BudgetExceeded))
+        );
+
+        let base_bytes = br#"{"a": 1}"#;
+        let ours_bytes = br#"{"a": 1, "b": 2}"#;
+        let theirs_bytes = br#"{"a": 1, "arr": [1, 2, 3, 4]}"#;
+        assert_eq!(
+            merge_cst(base_bytes, ours_bytes, theirs_bytes, FormatId::Json, &tight),
+            Err(MergeError::Patch(PatchError::BudgetExceeded))
+        );
+
+        // Exact node count for the added 4-element array (1 array + 4 ints = 5) succeeds.
+        let exact = MergeOptions {
+            max_nodes: 5,
+            ..MergeOptions::default()
+        };
+        let (merged, conflicts) = merge_values(&base, &ours, &theirs, &exact).unwrap();
+        assert!(conflicts.is_empty());
+        assert!(merged.get_field("arr").is_some());
+        assert!(matches!(
+            merge_cst(base_bytes, ours_bytes, theirs_bytes, FormatId::Json, &exact),
+            Ok(MergeResult::Clean(_))
+        ));
+    }
+
+    #[test]
+    fn conflict_markers_use_token_render_offsets_for_synthetic_tokens() {
+        use crate::ops::edit::{EditStep, EditTarget, InsertSpec, Position, ValueSpec};
+
+        let raw = b"{\n  \"before\": 1,\n  \"target\": 2,\n  \"after\": 3\n}\n";
+        let mut ours_s = EditSession::parse(raw, FormatId::Json).unwrap();
+        let mut base_s = EditSession::parse(raw, FormatId::Json).unwrap();
+        let mut theirs_s = EditSession::parse(raw, FormatId::Json).unwrap();
+
+        // Patch `before` (shifting offsets), rename `target` -> `renamed` (synthetic key +
+        // original comma -> `lo.is_synth() && !hi.is_synth()`), update `after` and insert `synth`
+        // (giving `after` an original key + synthetic value/comma -> `!lo.is_synth() && hi.is_synth()`,
+        // and `synth` both synthetic -> `lo.is_synth() && hi.is_synth()`).
+        ours_s
+            .set(
+                EditTarget::Path(&[EditStep::Key("before")]),
+                ValueSpec::Int(100_000),
+            )
+            .unwrap();
+        ours_s
+            .rename(EditTarget::Path(&[EditStep::Key("target")]), "renamed")
+            .unwrap();
+        ours_s
+            .set(
+                EditTarget::Path(&[EditStep::Key("after")]),
+                ValueSpec::Int(333_333),
+            )
+            .unwrap();
+        ours_s
+            .insert(
+                EditTarget::Path(&[]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("synth"),
+                    value: ValueSpec::Int(777),
+                },
+            )
+            .unwrap();
+
+        let committed = ours_s.commit(EditOptions::default()).unwrap();
+        let rendered = &committed.bytes;
+
+        // Verify `build_token_render_offsets` aligns every reachable token in the patched CST.
+        let offsets = build_token_render_offsets(ours_s.tree());
+        let mut stack = vec![ChildId::node(ours_s.tree().root()).unwrap()];
+        while let Some(cid) = stack.pop() {
+            if let Some(tid) = cid.as_token() {
+                let (s, e) = offsets[tid.0 as usize];
+                assert_eq!(&rendered[s..e], ours_s.tree().token_bytes(tid));
+            } else if let Some(nid) = cid.as_node() {
+                stack.extend(ours_s.tree().children_of(nid).iter().rev().copied());
+            }
+        }
+
+        // Verify all three synthetic-boundary combinations take the `build_token_render_offsets`
+        // fallback path and resolve their exact rendered lines.
+        let mut cache = None;
+        for (ptr, want_line, want_lo_synth, want_hi_synth) in [
+            ("/renamed", "  \"renamed\": 2,\n", true, false),
+            ("/after", "  \"after\": 333333,\n", false, true),
+            ("/synth", "  \"synth\": 777\n", true, true),
+        ] {
+            let (_, cur) =
+                resolve_cst_steps(&mut ours_s, &decode_pointer(ptr).unwrap(), ptr).unwrap();
+            let t = ours_s.tree();
+            let p = t.parent_of(cur);
+            let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
+                p
+            } else {
+                cur
+            };
+            let lo = t.token(t.first_token(target).unwrap()).unwrap().span;
+            let hi = t.token(t.last_token(target).unwrap()).unwrap().span;
+            assert_eq!(lo.is_synth(), want_lo_synth, "ptr={ptr}");
+            assert_eq!(hi.is_synth(), want_hi_synth, "ptr={ptr}");
+
+            let (ls, le) = locate_conflict_line_range(
+                &mut ours_s,
+                rendered,
+                &committed.edits,
+                &mut cache,
+                ptr,
+            )
+            .expect("locate synthetic conflict line");
+            assert_eq!(core::str::from_utf8(&rendered[ls..le]).unwrap(), want_line);
+        }
+        assert!(cache.is_some());
+
+        // Exercise `render_conflict_markers` directly across synthetic-token conflicts.
+        let conflicts = vec![
+            MergeConflict {
+                path: String::from("/renamed"),
+                kind: ConflictKind::ModifyModify,
+                base: Some(DiffValue::Int(2)),
+                ours: Some(DiffValue::Int(2)),
+                theirs: Some(DiffValue::Int(22)),
+                message: String::from("both modified /renamed"),
+            },
+            MergeConflict {
+                path: String::from("/after"),
+                kind: ConflictKind::ModifyModify,
+                base: Some(DiffValue::Int(3)),
+                ours: Some(DiffValue::Int(333_333)),
+                theirs: Some(DiffValue::Int(444_444)),
+                message: String::from("both modified /after"),
+            },
+            MergeConflict {
+                path: String::from("/synth"),
+                kind: ConflictKind::AddAdd,
+                base: None,
+                ours: Some(DiffValue::Int(777)),
+                theirs: Some(DiffValue::Int(888)),
+                message: String::from("both added /synth"),
+            },
+        ];
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            ..MergeOptions::default()
+        };
+        let marked = render_conflict_markers(
+            &mut base_s,
+            &mut ours_s,
+            &mut theirs_s,
+            rendered,
+            &committed.edits,
+            &conflicts,
+            FormatId::Json,
+            &opts,
+        );
+        let text = core::str::from_utf8(&marked).unwrap();
+        assert!(text.contains("  \"before\": 100000,\n"), "{text}");
+        assert!(
+            text.contains(
+                "<<<<<<< ours (/renamed)\n  \"renamed\": 2,\n=======\n22\n>>>>>>> theirs\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "<<<<<<< ours (/after)\n  \"after\": 333333,\n=======\n444444\n>>>>>>> theirs\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "<<<<<<< ours (/synth)\n  \"synth\": 777\n=======\n888\n>>>>>>> theirs\n"
+            ),
+            "{text}"
+        );
+
+        // End-to-end `merge_cst` where inserting a new trailing key adds a synthetic comma onto
+        // the conflicting previous last entry.
+        let m_base = b"{\n  \"before\": 1,\n  \"conflict\": 2\n}\n";
+        let m_ours = b"{\n  \"before\": 1,\n  \"conflict\": 10\n}\n";
+        let m_theirs = b"{\n  \"before\": 100000,\n  \"conflict\": 20,\n  \"added\": 99\n}\n";
+        let MergeResult::Conflicts {
+            output: m_out,
+            conflicts: m_conf,
+        } = merge_cst(m_base, m_ours, m_theirs, FormatId::Json, &opts).unwrap()
+        else {
+            panic!("expected conflict markers");
+        };
+        assert_eq!(m_conf.len(), 1);
+        let m_text = core::str::from_utf8(&m_out).unwrap();
+        assert!(m_text.contains("  \"before\": 100000,\n"), "{m_text}");
+        assert!(
+            m_text.contains(
+                "<<<<<<< ours (/conflict)\n  \"conflict\": 10,\n=======\n20\n>>>>>>> theirs\n"
+            ),
+            "{m_text}"
+        );
+        assert!(m_text.contains("  \"added\": 99\n"), "{m_text}");
+    }
+
+    #[test]
+    fn conflict_markers_fall_back_to_render_offsets_when_remap_is_none() {
+        use crate::ops::edit::EditTarget;
+
+        let raw = b"{\n  \"conflict\": 2,\n  \"a\": 1,\n  \"b\": 3\n}\n";
+        let mut ours_s = EditSession::parse(raw, FormatId::Json).unwrap();
+        let mut base_s = EditSession::parse(raw, FormatId::Json).unwrap();
+        let mut theirs_s = EditSession::parse(raw, FormatId::Json).unwrap();
+
+        // Reordering `"a"` ahead of `"conflict"` produces a coarse dirty `TextEdit` covering
+        // `"conflict"`'s original byte span while keeping `"conflict"`'s tokens non-synthetic.
+        ours_s.reorder(EditTarget::Path(&[]), &[1, 0, 2]).unwrap();
+        let committed = ours_s.commit(EditOptions::default()).unwrap();
+        let rendered = &committed.bytes;
+
+        let (_, cur) = resolve_cst_steps(
+            &mut ours_s,
+            &decode_pointer("/conflict").unwrap(),
+            "/conflict",
+        )
+        .unwrap();
+        let t = ours_s.tree();
+        let p = t.parent_of(cur);
+        let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
+            p
+        } else {
+            cur
+        };
+        let lo = t.token(t.first_token(target).unwrap()).unwrap().span;
+        let hi = t.token(t.last_token(target).unwrap()).unwrap().span;
+        assert!(!lo.is_synth() && !hi.is_synth());
+        assert!(remap_token_span(lo.offset() as usize, hi.end(), &committed.edits).is_none());
+
+        let mut cache = None;
+        let (ls, le) = locate_conflict_line_range(
+            &mut ours_s,
+            rendered,
+            &committed.edits,
+            &mut cache,
+            "/conflict",
+        )
+        .expect("must fall back to build_token_render_offsets instead of returning None");
+        assert!(cache.is_some());
+        assert_eq!(
+            core::str::from_utf8(&rendered[ls..le]).unwrap(),
+            "  \"conflict\": 2,\n"
+        );
+
+        let conflicts = vec![MergeConflict {
+            path: String::from("/conflict"),
+            kind: ConflictKind::ModifyModify,
+            base: Some(DiffValue::Int(0)),
+            ours: Some(DiffValue::Int(2)),
+            theirs: Some(DiffValue::Int(20)),
+            message: String::from("both modified /conflict"),
+        }];
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            ..MergeOptions::default()
+        };
+        let marked = render_conflict_markers(
+            &mut base_s,
+            &mut ours_s,
+            &mut theirs_s,
+            rendered,
+            &committed.edits,
+            &conflicts,
+            FormatId::Json,
+            &opts,
+        );
+        let text = core::str::from_utf8(&marked).unwrap();
+        // Marker must be placed inline between `"a"` and `"b"`, NOT dumped as unplaced after `}`.
+        assert!(
+            text.contains(
+                "  \"a\": 1,\n<<<<<<< ours (/conflict)\n  \"conflict\": 2,\n=======\n20\n>>>>>>> theirs\n  \"b\": 3\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn merge_yaml_without_trailing_newline_does_not_swallow_added_key_in_marker() {
+        let base = b"conflict: 1";
+        let ours = b"conflict: 10";
+        let theirs = b"conflict: 20\nadded: 2";
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts { output, conflicts } =
+            merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
+        else {
+            panic!("expected YAML conflict markers");
+        };
+        assert_eq!(conflicts.len(), 1);
+        let text = core::str::from_utf8(&output).unwrap();
+        let marker_end = text
+            .find(">>>>>>> theirs\n")
+            .expect("expected closing conflict marker");
+        let added_pos = text.find("added: 2").expect("expected added key");
+        assert!(
+            text.contains(
+                "<<<<<<< ours (/conflict)\nconflict: 10\n=======\nconflict: 20\n>>>>>>> theirs\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            added_pos > marker_end,
+            "`added: 2` must stay outside conflict marker: {text}"
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn merge_cross_spec_target_format_markers_preserve_untouched_sibling() {
+        let base = br#"{"a": "base", "b": 2}"#;
+        let ours = br#"{"a": "ours", "b": 2}"#;
+        let theirs = br#"{"a": "theirs", "b": 2}"#;
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            edit_options: EditOptions {
+                target_format: Some(FormatId::Yaml),
+                ..EditOptions::default()
+            },
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts { output, conflicts } =
+            merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
+        else {
+            panic!("expected cross-spec conflict markers");
+        };
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/a");
+        let text = core::str::from_utf8(&output).unwrap();
+        let marker_start = text
+            .find("<<<<<<< ours (/a)\n")
+            .expect("expected conflict marker for /a");
+        let marker_end = text
+            .find(">>>>>>> theirs\n")
+            .expect("expected closing conflict marker");
+        let b_pos = text.find("b: 2").expect("expected untouched `b: 2`");
+        assert!(
+            b_pos < marker_start,
+            "untouched `b: 2` must stay intact before trailing unplaced marker: {text}"
+        );
+        assert!(
+            !text[marker_start..marker_end].contains("b: 2"),
+            "`b: 2` must not be swallowed into `/a`'s conflict marker: {text}"
+        );
+        #[cfg(feature = "__columnar")]
+        {
+            assert!(
+                text[marker_start..marker_end]
+                    .contains("<<<<<<< ours (/a)\nours\n=======\ntheirs\n"),
+                "marker block should format values using target_format (YAML): {text}"
+            );
+        }
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn merge_cross_spec_yaml_to_json_diff3_markers_format_uniformly() {
+        let base = b"a: base\nb: 2\n";
+        let ours = b"a: ours\nb: 2\n";
+        let theirs = b"a: theirs\nb: 2\n";
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            diff3: true,
+            edit_options: EditOptions {
+                target_format: Some(FormatId::Json),
+                ..EditOptions::default()
+            },
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts { output, conflicts } =
+            merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
+        else {
+            panic!("expected cross-spec YAML->JSON conflict markers");
+        };
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "/a");
+        let text = core::str::from_utf8(&output).unwrap();
+        let marker_start = text
+            .find("<<<<<<< ours (/a)\n")
+            .expect("expected conflict marker for /a");
+        let marker_end = text
+            .find(">>>>>>> theirs\n")
+            .expect("expected closing conflict marker");
+        let marker_block = &text[marker_start..marker_end + ">>>>>>> theirs\n".len()];
+        assert_eq!(
+            marker_block,
+            "<<<<<<< ours (/a)\n\"ours\"\n||||||| base\n\"base\"\n=======\n\"theirs\"\n>>>>>>> theirs\n",
+            "cross-spec diff3 marker block must format all branches uniformly as JSON: {text}"
+        );
+        assert!(
+            !marker_block.contains("a: base") && !marker_block.contains("a: theirs"),
+            "cross-spec marker block must not emit native YAML lines: {text}"
+        );
+        let b_pos = text
+            .find("\"b\"")
+            .expect("expected untouched JSON sibling `\"b\"`");
+        assert!(
+            b_pos < marker_start,
+            "untouched JSON sibling must stay intact before trailing unplaced marker: {text}"
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn merge_yaml_block_scalar_marker_does_not_swallow_following_sibling() {
+        let base = b"msg: |\n  base\nkeep: 1\n";
+        let ours = b"msg: |\n  ours\nkeep: 1\n";
+        let theirs = b"msg: |\n  theirs\nkeep: 1\n";
+
+        for diff3 in [false, true] {
+            let opts = MergeOptions {
+                strategy: ConflictStrategy::Markers,
+                diff3,
+                ..MergeOptions::default()
+            };
+            let MergeResult::Conflicts { output, conflicts } =
+                merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
+            else {
+                panic!("expected YAML block scalar conflict markers");
+            };
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].path, "/msg");
+            let text = core::str::from_utf8(&output).unwrap();
+            let marker_start = text
+                .find("<<<<<<< ours (/msg)\n")
+                .expect("expected conflict marker for /msg");
+            let marker_end = text
+                .find(">>>>>>> theirs\n")
+                .expect("expected closing conflict marker");
+            assert!(
+                !text[marker_start..marker_end].contains("keep: 1"),
+                "`keep: 1` must not be swallowed inside conflict marker (diff3={diff3}): {text}"
+            );
+            assert_eq!(
+                &text[marker_end + ">>>>>>> theirs\n".len()..],
+                "keep: 1\n",
+                "`keep: 1` must remain untouched outside conflict marker (diff3={diff3}): {text}"
+            );
+            assert!(
+                text[marker_start..marker_end].contains("msg: |\n  ours\n"),
+                "ours block scalar should stay intact inside marker: {text}"
+            );
+            assert!(
+                text[marker_start..marker_end].contains("msg: |\n  theirs\n"),
+                "theirs block scalar should stay intact inside marker: {text}"
+            );
+            if diff3 {
+                assert!(
+                    text[marker_start..marker_end].contains("||||||| base\nmsg: |\n  base\n"),
+                    "base block scalar should stay intact inside diff3 marker: {text}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn merge_yaml_merge_key_delete_modify_diff3_formats_uniformly() {
+        let fmt_val = |s: &str| {
+            String::from_utf8(format_conflict_value(
+                &DiffValue::String(String::from(s)),
+                FormatId::Yaml,
+            ))
+            .unwrap()
+        };
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            diff3: true,
+            guard_yaml_anchors: false,
+            ..MergeOptions::default()
+        };
+        let expected_marker = alloc::format!(
+            "<<<<<<< ours (/svc/k)\n||||||| base\n{}=======\n{}>>>>>>> theirs\n",
+            fmt_val("base"),
+            fmt_val("theirs"),
+        );
+
+        // Both directions where exactly one of `base`/`theirs` inherits `/svc/k` via `<<`:
+        // neither branch may mix a bare formatted value with a native `k: ...` YAML line.
+        type Case<'a> = (&'a str, &'a [u8], &'a [u8], &'a [u8]);
+        let cases: &[Case<'_>] = &[
+            (
+                "base inherited via <<, theirs direct",
+                b"defaults: &d\n  k: base\nsvc:\n  <<: *d\n  keep: 1\n",
+                b"defaults: &d\n  k: base\nsvc:\n  keep: 1\n",
+                b"defaults: &d\n  k: base\nsvc:\n  <<: *d\n  k: theirs\n  keep: 1\n",
+            ),
+            (
+                "base direct, theirs inherited via <<",
+                b"defaults: &d\n  k: theirs\nsvc:\n  k: base\n  keep: 1\n",
+                b"defaults: &d\n  k: theirs\nsvc:\n  keep: 1\n",
+                b"defaults: &d\n  k: theirs\nsvc:\n  <<: *d\n  keep: 1\n",
+            ),
+        ];
+
+        for &(label, base, ours, theirs) in cases {
+            let MergeResult::Conflicts { output, conflicts } =
+                merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
+            else {
+                panic!("{label}: expected DeleteModify conflict markers");
+            };
+            assert_eq!(conflicts.len(), 1, "{label}");
+            assert_eq!(conflicts[0].kind, ConflictKind::DeleteModify, "{label}");
+            assert_eq!(conflicts[0].path, "/svc/k", "{label}");
+            let text = core::str::from_utf8(&output).unwrap();
+            let marker_pos = text
+                .find("<<<<<<< ours (/svc/k)\n")
+                .unwrap_or_else(|| panic!("{label}: missing marker in:\n{text}"));
+            let marker_block = &text[marker_pos..];
+            assert!(
+                !marker_block.contains("k: base") && !marker_block.contains("k: theirs"),
+                "{label}: marker block must not mix native YAML lines with formatted values:\n{marker_block}"
+            );
+            assert_eq!(marker_block, expected_marker, "{label}");
+        }
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    #[test]
+    fn merge_xml_does_not_swallow_added_sibling_in_marker() {
+        let base = b"<r>\n  <c>1</c>\n</r>";
+        let ours = b"<r>\n  <c>10</c>\n</r>";
+        let theirs = b"<r>\n  <c>20</c>\n  <added>2</added>\n</r>";
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts { output, conflicts } =
+            merge_cst(base, ours, theirs, FormatId::Xml, &opts).unwrap()
+        else {
+            panic!("expected XML conflict markers");
+        };
+        assert_eq!(conflicts.len(), 1);
+        let text = core::str::from_utf8(&output).unwrap();
+        let marker_start = text
+            .find("<<<<<<< ours (/r/c)\n")
+            .expect("expected XML conflict marker");
+        let marker_end = text
+            .find(">>>>>>> theirs\n")
+            .expect("expected closing XML conflict marker");
+        let added_pos = text
+            .find("<added>2</added>")
+            .expect("expected added element");
+        assert!(
+            !text[marker_start..marker_end].contains("<added>"),
+            "`<added>` must not be swallowed inside conflict marker: {text}"
+        );
+        assert!(
+            added_pos > marker_end,
+            "`<added>2</added>` must appear after closing marker: {text}"
+        );
+    }
+
+    #[cfg(feature = "fmt-html")]
+    #[test]
+    fn merge_html_markers_route_overlapping_splice_to_unplaced_without_stale_offsets() {
+        // Unclosed `<p>` (implicitly closed by `<div>`) has `inner.end == outer.end`: editing
+        // `#text` in `theirs` emits a non-conflicting splice touching `<p>`'s original exclusive
+        // end while shifting preceding offsets in `<section>`. `locate_conflict_line_range` must
+        // return `None` instead of slicing post-edit HTML with stale pre-edit CST offsets.
+        let base = b"<html>\n<body>\n  <section id=\"pre\">short</section>\n  <p id=\"a\">base<div>tail</div>\n</body>\n</html>\n";
+        let ours = b"<html>\n<body>\n  <section id=\"pre\">short</section>\n  <p id=\"ours\">base<div>tail</div>\n</body>\n</html>\n";
+        let theirs = b"<html>\n<body>\n  <section id=\"pre\">much longer shifted prefix</section>\n  <p id=\"theirs\">updated<div>tail</div>\n</body>\n</html>\n";
+        for diff3 in [false, true] {
+            let opts = MergeOptions {
+                strategy: ConflictStrategy::Markers,
+                diff3,
+                ..MergeOptions::default()
+            };
+            let MergeResult::Conflicts { output, conflicts } =
+                merge_cst(base, ours, theirs, FormatId::Html, &opts).unwrap()
+            else {
+                panic!("expected HTML conflict markers");
+            };
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].path, "/html/body/p/@id");
+            let text = core::str::from_utf8(&output).unwrap();
+            assert!(
+                text.contains("<section id=\"pre\">much longer shifted prefix</section>\n"),
+                "preceding edited element must remain intact: {text}"
+            );
+            assert!(
+                text.contains("<p id=\"ours\">updated<div>tail</div>\n"),
+                "merged non-conflicting text edit must remain intact: {text}"
+            );
+            let close_html = text.find("</html>\n").expect("expected closing html");
+            let marker_pos = text
+                .find("<<<<<<< ours (/html/body/p/@id)\n")
+                .expect("expected unplaced HTML conflict marker");
+            assert!(
+                marker_pos > close_html,
+                "overlapping HTML conflict must be routed cleanly to trailing unplaced section: {text}"
+            );
+            let marker_block = &text[marker_pos..];
+            assert!(
+                !marker_block.contains("<p id=\"theirs\">")
+                    && !marker_block.contains("<p id=\"a\">"),
+                "unplaced marker sections must format uniformly without mixing native HTML lines: {marker_block}"
+            );
+            let fmt_val = |s: &str| {
+                String::from_utf8(format_conflict_value(
+                    &DiffValue::String(String::from(s)),
+                    FormatId::Html,
+                ))
+                .unwrap()
+            };
+            let expected_block = if diff3 {
+                alloc::format!(
+                    "<<<<<<< ours (/html/body/p/@id)\n{}||||||| base\n{}=======\n{}>>>>>>> theirs\n",
+                    fmt_val("ours"),
+                    fmt_val("a"),
+                    fmt_val("theirs"),
+                )
+            } else {
+                alloc::format!(
+                    "<<<<<<< ours (/html/body/p/@id)\n{}=======\n{}>>>>>>> theirs\n",
+                    fmt_val("ours"),
+                    fmt_val("theirs"),
+                )
+            };
+            assert_eq!(marker_block, expected_block);
+        }
+
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            diff3: true,
+            ..MergeOptions::default()
+        };
+
+        // Also exercise `locate_conflict_line_range` directly on an HTML `EditSession` whose
+        // `reorder` produces a splice touching `<p>`'s pre-edit `hi - 1` byte (unclosed `<p>`
+        // avoids common `>` suffix trimming).
+        use crate::ops::edit::{EditStep, EditTarget};
+        let html = b"<html>\n<body>\n  <p>first\n  <div>second</div>\n</body>\n</html>\n";
+        let mut ours_s = EditSession::parse(html, FormatId::Html).unwrap();
+        let mut base_s = EditSession::parse(html, FormatId::Html).unwrap();
+        let mut theirs_s = EditSession::parse(html, FormatId::Html).unwrap();
+        ours_s
+            .reorder(
+                EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                &[1, 0],
+            )
+            .unwrap();
+        let committed = ours_s.commit(EditOptions::default()).unwrap();
+        assert!(!committed.edits.is_empty());
+
+        let mut cache = None;
+        assert!(
+            locate_conflict_line_range(
+                &mut ours_s,
+                &committed.bytes,
+                &committed.edits,
+                &mut cache,
+                "/html/body/p",
+            )
+            .is_none()
+        );
+        assert!(
+            cache.is_none(),
+            "must not populate pre-edit HTML render offset cache"
+        );
+
+        let direct_conflicts = vec![MergeConflict {
+            path: String::from("/html/body/p"),
+            kind: ConflictKind::ModifyModify,
+            base: Some(DiffValue::String(String::from("base"))),
+            ours: Some(DiffValue::String(String::from("first"))),
+            theirs: Some(DiffValue::String(String::from("theirs"))),
+            message: String::from("both modified /html/body/p"),
+        }];
+        let marked = render_conflict_markers(
+            &mut base_s,
+            &mut ours_s,
+            &mut theirs_s,
+            &committed.bytes,
+            &committed.edits,
+            &direct_conflicts,
+            FormatId::Html,
+            &opts,
+        );
+        let direct_text = core::str::from_utf8(&marked).unwrap();
+        let rendered_str = core::str::from_utf8(&committed.bytes).unwrap();
+        assert!(
+            direct_text.starts_with(rendered_str),
+            "reordered HTML body must remain intact before unplaced marker: {direct_text}"
+        );
+        let direct_marker = &direct_text[rendered_str.len()..];
+        let fmt_val = |s: &str| {
+            String::from_utf8(format_conflict_value(
+                &DiffValue::String(String::from(s)),
+                FormatId::Html,
+            ))
+            .unwrap()
+        };
+        assert!(
+            !direct_marker.contains("<p>"),
+            "direct unplaced HTML marker must not mix native HTML lines with scalar values: {direct_marker}"
+        );
+        assert_eq!(
+            direct_marker,
+            alloc::format!(
+                "<<<<<<< ours (/html/body/p)\n{}||||||| base\n{}=======\n{}>>>>>>> theirs\n",
+                fmt_val("first"),
+                fmt_val("base"),
+                fmt_val("theirs"),
+            )
+        );
+    }
+
+    #[test]
+    fn remap_token_span_boundary_cases() {
+        type EditSpec<'a> = (usize, usize, &'a [u8]);
+        type Case<'a> = (
+            &'a str,
+            usize,
+            usize,
+            &'a [EditSpec<'a>],
+            Option<(usize, usize)>,
+        );
+        let cases: &[Case<'_>] = &[
+            ("empty span lo == hi", 5, 5, &[], None),
+            ("inverted span lo > hi", 8, 5, &[], None),
+            ("no edits", 10, 20, &[], Some((10, 20))),
+            (
+                "pure insertion at lo shifts both",
+                10,
+                20,
+                &[(10, 10, b"abc")],
+                Some((13, 23)),
+            ),
+            (
+                "pure insertion at hi shifts neither",
+                10,
+                20,
+                &[(20, 20, b"abc")],
+                Some((10, 20)),
+            ),
+            (
+                "edit ending at lo shifts both",
+                10,
+                20,
+                &[(5, 10, b"x")],
+                Some((6, 16)),
+            ),
+            (
+                "interior pure insertion shifts only hi",
+                10,
+                20,
+                &[(15, 15, b"abcd")],
+                Some((10, 24)),
+            ),
+            (
+                "interior replacement shifts only hi",
+                10,
+                20,
+                &[(12, 18, b"x")],
+                Some((10, 15)),
+            ),
+            (
+                "combined before interior and trailing edits",
+                10,
+                20,
+                &[(0, 2, b"abcd"), (12, 15, b"x"), (20, 25, b"zzzz")],
+                Some((12, 20)),
+            ),
+            (
+                "replacement overlapping lo returns None",
+                10,
+                20,
+                &[(8, 11, b"x")],
+                None,
+            ),
+            (
+                "replacement starting at lo returns None",
+                10,
+                20,
+                &[(10, 11, b"x")],
+                None,
+            ),
+            (
+                "replacement touching hi - 1 returns None",
+                10,
+                20,
+                &[(19, 20, b"x")],
+                None,
+            ),
+            (
+                "replacement spanning hi returns None",
+                10,
+                20,
+                &[(19, 22, b"x")],
+                None,
+            ),
+            (
+                "shrinking edits collapsing rs == re returns None",
+                10,
+                15,
+                &[(11, 14, b""), (12, 14, b"")],
+                None,
+            ),
+            (
+                "shrinking edits inverting rs > re returns None",
+                10,
+                15,
+                &[(11, 14, b""), (11, 14, b"")],
+                None,
+            ),
+            (
+                "shrinking edits underflowing lo returns None",
+                4,
+                10,
+                &[(0, 4, b""), (0, 4, b"")],
+                None,
+            ),
+            (
+                "shrinking edits underflowing hi returns None",
+                2,
+                8,
+                &[(3, 7, b""), (3, 7, b""), (3, 7, b"")],
+                None,
+            ),
+        ];
+        for &(name, lo, hi, specs, want) in cases {
+            let edits: Vec<TextEdit> = specs
+                .iter()
+                .map(|&(start, end, rep)| TextEdit {
+                    start,
+                    end,
+                    replacement: rep.to_vec(),
+                })
+                .collect();
+            assert_eq!(remap_token_span(lo, hi, &edits), want, "{name}");
+        }
     }
 }

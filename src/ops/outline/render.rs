@@ -5,19 +5,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use crate::model::write::write_json_escaped_str;
-
-use super::{OutlineColumn, OutlineEntry, OutlineKind, OutlineReport, truncate_to_utf8_budget};
-
-fn push_json_str(out: &mut String, s: &str) {
-    let mut buf = Vec::with_capacity(s.len() + 2);
-    write_json_escaped_str(s.as_bytes(), false, &mut buf);
-    if let Ok(encoded) = core::str::from_utf8(&buf) {
-        out.push_str(encoded);
-    } else {
-        out.push_str("\"\"");
-    }
-}
+use super::{
+    OutlineColumn, OutlineEntry, OutlineKind, OutlineReport, push_json_str, truncate_to_utf8_budget,
+};
 
 fn format_header(rep: &OutlineReport) -> String {
     let mut h = String::new();
@@ -223,10 +213,12 @@ pub(crate) fn render_text_with_meta(rep: &OutlineReport, budget: usize) -> (Stri
         return (out, true);
     }
 
-    let fallback = format!(
-        "... +{} more",
-        (total_items as u64).saturating_add(rep.omitted)
-    );
+    let fallback_omitted = (total_items as u64).saturating_add(rep.omitted);
+    let fallback = if fallback_omitted > 0 {
+        format!("... +{fallback_omitted} more")
+    } else {
+        String::from("... truncated")
+    };
     if fallback.len() <= budget {
         return (fallback, true);
     }

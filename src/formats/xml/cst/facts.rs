@@ -20,7 +20,9 @@ use super::{
 };
 use crate::model::cst::driver::{FactSelector as FS, ValueSpec as VS};
 use crate::model::cst::editor::BatchEditor;
-use crate::model::cst::helpers::{detect_newline_with_ancestors, push_indent_trivia};
+use crate::model::cst::helpers::{
+    canonical_decimal, detect_newline_with_ancestors, push_indent_trivia,
+};
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece, node_flags as NF,
@@ -371,6 +373,7 @@ pub(crate) fn set_attr_node_value(
         VS::Int(n) => format!("{n}"),
         VS::Bool(b) => String::from(if *b { "true" } else { "false" }),
         VS::Float(f) if f.is_finite() => format!("{f}"),
+        VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => raw.clone(),
         _ => return Err(EE::UnspellableValue),
     };
     dispatch_attr_node(tree, attr_nid, Some(&val_str))

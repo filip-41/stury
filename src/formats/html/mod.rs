@@ -29,7 +29,7 @@ pub use edit::{
 pub use write::{HtmlWriter, write_html};
 
 /// Default maximum element nesting depth enforced by [`parse_html`].
-const DEFAULT_HTML_MAX_DEPTH: usize = 512;
+pub(crate) const DEFAULT_HTML_MAX_DEPTH: usize = 512;
 
 /// Default maximum node count enforced by [`parse_html`].
 const DEFAULT_HTML_MAX_NODES: usize = 1_000_000;

@@ -37,13 +37,36 @@ pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEdit
     crate::formats::dispatch::cst_driver(format).ok_or(EditError::InvalidTarget)
 }
 
+/// Serializes a projected `(TreeTape, Option<TreeFacts>)` into `target_format` bytes, returning
+/// the encoded output and any dropped semantic facts.
+fn write_tape_to_format(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    target_format: FormatId,
+) -> Result<(Vec<u8>, FactMask), EditError> {
+    use crate::model::write::{WriteError, WriteOptions};
+    let map_we = |e: WriteError| match e {
+        WriteError::UnsupportedValue(_) => EditError::UnspellableValue,
+        _ => EditError::InvalidTarget,
+    };
+    let wfmt = match target_format {
+        FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
+        other => other,
+    };
+    let mut writer =
+        crate::formats::make_tree_writer(wfmt, WriteOptions::default()).map_err(map_we)?;
+    let mut out = Vec::new();
+    let r1 = writer.write_tree(tape, facts, &mut out).map_err(map_we)?;
+    let r2 = writer.finish(&mut out).map_err(map_we)?;
+    Ok((out, r1.dropped_facts | r2.dropped_facts))
+}
+
 /// Converts a live CST into `target_format` bytes, returning dropped semantic facts.
 fn convert_tree_to_format(
     tree: &CstTree,
     driver: &dyn CstEditDriver,
     target_format: FormatId,
 ) -> Result<(Vec<u8>, FactMask), EditError> {
-    use crate::model::write::{WriteError, WriteOptions};
     if tree.format().is_strict_subset_of(target_format) {
         return Ok((tree.render(), FactMask::NONE));
     }
@@ -62,23 +85,8 @@ fn convert_tree_to_format(
         }
         _ => {}
     }
-    let map_we = |e: WriteError| match e {
-        WriteError::UnsupportedValue(_) => EditError::UnspellableValue,
-        _ => EditError::InvalidTarget,
-    };
-    let wfmt = match target_format {
-        FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
-        other => other,
-    };
     let (tape, facts, _) = driver.project_tape(tree)?;
-    let mut writer =
-        crate::formats::make_tree_writer(wfmt, WriteOptions::default()).map_err(map_we)?;
-    let mut out = Vec::new();
-    let r1 = writer
-        .write_tree(&tape, facts.as_ref(), &mut out)
-        .map_err(map_we)?;
-    let r2 = writer.finish(&mut out).map_err(map_we)?;
-    Ok((out, r1.dropped_facts | r2.dropped_facts))
+    write_tape_to_format(&tape, facts.as_ref(), target_format)
 }
 
 /// Single path-addressed mutation inside an atomic [`EditSession::apply_batch`] call.
@@ -144,73 +152,6 @@ pub enum BatchEditOp<'a> {
     },
 }
 
-/// Target-addressed mutation (supporting direct CST [`ChildId`]s and paths) inside an atomic
-/// [`EditSession::apply_targeted_batch`] call.
-#[derive(Debug, Clone)]
-pub enum TargetedEditOp<'a> {
-    /// Replaces the value at `target` with `value`.
-    Set {
-        /// Target node or path.
-        target: EditTarget<'a>,
-        /// Replacement value.
-        value: ValueSpec,
-    },
-    /// Sets an existing leaf or inserts a missing object member at `path`, optionally creating
-    /// missing intermediate object containers when `autovivify` is `true`.
-    SetPath {
-        /// Logical path from document root.
-        path: &'a [EditStep<'a>],
-        /// Replacement or inserted value.
-        value: ValueSpec,
-        /// Create missing intermediate `{}` objects when `true`.
-        autovivify: bool,
-    },
-    /// Inserts a member or item into `container` at `pos`.
-    Insert {
-        /// Container target.
-        container: EditTarget<'a>,
-        /// Insertion position.
-        pos: Position,
-        /// Member or item to insert.
-        spec: InsertSpec,
-    },
-    /// Deletes the member or item at `target`.
-    Delete {
-        /// Target node or path.
-        target: EditTarget<'a>,
-    },
-    /// Renames the member at `target` to `new_key`.
-    Rename {
-        /// Target member node or path.
-        target: EditTarget<'a>,
-        /// Replacement key name.
-        new_key: &'a str,
-    },
-    /// Moves a member or item from `src` into `dst_container` at `pos`.
-    Move {
-        /// Source member or array item target.
-        src: EditTarget<'a>,
-        /// Destination container target.
-        dst_container: EditTarget<'a>,
-        /// Target insertion position inside `dst_container`.
-        pos: Position,
-    },
-    /// Sets a comment or format metadata fact on `target`.
-    SetFact {
-        /// Target node or path.
-        target: EditTarget<'a>,
-        /// Fact payload.
-        fact: FactEdit,
-    },
-    /// Removes comments or format metadata from `target`.
-    DeleteFact {
-        /// Target node or path.
-        target: EditTarget<'a>,
-        /// Fact zone selector.
-        selector: FactSelector,
-    },
-}
-
 /// Options controlling [`EditSession::commit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EditOptions {
@@ -248,25 +189,119 @@ pub struct CommitResult {
 
 #[cfg(feature = "__columnar")]
 impl ValueSpec {
-    /// Converts an owned [`crate::model::columnar::ScalarValue`] into a [`ValueSpec`].
+    /// Converts an owned [`crate::model::columnar::ScalarValue`] into a [`ValueSpec`]
+    /// iteratively with a nesting depth bound matching `DEFAULT_MAX_DEPTH`.
     #[must_use]
     pub fn from_scalar(v: &crate::model::columnar::ScalarValue) -> Self {
-        use crate::model::columnar::ScalarValue;
-        match v {
-            ScalarValue::Null | ScalarValue::Absent => Self::Null,
-            ScalarValue::Bool(b) => Self::Bool(*b),
-            ScalarValue::Int32(i) => Self::Int(i64::from(*i)),
-            ScalarValue::Int64(i) => Self::Int(*i),
-            ScalarValue::UInt64(u) => i64::try_from(*u).map_or(Self::Float(*u as f64), Self::Int),
-            ScalarValue::Float64(f) => Self::Float(*f),
-            ScalarValue::Utf8(s) => Self::String(s.clone()),
-            ScalarValue::List(xs) => Self::Array(xs.iter().map(Self::from_scalar).collect()),
-            ScalarValue::Struct(fs) => Self::Object(
-                fs.iter()
-                    .map(|(k, val)| (String::from(k.as_ref()), Self::from_scalar(val)))
-                    .collect(),
-            ),
-            other => Self::String(alloc::format!("{other:?}")),
+        use crate::model::columnar::ScalarValue as SV;
+        use alloc::boxed::Box;
+        const MAX_DEPTH: usize = 1024;
+        enum Frame<'a> {
+            Arr(&'a [SV], Vec<ValueSpec>),
+            Obj(&'a [(Box<str>, SV)], Vec<(String, ValueSpec)>),
+        }
+        fn leaf(v: &SV) -> Option<ValueSpec> {
+            Some(match v {
+                SV::Null | SV::Absent => ValueSpec::Null,
+                SV::Bool(b) => ValueSpec::Bool(*b),
+                SV::Int32(i) => ValueSpec::Int(i64::from(*i)),
+                SV::Int64(i) => ValueSpec::Int(*i),
+                SV::UInt64(u) => i64::try_from(*u)
+                    .map(ValueSpec::Int)
+                    .unwrap_or_else(|_| ValueSpec::Raw(alloc::format!("{u}"))),
+                SV::Int128(i) => i64::try_from(*i)
+                    .map(ValueSpec::Int)
+                    .unwrap_or_else(|_| ValueSpec::Raw(alloc::format!("{i}"))),
+                SV::Decimal128 { value, scale, .. } => {
+                    let mut s = String::new();
+                    crate::model::write::format_decimal128(*value, *scale, &mut s);
+                    ValueSpec::Raw(s)
+                }
+                SV::Date32(d) => ValueSpec::Int(i64::from(*d)),
+                SV::Timestamp64 { ticks, .. } => ValueSpec::Int(*ticks),
+                SV::Float64(f) => ValueSpec::Float(*f),
+                SV::Utf8(s) => ValueSpec::String(s.clone()),
+                SV::Binary(b) | SV::Variant(b) => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let mut s = String::with_capacity(2 + b.len() * 2);
+                    s.push_str("0x");
+                    for &byte in b {
+                        s.push(HEX[(byte >> 4) as usize] as char);
+                        s.push(HEX[(byte & 15) as usize] as char);
+                    }
+                    ValueSpec::String(s)
+                }
+                SV::List(_) | SV::Struct(_) => return None,
+            })
+        }
+        let (mut stack, mut next, mut done) = (Vec::<Frame<'_>>::new(), Some(v), None);
+        loop {
+            if let Some(cur) = next.take() {
+                if let Some(l) = leaf(cur) {
+                    done = Some(l);
+                } else {
+                    match cur {
+                        SV::List(xs) if xs.is_empty() => done = Some(ValueSpec::Array(Vec::new())),
+                        SV::List(xs) => stack.push(Frame::Arr(xs, Vec::with_capacity(xs.len()))),
+                        SV::Struct(fs) if fs.is_empty() => {
+                            done = Some(ValueSpec::Object(Vec::new()))
+                        }
+                        SV::Struct(fs) => stack.push(Frame::Obj(fs, Vec::with_capacity(fs.len()))),
+                        _ => unreachable!(),
+                    }
+                }
+                continue;
+            }
+            let child_depth = stack.len();
+            match stack.last_mut() {
+                None => return done.unwrap_or(ValueSpec::Null),
+                Some(Frame::Arr(src, dst)) => {
+                    if let Some(val) = done.take() {
+                        dst.push(val);
+                    }
+                    while dst.len() < src.len() {
+                        if child_depth >= MAX_DEPTH {
+                            dst.push(ValueSpec::Null);
+                            continue;
+                        }
+                        let cur = &src[dst.len()];
+                        if let Some(l) = leaf(cur) {
+                            dst.push(l);
+                        } else {
+                            next = Some(cur);
+                            break;
+                        }
+                    }
+                    if next.is_none()
+                        && let Some(Frame::Arr(_, dst)) = stack.pop()
+                    {
+                        done = Some(ValueSpec::Array(dst));
+                    }
+                }
+                Some(Frame::Obj(src, dst)) => {
+                    if let Some(val) = done.take() {
+                        dst.push((String::from(src[dst.len()].0.as_ref()), val));
+                    }
+                    while dst.len() < src.len() {
+                        let (k, cur) = &src[dst.len()];
+                        if child_depth >= MAX_DEPTH {
+                            dst.push((String::from(k.as_ref()), ValueSpec::Null));
+                            continue;
+                        }
+                        if let Some(l) = leaf(cur) {
+                            dst.push((String::from(k.as_ref()), l));
+                        } else {
+                            next = Some(cur);
+                            break;
+                        }
+                    }
+                    if next.is_none()
+                        && let Some(Frame::Obj(_, dst)) = stack.pop()
+                    {
+                        done = Some(ValueSpec::Object(dst));
+                    }
+                }
+            }
         }
     }
 }
@@ -288,6 +323,7 @@ impl CommitResult {
 struct HtmlSessionState {
     editor: crate::formats::html::edit::HtmlEditor,
     encoding: SourceEncoding,
+    cst_index: alloc::sync::Arc<[(u32, NodeId)]>,
 }
 
 /// Stateful, format-aware, byte-preserving document editor built directly over [`CstTree`]
@@ -317,31 +353,6 @@ macro_rules! delegate_edit_ops {
                 self.mutate_target($target, $kind, |d, t, c| d.$name(t, c $(, $arg)*))
             }
         )*
-    };
-}
-
-macro_rules! dispatch_common_op {
-    ($self:ident, $op:expr, $e:ident, $tf:ident, $wrap:expr) => {
-        match $op {
-            $e::Set { $tf, value } => $self.set($wrap(*$tf), value.clone()),
-            $e::Insert {
-                container,
-                pos,
-                spec,
-            } => $self
-                .insert($wrap(*container), *pos, spec.clone())
-                .map(|_| ()),
-            $e::Delete { $tf } => $self.delete($wrap(*$tf)),
-            $e::Rename { $tf, new_key } => $self.rename($wrap(*$tf), new_key),
-            $e::Move {
-                src,
-                dst_container,
-                pos,
-            } => $self.move_node(*src, *dst_container, *pos),
-            $e::SetFact { $tf, fact } => $self.set_fact($wrap(*$tf), fact.clone()),
-            $e::DeleteFact { $tf, selector } => $self.delete_fact($wrap(*$tf), selector.clone()),
-            _ => unreachable!(),
-        }
     };
 }
 
@@ -446,11 +457,31 @@ impl EditSession {
             let _ = b.finish_node()?;
             b.finish()?
         };
+        let cst_index: alloc::sync::Arc<[(u32, NodeId)]> = if build_cst {
+            let mut pairs: Vec<(u32, NodeId)> = tree
+                .nodes()
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, n)| {
+                    (n.syntax_kind() == crate::model::cst::SyntaxKind::XML_ELEMENT)
+                        .then_some((n.meta, NodeId(idx as u32)))
+                })
+                .collect();
+            pairs.sort_unstable_by_key(|&(meta, nid)| (meta, nid.0));
+            pairs.dedup_by_key(|(meta, _)| *meta);
+            alloc::sync::Arc::from(pairs)
+        } else {
+            alloc::sync::Arc::from(Vec::new())
+        };
         Ok(Self {
             format: FormatId::Html,
             driver: Some(crate::formats::html::cst::html_driver()),
             tree,
-            html: Some(HtmlSessionState { editor, encoding }),
+            html: Some(HtmlSessionState {
+                editor,
+                encoding,
+                cst_index,
+            }),
             comment_policy: CommentPolicy::PreserveDetached,
             edit_anchors: false,
             pending_unshared: Vec::new(),
@@ -477,24 +508,6 @@ impl EditSession {
         })
     }
 
-    /// Shared reference to the underlying [`crate::formats::html::edit::HtmlEditor`] when this
-    /// session is editing [`FormatId::Html`].
-    #[cfg(feature = "fmt-html")]
-    #[inline]
-    #[must_use]
-    pub fn html_editor(&self) -> Option<&crate::formats::html::edit::HtmlEditor> {
-        self.html.as_ref().map(|h| &h.editor)
-    }
-
-    /// Mutable reference to the underlying [`crate::formats::html::edit::HtmlEditor`] when this
-    /// session is editing [`FormatId::Html`].
-    #[cfg(feature = "fmt-html")]
-    #[inline]
-    #[must_use]
-    pub fn html_editor_mut(&mut self) -> Option<&mut crate::formats::html::edit::HtmlEditor> {
-        self.html.as_mut().map(|h| &mut h.editor)
-    }
-
     /// Shared reference to the live [`CstTree`].
     #[inline]
     #[must_use]
@@ -517,12 +530,17 @@ impl EditSession {
     pub fn set_edit_anchors(&mut self, allow: bool) {
         self.edit_anchors = allow;
     }
+    /// Returns whether YAML alias/anchor unsharing is enabled on this session.
+    #[inline]
+    pub(crate) const fn edit_anchors(&self) -> bool {
+        self.edit_anchors
+    }
 
     /// Resolves `target` to a live CST [`ChildId`].
     pub fn resolve(&mut self, target: EditTarget<'_>) -> Result<ChildId, EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref hs) = self.html {
-            return html_resolve_child_id(&hs.editor, &self.tree, target);
+            return html_resolve_child_id(&hs.editor, &self.tree, &hs.cst_index, target);
         }
         let driver = self.driver.ok_or(EditError::InvalidTarget)?;
         path::resolve_target_with_driver(&mut self.tree, driver, target, path::ResolveMode::Read)
@@ -536,7 +554,7 @@ impl EditSession {
     ) -> Result<ChildId, EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref hs) = self.html {
-            return html_resolve_child_id(&hs.editor, &self.tree, target);
+            return html_resolve_child_id(&hs.editor, &self.tree, &hs.cst_index, target);
         }
         self.with_unshare_rollback(|s| {
             let driver = s.driver.ok_or(EditError::InvalidTarget)?;
@@ -681,7 +699,7 @@ impl EditSession {
     pub fn set(&mut self, target: EditTarget<'_>, value: ValueSpec) -> Result<(), EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_set_target(&mut hs.editor, &self.tree, target, value, false);
+            return html_set_target(&mut hs.editor, &self.tree, &hs.cst_index, target, value);
         }
         self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
             d.set(t, c, value)
@@ -697,7 +715,14 @@ impl EditSession {
     ) -> Result<NodeId, EditError> {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
-            return html_insert_target(&mut hs.editor, &self.tree, container, pos, spec);
+            return html_insert_target(
+                &mut hs.editor,
+                &self.tree,
+                &hs.cst_index,
+                container,
+                pos,
+                spec,
+            );
         }
         self.mutate_target(container, MutationKind::ContainerMutate, |d, t, c| {
             d.insert(t, c, pos, spec)
@@ -885,23 +910,34 @@ impl EditSession {
             Some((EditStep::Attr(attr), parent)) => (alloc::format!("@{attr}"), parent),
             _ => return Err(EditError::NotFound),
         };
-        if autovivify {
-            for depth in 1..=parent.len() {
-                let prefix = &parent[..depth];
-                if self.resolve(EditTarget::Path(prefix)).is_err() {
-                    let Some((EditStep::Key(k), par)) = prefix.split_last() else {
-                        return Err(EditError::NotFound);
-                    };
-                    let _ = self.insert(
-                        EditTarget::Path(par),
-                        Position::Last,
-                        InsertSpec::Member {
-                            key: String::from(*k),
-                            value: ValueSpec::Object(Vec::new()),
-                        },
-                    )?;
+        if autovivify && !parent.is_empty() {
+            return self.transaction(|s| {
+                for depth in 1..=parent.len() {
+                    let prefix = &parent[..depth];
+                    if s.resolve(EditTarget::Path(prefix)).is_err() {
+                        let Some((EditStep::Key(k), par)) = prefix.split_last() else {
+                            return Err(EditError::NotFound);
+                        };
+                        let _ = s.insert(
+                            EditTarget::Path(par),
+                            Position::Last,
+                            InsertSpec::Member {
+                                key: String::from(*k),
+                                value: ValueSpec::Object(Vec::new()),
+                            },
+                        )?;
+                    }
                 }
-            }
+                let _ = s.insert(
+                    EditTarget::Path(parent),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: leaf_key_owned,
+                        value,
+                    },
+                )?;
+                Ok(())
+            });
         }
         let _ = self.insert(
             EditTarget::Path(parent),
@@ -912,27 +948,6 @@ impl EditSession {
             },
         )?;
         Ok(())
-    }
-
-    /// Applies a batch of [`TargetedEditOp`] mutations atomically; any error rolls back the
-    /// session completely.
-    pub fn apply_targeted_batch(&mut self, ops: &[TargetedEditOp<'_>]) -> Result<(), EditError> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        self.transaction(|s| {
-            for op in ops {
-                match op {
-                    TargetedEditOp::SetPath {
-                        path,
-                        value,
-                        autovivify,
-                    } => s.set_path(path, value.clone(), *autovivify)?,
-                    other => dispatch_common_op!(s, other, TargetedEditOp, target, |t| t)?,
-                }
-            }
-            Ok(())
-        })
     }
 
     /// Applies a batch of path mutations atomically in one coalesced pass.
@@ -1034,7 +1049,35 @@ impl EditSession {
                 BatchEditOp::ReplaceRaw { path, raw } => {
                     self.replace_raw(EditTarget::Path(path), raw)?;
                 }
-                other => dispatch_common_op!(self, other, BatchEditOp, path, EditTarget::Path)?,
+                BatchEditOp::Set { path, value } => {
+                    self.set(EditTarget::Path(path), value.clone())?;
+                }
+                BatchEditOp::Insert {
+                    container,
+                    pos,
+                    spec,
+                } => {
+                    self.insert(EditTarget::Path(container), *pos, spec.clone())?;
+                }
+                BatchEditOp::Delete { path } => {
+                    self.delete(EditTarget::Path(path))?;
+                }
+                BatchEditOp::Rename { path, new_key } => {
+                    self.rename(EditTarget::Path(path), new_key)?;
+                }
+                BatchEditOp::Move {
+                    src,
+                    dst_container,
+                    pos,
+                } => {
+                    self.move_node(*src, *dst_container, *pos)?;
+                }
+                BatchEditOp::SetFact { path, fact } => {
+                    self.set_fact(EditTarget::Path(path), fact.clone())?;
+                }
+                BatchEditOp::DeleteFact { path, selector } => {
+                    self.delete_fact(EditTarget::Path(path), selector.clone())?;
+                }
             }
             i += 1;
         }
@@ -1051,9 +1094,27 @@ impl EditSession {
         if !opts.edit_anchors && !self.pending_unshared.is_empty() {
             return Err(EditError::AliasUnshare);
         }
-        let hoisted = core::mem::take(&mut self.hoisted_detached);
-        if opts.comment_policy == CommentPolicy::DeleteAttached && !hoisted.is_empty() {
-            strip_hoisted_comments(&mut self.tree, &hoisted)?;
+        let will_mutate = (opts.comment_policy == CommentPolicy::DeleteAttached
+            && !self.hoisted_detached.is_empty())
+            || (opts.reflow && (opts.indent.is_some() || opts.tab));
+        let saved_tree = will_mutate.then(|| self.tree.clone());
+        let res = self.commit_cst_inner(driver, opts);
+        if res.is_err()
+            && let Some(tree) = saved_tree
+        {
+            self.tree = tree;
+        }
+        res
+    }
+
+    fn commit_cst_inner(
+        &mut self,
+        driver: &'static dyn CstEditDriver,
+        opts: EditOptions,
+    ) -> Result<CommitResult, EditError> {
+        if opts.comment_policy == CommentPolicy::DeleteAttached && !self.hoisted_detached.is_empty()
+        {
+            strip_hoisted_comments(&mut self.tree, &self.hoisted_detached)?;
         }
         if opts.reflow && (opts.indent.is_some() || opts.tab) {
             driver.reflow_root(&mut self.tree, opts.indent.unwrap_or(2), opts.tab)?;
@@ -1090,7 +1151,7 @@ impl EditSession {
             bytes,
             edits,
             dropped,
-            unshared: core::mem::take(&mut self.pending_unshared),
+            unshared: self.pending_unshared.clone(),
             encoding,
         };
         if opts.verify {
@@ -1107,6 +1168,8 @@ impl EditSession {
                 .map_err(|_| EditError::InvalidResult)?;
             }
         }
+        self.hoisted_detached.clear();
+        self.pending_unshared.clear();
         Ok(result)
     }
 }
@@ -1130,11 +1193,17 @@ pub(crate) fn resolve_tape_path(
         match (node.kind()?, step) {
             (crate::model::NodeKind::Object, EditStep::Key(want)) => {
                 let mut count = 0usize;
-                while p + 1 < end {
-                    if tape.decode_string_lossy(nodes[p], &mut buf) == *want {
-                        (found, count) = (Some(p + 1), count + 1);
+                while p < end {
+                    let vi = tape.next_sibling(p);
+                    if vi >= end {
+                        break;
                     }
-                    p = tape.next_sibling(p + 1);
+                    if nodes[p].kind() == Some(crate::model::NodeKind::String)
+                        && tape.decode_string_lossy(nodes[p], &mut buf) == *want
+                    {
+                        (found, count) = (Some(vi), count + 1);
+                    }
+                    p = tape.next_sibling(vi);
                 }
                 if require_unique_key && count != 1 {
                     return None;
@@ -1300,6 +1369,182 @@ mod tests {
             .expect("commit");
         assert_eq!(out.bytes, b"{\"a\": 1, \"arr\": [10, 30, 40]}");
     }
+
+    #[test]
+    fn set_path_autovivify_rolls_back_on_nan_value() {
+        let raw = br#"{"existing": 1}"#;
+        let mut s = EditSession::parse(raw, FormatId::Json).expect("parse");
+        assert!(
+            s.set_path(
+                &[EditStep::Key("new"), EditStep::Key("nested")],
+                ValueSpec::Float(f64::NAN),
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s.commit(EditOptions::default()).unwrap().bytes,
+            raw.as_slice()
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn yaml_edit_anchors_single_op_rollback_and_complex_key_verify() {
+        let yaml = b"base: &a\n  x: 1\nref: *a\n";
+        let mut s = EditSession::parse(yaml, FormatId::Yaml).expect("parse yaml");
+        s.set_edit_anchors(true);
+        assert!(
+            crate::ops::diff::apply_patch_to_session(
+                &mut s,
+                &[crate::ops::diff::DiffOp::Replace {
+                    path: String::from("/ref/x"),
+                    old_value: None,
+                    value: crate::ops::diff::DiffValue::Bytes(vec![1, 2]),
+                }],
+            )
+            .is_err()
+        );
+        let out = s.commit(EditOptions::default()).expect("commit").bytes;
+        assert_eq!(out, yaml.as_slice());
+
+        // YAML complex container key passes post-commit verifier without false positive.
+        let complex = b"? [a, b]\n: val\nother: 1\n";
+        let mut sc = EditSession::parse(complex, FormatId::Yaml).expect("parse complex yaml");
+        sc.set(
+            EditTarget::Path(&[EditStep::Key("other")]),
+            ValueSpec::Int(2),
+        )
+        .expect("set other");
+        let res = sc
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .expect("verify complex key yaml");
+        assert!(
+            core::str::from_utf8(&res.bytes)
+                .unwrap()
+                .contains("other: 2")
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn failed_commit_preserves_pending_unshared_and_hoisted_detached() {
+        let yaml = b"base: &a\n  x: 1\n# detached\n\ndrop_me: 0\n# detached\nref: *a\n";
+        let mut s = EditSession::parse(yaml, FormatId::Yaml).expect("parse yaml");
+        s.set_edit_anchors(true);
+        s.delete(EditTarget::Path(&[EditStep::Key("drop_me")]))
+            .expect("delete drop_me");
+        s.set(
+            EditTarget::Path(&[EditStep::Key("ref"), EditStep::Key("x")]),
+            ValueSpec::Int(2),
+        )
+        .expect("unshare ref/x");
+        assert!(!s.pending_unshared.is_empty());
+        assert!(!s.hoisted_detached.is_empty());
+
+        // A failing mid-commit with `DeleteAttached` (unsupported tree-writer target) must roll
+        // back `self.tree` and leave both `pending_unshared` and `hoisted_detached` intact.
+        assert!(
+            s.commit(EditOptions {
+                edit_anchors: true,
+                comment_policy: CommentPolicy::DeleteAttached,
+                target_format: Some(FormatId::Csv),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(!s.pending_unshared.is_empty());
+        assert!(!s.hoisted_detached.is_empty());
+
+        // Retrying with `CommentPolicy::PreserveDetached` after the failed `DeleteAttached`
+        // commit keeps both `# detached` comments (hoisted + surviving entry's own comment).
+        let mut s_preserve = s.clone();
+        let preserved = s_preserve
+            .commit(EditOptions {
+                edit_anchors: true,
+                comment_policy: CommentPolicy::PreserveDetached,
+                verify: true,
+                ..Default::default()
+            })
+            .expect("preserve retry after failed DeleteAttached commit");
+        assert!(!preserved.unshared.is_empty());
+        let preserved_out = core::str::from_utf8(&preserved.bytes).unwrap();
+        assert_eq!(
+            preserved_out.matches("# detached").count(),
+            2,
+            "{preserved_out}"
+        );
+        assert!(preserved_out.contains("x: 2"), "{preserved_out}");
+
+        // Retrying with `edit_anchors: false` must still fail with `AliasUnshare`
+        // without stripping or clearing `hoisted_detached`.
+        assert_eq!(
+            s.commit(EditOptions {
+                edit_anchors: false,
+                comment_policy: CommentPolicy::DeleteAttached,
+                ..Default::default()
+            }),
+            Err(EditError::AliasUnshare)
+        );
+        assert!(!s.pending_unshared.is_empty());
+        assert!(!s.hoisted_detached.is_empty());
+
+        // Retrying with `edit_anchors: true` and `DeleteAttached` strips ONLY the hoisted
+        // `# detached` comment, preserves the surviving entry's untouched `# detached` comment,
+        // reports the preserved unshare event, and clears both buffers.
+        let res = s
+            .commit(EditOptions {
+                edit_anchors: true,
+                comment_policy: CommentPolicy::DeleteAttached,
+                verify: true,
+                ..Default::default()
+            })
+            .expect("commit after retries");
+        assert!(!res.unshared.is_empty());
+        let out = core::str::from_utf8(&res.bytes).unwrap();
+        assert_eq!(out.matches("# detached").count(), 1, "{out}");
+        assert!(out.contains("# detached\nref:"), "{out}");
+        assert!(out.contains("x: 2"), "{out}");
+        assert!(s.pending_unshared.is_empty());
+        assert!(s.hoisted_detached.is_empty());
+
+        // A failing mid-commit with `reflow: true` also restores `self.tree`.
+        let flow = b"{a: 1, b: 2}\n";
+        let mut s_reflow = EditSession::parse(flow, FormatId::Yaml).expect("parse flow yaml");
+        assert!(
+            s_reflow
+                .commit(EditOptions {
+                    reflow: true,
+                    indent: Some(4),
+                    target_format: Some(FormatId::Csv),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(
+            s_reflow.commit(EditOptions::default()).unwrap().bytes,
+            flow.as_slice()
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn resolve_tape_path_ignores_non_string_yaml_scalar_keys() {
+        let yaml = b"null: 1\ntrue: 3\n\"\": 2\n";
+        let s = EditSession::parse(yaml, FormatId::Yaml).expect("parse yaml");
+        let (tape, _, _) = s.project_tape().expect("project yaml tape");
+        assert_eq!(tape.nodes()[1].kind(), Some(crate::model::NodeKind::Null));
+        let idx = resolve_tape_path(&tape, &[EditStep::Key("")], true)
+            .expect("empty string key must resolve uniquely despite non-string scalar keys");
+        assert_eq!(
+            tape.nodes()[idx].kind(),
+            Some(crate::model::NodeKind::Number)
+        );
+        assert_eq!(tape.raw_bytes(tape.nodes()[idx]), Some(b"2".as_slice()));
+    }
 }
 
 #[cfg(feature = "fmt-html")]
@@ -1309,6 +1554,7 @@ mod html_bridge {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use crate::formats::html::DEFAULT_HTML_MAX_DEPTH;
     use crate::formats::html::edit::{HtmlChildSpec, HtmlEditor, HtmlInsertPos, HtmlNodeId};
     use crate::model::cst::CstLimitError;
     use crate::model::cst::FormatId;
@@ -1322,6 +1568,98 @@ mod html_bridge {
     use crate::model::facts::FactMask;
 
     use super::{CommitResult, EditOptions, EditTarget, HtmlSessionState};
+
+    fn is_html_doc_section(tag: &str) -> bool {
+        tag.eq_ignore_ascii_case("body")
+            || tag.eq_ignore_ascii_case("head")
+            || tag.eq_ignore_ascii_case("frameset")
+    }
+
+    fn is_html_table_section(tag: &str) -> bool {
+        tag.eq_ignore_ascii_case("tbody")
+            || tag.eq_ignore_ascii_case("thead")
+            || tag.eq_ignore_ascii_case("tfoot")
+    }
+
+    fn is_html_table_cell(tag: &str) -> bool {
+        tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th")
+    }
+
+    fn implicit_table_wrappers(parent_tag: &str, child_tag: &str) -> usize {
+        if parent_tag.eq_ignore_ascii_case("table") {
+            if is_html_table_cell(child_tag) {
+                2
+            } else if child_tag.eq_ignore_ascii_case("tr") {
+                1
+            } else {
+                0
+            }
+        } else if is_html_table_section(parent_tag) && is_html_table_cell(child_tag) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn html_node_depth(editor: &HtmlEditor, mut id: HtmlNodeId, next_child_tag: &str) -> usize {
+        let mut depth = 0usize;
+        let mut table_implicit = 0usize;
+        let mut prev_tag = next_child_tag;
+        let mut top = None;
+        let mut second = None;
+        while !id.is_document() {
+            depth += 1;
+            if let Some(cur_tag) = editor.tag_name(id) {
+                table_implicit += implicit_table_wrappers(cur_tag, prev_tag);
+                prev_tag = cur_tag;
+            } else {
+                prev_tag = "";
+            }
+            second = top;
+            top = Some(id);
+            let Some(p) = editor.parent(id) else {
+                break;
+            };
+            id = p;
+        }
+        let doc_implicit = match top {
+            None => {
+                if next_child_tag.eq_ignore_ascii_case("html") {
+                    0
+                } else if is_html_doc_section(next_child_tag) {
+                    1
+                } else {
+                    2
+                }
+            }
+            Some(root_elem)
+                if editor
+                    .tag_name(root_elem)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("html")) =>
+            {
+                match second {
+                    Some(child) if editor.tag_name(child).is_some_and(is_html_doc_section) => 0,
+                    Some(_) => 1,
+                    None => usize::from(!is_html_doc_section(next_child_tag)),
+                }
+            }
+            Some(root_elem) if editor.tag_name(root_elem).is_some_and(is_html_doc_section) => 1,
+            Some(_) => 2,
+        };
+        depth + table_implicit + doc_implicit
+    }
+
+    fn with_html_rollback<R>(
+        editor: &mut HtmlEditor,
+        f: impl FnOnce(&mut HtmlEditor) -> Result<R, EditError>,
+    ) -> Result<R, EditError> {
+        let saved = editor.clone();
+        let res = f(editor);
+        if res.is_err() {
+            *editor = saved;
+        }
+        res
+    }
 
     #[derive(Debug, Clone)]
     pub(super) enum HtmlTarget {
@@ -1338,24 +1676,34 @@ mod html_bridge {
             ValueSpec::Int(n) => Ok(format!("{n}")),
             ValueSpec::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
             ValueSpec::Float(f) if f.is_finite() => Ok(format!("{f}")),
+            ValueSpec::Raw(raw)
+                if crate::model::diag::canonical_decimal(raw.as_bytes()).is_some() =>
+            {
+                Ok(raw.clone())
+            }
             _ => Err(EditError::UnspellableValue),
         }
     }
 
-    fn value_spec_to_text_string(value: &ValueSpec) -> Result<Option<String>, EditError> {
+    fn value_spec_to_text_string(value: &ValueSpec) -> Option<String> {
         match value {
-            ValueSpec::Null => Ok(Some(String::new())),
-            ValueSpec::String(s) => Ok(Some(s.clone())),
-            ValueSpec::Int(n) => Ok(Some(format!("{n}"))),
-            ValueSpec::Bool(b) => Ok(Some(String::from(if *b { "true" } else { "false" }))),
-            ValueSpec::Float(f) if f.is_finite() => Ok(Some(format!("{f}"))),
-            _ => Ok(None),
+            ValueSpec::Null => Some(String::new()),
+            ValueSpec::String(s) => Some(s.clone()),
+            ValueSpec::Int(n) => Some(format!("{n}")),
+            ValueSpec::Bool(b) => Some(String::from(if *b { "true" } else { "false" })),
+            ValueSpec::Float(f) if f.is_finite() => Some(format!("{f}")),
+            ValueSpec::Raw(raw)
+                if crate::model::diag::canonical_decimal(raw.as_bytes()).is_some() =>
+            {
+                Some(raw.clone())
+            }
+            _ => None,
         }
     }
 
-    const SYNTH_HTML_TAG: u32 = 1 << 30;
+    pub(super) const SYNTH_HTML_TAG: u32 = 1 << 30;
 
-    fn decode_html_id(tree: &CstTree, nid: NodeId) -> Result<HtmlNodeId, EditError> {
+    pub(super) fn decode_html_id(tree: &CstTree, nid: NodeId) -> Result<HtmlNodeId, EditError> {
         if (nid.0 & SYNTH_HTML_TAG) != 0 {
             return Ok(HtmlNodeId(nid.0 & !SYNTH_HTML_TAG));
         }
@@ -1363,7 +1711,11 @@ mod html_bridge {
         Ok(HtmlNodeId(meta))
     }
 
-    fn encode_html_id(tree: &CstTree, id: HtmlNodeId) -> Result<NodeId, EditError> {
+    pub(super) fn encode_html_id(
+        tree: &CstTree,
+        cst_index: &[(u32, NodeId)],
+        id: HtmlNodeId,
+    ) -> Result<NodeId, EditError> {
         if id.is_document() {
             return Ok(tree
                 .children_of(tree.root())
@@ -1374,12 +1726,10 @@ mod html_bridge {
                 })
                 .unwrap_or_else(|| tree.root()));
         }
-        for (idx, n) in tree.nodes().iter().enumerate() {
-            if n.syntax_kind() == SK::XML_ELEMENT && n.meta == id.0 {
-                return Ok(NodeId(idx as u32));
-            }
+        if let Ok(pos) = cst_index.binary_search_by_key(&id.0, |&(meta, _)| meta) {
+            return Ok(cst_index[pos].1);
         }
-        if (id.0 & SYNTH_HTML_TAG) != 0 {
+        if id.0 >= SYNTH_HTML_TAG {
             return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
         }
         Ok(NodeId(id.0 | SYNTH_HTML_TAG))
@@ -1464,15 +1814,16 @@ mod html_bridge {
     pub(super) fn html_resolve_child_id(
         editor: &HtmlEditor,
         tree: &CstTree,
+        cst_index: &[(u32, NodeId)],
         target: EditTarget<'_>,
     ) -> Result<ChildId, EditError> {
         match resolve_target(editor, tree, target)? {
             HtmlTarget::Element(id) | HtmlTarget::Text(id) => {
-                Ok(ChildId::node(encode_html_id(tree, id)?)?)
+                Ok(ChildId::node(encode_html_id(tree, cst_index, id)?)?)
             }
             HtmlTarget::Attr { elem, name } => {
                 if editor.has_attribute(elem, &name) {
-                    Ok(ChildId::node(encode_html_id(tree, elem)?)?)
+                    Ok(ChildId::node(encode_html_id(tree, cst_index, elem)?)?)
                 } else {
                     Err(EditError::NotFound)
                 }
@@ -1483,127 +1834,241 @@ mod html_bridge {
     fn apply_object_members(
         editor: &mut HtmlEditor,
         tree: &CstTree,
+        cst_index: &[(u32, NodeId)],
         elem: HtmlNodeId,
         members: &[(String, ValueSpec)],
     ) -> Result<(), EditError> {
-        let mut attrs = Vec::new();
-        let mut child_members = Vec::new();
-        for (k, v) in members {
-            if let Some(attr) = k.strip_prefix('@') {
-                attrs.push((attr, value_spec_to_attr_string(v)?));
-            } else {
-                child_members.push((k.as_str(), v));
+        with_html_rollback(editor, |ed| {
+            let mut attrs = Vec::new();
+            let mut child_members = Vec::new();
+            for (k, v) in members {
+                if let Some(attr) = k.strip_prefix('@') {
+                    attrs.push((attr, value_spec_to_attr_string(v)?));
+                } else {
+                    child_members.push((k.as_str(), v));
+                }
             }
-        }
-        for (k, v) in attrs {
-            editor
-                .set_attribute(elem, k, &v)
-                .map_err(map_html_edit_err)?;
-        }
-        if !child_members.is_empty() || members.is_empty() {
-            editor.set_text(elem, "").map_err(map_html_edit_err)?;
-            for (k, v) in child_members {
-                insert_member_into(editor, tree, elem, HtmlInsertPos::Last, k, v.clone())?;
+            for (k, v) in attrs {
+                ed.set_attribute(elem, k, &v).map_err(map_html_edit_err)?;
             }
-        }
-        Ok(())
+            if !child_members.is_empty() || members.is_empty() {
+                ed.set_text(elem, "").map_err(map_html_edit_err)?;
+                for (k, v) in child_members {
+                    insert_member_into(
+                        ed,
+                        tree,
+                        cst_index,
+                        elem,
+                        HtmlInsertPos::Last,
+                        k,
+                        v.clone(),
+                    )?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn insert_member_into(
         editor: &mut HtmlEditor,
         tree: &CstTree,
+        cst_index: &[(u32, NodeId)],
         parent: HtmlNodeId,
         pos: HtmlInsertPos,
         key: &str,
         value: ValueSpec,
     ) -> Result<NodeId, EditError> {
-        if let Some(attr) = key.strip_prefix('@') {
-            let val = value_spec_to_attr_string(&value)?;
-            editor
-                .set_attribute(parent, attr, &val)
-                .map_err(map_html_edit_err)?;
-            return encode_html_id(tree, parent);
+        struct InsertTask {
+            parent: HtmlNodeId,
+            pos: HtmlInsertPos,
+            key: String,
+            value: ValueSpec,
+            elem_depth: usize,
+            array_depth: usize,
+            record_result: bool,
         }
-        if key == "#text" {
-            let Some(txt) = value_spec_to_text_string(&value)? else {
-                return Err(EditError::UnspellableValue);
-            };
-            let id = editor
-                .insert_child(parent, pos, HtmlChildSpec::Text(txt))
-                .map_err(map_html_edit_err)?;
-            return encode_html_id(tree, id);
-        }
-        if let ValueSpec::Array(items) = value {
-            if items.is_empty() {
-                return Err(EditError::EmptyMarkupArray);
-            }
-            let mut last = NodeId::NONE;
-            for item in items {
-                last = insert_member_into(editor, tree, parent, pos, key, item)?;
-            }
-            return Ok(last);
-        }
-        if let Some(txt) = value_spec_to_text_string(&value)? {
-            let id = editor
-                .insert_child(
-                    parent,
-                    pos,
-                    HtmlChildSpec::Element {
-                        tag: String::from(key),
-                        attrs: Vec::new(),
-                        text: (!txt.is_empty()).then_some(txt),
-                    },
-                )
-                .map_err(map_html_edit_err)?;
-            return encode_html_id(tree, id);
-        }
-        match value {
-            ValueSpec::Object(members) => {
-                let id = editor
-                    .insert_child(
-                        parent,
-                        pos,
-                        HtmlChildSpec::Element {
-                            tag: String::from(key),
-                            attrs: Vec::new(),
-                            text: None,
-                        },
-                    )
+
+        let base_depth = if key.starts_with('@') || key == "#text" {
+            0
+        } else {
+            html_node_depth(editor, parent, key)
+        };
+        let mut stack = vec![InsertTask {
+            parent,
+            pos,
+            key: String::from(key),
+            value,
+            elem_depth: base_depth,
+            array_depth: 0,
+            record_result: true,
+        }];
+        let mut result_id = NodeId::NONE;
+
+        while let Some(task) = stack.pop() {
+            if let Some(attr) = task.key.strip_prefix('@') {
+                let val = value_spec_to_attr_string(&task.value)?;
+                editor
+                    .set_attribute(task.parent, attr, &val)
                     .map_err(map_html_edit_err)?;
-                for (mk, mv) in members {
-                    insert_member_into(editor, tree, id, HtmlInsertPos::Last, &mk, mv)?;
+                if task.record_result {
+                    result_id = encode_html_id(tree, cst_index, task.parent)?;
                 }
-                encode_html_id(tree, id)
+                continue;
             }
-            ValueSpec::Raw(raw) => {
+            if task.key == "#text" {
+                let Some(txt) = value_spec_to_text_string(&task.value) else {
+                    return Err(EditError::UnspellableValue);
+                };
+                let id = editor
+                    .insert_child(task.parent, task.pos, HtmlChildSpec::Text(txt))
+                    .map_err(map_html_edit_err)?;
+                if task.record_result {
+                    result_id = encode_html_id(tree, cst_index, id)?;
+                }
+                continue;
+            }
+            if let ValueSpec::Array(items) = task.value {
+                if items.is_empty() {
+                    return Err(EditError::EmptyMarkupArray);
+                }
+                if task.elem_depth >= DEFAULT_HTML_MAX_DEPTH {
+                    return Err(EditError::Limit(CstLimitError::DepthExceeded));
+                }
+                if task.array_depth >= DEFAULT_HTML_MAX_DEPTH {
+                    return Err(EditError::Limit(CstLimitError::DepthExceeded));
+                }
+                let next_arr = task.array_depth + 1;
+                let len = items.len();
+                match task.pos {
+                    HtmlInsertPos::First | HtmlInsertPos::After(_) | HtmlInsertPos::At(_) => {
+                        for (idx, item) in items.into_iter().enumerate() {
+                            stack.push(InsertTask {
+                                parent: task.parent,
+                                pos: task.pos,
+                                key: task.key.clone(),
+                                value: item,
+                                elem_depth: task.elem_depth,
+                                array_depth: next_arr,
+                                record_result: task.record_result && idx + 1 == len,
+                            });
+                        }
+                    }
+                    HtmlInsertPos::Last | HtmlInsertPos::Before(_) => {
+                        for (rev_idx, item) in items.into_iter().rev().enumerate() {
+                            stack.push(InsertTask {
+                                parent: task.parent,
+                                pos: task.pos,
+                                key: task.key.clone(),
+                                value: item,
+                                elem_depth: task.elem_depth,
+                                array_depth: next_arr,
+                                record_result: task.record_result && rev_idx == 0,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            if task.elem_depth >= DEFAULT_HTML_MAX_DEPTH {
+                return Err(EditError::Limit(CstLimitError::DepthExceeded));
+            }
+            if let Some(txt) = value_spec_to_text_string(&task.value) {
                 let id = editor
                     .insert_child(
-                        parent,
-                        pos,
+                        task.parent,
+                        task.pos,
                         HtmlChildSpec::Element {
-                            tag: String::from(key),
+                            tag: task.key,
                             attrs: Vec::new(),
-                            text: None,
+                            text: (!txt.is_empty()).then_some(txt),
                         },
                     )
                     .map_err(map_html_edit_err)?;
-                editor.set_inner_html(id, &raw).map_err(map_html_edit_err)?;
-                encode_html_id(tree, id)
+                if task.record_result {
+                    result_id = encode_html_id(tree, cst_index, id)?;
+                }
+                continue;
             }
-            _ => Err(EditError::UnspellableValue),
+            match task.value {
+                ValueSpec::Object(members) => {
+                    let inserted_is_root_html =
+                        task.parent.is_document() && task.key.eq_ignore_ascii_case("html");
+                    let parent_table_tag = if task.key.eq_ignore_ascii_case("table") {
+                        Some("table")
+                    } else if is_html_table_section(&task.key) {
+                        Some("tbody")
+                    } else {
+                        None
+                    };
+                    let id = editor
+                        .insert_child(
+                            task.parent,
+                            task.pos,
+                            HtmlChildSpec::Element {
+                                tag: task.key,
+                                attrs: Vec::new(),
+                                text: None,
+                            },
+                        )
+                        .map_err(map_html_edit_err)?;
+                    if task.record_result {
+                        result_id = encode_html_id(tree, cst_index, id)?;
+                    }
+                    let child_depth = task.elem_depth + 1;
+                    for (mk, mv) in members.into_iter().rev() {
+                        let extra = if mk.starts_with('@') || mk == "#text" {
+                            0
+                        } else if inserted_is_root_html && !is_html_doc_section(&mk) {
+                            1
+                        } else if let Some(ptag) = parent_table_tag {
+                            implicit_table_wrappers(ptag, &mk)
+                        } else {
+                            0
+                        };
+                        stack.push(InsertTask {
+                            parent: id,
+                            pos: HtmlInsertPos::Last,
+                            key: mk,
+                            value: mv,
+                            elem_depth: child_depth + extra,
+                            array_depth: 0,
+                            record_result: false,
+                        });
+                    }
+                }
+                ValueSpec::Raw(raw) => {
+                    let id = editor
+                        .insert_child(
+                            task.parent,
+                            task.pos,
+                            HtmlChildSpec::Element {
+                                tag: task.key,
+                                attrs: Vec::new(),
+                                text: None,
+                            },
+                        )
+                        .map_err(map_html_edit_err)?;
+                    editor.set_inner_html(id, &raw).map_err(map_html_edit_err)?;
+                    if task.record_result {
+                        result_id = encode_html_id(tree, cst_index, id)?;
+                    }
+                }
+                _ => return Err(EditError::UnspellableValue),
+            }
         }
+        Ok(result_id)
     }
 
     pub(super) fn html_set_target(
         editor: &mut HtmlEditor,
         tree: &CstTree,
+        cst_index: &[(u32, NodeId)],
         target: EditTarget<'_>,
         value: ValueSpec,
-        upsert_attr: bool,
     ) -> Result<(), EditError> {
         match resolve_target(editor, tree, target)? {
             HtmlTarget::Attr { elem, name } => {
-                if !upsert_attr && !editor.has_attribute(elem, &name) {
+                if !editor.has_attribute(elem, &name) {
                     return Err(EditError::NotFound);
                 }
                 let val = value_spec_to_attr_string(&value)?;
@@ -1612,22 +2077,22 @@ mod html_bridge {
                     .map_err(map_html_edit_err)
             }
             HtmlTarget::Text(elem) => {
-                let Some(txt) = value_spec_to_text_string(&value)? else {
+                let Some(txt) = value_spec_to_text_string(&value) else {
                     return Err(EditError::UnspellableValue);
                 };
                 editor.set_text(elem, &txt).map_err(map_html_edit_err)
             }
             HtmlTarget::Element(elem) => {
+                if let Some(txt) = value_spec_to_text_string(&value) {
+                    return editor.set_text(elem, &txt).map_err(map_html_edit_err);
+                }
                 if let ValueSpec::Raw(raw) = value {
                     return editor
                         .replace_element(elem, HtmlChildSpec::RawHtml(raw))
                         .map_err(map_html_edit_err);
                 }
-                if let Some(txt) = value_spec_to_text_string(&value)? {
-                    return editor.set_text(elem, &txt).map_err(map_html_edit_err);
-                }
                 if let ValueSpec::Object(members) = value {
-                    return apply_object_members(editor, tree, elem, &members);
+                    return apply_object_members(editor, tree, cst_index, elem, &members);
                 }
                 Err(EditError::UnspellableValue)
             }
@@ -1637,6 +2102,7 @@ mod html_bridge {
     pub(super) fn html_insert_target(
         editor: &mut HtmlEditor,
         tree: &CstTree,
+        cst_index: &[(u32, NodeId)],
         container: EditTarget<'_>,
         pos: Position,
         spec: InsertSpec,
@@ -1658,29 +2124,29 @@ mod html_bridge {
             }
         };
         match spec {
-            InsertSpec::Member { key, value } => {
-                insert_member_into(editor, tree, parent, hpos, &key, value)
-            }
+            InsertSpec::Member { key, value } => with_html_rollback(editor, |ed| {
+                insert_member_into(ed, tree, cst_index, parent, hpos, &key, value)
+            }),
             InsertSpec::Raw(raw) => {
                 let id = editor
                     .insert_child(parent, hpos, HtmlChildSpec::RawHtml(raw))
                     .map_err(map_html_edit_err)?;
-                encode_html_id(tree, id)
+                encode_html_id(tree, cst_index, id)
             }
             InsertSpec::Item(value) => {
+                if let Some(txt) = value_spec_to_text_string(&value) {
+                    let id = editor
+                        .insert_child(parent, hpos, HtmlChildSpec::Text(txt))
+                        .map_err(map_html_edit_err)?;
+                    return encode_html_id(tree, cst_index, id);
+                }
                 if let ValueSpec::Raw(raw) = value {
                     let id = editor
                         .insert_child(parent, hpos, HtmlChildSpec::RawHtml(raw))
                         .map_err(map_html_edit_err)?;
-                    return encode_html_id(tree, id);
+                    return encode_html_id(tree, cst_index, id);
                 }
-                let Some(txt) = value_spec_to_text_string(&value)? else {
-                    return Err(EditError::UnspellableValue);
-                };
-                let id = editor
-                    .insert_child(parent, hpos, HtmlChildSpec::Text(txt))
-                    .map_err(map_html_edit_err)?;
-                encode_html_id(tree, id)
+                Err(EditError::UnspellableValue)
             }
         }
     }
@@ -1792,30 +2258,13 @@ mod html_bridge {
 
         let target_fmt = opts.target_format.unwrap_or(FormatId::Html);
         if target_fmt != FormatId::Html {
-            let map_we = |e: crate::model::write::WriteError| match e {
-                crate::model::write::WriteError::UnsupportedValue(_) => EditError::UnspellableValue,
-                _ => EditError::InvalidTarget,
-            };
             let (tape, facts) = crate::formats::html::parse_html(&committed.bytes)
                 .map_err(|_| EditError::InvalidResult)?;
-            let wfmt = match target_fmt {
-                FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
-                other => other,
-            };
-            let mut writer = crate::formats::make_tree_writer(
-                wfmt,
-                crate::model::write::WriteOptions::default(),
-            )
-            .map_err(map_we)?;
-            let mut out = Vec::new();
-            let r1 = writer
-                .write_tree(&tape, facts.as_ref(), &mut out)
-                .map_err(map_we)?;
-            let r2 = writer.finish(&mut out).map_err(map_we)?;
+            let (out, dropped) = super::write_tape_to_format(&tape, facts.as_ref(), target_fmt)?;
             let edits = if out == hs.editor.source() {
                 Vec::new()
             } else {
-                vec![TextEdit {
+                alloc::vec![TextEdit {
                     start: 0,
                     end: hs.editor.source().len(),
                     replacement: out.clone(),
@@ -1824,7 +2273,7 @@ mod html_bridge {
             return Ok(CommitResult {
                 bytes: out,
                 edits,
-                dropped: r1.dropped_facts | r2.dropped_facts,
+                dropped,
                 unshared: Vec::new(),
                 encoding: hs.encoding,
             });
@@ -2376,5 +2825,1051 @@ mod html_tests {
             .bytes,
             b"<div><b>2</b></div>"
         );
+    }
+
+    #[test]
+    fn html_insert_array_preserves_order_and_rolls_back_bad_script_child() {
+        let html = b"<ul><li>old</li></ul>";
+        let mut s = EditSession::parse(html, FormatId::Html).unwrap();
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("ul")]),
+            Position::First,
+            InsertSpec::Member {
+                key: String::from("li"),
+                value: ValueSpec::Array(vec![
+                    ValueSpec::String(String::from("a")),
+                    ValueSpec::String(String::from("b")),
+                ]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .bytes,
+            b"<ul><li>a</li><li>b</li><li>old</li></ul>"
+        );
+
+        let mut s_at =
+            EditSession::parse(b"<ul><li>x</li><li>y</li></ul>", FormatId::Html).unwrap();
+        s_at.insert(
+            EditTarget::Path(&[EditStep::Key("ul")]),
+            Position::At(1),
+            InsertSpec::Member {
+                key: String::from("li"),
+                value: ValueSpec::Array(vec![
+                    ValueSpec::String(String::from("1")),
+                    ValueSpec::String(String::from("2")),
+                ]),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s_at.commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .bytes,
+            b"<ul><li>x</li><li>1</li><li>2</li><li>y</li></ul>"
+        );
+
+        // Object insertion with unsafe </script> child rolls back cleanly.
+        let base = b"<div><p>keep</p></div>";
+        let mut s_bad = EditSession::parse(base, FormatId::Html).unwrap();
+        assert!(
+            s_bad
+                .insert(
+                    EditTarget::Path(&[EditStep::Key("div")]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("section"),
+                        value: ValueSpec::Object(vec![(
+                            String::from("script"),
+                            ValueSpec::String(String::from("</script>")),
+                        )]),
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(s_bad.commit(EditOptions::default()).unwrap().bytes, base);
+
+        // Nested array insertion at `Position::At(1)` preserves document order.
+        let mut s_nested =
+            EditSession::parse(b"<ul><li>x</li><li>y</li></ul>", FormatId::Html).unwrap();
+        s_nested
+            .insert(
+                EditTarget::Path(&[EditStep::Key("ul")]),
+                Position::At(1),
+                InsertSpec::Member {
+                    key: String::from("li"),
+                    value: ValueSpec::Array(vec![
+                        ValueSpec::Array(vec![
+                            ValueSpec::String(String::from("a")),
+                            ValueSpec::String(String::from("b")),
+                        ]),
+                        ValueSpec::String(String::from("c")),
+                    ]),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            s_nested
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            b"<ul><li>x</li><li>a</li><li>b</li><li>c</li><li>y</li></ul>"
+        );
+
+        // Position::After and Position::Before preserve array order.
+        let mut s_after =
+            EditSession::parse(b"<ul><li>x</li><li>y</li></ul>", FormatId::Html).unwrap();
+        let x_id = s_after
+            .resolve(EditTarget::Path(&[EditStep::Key("ul"), EditStep::Index(0)]))
+            .unwrap();
+        s_after
+            .insert(
+                EditTarget::Path(&[EditStep::Key("ul")]),
+                Position::After(x_id),
+                InsertSpec::Member {
+                    key: String::from("li"),
+                    value: ValueSpec::Array(vec![
+                        ValueSpec::String(String::from("1")),
+                        ValueSpec::String(String::from("2")),
+                    ]),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            s_after
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            b"<ul><li>x</li><li>1</li><li>2</li><li>y</li></ul>"
+        );
+
+        let mut s_before =
+            EditSession::parse(b"<ul><li>x</li><li>y</li></ul>", FormatId::Html).unwrap();
+        let y_id = s_before
+            .resolve(EditTarget::Path(&[EditStep::Key("ul"), EditStep::Index(1)]))
+            .unwrap();
+        s_before
+            .insert(
+                EditTarget::Path(&[EditStep::Key("ul")]),
+                Position::Before(y_id),
+                InsertSpec::Member {
+                    key: String::from("li"),
+                    value: ValueSpec::Array(vec![
+                        ValueSpec::String(String::from("1")),
+                        ValueSpec::String(String::from("2")),
+                    ]),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            s_before
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            b"<ul><li>x</li><li>1</li><li>2</li><li>y</li></ul>"
+        );
+    }
+
+    #[test]
+    fn html_canonical_decimals_on_attr_text_and_item_insert() {
+        let mut s = EditSession::parse(b"<p a=\"0\">old</p>", FormatId::Html).unwrap();
+        s.set(
+            EditTarget::Path(&[EditStep::Key("p"), EditStep::Attr("a")]),
+            ValueSpec::Raw(String::from("123456789012345678901234567890.50")),
+        )
+        .unwrap();
+        assert!(matches!(
+            s.set(
+                EditTarget::Path(&[EditStep::Key("p"), EditStep::Attr("a")]),
+                ValueSpec::Raw(String::from("<bad>")),
+            ),
+            Err(EditError::UnspellableValue)
+        ));
+        s.set(
+            EditTarget::Path(&[EditStep::Key("p"), EditStep::Key("#text")]),
+            ValueSpec::Raw(String::from("-99.2500")),
+        )
+        .unwrap();
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("p")]),
+            Position::Last,
+            InsertSpec::Item(ValueSpec::Raw(String::from("42.0"))),
+        )
+        .unwrap();
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("p")]),
+            Position::Last,
+            InsertSpec::Item(ValueSpec::Raw(String::from("<b>hi</b>"))),
+        )
+        .unwrap();
+        assert_eq!(
+            s.commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .bytes,
+            b"<p a=\"123456789012345678901234567890.50\">-99.250042.0<b>hi</b></p>"
+        );
+    }
+
+    #[test]
+    fn html_insert_depth_limit_accounts_for_parent_depth_and_rolls_back() {
+        use crate::formats::html::DEFAULT_HTML_MAX_DEPTH;
+        use crate::model::cst::CstLimitError;
+
+        fn nested_div_spec(levels: usize) -> ValueSpec {
+            let mut cur = ValueSpec::String(String::from("leaf"));
+            for _ in 0..levels {
+                cur = ValueSpec::Object(vec![(String::from("div"), cur)]);
+            }
+            cur
+        }
+
+        // 1. Deeply nested object inserted under `<html><body>` exceeding DEFAULT_HTML_MAX_DEPTH
+        //    must fail with `DepthExceeded` and leave the document completely unchanged & valid.
+        let base = b"<html><body><p>keep</p></body></html>";
+        let mut s = EditSession::parse(base, FormatId::Html).unwrap();
+        let err = s
+            .insert(
+                EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, EditError::Limit(CstLimitError::DepthExceeded));
+        let committed = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(committed.bytes, base);
+
+        // 2. Existing parent depth is counted: a shallow insert (15 levels) inside a 500-deep
+        //    element exceeds DEFAULT_HTML_MAX_DEPTH (512) and rolls back cleanly.
+        let existing_divs = 498;
+        let mut deep_html = String::from("<html><body>");
+        for _ in 0..existing_divs {
+            deep_html.push_str("<div>");
+        }
+        deep_html.push_str("<p>ok</p>");
+        for _ in 0..existing_divs {
+            deep_html.push_str("</div>");
+        }
+        deep_html.push_str("</body></html>");
+
+        let mut path = Vec::with_capacity(existing_divs + 2);
+        path.push(EditStep::Key("html"));
+        path.push(EditStep::Key("body"));
+        for _ in 0..existing_divs {
+            path.push(EditStep::Key("div"));
+        }
+
+        let mut s_deep = EditSession::parse(deep_html.as_bytes(), FormatId::Html).unwrap();
+        // Existing depth is 2 + 498 = 500; inserting 13 nested divs reaches 513 > 512.
+        let err_deep = s_deep
+            .insert(
+                EditTarget::Path(&path),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(12),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_deep, EditError::Limit(CstLimitError::DepthExceeded));
+        assert_eq!(
+            s_deep
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            deep_html.as_bytes()
+        );
+
+        // Inserting 12 nested divs reaches exact depth 512 and commits cleanly with `verify: true`.
+        s_deep
+            .insert(
+                EditTarget::Path(&path),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(11),
+                },
+            )
+            .unwrap();
+        let ok = s_deep
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(core::str::from_utf8(&ok.bytes).unwrap().contains("leaf"));
+
+        // 3. Deeply nested `ValueSpec::Array` wrappers are also bounded iteratively.
+        let mut arr = ValueSpec::String(String::from("x"));
+        for _ in 0..=DEFAULT_HTML_MAX_DEPTH {
+            arr = ValueSpec::Array(vec![arr]);
+        }
+        let mut s_arr = EditSession::parse(base, FormatId::Html).unwrap();
+        assert_eq!(
+            s_arr
+                .insert(
+                    EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("span"),
+                        value: arr,
+                    },
+                )
+                .unwrap_err(),
+            EditError::Limit(CstLimitError::DepthExceeded)
+        );
+        assert_eq!(
+            s_arr
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            base
+        );
+
+        // At `elem_depth == DEFAULT_HTML_MAX_DEPTH`, empty arrays still report `EmptyMarkupArray`
+        // while non-empty arrays fail fast with `DepthExceeded` without rolling out elements.
+        let wrap_to_max_depth = |leaf: ValueSpec| {
+            let mut cur = leaf;
+            for _ in 0..(DEFAULT_HTML_MAX_DEPTH - 2) {
+                cur = ValueSpec::Object(vec![(String::from("div"), cur)]);
+            }
+            cur
+        };
+        let mut s_empty_arr = EditSession::parse(base, FormatId::Html).unwrap();
+        assert_eq!(
+            s_empty_arr
+                .insert(
+                    EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("div"),
+                        value: wrap_to_max_depth(ValueSpec::Array(Vec::new())),
+                    },
+                )
+                .unwrap_err(),
+            EditError::EmptyMarkupArray
+        );
+        let mut s_nonempty_arr = EditSession::parse(base, FormatId::Html).unwrap();
+        assert_eq!(
+            s_nonempty_arr
+                .insert(
+                    EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("div"),
+                        value: wrap_to_max_depth(ValueSpec::Array(vec![
+                            ValueSpec::String(String::from("a")),
+                            ValueSpec::String(String::from("b")),
+                        ])),
+                    },
+                )
+                .unwrap_err(),
+            EditError::Limit(CstLimitError::DepthExceeded)
+        );
+        assert_eq!(
+            s_nonempty_arr
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            base
+        );
+
+        // 4. Bare HTML fragment `<div><p>ok</p></div>` accounts for implicit `<html>`/`<body>`
+        //    wrappers (+2 -> effective depth 3 for `<div>`): inserting 510 nested divs (effective
+        //    depth 513) rejects and rolls back; inserting 509 (exact depth 512) verifies cleanly.
+        let frag = b"<div><p>ok</p></div>";
+        let mut s_frag = EditSession::parse(frag, FormatId::Html).unwrap();
+        let err_frag = s_frag
+            .insert(
+                EditTarget::Path(&[EditStep::Key("div")]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 3),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_frag, EditError::Limit(CstLimitError::DepthExceeded));
+        assert_eq!(
+            s_frag
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+            frag
+        );
+        s_frag
+            .insert(
+                EditTarget::Path(&[EditStep::Key("div")]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 4),
+                },
+            )
+            .unwrap();
+        let ok_frag = s_frag
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            core::str::from_utf8(&ok_frag.bytes)
+                .unwrap()
+                .contains("leaf")
+        );
+
+        // Also check partial-wrapper fragments: `<body>` (+1 implicit `html`),
+        // `<html><div>` (+1 implicit `body`), and `<html><head>` (+0 implicit).
+        for (doc, target_path, parent_eff_depth) in [
+            (
+                b"<body><p>ok</p></body>".as_slice(),
+                &[EditStep::Key("body")][..],
+                2usize,
+            ),
+            (
+                b"<html><div><p>ok</p></div></html>".as_slice(),
+                &[EditStep::Key("html"), EditStep::Key("div")][..],
+                3usize,
+            ),
+        ] {
+            let mut sess = EditSession::parse(doc, FormatId::Html).unwrap();
+            assert_eq!(
+                sess.insert(
+                    EditTarget::Path(target_path),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("div"),
+                        value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - parent_eff_depth),
+                    },
+                )
+                .unwrap_err(),
+                EditError::Limit(CstLimitError::DepthExceeded)
+            );
+            sess.insert(
+                EditTarget::Path(target_path),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - parent_eff_depth - 1),
+                },
+            )
+            .unwrap();
+            let committed_frag = sess
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                core::str::from_utf8(&committed_frag.bytes)
+                    .unwrap()
+                    .contains("leaf")
+            );
+        }
+
+        // `<html><head></head></html>` gets +0 implicit wrappers: inserting `<template>` +
+        // nested divs under `<head>` reaches depth 512 cleanly and rejects at 513.
+        let head_doc = b"<html><head></head></html>";
+        let mut s_head = EditSession::parse(head_doc, FormatId::Html).unwrap();
+        assert_eq!(
+            s_head
+                .insert(
+                    EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("head")]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("template"),
+                        value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+                    },
+                )
+                .unwrap_err(),
+            EditError::Limit(CstLimitError::DepthExceeded)
+        );
+        s_head
+            .insert(
+                EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("head")]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("template"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 3),
+                },
+            )
+            .unwrap();
+        let ok_head = s_head
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            core::str::from_utf8(&ok_head.bytes)
+                .unwrap()
+                .contains("leaf")
+        );
+
+        // 5. WHATWG implicit `<tbody>`/`<tr>` wrappers:
+        //    - `<table><tr><td></td></tr></table>` -> `html/body/table/tbody/tr/td` (effective depth 6)
+        //    - `<table><td></td></table>` -> `html/body/table/tbody/tr/td` (effective depth 6)
+        for (doc, target_path, parent_eff_depth) in [
+            (
+                b"<table><tr><td></td></tr></table>".as_slice(),
+                &[
+                    EditStep::Key("table"),
+                    EditStep::Key("tr"),
+                    EditStep::Key("td"),
+                ][..],
+                6usize,
+            ),
+            (
+                b"<table><td></td></table>".as_slice(),
+                &[EditStep::Key("table"), EditStep::Key("td")][..],
+                6usize,
+            ),
+            (
+                b"<TABLE><TBODY><TD></TD></TBODY></TABLE>".as_slice(),
+                &[
+                    EditStep::Key("table"),
+                    EditStep::Key("tbody"),
+                    EditStep::Key("td"),
+                ][..],
+                6usize,
+            ),
+        ] {
+            let mut sess = EditSession::parse(doc, FormatId::Html).unwrap();
+            assert_eq!(
+                sess.insert(
+                    EditTarget::Path(target_path),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("div"),
+                        value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - parent_eff_depth),
+                    },
+                )
+                .unwrap_err(),
+                EditError::Limit(CstLimitError::DepthExceeded)
+            );
+            assert_eq!(
+                sess.commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+                doc
+            );
+            sess.insert(
+                EditTarget::Path(target_path),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("div"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - parent_eff_depth - 1),
+                },
+            )
+            .unwrap();
+            let committed_tbl = sess
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                core::str::from_utf8(&committed_tbl.bytes)
+                    .unwrap()
+                    .contains("leaf")
+            );
+        }
+
+        // Inserting `<table><tr><td>...</td></tr></table>`, `<table><td>...</td></table>`, and
+        // `<table><tbody><th>...</th></tbody></table>` subtrees under `<html><body>`, plus
+        // inserting `<td>` directly under `<table>` / `<tbody>`.
+        let empty_body = b"<html><body></body></html>";
+        for build_spec in [
+            |levels: usize| {
+                (
+                    "table",
+                    ValueSpec::Object(vec![(
+                        String::from("tr"),
+                        ValueSpec::Object(vec![(String::from("td"), nested_div_spec(levels))]),
+                    )]),
+                )
+            },
+            |levels: usize| {
+                (
+                    "table",
+                    ValueSpec::Object(vec![(String::from("td"), nested_div_spec(levels))]),
+                )
+            },
+            |levels: usize| {
+                (
+                    "TABLE",
+                    ValueSpec::Object(vec![(
+                        String::from("TBODY"),
+                        ValueSpec::Object(vec![(String::from("TH"), nested_div_spec(levels))]),
+                    )]),
+                )
+            },
+        ] {
+            let mut sess = EditSession::parse(empty_body, FormatId::Html).unwrap();
+            let (key, too_deep) = build_spec(DEFAULT_HTML_MAX_DEPTH - 5);
+            assert_eq!(
+                sess.insert(
+                    EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from(key),
+                        value: too_deep,
+                    },
+                )
+                .unwrap_err(),
+                EditError::Limit(CstLimitError::DepthExceeded)
+            );
+            assert_eq!(
+                sess.commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+                empty_body
+            );
+            let (key_ok, exact_ok) = build_spec(DEFAULT_HTML_MAX_DEPTH - 6);
+            sess.insert(
+                EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from(key_ok),
+                    value: exact_ok,
+                },
+            )
+            .unwrap();
+            let committed_sub = sess
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                core::str::from_utf8(&committed_sub.bytes)
+                    .unwrap()
+                    .contains("leaf")
+            );
+        }
+
+        // Inserting `<td>` directly into `<table>` (+2 implicit `tbody`+`tr`) and `<tbody>` (+1 `tr`).
+        for (doc, target_path) in [
+            (b"<table></table>".as_slice(), &[EditStep::Key("table")][..]),
+            (
+                b"<table><tbody></tbody></table>".as_slice(),
+                &[EditStep::Key("table"), EditStep::Key("tbody")][..],
+            ),
+        ] {
+            let mut sess = EditSession::parse(doc, FormatId::Html).unwrap();
+            assert_eq!(
+                sess.insert(
+                    EditTarget::Path(target_path),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from("td"),
+                        value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 5),
+                    },
+                )
+                .unwrap_err(),
+                EditError::Limit(CstLimitError::DepthExceeded)
+            );
+            assert_eq!(
+                sess.commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+                doc
+            );
+            sess.insert(
+                EditTarget::Path(target_path),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from("td"),
+                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 6),
+                },
+            )
+            .unwrap();
+            let committed_cell = sess
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                core::str::from_utf8(&committed_cell.bytes)
+                    .unwrap()
+                    .contains("leaf")
+            );
+        }
+
+        // 6. Direct `DOCUMENT` (`EditTarget::Path(&[])`) insertions for `"html"` (section child),
+        //    `"body"`, `"div"`, and `"html"` with a non-section child (`inserted_is_root_html` + `extra`).
+        let empty_doc = b"";
+        for (key, too_deep, exact_ok) in [
+            (
+                "html",
+                ValueSpec::Object(vec![(
+                    String::from("body"),
+                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 1),
+                )]),
+                ValueSpec::Object(vec![(
+                    String::from("body"),
+                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+                )]),
+            ),
+            (
+                "body",
+                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 1),
+                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+            ),
+            (
+                "div",
+                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 3),
+            ),
+            (
+                "html",
+                ValueSpec::Object(vec![(
+                    String::from("div"),
+                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+                )]),
+                ValueSpec::Object(vec![(
+                    String::from("div"),
+                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 3),
+                )]),
+            ),
+        ] {
+            let mut sess = EditSession::parse(empty_doc, FormatId::Html).unwrap();
+            assert_eq!(
+                sess.insert(
+                    EditTarget::Path(&[]),
+                    Position::Last,
+                    InsertSpec::Member {
+                        key: String::from(key),
+                        value: too_deep,
+                    },
+                )
+                .unwrap_err(),
+                EditError::Limit(CstLimitError::DepthExceeded)
+            );
+            assert_eq!(
+                sess.commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap()
+                .bytes,
+                empty_doc
+            );
+            sess.insert(
+                EditTarget::Path(&[]),
+                Position::Last,
+                InsertSpec::Member {
+                    key: String::from(key),
+                    value: exact_ok,
+                },
+            )
+            .unwrap();
+            let committed_doc = sess
+                .commit(EditOptions {
+                    verify: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                core::str::from_utf8(&committed_doc.bytes)
+                    .unwrap()
+                    .contains("leaf")
+            );
+        }
+    }
+
+    #[test]
+    fn encode_html_id_checks_synth_tag_boundaries() {
+        use super::html_bridge::{SYNTH_HTML_TAG, decode_html_id, encode_html_id};
+        use crate::formats::html::edit::HtmlNodeId;
+        use crate::model::cst::CstLimitError;
+
+        let s = EditSession::parse(b"<div></div>", FormatId::Html).unwrap();
+
+        let max_synth = HtmlNodeId(SYNTH_HTML_TAG - 1);
+        let nid = encode_html_id(&s.tree, &[], max_synth).unwrap();
+        let cid = ChildId::node(nid).unwrap();
+        assert_eq!(
+            decode_html_id(&s.tree, cid.as_node().unwrap()),
+            Ok(max_synth)
+        );
+
+        assert_eq!(
+            encode_html_id(&s.tree, &[], HtmlNodeId(SYNTH_HTML_TAG)),
+            Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
+        );
+        assert_eq!(
+            encode_html_id(&s.tree, &[], HtmlNodeId(1 << 31)),
+            Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
+        );
+    }
+}
+
+#[cfg(all(test, feature = "__columnar"))]
+mod columnar_tests {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec;
+
+    use crate::model::columnar::{ScalarValue, TimeUnit};
+
+    use super::ValueSpec;
+
+    fn drop_deep_scalar(mut cur: ScalarValue) {
+        loop {
+            cur = match cur {
+                ScalarValue::List(mut xs) if xs.len() == 1 => xs.pop().unwrap(),
+                ScalarValue::Struct(mut fs) if fs.len() == 1 => fs.pop().unwrap().1,
+                _ => break,
+            };
+        }
+    }
+
+    fn unwrap_nested_value_spec(mut cur: ValueSpec) -> (usize, ValueSpec) {
+        let mut depth = 0usize;
+        loop {
+            cur = match cur {
+                ValueSpec::Array(mut xs) if xs.len() == 1 => {
+                    depth += 1;
+                    xs.pop().unwrap()
+                }
+                ValueSpec::Object(mut fs) if fs.len() == 1 => {
+                    depth += 1;
+                    fs.pop().unwrap().1
+                }
+                other => return (depth, other),
+            };
+        }
+    }
+
+    #[test]
+    fn value_spec_from_scalar_covers_types_nesting_and_depth_truncation() {
+        assert_eq!(ValueSpec::from_scalar(&ScalarValue::Null), ValueSpec::Null);
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Absent),
+            ValueSpec::Null
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Bool(true)),
+            ValueSpec::Bool(true)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Int32(-12)),
+            ValueSpec::Int(-12)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Int64(99)),
+            ValueSpec::Int(99)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Float64(1.25)),
+            ValueSpec::Float(1.25)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Utf8(String::from("hi"))),
+            ValueSpec::String(String::from("hi"))
+        );
+
+        // UInt64: i64-fitting vs u64::MAX raw decimal fallback.
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::UInt64(42)),
+            ValueSpec::Int(42)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::UInt64(u64::MAX)),
+            ValueSpec::Raw(String::from("18446744073709551615"))
+        );
+
+        // Int128: i64-fitting vs i128::MIN / i128::MAX raw decimal fallback.
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Int128(-7)),
+            ValueSpec::Int(-7)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Int128(i128::MIN)),
+            ValueSpec::Raw(String::from("-170141183460469231731687303715884105728"))
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Int128(i128::MAX)),
+            ValueSpec::Raw(String::from("170141183460469231731687303715884105727"))
+        );
+
+        // Decimal128: positive, zero, and negative scale.
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
+                value: 12_345,
+                precision: 10,
+                scale: 2,
+            }),
+            ValueSpec::Raw(String::from("123.45"))
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
+                value: -5,
+                precision: 10,
+                scale: 3,
+            }),
+            ValueSpec::Raw(String::from("-0.005"))
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
+                value: 42,
+                precision: 10,
+                scale: -3,
+            }),
+            ValueSpec::Raw(String::from("42000"))
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
+                value: -7,
+                precision: 10,
+                scale: -2,
+            }),
+            ValueSpec::Raw(String::from("-700"))
+        );
+
+        // Date32 and Timestamp64.
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Date32(19_723)),
+            ValueSpec::Int(19_723)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Date32(-5)),
+            ValueSpec::Int(-5)
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Timestamp64 {
+                ticks: 1_700_000_000_123,
+                tz_id: 0,
+                unit: TimeUnit::Millisecond,
+            }),
+            ValueSpec::Int(1_700_000_000_123)
+        );
+
+        // Binary and Variant lowercase hex encoding.
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Binary(vec![])),
+            ValueSpec::String(String::from("0x"))
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Binary(vec![0x00, 0x0a, 0xde, 0xad, 0xff])),
+            ValueSpec::String(String::from("0x000adeadff"))
+        );
+        assert_eq!(
+            ValueSpec::from_scalar(&ScalarValue::Variant(vec![0x01, 0xbe, 0xef])),
+            ValueSpec::String(String::from("0x01beef"))
+        );
+
+        // Nested List and Struct (including empty containers).
+        let nested = ScalarValue::Struct(vec![
+            (Box::from("empty_list"), ScalarValue::List(vec![])),
+            (Box::from("empty_obj"), ScalarValue::Struct(vec![])),
+            (
+                Box::from("items"),
+                ScalarValue::List(vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Struct(vec![(
+                        Box::from("raw"),
+                        ScalarValue::Binary(vec![0xca, 0xfe]),
+                    )]),
+                ]),
+            ),
+        ]);
+        assert_eq!(
+            ValueSpec::from_scalar(&nested),
+            ValueSpec::Object(vec![
+                (String::from("empty_list"), ValueSpec::Array(vec![])),
+                (String::from("empty_obj"), ValueSpec::Object(vec![])),
+                (
+                    String::from("items"),
+                    ValueSpec::Array(vec![
+                        ValueSpec::Int(1),
+                        ValueSpec::Object(vec![(
+                            String::from("raw"),
+                            ValueSpec::String(String::from("0xcafe")),
+                        )]),
+                    ]),
+                ),
+            ])
+        );
+
+        // Depth boundary: 1023 wrappers preserve inner leaf; > 1024 truncates to Null at depth 1024.
+        let mut ok_list = ScalarValue::Int64(42);
+        for _ in 0..1023 {
+            ok_list = ScalarValue::List(vec![ok_list]);
+        }
+        let (ok_depth, ok_leaf) = unwrap_nested_value_spec(ValueSpec::from_scalar(&ok_list));
+        assert_eq!(ok_depth, 1023);
+        assert_eq!(ok_leaf, ValueSpec::Int(42));
+        drop_deep_scalar(ok_list);
+
+        let mut deep_list = ScalarValue::Int64(42);
+        for _ in 0..1026 {
+            deep_list = ScalarValue::List(vec![deep_list]);
+        }
+        let (list_depth, list_leaf) = unwrap_nested_value_spec(ValueSpec::from_scalar(&deep_list));
+        assert_eq!(list_depth, 1024);
+        assert_eq!(list_leaf, ValueSpec::Null);
+        drop_deep_scalar(deep_list);
+
+        let mut deep_struct = ScalarValue::Int64(42);
+        for _ in 0..1026 {
+            deep_struct = ScalarValue::Struct(vec![(Box::from("k"), deep_struct)]);
+        }
+        let (struct_depth, struct_leaf) =
+            unwrap_nested_value_spec(ValueSpec::from_scalar(&deep_struct));
+        assert_eq!(struct_depth, 1024);
+        assert_eq!(struct_leaf, ValueSpec::Null);
+        drop_deep_scalar(deep_struct);
     }
 }

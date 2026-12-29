@@ -98,8 +98,14 @@ pub fn apply_patch_to_session_with_options(
         return Ok(());
     }
     let caps = driver_for_format(session.format())?.patch_caps();
+    let is_leaf_op = match &rest[0] {
+        DiffOp::Add { value, .. } | DiffOp::Replace { value, .. } => value.is_scalar(),
+        DiffOp::Remove { .. } => true,
+        _ => false,
+    };
     if rest.len() == 1
-        && !matches!(rest[0], DiffOp::Move { .. })
+        && is_leaf_op
+        && !session.edit_anchors()
         && (caps & patch_caps::MULTI_STEP) == 0
     {
         return apply_op_session(session, &rest[0], opts, &mut budget);
@@ -665,6 +671,11 @@ fn apply_op_session(
     }
 }
 
+/// Reconciles entries of a mapping section in place.
+///
+/// Precondition: currently reached only via TOML `PatchPlan::ReconcileObject` and
+/// `PatchPlan::ReconcileAot`, where duplicate keys within a table are forbidden by the TOML spec.
+/// `seen_old`/`seen_new` guard defensively against duplicate entries if a future caller allows them.
 fn reconcile_object_entries(
     session: &mut EditSession,
     base_segs: &[String],
@@ -674,18 +685,27 @@ fn reconcile_object_entries(
     max_depth: usize,
     stack: &mut Vec<SessionTask>,
 ) -> Result<(), PatchError> {
+    use alloc::collections::{BTreeMap, BTreeSet};
+    let old_map: BTreeMap<&str, &DiffValue> =
+        old_entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let new_keys: BTreeSet<&str> = new_entries.iter().map(|(k, _)| k.as_str()).collect();
     let mut segs = base_segs.to_vec();
+    let mut seen_old = BTreeSet::new();
     for (k, _) in old_entries {
-        if !new_entries.iter().any(|(nk, _)| nk == k) {
+        if seen_old.insert(k.as_str()) && !new_keys.contains(k.as_str()) {
             segs.push(k.clone());
             remove_from_session(session, &segs, &join_pointer(base_path, k), max_depth)?;
             segs.pop();
         }
     }
-    let mark = stack.len();
-    for (k, new_v) in new_entries {
+    let mut seen_new = BTreeSet::new();
+    // Push in reverse so LIFO pops from `stack` apply `new_entries` in forward order.
+    for (k, new_v) in new_entries.iter().rev() {
+        if !seen_new.insert(k.as_str()) {
+            continue;
+        }
         let child_path = join_pointer(base_path, k);
-        if let Some((_, old_v)) = old_entries.iter().find(|(ok, _)| ok == k) {
+        if let Some(&old_v) = old_map.get(k.as_str()) {
             if !old_v.semantically_eq(new_v) {
                 segs.push(k.clone());
                 stack.push(SessionTask::Replace {
@@ -706,7 +726,6 @@ fn reconcile_object_entries(
             segs.pop();
         }
     }
-    stack[mark..].reverse();
     Ok(())
 }
 
@@ -744,15 +763,13 @@ fn replace_target(
             {
                 delete_nodes_rev(session, &nodes[new_items.len()..])?;
                 let mut item_segs = segs.to_vec();
-                let mut item_tasks = Vec::new();
-                for (i, (old_it, new_it)) in old_items.iter().zip(new_items).enumerate() {
+                for (i, (old_it, new_it)) in old_items.iter().zip(new_items).enumerate().rev() {
                     let (DiffValue::Object(old_es), DiffValue::Object(new_es)) = (old_it, new_it)
                     else {
                         unreachable!()
                     };
                     let idx_str = alloc::format!("{i}");
                     item_segs.push(idx_str.clone());
-                    let m = item_tasks.len();
                     reconcile_object_entries(
                         session,
                         &item_segs,
@@ -760,13 +777,10 @@ fn replace_target(
                         old_es,
                         new_es,
                         opts.max_depth,
-                        &mut item_tasks,
+                        stack,
                     )?;
-                    item_tasks[m..].reverse();
                     item_segs.pop();
                 }
-                item_tasks.reverse();
-                stack.extend(item_tasks);
                 return Ok(());
             }
             delete_nodes_rev(session, &nodes)?;
@@ -1139,6 +1153,73 @@ mod tests {
         assert_eq!(
             s2.commit(EditOptions::default()).unwrap().bytes,
             br#"{"a": 1}"#
+        );
+    }
+
+    #[cfg(feature = "fmt-config")]
+    #[test]
+    fn reconcile_object_entries_preserves_forward_insertion_order() {
+        let mut sess = EditSession::parse(b"[obj]\nold = 0\n", FormatId::Toml).unwrap();
+        let new_obj = DiffValue::Object(vec![
+            (String::from("a"), DiffValue::Int(1)),
+            (String::from("b"), DiffValue::Int(2)),
+            (String::from("c"), DiffValue::Int(3)),
+        ]);
+        apply_patch_to_session(
+            &mut sess,
+            &[DiffOp::Replace {
+                path: String::from("/obj"),
+                old_value: None,
+                value: new_obj,
+            }],
+        )
+        .unwrap();
+        let out = sess.commit(EditOptions::default()).unwrap().bytes;
+        let out_str = core::str::from_utf8(&out).unwrap();
+        let pos_a = out_str.find("a = 1").unwrap();
+        let pos_b = out_str.find("b = 2").unwrap();
+        let pos_c = out_str.find("c = 3").unwrap();
+        assert!(pos_a < pos_b && pos_b < pos_c, "got: {out_str}");
+    }
+
+    #[cfg(feature = "fmt-config")]
+    #[test]
+    fn reconcile_aot_entries_preserves_forward_insertion_order() {
+        let mut sess = EditSession::parse(
+            b"[[items]]\nold = 0\n\n[[items]]\nold = 1\n",
+            FormatId::Toml,
+        )
+        .unwrap();
+        let new_items = DiffValue::Array(vec![
+            DiffValue::Object(vec![
+                (String::from("a"), DiffValue::Int(1)),
+                (String::from("b"), DiffValue::Int(2)),
+                (String::from("c"), DiffValue::Int(3)),
+            ]),
+            DiffValue::Object(vec![
+                (String::from("x"), DiffValue::Int(10)),
+                (String::from("y"), DiffValue::Int(20)),
+            ]),
+        ]);
+        apply_patch_to_session(
+            &mut sess,
+            &[DiffOp::Replace {
+                path: String::from("/items"),
+                old_value: None,
+                value: new_items,
+            }],
+        )
+        .unwrap();
+        let out = sess.commit(EditOptions::default()).unwrap().bytes;
+        let out_str = core::str::from_utf8(&out).unwrap();
+        let pos_a = out_str.find("a = 1").unwrap();
+        let pos_b = out_str.find("b = 2").unwrap();
+        let pos_c = out_str.find("c = 3").unwrap();
+        let pos_x = out_str.find("x = 10").unwrap();
+        let pos_y = out_str.find("y = 20").unwrap();
+        assert!(
+            pos_a < pos_b && pos_b < pos_c && pos_c < pos_x && pos_x < pos_y,
+            "got: {out_str}"
         );
     }
 }

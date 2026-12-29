@@ -274,6 +274,10 @@ impl From<SourceError> for OutlineError {
     }
 }
 
+pub(super) fn push_json_str(out: &mut String, s: &str) {
+    crate::model::write::write_json_escaped_str_sink(s.as_bytes(), false, out);
+}
+
 /// Truncates `s` to at most `budget` bytes on a valid UTF-8 char boundary.
 #[must_use]
 pub fn truncate_to_utf8_budget(s: &str, budget: usize) -> String {
@@ -357,6 +361,13 @@ fn outline_table_read_at_inner(
         ))
     };
     let byte_len = ra.len();
+    fn box_src<S: TableSource + 'static>(
+        r: Result<S, crate::engine::EngineError>,
+        map_err: &impl Fn(crate::engine::EngineError) -> OutlineError,
+    ) -> Result<alloc::boxed::Box<dyn TableSource>, OutlineError> {
+        r.map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
+            .map_err(map_err)
+    }
     let src_res: Result<alloc::boxed::Box<dyn TableSource>, OutlineError> = match format {
         #[cfg(feature = "fmt-csv")]
         FormatId::Csv | FormatId::Tsv => {
@@ -370,37 +381,44 @@ fn outline_table_read_at_inner(
                 comment: read_opts.csv_comment,
                 ..Default::default()
             };
-            crate::ops::query::CsvTableSource::from_read_at_with_options(ra, co)
-                .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-                .map_err(map_err)
+            box_src(
+                crate::ops::query::CsvTableSource::from_read_at_with_options(ra, co),
+                &map_err,
+            )
         }
         #[cfg(feature = "fmt-parquet")]
-        FormatId::Parquet => crate::ops::query::ParquetTableSource::from_read_at(ra)
-            .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-            .map_err(map_err),
+        FormatId::Parquet => box_src(
+            crate::ops::query::ParquetTableSource::from_read_at(ra),
+            &map_err,
+        ),
         #[cfg(feature = "fmt-orc")]
-        FormatId::Orc => crate::ops::query::OrcTableSource::from_read_at(ra)
-            .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-            .map_err(map_err),
+        FormatId::Orc => box_src(
+            crate::ops::query::OrcTableSource::from_read_at(ra),
+            &map_err,
+        ),
         #[cfg(feature = "fmt-arrow")]
-        FormatId::ArrowIpc => crate::ops::query::ArrowTableSource::from_read_at(ra)
-            .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-            .map_err(map_err),
+        FormatId::ArrowIpc => box_src(
+            crate::ops::query::ArrowTableSource::from_read_at(ra),
+            &map_err,
+        ),
         #[cfg(feature = "fmt-avro")]
-        FormatId::Avro => crate::ops::query::AvroTableSource::from_read_at(ra)
-            .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-            .map_err(map_err),
+        FormatId::Avro => box_src(
+            crate::ops::query::AvroTableSource::from_read_at(ra),
+            &map_err,
+        ),
         #[cfg(feature = "fmt-sty")]
-        FormatId::Sty => crate::ops::query::StyTableSource::from_read_at(ra)
-            .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-            .map_err(map_err),
+        FormatId::Sty => box_src(
+            crate::ops::query::StyTableSource::from_read_at(ra),
+            &map_err,
+        ),
         #[cfg(feature = "fmt-sqlite")]
-        FormatId::Sqlite => crate::ops::query::SqliteTableSource::from_read_at_with_table(
-            ra,
-            read_opts.sheet.as_deref(),
-        )
-        .map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-        .map_err(map_err),
+        FormatId::Sqlite => box_src(
+            crate::ops::query::SqliteTableSource::from_read_at_with_table(
+                ra,
+                read_opts.sheet.as_deref(),
+            ),
+            &map_err,
+        ),
         _ => return None,
     };
     let res = src_res
@@ -446,6 +464,82 @@ pub fn outline_read_at(
         .unwrap_or(Err(OutlineError::UnsupportedFormat(format)))
 }
 
+#[cfg(all(feature = "query-core", feature = "fmt-csv"))]
+fn csv_prefix_slice<'a>(
+    bytes: &'a [u8],
+    format: FormatId,
+    read_opts: &ReadOptions,
+    opts: &OutlineOptions,
+) -> (&'a [u8], bool) {
+    if read_opts.csv_comment.is_some() {
+        return (bytes, false);
+    }
+    let bom_len = if bytes.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let body = &bytes[bom_len..];
+    let quote = read_opts.csv_quote.unwrap_or(b'"');
+    let auto_delim = read_opts.delimiter.is_none() && format != FormatId::Tsv;
+    let delim = match read_opts.delimiter {
+        Some(d) => d,
+        None if format == FormatId::Tsv => b'\t',
+        None => b',',
+    };
+    if quote == delim || matches!(quote, b'\n' | b'\r') || matches!(delim, b'\n' | b'\r') {
+        return (bytes, false);
+    }
+    let need_lines = opts
+        .max_sample_rows
+        .saturating_add(usize::from(read_opts.csv_header.unwrap_or(true)) + 1);
+    let (mut in_quote, mut at_field_start, mut line_has_content, mut lines, mut cut) =
+        (false, true, false, 0usize, None);
+    let mut i = 0usize;
+    while i < body.len() {
+        let b = body[i];
+        if b == quote && (in_quote || at_field_start) {
+            line_has_content = true;
+            if in_quote && body.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            in_quote = !in_quote;
+            at_field_start = false;
+        } else if in_quote {
+            line_has_content = true;
+        } else {
+            // Avoid mis-tracking quoted fields if an auto-sniffed delimiter (;, |, \t) appears.
+            if auto_delim && matches!(b, b';' | b'|' | b'\t') {
+                return (bytes, false);
+            }
+            if b == b'\n' {
+                if line_has_content {
+                    lines += 1;
+                    line_has_content = false;
+                    if lines >= need_lines {
+                        cut = Some(bom_len + i + 1);
+                        break;
+                    }
+                }
+                at_field_start = true;
+            } else {
+                if b != b'\r' {
+                    line_has_content = true;
+                }
+                at_field_start = b == delim;
+            }
+        }
+        i += 1;
+    }
+    match cut {
+        Some(end) if bytes[end..].iter().any(|&b| !matches!(b, b'\r' | b'\n')) => {
+            (&bytes[..end], true)
+        }
+        _ => (bytes, false),
+    }
+}
+
 #[cfg(feature = "query-core")]
 fn try_outline_table_fast(
     bytes: &[u8],
@@ -481,6 +575,22 @@ fn try_outline_table_fast(
                 rep
             });
         return Some(res);
+    }
+    #[cfg(feature = "fmt-csv")]
+    if matches!(format, FormatId::Csv | FormatId::Tsv) {
+        let (slice, partial) = csv_prefix_slice(bytes, format, read_opts, opts);
+        let ra = alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(slice.to_vec()));
+        return outline_table_read_at_inner(ra, format, read_opts, opts).map(|r| {
+            r.map(|mut rep| {
+                rep.byte_len = Some(bytes.len() as u64);
+                if partial {
+                    rep.record_count_partial = true;
+                    rep.sampled_rows = rep.sampled_rows.or(rep.record_count);
+                    rep.truncated = true;
+                }
+                rep
+            })
+        });
     }
     let ra = alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec()));
     outline_table_read_at_inner(ra, format, read_opts, opts)
@@ -840,7 +950,10 @@ mod tests {
             rep.entries.iter().any(|e| e.path == ".frontmatter"),
             "{rep:?}"
         );
-        assert!(rep.entries.iter().any(|e| e.path == ".section"), "{rep:?}");
+        assert!(
+            rep.entries.iter().any(|e| e.path == ".section[0]"),
+            "{rep:?}"
+        );
         assert!(
             rep.entries.iter().any(|e| e.path == ".section[1]"),
             "{rep:?}"
@@ -904,5 +1017,509 @@ mod tests {
         );
         #[cfg(feature = "fmt-json")]
         json::validate(js.as_bytes()).expect("valid tight multi-root outline json");
+    }
+
+    #[cfg(feature = "fmt-csv")]
+    #[test]
+    fn csv_outline_handles_comments_comment_quotes_and_midfield_quotes() {
+        let csv_comments =
+            b"# leading \"comment with quote\n# second comment\nid,desc\n1,a\n2,b\n3,c\n4,d\n";
+        let read_opts = ReadOptions {
+            csv_comment: Some(b'#'),
+            ..Default::default()
+        };
+        let opts = OutlineOptions {
+            max_sample_rows: 2,
+            ..Default::default()
+        };
+        let rep = outline_bytes(csv_comments, FormatId::Csv, &read_opts, &opts).unwrap();
+        assert_eq!(rep.column_count, Some(2));
+        assert_eq!(rep.columns[0].name, "id");
+        assert_eq!(rep.columns[1].name, "desc");
+        assert_eq!(rep.sampled_rows, Some(2));
+        if cfg!(feature = "query-core") {
+            assert_eq!(rep.record_count, Some(2));
+            assert!(rep.record_count_partial, "{rep:?}");
+        } else {
+            assert_eq!(rep.record_count, Some(4));
+            assert!(!rep.record_count_partial, "{rep:?}");
+        }
+
+        #[cfg(feature = "query-core")]
+        {
+            let (slice, partial) = csv_prefix_slice(csv_comments, FormatId::Csv, &read_opts, &opts);
+            assert!(!partial);
+            assert_eq!(slice, csv_comments);
+        }
+
+        let csv_midquote = b"id,label\n1,6\" pipe\n2,ok\n3,ok\n4,ok\n";
+        #[cfg(feature = "query-core")]
+        {
+            let (prefix, partial) =
+                csv_prefix_slice(csv_midquote, FormatId::Csv, &ReadOptions::default(), &opts);
+            assert!(partial);
+            assert_eq!(prefix, b"id,label\n1,6\" pipe\n2,ok\n3,ok\n");
+        }
+        assert!(
+            outline_bytes(csv_midquote, FormatId::Csv, &ReadOptions::default(), &opts).is_err()
+        );
+    }
+
+    #[cfg(feature = "fmt-csv")]
+    #[test]
+    fn csv_outline_handles_semicolon_multiline_and_bom_quoted_header() {
+        let opts = OutlineOptions {
+            max_sample_rows: 1,
+            ..Default::default()
+        };
+
+        let semi = b"id;note\n1;\"line1\nline2\"\n2;\"ok\"\n3;\"extra\"\n";
+        #[cfg(feature = "query-core")]
+        {
+            let (slice, partial) =
+                csv_prefix_slice(semi, FormatId::Csv, &ReadOptions::default(), &opts);
+            assert!(!partial);
+            assert_eq!(slice, semi);
+        }
+        let semi_rep = outline_bytes(semi, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
+        assert_eq!(semi_rep.column_count, Some(2));
+        assert_eq!(semi_rep.columns[0].name, "id");
+        assert_eq!(semi_rep.columns[1].name, "note");
+
+        let bom_hdr = b"\xEF\xBB\xBF\"h1\nline2\",h2\n1,a\n2,b\n3,c\n4,d\n";
+        #[cfg(feature = "query-core")]
+        {
+            let (slice, partial) =
+                csv_prefix_slice(bom_hdr, FormatId::Csv, &ReadOptions::default(), &opts);
+            assert!(partial);
+            assert_eq!(slice, b"\xEF\xBB\xBF\"h1\nline2\",h2\n1,a\n2,b\n");
+        }
+        let bom_rep =
+            outline_bytes(bom_hdr, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
+        assert_eq!(bom_rep.column_count, Some(2));
+        assert_eq!(bom_rep.columns[0].name, "h1\nline2");
+        assert_eq!(bom_rep.columns[1].name, "h2");
+    }
+
+    #[cfg(feature = "fmt-csv")]
+    #[test]
+    fn csv_outline_ignores_blank_lines_and_handles_zero_sample_rows() {
+        let opts = OutlineOptions {
+            max_sample_rows: 1,
+            ..Default::default()
+        };
+
+        let leading = b"\n\n\nid,name\n1,a\n";
+        let interleaved = b"id,val\n\n\n1,42\n";
+        let trailing = b"id,name\n1,a\n\n\n";
+
+        #[cfg(feature = "query-core")]
+        {
+            for input in [
+                leading.as_slice(),
+                interleaved.as_slice(),
+                trailing.as_slice(),
+            ] {
+                let (slice, partial) =
+                    csv_prefix_slice(input, FormatId::Csv, &ReadOptions::default(), &opts);
+                assert!(!partial, "input={:?}", core::str::from_utf8(input));
+                assert_eq!(slice, input);
+            }
+            let zero_opts = OutlineOptions {
+                max_sample_rows: 0,
+                ..Default::default()
+            };
+            let (tr_slice, tr_partial) =
+                csv_prefix_slice(trailing, FormatId::Csv, &ReadOptions::default(), &zero_opts);
+            assert!(!tr_partial);
+            assert_eq!(tr_slice, trailing);
+
+            let multi = b"id,name\n1,a\n2,b\n";
+            let (m_slice, m_partial) =
+                csv_prefix_slice(multi, FormatId::Csv, &ReadOptions::default(), &zero_opts);
+            assert!(m_partial);
+            assert_eq!(m_slice, b"id,name\n1,a\n");
+            let m_rep =
+                outline_bytes(multi, FormatId::Csv, &ReadOptions::default(), &zero_opts).unwrap();
+            assert!(m_rep.record_count_partial);
+            assert_eq!(m_rep.sampled_rows, m_rep.record_count);
+            assert!(m_rep.truncated);
+            assert_eq!(m_rep.columns[0].name, "id");
+            assert_eq!(m_rep.columns[1].name, "name");
+
+            // Auto-delim bailout when a multiline quoted header exceeds the prefix-scan window.
+            let mut late_semi = String::from("\"");
+            late_semi.push_str(&"a".repeat(5000));
+            late_semi.push_str("\";\"h2\"\n1;2\n3;4\n5;6\n");
+            let (ls_slice, ls_partial) = csv_prefix_slice(
+                late_semi.as_bytes(),
+                FormatId::Csv,
+                &ReadOptions::default(),
+                &opts,
+            );
+            assert!(!ls_partial);
+            assert_eq!(ls_slice, late_semi.as_bytes());
+        }
+
+        let lead_rep =
+            outline_bytes(leading, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
+        assert_eq!(lead_rep.columns[0].name, "id");
+        assert_eq!(lead_rep.columns[1].name, "name");
+        assert_eq!(lead_rep.record_count, Some(1));
+
+        let inter_rep =
+            outline_bytes(interleaved, FormatId::Csv, &ReadOptions::default(), &opts).unwrap();
+        assert_eq!(inter_rep.columns[0].name, "id");
+        assert_eq!(inter_rep.columns[1].name, "val");
+        assert_eq!(inter_rep.record_count, Some(1));
+
+        // Trailing blank lines after data rows are not truncated by `csv_prefix_slice`; the
+        // strict CSV reader rejects the trailing empty rows as a column-count mismatch.
+        assert!(outline_bytes(trailing, FormatId::Csv, &ReadOptions::default(), &opts).is_err());
+    }
+
+    #[cfg(all(feature = "query-core", feature = "fmt-csv"))]
+    #[test]
+    fn csv_prefix_slice_bailouts_and_tsv_prefix() {
+        let opts = OutlineOptions {
+            max_sample_rows: 1,
+            ..Default::default()
+        };
+        let csv = b"id,name\n1,a\n2,b\n3,c\n4,d\n";
+        let tsv = b"id\tnote\n1\t\"line1\nline2;a|b\"\n2\tok\n3\textra\n";
+
+        // Bailout when `quote == delim` (explicit or format-default).
+        for (bytes, format, read_opts) in [
+            (
+                csv.as_slice(),
+                FormatId::Csv,
+                ReadOptions {
+                    delimiter: Some(b'"'),
+                    ..Default::default()
+                },
+            ),
+            (
+                csv.as_slice(),
+                FormatId::Csv,
+                ReadOptions {
+                    csv_quote: Some(b','),
+                    ..Default::default()
+                },
+            ),
+            (
+                csv.as_slice(),
+                FormatId::Csv,
+                ReadOptions {
+                    delimiter: Some(b'|'),
+                    csv_quote: Some(b'|'),
+                    ..Default::default()
+                },
+            ),
+            (
+                tsv.as_slice(),
+                FormatId::Tsv,
+                ReadOptions {
+                    csv_quote: Some(b'\t'),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (slice, partial) = csv_prefix_slice(bytes, format, &read_opts, &opts);
+            assert!(!partial, "expected bailout for quote == delim ({format:?})");
+            assert_eq!(slice, bytes);
+        }
+
+        // Bailout on `\n`/`\r` quote or delimiter bytes.
+        for b in [b'\n', b'\r'] {
+            let quote_opts = ReadOptions {
+                csv_quote: Some(b),
+                ..Default::default()
+            };
+            let (q_slice, q_partial) = csv_prefix_slice(csv, FormatId::Csv, &quote_opts, &opts);
+            assert!(!q_partial, "expected bailout for quote={b:?}");
+            assert_eq!(q_slice, csv);
+
+            let delim_opts = ReadOptions {
+                delimiter: Some(b),
+                ..Default::default()
+            };
+            let (d_slice, d_partial) = csv_prefix_slice(csv, FormatId::Csv, &delim_opts, &opts);
+            assert!(!d_partial, "expected bailout for delimiter={b:?}");
+            assert_eq!(d_slice, csv);
+        }
+
+        // `FormatId::Tsv` defaults to `\t` without CSV auto-delimiter bailout on `;`/`|`/`\t`.
+        let (tsv_slice, tsv_partial) =
+            csv_prefix_slice(tsv, FormatId::Tsv, &ReadOptions::default(), &opts);
+        assert!(tsv_partial);
+        assert_eq!(tsv_slice, b"id\tnote\n1\t\"line1\nline2;a|b\"\n2\tok\n");
+
+        let rep = outline_bytes(tsv, FormatId::Tsv, &ReadOptions::default(), &opts).unwrap();
+        assert_eq!(rep.column_count, Some(2));
+        assert_eq!(rep.columns[0].name, "id");
+        assert_eq!(rep.columns[1].name, "note");
+        assert!(rep.record_count_partial);
+        assert_eq!(rep.sampled_rows, Some(1));
+        assert!(rep.truncated);
+
+        // Short TSV fitting within `need_lines` is not marked partial.
+        let short_tsv = b"id\tnote\n1\ta\n2\tb\n";
+        let (short_slice, short_partial) =
+            csv_prefix_slice(short_tsv, FormatId::Tsv, &ReadOptions::default(), &opts);
+        assert!(!short_partial);
+        assert_eq!(short_slice, short_tsv);
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    #[test]
+    fn xml_single_element_document_root_type_is_element() {
+        for xml in [
+            b"<root><a>1</a></root>".as_slice(),
+            b"<!-- hdr --><root><a>1</a></root>".as_slice(),
+            b"<?xml version=\"1.0\"?><?pi data?><!-- hdr --><root><a>1</a></root>".as_slice(),
+        ] {
+            let rep = outline_bytes(
+                xml,
+                FormatId::Xml,
+                &ReadOptions::default(),
+                &OutlineOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(rep.root_type.as_deref(), Some("element"));
+            assert_eq!(rep.entries[0].value_type, "element<root>");
+        }
+    }
+
+    #[cfg(feature = "fmt-html")]
+    #[test]
+    fn html5_doctype_single_element_document_unwraps_to_element() {
+        let html = b"<!DOCTYPE html><html><body><p>hi</p></body></html>";
+        let rep = outline_bytes(
+            html,
+            FormatId::Html,
+            &ReadOptions::default(),
+            &OutlineOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.root_type.as_deref(), Some("element"));
+        assert_eq!(rep.entries[0].value_type, "element<html>");
+    }
+
+    #[test]
+    fn multi_child_document_stays_document_and_truncates() {
+        use crate::model::{DemandSink, NodeKind, NodeRole, TapeSink};
+
+        let mut sink = TapeSink::with_capacity(b"", 64);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+        for i in 0..20 {
+            let name = alloc::format!("e{i}");
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+            (regs, _) =
+                sink.on_scalar_bytes(regs, name.as_bytes(), NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_scalar_bytes(regs, b"x", NodeKind::Text, NodeRole::Value, 0);
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
+        }
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        sink.finish_regs(regs);
+        let tape = sink.finish(0).unwrap();
+
+        let d0 = outline_tape(
+            "markdown",
+            &tape,
+            &OutlineOptions {
+                max_depth: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(d0.root_type.as_deref(), Some("document"));
+        assert_eq!(d0.entries.len(), 1);
+        assert_eq!(d0.entries[0].value_type, "document");
+        assert_eq!(d0.entries[0].count, Some(20));
+        assert_eq!(d0.entries[0].omitted_children, 20);
+        assert_eq!(d0.omitted, 20);
+        assert!(d0.truncated);
+
+        // With tiny budget, max_entries == 16 so at most 15 children are pushed before capping.
+        let capped = outline_tape(
+            "markdown",
+            &tape,
+            &OutlineOptions {
+                budget_bytes: 128,
+                ..Default::default()
+            },
+        );
+        assert_eq!(capped.root_type.as_deref(), Some("document"));
+        assert_eq!(capped.entries[0].value_type, "document");
+        assert!(capped.entries[0].omitted_children > 0);
+        assert_eq!(capped.omitted, capped.entries[0].omitted_children);
+        assert!(capped.truncated);
+    }
+
+    #[cfg(feature = "fmt-json")]
+    #[test]
+    fn stream_merger_duplicate_keys_cap_count_and_collect_mixed_types_and_root_samples() {
+        let nd = b"{\"a\":1,\"a\":\"two\",\"a\":true}\n{\"a\":null}\n";
+        let rep = outline_bytes(
+            nd,
+            FormatId::Ndjson,
+            &ReadOptions::default(),
+            &OutlineOptions::default(),
+        )
+        .unwrap();
+        let entry_a = rep.entries.iter().find(|e| e.path == ".a").unwrap();
+        assert_eq!(entry_a.count, Some(2));
+        assert_eq!(entry_a.value_type, "number|string|bool|null");
+        assert!(entry_a.samples.contains(&String::from("1")));
+        assert!(entry_a.samples.contains(&String::from("\"two\"")));
+        assert!(entry_a.samples.contains(&String::from("true")));
+
+        let scalars = b"1\n\"hi\"\n1\ntrue\n";
+        let srep = outline_bytes(
+            scalars,
+            FormatId::Ndjson,
+            &ReadOptions::default(),
+            &OutlineOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(srep.root_type.as_deref(), Some("number|string|bool"));
+        assert_eq!(srep.record_count, Some(4));
+        assert_eq!(
+            srep.entries[0].samples,
+            alloc::vec![
+                String::from("1"),
+                String::from("\"hi\""),
+                String::from("true"),
+            ]
+        );
+    }
+
+    #[cfg(feature = "fmt-json")]
+    #[test]
+    fn stream_merger_overflow_does_not_double_count_duplicate_keys() {
+        let opts = OutlineOptions {
+            budget_bytes: 128,
+            ..Default::default()
+        };
+        let max_fields = (opts.effective_budget_bytes() / 24).clamp(12, 256);
+        let mut doc = String::from("{");
+        for i in 0..(max_fields * 2 + 1) {
+            if i > 0 {
+                doc.push(',');
+            }
+            use core::fmt::Write as _;
+            let _ = write!(doc, "\"k{i}\":{i}");
+        }
+        doc.push('}');
+        let nd = alloc::format!("{doc}\n{doc}\n{doc}\n");
+        let rep = outline_bytes(
+            nd.as_bytes(),
+            FormatId::Ndjson,
+            &ReadOptions::default(),
+            &opts,
+        )
+        .unwrap();
+        assert!(rep.truncated);
+        // Exactly `max_fields` omitted keys tracked + 1 overflow sentinel (not 3).
+        assert_eq!(rep.omitted, (max_fields + 1) as u64);
+    }
+
+    #[test]
+    fn document_mixed_text_and_pi_pair_stay_consistent() {
+        use crate::model::{DemandSink, NodeKind, NodeRole, TapeSink};
+
+        let make_mixed = || {
+            let mut sink = TapeSink::with_capacity(b"", 16);
+            let mut regs = sink.init_regs();
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+            (regs, _) = sink.on_scalar_bytes(regs, b"hello", NodeKind::Text, NodeRole::Value, 0);
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+            (regs, _) = sink.on_scalar_bytes(regs, b"p", NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_scalar_bytes(regs, b"world", NodeKind::Text, NodeRole::Value, 0);
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+            sink.finish_regs(regs);
+            sink.finish(0).unwrap()
+        };
+
+        let mixed = make_mixed();
+        let rep = outline_tape("xml", &mixed, &OutlineOptions::default());
+        assert_eq!(rep.root_type.as_deref(), Some("document"));
+        assert_eq!(rep.entries[0].value_type, "document");
+        assert_eq!(rep.entries[0].count, Some(2));
+        assert!(
+            rep.entries.iter().any(|e| {
+                e.value_type == "string"
+                    && e.preview.as_deref().is_some_and(|p| p.contains("hello"))
+            }),
+            "expected text child preserved: {:?}",
+            rep.entries
+        );
+
+        let stream_rep = outline_tapes("xml", &[mixed, make_mixed()], &OutlineOptions::default());
+        assert_eq!(stream_rep.root_type.as_deref(), Some("document"));
+
+        // Key+PI pair followed by two elements: count is 3 (not 4), and first child is `pi`.
+        let mut sink = TapeSink::with_capacity(b"", 16);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+        (regs, _) = sink.on_scalar_bytes(regs, b"pi", NodeKind::String, NodeRole::Key, 0);
+        (regs, _) = sink.on_scalar_bytes(regs, b"data", NodeKind::Pi, NodeRole::Value, 0);
+        for tag in [b"a".as_slice(), b"b".as_slice()] {
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+            (regs, _) = sink.on_scalar_bytes(regs, tag, NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
+        }
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        sink.finish_regs(regs);
+        let pi_tape = sink.finish(0).unwrap();
+
+        let pi_rep = outline_tape("xml", &pi_tape, &OutlineOptions::default());
+        assert_eq!(pi_rep.root_type.as_deref(), Some("document"));
+        assert_eq!(pi_rep.entries[0].count, Some(3));
+        assert_eq!(pi_rep.entries[1].value_type, "pi");
+        assert_eq!(pi_rep.entries[2].value_type, "element<a>");
+        assert_eq!(pi_rep.entries[3].value_type, "element<b>");
+    }
+
+    #[test]
+    fn render_text_with_meta_emits_truncated_marker_when_empty_under_tight_budget() {
+        let rep = OutlineReport {
+            format: String::from("json"),
+            kind: OutlineKind::Tree,
+            byte_len: Some(123_456),
+            record_count: Some(1),
+            record_count_partial: false,
+            sampled_rows: None,
+            root_type: Some(String::from("object")),
+            column_count: None,
+            entries: Vec::new(),
+            columns: Vec::new(),
+            omitted: 0,
+            truncated: false,
+        };
+        assert!(rep.entries.is_empty() && rep.omitted == 0);
+
+        // Header is `"json (123456 B, object)"` (23 bytes); tight budget 16 fits `"... truncated"` (13 bytes).
+        let (out, trunc) = render::render_text_with_meta(&rep, 16);
+        assert_eq!(out, "... truncated");
+        assert!(trunc);
+
+        // Ultra-tight budget smaller than `"... truncated"` falls back to truncated ellipsis.
+        let (tiny, tiny_trunc) = render::render_text_with_meta(&rep, 5);
+        assert_eq!(tiny, "...");
+        assert!(tiny_trunc);
+
+        // When `rep.truncated` is already true with `entries.is_empty() && rep.omitted == 0`,
+        // a fitting budget appends `"... truncated"` after the header, and a tight budget emits it alone.
+        let mut trunc_rep = rep;
+        trunc_rep.truncated = true;
+        let (full, full_trunc) = render::render_text_with_meta(&trunc_rep, 128);
+        assert!(full.ends_with("\n... truncated"), "{full:?}");
+        assert!(full_trunc);
+
+        let (tight, tight_trunc) = render::render_text_with_meta(&trunc_rep, 16);
+        assert_eq!(tight, "... truncated");
+        assert!(tight_trunc);
     }
 }

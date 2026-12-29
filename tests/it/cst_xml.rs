@@ -2375,3 +2375,89 @@ fn xml_preserves_whitespace_between_adjacent_cdata_in_tape_and_cst() {
         );
     }
 }
+
+#[test]
+fn xml_canonical_decimals_via_edit_session_and_reject_raw_markup_scalar() {
+    // 1. Direct EditSession::set on XML attribute path with canonical decimals.
+    let mut s = EditSession::parse(b"<r a=\"0\">old</r>", FormatId::Xml).unwrap();
+    s.set(
+        EditTarget::Path(&[EditStep::Key("r"), EditStep::Attr("a")]),
+        ValueSpec::Raw(String::from("123456789012345678901234567890.25")),
+    )
+    .unwrap();
+    s.set(
+        EditTarget::Path(&[EditStep::Key("r")]),
+        ValueSpec::Raw(String::from("-0.500")),
+    )
+    .unwrap();
+    // 2. XML add / Object / Array with canonical decimals.
+    s.insert(
+        EditTarget::Path(&[EditStep::Key("r")]),
+        Position::Last,
+        InsertSpec::Member {
+            key: String::from("item"),
+            value: ValueSpec::Array(vec![
+                ValueSpec::Raw(String::from("9999999999999999999999.1")),
+                ValueSpec::Object(vec![
+                    (String::from("@n"), ValueSpec::Raw(String::from("42.0"))),
+                    (
+                        String::from("#text"),
+                        ValueSpec::Raw(String::from("3.14159")),
+                    ),
+                ]),
+            ]),
+        },
+    )
+    .unwrap();
+    // 3. Reject non-decimal ValueSpec::Raw("<bad>") in attribute and #text scalar positions.
+    assert!(matches!(
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("r")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from("bad"),
+                value: ValueSpec::Object(vec![(
+                    String::from("@k"),
+                    ValueSpec::Raw(String::from("<bad>")),
+                )]),
+            },
+        ),
+        Err(EditError::UnspellableValue)
+    ));
+    assert!(matches!(
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("r")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from("bad2"),
+                value: ValueSpec::Object(vec![(
+                    String::from("#text"),
+                    ValueSpec::Raw(String::from("<bad>")),
+                )]),
+            },
+        ),
+        Err(EditError::UnspellableValue)
+    ));
+    assert!(matches!(
+        s.set(
+            EditTarget::Path(&[EditStep::Key("r"), EditStep::Attr("a")]),
+            ValueSpec::Raw(String::from("<bad>")),
+        ),
+        Err(EditError::UnspellableValue)
+    ));
+    let out = s.commit(verify_opts()).unwrap().bytes;
+    let out_str = core::str::from_utf8(&out).unwrap();
+    assert!(
+        out_str.contains("a=\"123456789012345678901234567890.25\""),
+        "{out_str}"
+    );
+    assert!(out_str.contains("-0.500"), "{out_str}");
+    assert!(
+        out_str.contains("<item>9999999999999999999999.1</item>"),
+        "{out_str}"
+    );
+    assert!(
+        out_str.contains("<item n=\"42.0\">3.14159</item>"),
+        "{out_str}"
+    );
+}

@@ -1919,12 +1919,38 @@ fn merge_conflict_markers_locate_at_prefixed_json_keys() {
 
 #[test]
 fn columnar_diff_rejects_left_dups_when_right_empty_and_matches_cross_type_and_variant() {
-    // 1. reject_duplicate_keys must still catch duplicates in left when right is empty.
+    // 1. reject_duplicate_keys must catch duplicates in left when right is empty,
+    //    and in right when left is empty or non-empty.
     let dup = build_test_batch(&[(1, "a", 1.0, Some(true)), (1, "b", 2.0, Some(false))]);
     let empty_right = build_test_batch(&[]);
     let err = diff_batches_with_options(
-        &[dup],
+        std::slice::from_ref(&dup),
+        std::slice::from_ref(&empty_right),
+        &[0],
+        &ColumnarDiffOptions {
+            reject_duplicate_keys: true,
+            seed: 0,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffError::DuplicateKey { row: 1 });
+
+    let err = diff_batches_with_options(
         &[empty_right],
+        std::slice::from_ref(&dup),
+        &[0],
+        &ColumnarDiffOptions {
+            reject_duplicate_keys: true,
+            seed: 0,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, DiffError::DuplicateKey { row: 1 });
+
+    let single_left = build_test_batch(&[(1, "a", 1.0, Some(true))]);
+    let err = diff_batches_with_options(
+        &[single_left],
+        &[dup],
         &[0],
         &ColumnarDiffOptions {
             reject_duplicate_keys: true,
@@ -3203,4 +3229,138 @@ fn diff_scalars_enforces_max_depth_and_deep_merge_cst_survives_1mib_stack() {
         res.is_ok(),
         "deep merge_cst/keyed test failed or overflowed 1 MiB stack"
     );
+}
+
+#[test]
+fn columnar_diff_cross_unit_timestamps_and_reordered_duplicate_struct_fields() {
+    use stury::model::columnar::TimeUnit;
+
+    let make_batch = |c0: ColumnVector<'static>, c1: ColumnVector<'static>| {
+        let mut vb = VectorBatch::new_with_schema(&[], 0);
+        let len = c0.len();
+        vb.columns.push(c0);
+        vb.columns.push(c1);
+        vb.raw_len = len;
+        vb.into_owned()
+    };
+    let opts = ColumnarDiffOptions::default();
+
+    // 1. Cross-unit Timestamp64 equality (Second vs Millisecond vs Nanosecond), both key and value.
+    let ts_sec = |v: i64| {
+        ColumnVector::new(
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Second,
+                tz_id: 0,
+            },
+            ColumnData::FlatI64(vec![v]),
+        )
+    };
+    let ts_ms = |v: i64| {
+        ColumnVector::new(
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Millisecond,
+                tz_id: 0,
+            },
+            ColumnData::FlatI64(vec![v]),
+        )
+    };
+    let ts_ns = |v: i64| {
+        ColumnVector::new(
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Nanosecond,
+                tz_id: 0,
+            },
+            ColumnData::FlatI64(vec![v]),
+        )
+    };
+
+    let b_s = make_batch(ts_sec(42), ts_sec(100));
+    let b_ms = make_batch(ts_ms(42_000), ts_ms(100_000));
+    let b_ns = make_batch(ts_ns(42_000_000_000), ts_ns(100_000_000_000));
+    for (l, r) in [(&b_s, &b_ms), (&b_ms, &b_ns), (&b_s, &b_ns)] {
+        let res = diff_batches_with_options(
+            std::slice::from_ref(l),
+            std::slice::from_ref(r),
+            &[0],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(res.unchanged, 1);
+        assert!(res.added.is_empty() && res.removed.is_empty() && res.modified.is_empty());
+    }
+    let b_ms_diff = make_batch(ts_ms(42_000), ts_ms(100_001));
+    let res =
+        diff_batches_with_options(std::slice::from_ref(&b_s), &[b_ms_diff], &[0], &opts).unwrap();
+    assert_eq!(res.unchanged, 0);
+    assert_eq!(res.modified.len(), 1);
+    assert_eq!(res.modified[0].changed_columns, vec![1]);
+
+    // 2. Reordered Struct columns with duplicate field names compare value slices per key in order.
+    let make_struct_col = |fields: Vec<(&str, i64)>| {
+        let ty_fields: Vec<(Box<str>, LogicalType)> = fields
+            .iter()
+            .map(|(k, _)| (Box::from(*k), LogicalType::Int64))
+            .collect();
+        let data_fields: Vec<(Box<str>, ColumnVector<'static>)> = fields
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    Box::from(k),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![v])),
+                )
+            })
+            .collect();
+        ColumnVector::new(
+            LogicalType::Struct(ty_fields.into()),
+            ColumnData::Struct {
+                fields: data_fields,
+                len: 1,
+            },
+        )
+    };
+
+    let s_eq_l = make_batch(
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        make_struct_col(vec![("a", 10), ("b", 20), ("a", 30)]),
+    );
+    let s_eq_r = make_batch(
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        make_struct_col(vec![("b", 20), ("a", 10), ("a", 30)]),
+    );
+    let eq_res =
+        diff_batches_with_options(std::slice::from_ref(&s_eq_l), &[s_eq_r], &[0], &opts).unwrap();
+    assert_eq!(eq_res.unchanged, 1);
+    assert!(eq_res.modified.is_empty());
+
+    // Swapping the order of duplicate `"a"` values makes them unequal.
+    let s_ord_r = make_batch(
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        make_struct_col(vec![("b", 20), ("a", 30), ("a", 10)]),
+    );
+    let ord_res =
+        diff_batches_with_options(std::slice::from_ref(&s_eq_l), &[s_ord_r], &[0], &opts).unwrap();
+    assert_eq!(ord_res.unchanged, 0);
+    assert_eq!(ord_res.modified.len(), 1);
+    assert_eq!(ord_res.modified[0].changed_columns, vec![1]);
+
+    // Same total length (3) but different per-key multiplicity (`a`: 2 vs 1, `b`: 1 vs 2).
+    let s_mul_r = make_batch(
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        make_struct_col(vec![("b", 20), ("a", 10), ("b", 30)]),
+    );
+    let mul_res =
+        diff_batches_with_options(std::slice::from_ref(&s_eq_l), &[s_mul_r], &[0], &opts).unwrap();
+    assert_eq!(mul_res.unchanged, 0);
+    assert_eq!(mul_res.modified.len(), 1);
+    assert_eq!(mul_res.modified[0].changed_columns, vec![1]);
+
+    // Different total field count (3 vs 2).
+    let s_len_r = make_batch(
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+        make_struct_col(vec![("a", 10), ("b", 20)]),
+    );
+    let len_res = diff_batches_with_options(&[s_eq_l], &[s_len_r], &[0], &opts).unwrap();
+    assert_eq!(len_res.unchanged, 0);
+    assert_eq!(len_res.modified.len(), 1);
+    assert_eq!(len_res.modified[0].changed_columns, vec![1]);
 }

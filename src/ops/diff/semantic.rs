@@ -85,7 +85,7 @@ pub fn diff_tapes(
     };
     match (a.nodes().is_empty(), b.nodes().is_empty()) {
         (true, true) => Ok(Vec::new()),
-        (true, false)
+        (true, false) | (false, true)
             if opts.max_ops == Some(0)
                 || opts
                     .ignore_paths
@@ -955,17 +955,26 @@ fn op_touches_or_shifts<V>(op: &RawOp<V>, target: &[String]) -> bool {
                 })))
 }
 
+const CROSS_MOVE_BUCKET_CAP: usize = 64;
+
 fn collapse_cross_moves<V>(raw_ops: &mut [RawOp<V>], mut eq: impl FnMut(&V, &V) -> bool) {
     let mut rem_by_hash: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (idx, op) in raw_ops.iter().enumerate() {
         if !op.dead && matches!(op.data, RawData::Remove(_)) && !op.path.is_empty() {
-            rem_by_hash.entry(op.hash).or_default().push(idx);
+            let bucket = rem_by_hash.entry(op.hash).or_default();
+            if bucket.len() <= CROSS_MOVE_BUCKET_CAP {
+                bucket.push(idx);
+            }
         }
     }
     if rem_by_hash.is_empty() {
         return;
     }
+    let mut scan_budget = raw_ops.len().saturating_mul(16);
     for a in 0..raw_ops.len() {
+        if scan_budget == 0 {
+            break;
+        }
         if raw_ops[a].dead || raw_ops[a].path.is_empty() {
             continue;
         }
@@ -974,23 +983,43 @@ fn collapse_cross_moves<V>(raw_ops: &mut [RawOp<V>], mut eq: impl FnMut(&V, &V) 
         else {
             continue;
         };
-        let chosen = cands.iter().enumerate().find_map(|(ci, &r)| {
+        if cands.is_empty() || cands.len() > CROSS_MOVE_BUCKET_CAP {
+            continue;
+        }
+        let mut chosen = None;
+        for (ci, &r) in cands.iter().enumerate() {
+            if scan_budget == 0 {
+                break;
+            }
+            scan_budget -= 1;
             let RawData::Remove(ref old_v) = raw_ops[r].data else {
-                return None;
+                continue;
             };
             if raw_ops[r].dead || !eq(old_v, new_v) || raw_ops[a].path.starts_with(&raw_ops[r].path)
             {
-                return None;
+                continue;
             }
-            raw_ops[if r < a { (r + 1)..a } else { a..r }]
-                .iter()
-                .all(|op| {
-                    !op_touches_or_shifts(op, &raw_ops[r].path)
-                        && !op_touches_or_shifts(&raw_ops[r], &op.path)
-                        && !matches!(&op.data, RawData::Move(f) if op_touches_or_shifts(&raw_ops[r], f))
-                })
-                .then_some((ci, r))
-        });
+            let range = if r < a { (r + 1)..a } else { a..r };
+            let mut safe = true;
+            for op in &raw_ops[range] {
+                if scan_budget == 0 {
+                    safe = false;
+                    break;
+                }
+                scan_budget -= 1;
+                if op_touches_or_shifts(op, &raw_ops[r].path)
+                    || op_touches_or_shifts(&raw_ops[r], &op.path)
+                    || matches!(&op.data, RawData::Move(f) if op_touches_or_shifts(&raw_ops[r], f))
+                {
+                    safe = false;
+                    break;
+                }
+            }
+            if safe {
+                chosen = Some((ci, r));
+                break;
+            }
+        }
         if let Some((ci, r)) = chosen {
             cands.remove(ci);
             (raw_ops[r].dead, raw_ops[a].data) = (true, RawData::Move(raw_ops[r].path.clone()));
@@ -1081,6 +1110,78 @@ mod tests {
             diff_tapes(&crate::model::TreeTape::new(b""), &tb, &root_ign)
                 .unwrap()
                 .is_empty()
+        );
+        assert!(
+            diff_tapes(&ta, &crate::model::TreeTape::new(b""), &root_ign)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn collapse_cross_moves_stays_linear_on_duplicate_values() {
+        let n = if cfg!(miri) {
+            super::CROSS_MOVE_BUCKET_CAP + 1
+        } else {
+            5_000
+        };
+        let mut a = String::from("{");
+        let mut b = String::from("{");
+        for i in 0..n {
+            if i > 0 {
+                a.push(',');
+                b.push(',');
+            }
+            let _ = core::fmt::Write::write_fmt(&mut a, format_args!("\"old_{i}\":\"SAME\""));
+            let _ = core::fmt::Write::write_fmt(&mut b, format_args!("\"new_{i}\":\"SAME\""));
+        }
+        a.push('}');
+        b.push('}');
+        let ta = build(a.as_bytes()).unwrap();
+        let tb = build(b.as_bytes()).unwrap();
+        let ops = diff_tapes(&ta, &tb, &DiffOptions::default()).unwrap();
+        assert_eq!(ops.len(), n * 2);
+    }
+
+    #[test]
+    fn diff_tapes_preserves_bigint_precision() {
+        let ta = build(b"18446744073709551616").unwrap();
+        let tb = build(b"18446744073709551617").unwrap();
+        let ops = diff_tapes(&ta, &tb, &DiffOptions::default()).unwrap();
+        assert!(!ops.is_empty(), "distinct bigints must produce a diff op");
+        assert_eq!(
+            ops,
+            vec![DiffOp::Replace {
+                path: String::new(),
+                old_value: Some(DiffValue::Decimal(String::from("18446744073709551616"))),
+                value: DiffValue::Decimal(String::from("18446744073709551617")),
+            }]
+        );
+        // Verify strict JSON Patch serialization emits raw numbers, not strings.
+        let json = super::diff_to_json_patch(&ops).unwrap();
+        assert!(json.contains("18446744073709551617"), "{json}");
+        assert!(!json.contains("\"18446744073709551617\""), "{json}");
+
+        let tc = build(b"18446744073709552000").unwrap();
+        let ops_round = diff_tapes(&tc, &ta, &DiffOptions::default()).unwrap();
+        assert!(
+            !ops_round.is_empty(),
+            "distinct large integers that round to the same f64 must produce a diff op"
+        );
+        assert_eq!(
+            ops_round,
+            vec![DiffOp::Replace {
+                path: String::new(),
+                old_value: Some(DiffValue::Decimal(String::from("18446744073709552000"))),
+                value: DiffValue::Decimal(String::from("18446744073709551616")),
+            }]
+        );
+
+        let td = build(b"18446744073709552e3").unwrap();
+        let ops_sci = diff_tapes(&td, &ta, &DiffOptions::default()).unwrap();
+        assert!(
+            !ops_sci.is_empty(),
+            "scientific notation integer rounding to 2^64 must stay distinct from 2^64"
         );
     }
 }

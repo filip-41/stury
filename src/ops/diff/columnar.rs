@@ -11,14 +11,14 @@ use core::cmp::Ordering;
 use crate::model::columnar::hash::{DEFAULT_HASH_SEED, hash_col_row, mix64};
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, VariantRef, cmp_decimal_vs_f64,
-    cmp_decimal128_exact, decode_variant_framed,
+    cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
 };
 use crate::ops::diff::{DEFAULT_MAX_DEPTH, DiffError, GOLDEN_SEED, IndexTable, eq_f64_canonical};
 
 /// Options controlling primary-key columnar diffing via [`diff_batches_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ColumnarDiffOptions {
-    /// Reject duplicate primary keys in `left` with [`DiffError::DuplicateKey`].
+    /// Reject duplicate primary keys in `left` or `right` with [`DiffError::DuplicateKey`].
     pub reject_duplicate_keys: bool,
     /// Optional hash seed (`0` uses a deterministic built-in seed).
     pub seed: u64,
@@ -103,7 +103,28 @@ pub fn diff_batches_with_options(
     }
     let value_cols: Vec<_> = (0..ncols).filter(|&c| !is_key[c]).collect();
     let (left_locs, right_locs) = (flatten_active_rows(left), flatten_active_rows(right));
+    let seed = if opts.seed == 0 {
+        DEFAULT_HASH_SEED
+    } else {
+        opts.seed
+    };
+    let check_right_dup = |rt: &mut IndexTable, r_idx: usize, loc: (u32, u32), h: u64| {
+        if rt.insert_unique(r_idx, h, |p| {
+            keys_equal(right, right_locs[p], right, loc, key_cols)
+        }) {
+            Ok(())
+        } else {
+            Err(DiffError::DuplicateKey { row: r_idx })
+        }
+    };
     if left_locs.is_empty() {
+        if opts.reject_duplicate_keys && right_locs.len() > 1 {
+            let mut rtable = IndexTable::new(right_locs.len(), 0);
+            for (r_idx, &loc) in right_locs.iter().enumerate() {
+                let h = hash_row_key(&right[loc.0 as usize], loc.1 as usize, key_cols, seed);
+                check_right_dup(&mut rtable, r_idx, loc, h)?;
+            }
+        }
         return Ok(ColumnarDiffResult {
             added: (0..right_locs.len()).collect(),
             ..Default::default()
@@ -115,11 +136,6 @@ pub fn diff_batches_with_options(
             ..Default::default()
         });
     }
-    let seed = if opts.seed == 0 {
-        DEFAULT_HASH_SEED
-    } else {
-        opts.seed
-    };
     let mut table = IndexTable::new(left_locs.len(), left_locs.len());
     for (l_idx, &loc) in left_locs.iter().enumerate() {
         let h = hash_row_key(&left[loc.0 as usize], loc.1 as usize, key_cols, seed);
@@ -131,11 +147,16 @@ pub fn diff_batches_with_options(
         }
     }
 
+    let mut right_table = (opts.reject_duplicate_keys && right_locs.len() > 1)
+        .then(|| IndexTable::new(right_locs.len(), 0));
     let (mut matched_left, mut added, mut modified, mut unchanged) =
         (vec![false; left_locs.len()], Vec::new(), Vec::new(), 0usize);
     for (r_idx, &r_loc) in right_locs.iter().enumerate() {
         let rb = &right[r_loc.0 as usize];
         let h = hash_row_key(rb, r_loc.1 as usize, key_cols, seed);
+        if let Some(rt) = right_table.as_mut() {
+            check_right_dup(rt, r_idx, r_loc, h)?;
+        }
         let Some(l_idx) = table.pop_fifo(h, |rep| {
             keys_equal(left, left_locs[rep], right, r_loc, key_cols)
         }) else {
@@ -247,11 +268,7 @@ fn cells_equal(a: &ColumnVector<'_>, ra: usize, b: &ColumnVector<'_>, rb: usize)
         ) if ta == tb && !matches!(ta, LogicalType::Variant) => {
             xa[ra].as_bytes(ba.as_slice()) == xb[rb].as_bytes(bb.as_slice())
         }
-        _ => scalars_cell_equal(
-            &a.slice_row_typed_scalar(ra),
-            &b.slice_row_typed_scalar(rb),
-            0,
-        ),
+        _ => scalars_cell_equal(&a.slice_row_typed_scalar(ra), &b.slice_row_typed_scalar(rb)),
     }
 }
 
@@ -267,49 +284,132 @@ fn scalar_as_decimal(s: &ScalarValue) -> Option<(i128, i8)> {
     }
 }
 
-fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue, depth: usize) -> bool {
-    if depth >= DEFAULT_MAX_DEPTH {
-        return false;
-    }
+fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
+    use alloc::collections::BTreeMap;
     fn var(bytes: &[u8]) -> Option<VariantRef<'_>> {
         decode_variant_framed(bytes).and_then(|(m, v)| VariantRef::decode(m, v))
     }
-    match (a, b) {
-        (ScalarValue::Null, ScalarValue::Null) | (ScalarValue::Absent, ScalarValue::Absent) => true,
-        (ScalarValue::Bool(x), ScalarValue::Bool(y)) => x == y,
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => eq_f64_canonical(*x, *y),
-        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x == y,
-        (ScalarValue::Binary(x), ScalarValue::Binary(y)) => x == y,
-        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => match (var(x), var(y)) {
-            (Some(vx), Some(vy)) => vx.cmp_jq_total(&vy) == Ordering::Equal,
-            _ => x == y,
-        },
-        (ScalarValue::Variant(x), other) | (other, ScalarValue::Variant(x)) => {
-            var(x).is_some_and(|vx| vx.cmp_vs_scalar(other) == Some(Ordering::Equal))
+    let (mut lhs, mut rhs, mut depth) = (a, b, 0usize);
+    let mut stack = Vec::new();
+    loop {
+        if depth >= DEFAULT_MAX_DEPTH {
+            return false;
         }
-        (ScalarValue::List(xs), ScalarValue::List(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| scalars_cell_equal(x, y, depth + 1))
-        }
-        (ScalarValue::Struct(xs), ScalarValue::Struct(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|((kx, vx), (ky, vy))| kx == ky && scalars_cell_equal(vx, vy, depth + 1))
-        }
-        (ScalarValue::Float64(f), other) | (other, ScalarValue::Float64(f)) => {
-            scalar_as_decimal(other)
-                .is_some_and(|(v, s)| cmp_decimal_vs_f64(v, s, *f) == Some(Ordering::Equal))
-        }
-        _ => match (scalar_as_decimal(a), scalar_as_decimal(b)) {
-            (Some((va, sa)), Some((vb, sb))) => {
-                cmp_decimal128_exact(va, sa, vb, sb) == Ordering::Equal
+        match (lhs, rhs) {
+            (ScalarValue::Null, ScalarValue::Null) | (ScalarValue::Absent, ScalarValue::Absent) => {
             }
-            _ => a == b,
-        },
+            (ScalarValue::Bool(x), ScalarValue::Bool(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
+                if !eq_f64_canonical(*x, *y) {
+                    return false;
+                }
+            }
+            (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ScalarValue::Binary(x), ScalarValue::Binary(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (ScalarValue::Date32(x), ScalarValue::Date32(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (
+                ScalarValue::Timestamp64 {
+                    ticks: tx,
+                    unit: ux,
+                    ..
+                },
+                ScalarValue::Timestamp64 {
+                    ticks: ty,
+                    unit: uy,
+                    ..
+                },
+            ) => {
+                if timestamp_to_nanos(*tx, *ux) != timestamp_to_nanos(*ty, *uy) {
+                    return false;
+                }
+            }
+            (ScalarValue::Variant(x), ScalarValue::Variant(y)) => match (var(x), var(y)) {
+                (Some(vx), Some(vy)) if vx.cmp_jq_total(&vy) == Ordering::Equal => {}
+                (None, None) if x == y => {}
+                _ => return false,
+            },
+            (ScalarValue::Variant(x), other) | (other, ScalarValue::Variant(x)) => {
+                if var(x).is_none_or(|vx| vx.cmp_vs_scalar(other) != Some(Ordering::Equal)) {
+                    return false;
+                }
+            }
+            (ScalarValue::List(xs), ScalarValue::List(ys)) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                stack.extend(xs.iter().zip(ys).map(|(x, y)| (x, y, depth + 1)));
+            }
+            (ScalarValue::Struct(xs), ScalarValue::Struct(ys)) => {
+                if xs.len() != ys.len() {
+                    return false;
+                }
+                if xs.iter().zip(ys).all(|((kx, _), (ky, _))| kx == ky) {
+                    stack.extend(
+                        xs.iter()
+                            .zip(ys)
+                            .map(|((_, vx), (_, vy))| (vx, vy, depth + 1)),
+                    );
+                } else {
+                    let mut mx: BTreeMap<&str, Vec<&ScalarValue>> = BTreeMap::new();
+                    let mut my: BTreeMap<&str, Vec<&ScalarValue>> = BTreeMap::new();
+                    for (k, v) in xs {
+                        mx.entry(k.as_ref()).or_default().push(v);
+                    }
+                    for (k, v) in ys {
+                        my.entry(k.as_ref()).or_default().push(v);
+                    }
+                    if mx.len() != my.len() {
+                        return false;
+                    }
+                    for (k, vxs) in mx {
+                        let Some(vys) = my.get(k) else {
+                            return false;
+                        };
+                        if vxs.len() != vys.len() {
+                            return false;
+                        }
+                        stack.extend(
+                            vxs.into_iter()
+                                .zip(vys)
+                                .map(|(vx, &vy)| (vx, vy, depth + 1)),
+                        );
+                    }
+                }
+            }
+            (ScalarValue::Float64(f), other) | (other, ScalarValue::Float64(f)) => {
+                if scalar_as_decimal(other)
+                    .is_none_or(|(v, s)| cmp_decimal_vs_f64(v, s, *f) != Some(Ordering::Equal))
+                {
+                    return false;
+                }
+            }
+            _ => match (scalar_as_decimal(lhs), scalar_as_decimal(rhs)) {
+                (Some((va, sa)), Some((vb, sb)))
+                    if cmp_decimal128_exact(va, sa, vb, sb) == Ordering::Equal => {}
+                (Some(_), Some(_)) => return false,
+                _ if lhs == rhs => {}
+                _ => return false,
+            },
+        }
+        let Some(next) = stack.pop() else {
+            return true;
+        };
+        (lhs, rhs, depth) = next;
     }
 }

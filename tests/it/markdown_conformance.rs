@@ -1123,7 +1123,7 @@ fn outline_tape_preserves_all_roots_of_multiroot_markdown_document() {
         "{report:?}"
     );
     assert!(
-        report.entries.iter().any(|e| e.path == ".section"),
+        report.entries.iter().any(|e| e.path == ".section[0]"),
         "{report:?}"
     );
     assert!(

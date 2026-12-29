@@ -9,8 +9,17 @@ use crate::model::write::format_decimal128;
 
 use super::{OutlineColumn, OutlineKind, OutlineOptions, OutlineReport, sanitize_preview};
 
+const MAX_TYPE_DEPTH: usize = 32;
+
 /// Formats a [`LogicalType`] into a concise human/agent-readable type label.
 pub(crate) fn format_logical_type(ty: &LogicalType) -> String {
+    format_logical_type_depth(ty, 0)
+}
+
+fn format_logical_type_depth(ty: &LogicalType, depth: usize) -> String {
+    if depth >= MAX_TYPE_DEPTH {
+        return String::from("...");
+    }
     match ty {
         LogicalType::Null => String::from("null"),
         LogicalType::Bool => String::from("bool"),
@@ -24,9 +33,11 @@ pub(crate) fn format_logical_type(ty: &LogicalType) -> String {
         LogicalType::Utf8 => String::from("utf8"),
         LogicalType::Binary => String::from("binary"),
         LogicalType::Dict { value_type, .. } => {
-            format!("dict({})", format_logical_type(value_type))
+            format!("dict({})", format_logical_type_depth(value_type, depth + 1))
         }
-        LogicalType::List(inner) => format!("list({})", format_logical_type(inner)),
+        LogicalType::List(inner) => {
+            format!("list({})", format_logical_type_depth(inner, depth + 1))
+        }
         LogicalType::Struct(fs) => format!("struct({})", fs.len()),
         LogicalType::Variant => String::from("variant"),
     }
@@ -69,7 +80,7 @@ impl TableAccum {
     fn new(kept_cols: usize, max_sample_rows: usize) -> Self {
         Self {
             kept_cols,
-            max_rows: max_sample_rows.max(1) as u64,
+            max_rows: max_sample_rows as u64,
             null_counts: alloc::vec![0u64; kept_cols],
             samples: (0..kept_cols).map(|_| Vec::new()).collect(),
             scanned_rows: 0,
@@ -181,7 +192,8 @@ pub fn outline_batches<'a>(
             break;
         }
     }
-    acc.finish(format, names, schema, None)
+    let exact_rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
+    acc.finish(format, names, schema, Some(exact_rows))
 }
 
 /// Streams a `TableSource` with column projection and bounded row sampling (never materializing
@@ -213,4 +225,110 @@ pub fn outline_table_source(
         }
     }
     Ok(acc.finish(format, &names, &schema, exact_rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use alloc::vec;
+
+    use crate::model::columnar::{ColumnData, StringView, ValidityBitmap};
+
+    use super::*;
+
+    #[test]
+    fn format_logical_type_truncates_beyond_max_depth() {
+        let mut list_31 = LogicalType::Int64;
+        for _ in 0..31 {
+            list_31 = LogicalType::List(Box::new(list_31));
+        }
+        let s31 = format_logical_type(&list_31);
+        assert!(s31.contains("int64"), "{s31}");
+        assert!(!s31.contains("..."), "{s31}");
+
+        let mut list_35 = LogicalType::Int64;
+        for _ in 0..35 {
+            list_35 = LogicalType::List(Box::new(list_35));
+        }
+        let s35 = format_logical_type(&list_35);
+        let expected_list = format!("{}...{}", "list(".repeat(32), ")".repeat(32));
+        assert_eq!(s35, expected_list);
+
+        let mut dict_35 = LogicalType::Utf8;
+        for _ in 0..35 {
+            dict_35 = LogicalType::Dict {
+                key_bits: 16,
+                value_type: Box::new(dict_35),
+            };
+        }
+        let d35 = format_logical_type(&dict_35);
+        let expected_dict = format!("{}...{}", "dict(".repeat(32), ")".repeat(32));
+        assert_eq!(d35, expected_dict);
+
+        assert_eq!(format_logical_type_depth(&LogicalType::Int64, 33), "...");
+    }
+
+    #[test]
+    fn outline_batches_reports_exact_record_count_and_sampled_rows() {
+        let names = vec![String::from("id"), String::from("label")];
+        let schema = [LogicalType::Int64, LogicalType::Utf8];
+
+        let mut b1 = VectorBatch::new_with_schema(&schema, 4);
+        if let ColumnData::FlatI64(v) = &mut b1.columns[0].data {
+            v.extend_from_slice(&[10, 20, 30, 40]);
+        }
+        if let ColumnData::StringView { views, .. } = &mut b1.columns[1].data {
+            views.push(StringView::try_new_inline(b"a").unwrap());
+            views.push(StringView::try_new_inline(b"").unwrap());
+            views.push(StringView::try_new_inline(b"b").unwrap());
+            views.push(StringView::try_new_inline(b"c").unwrap());
+        }
+        let mut bm = ValidityBitmap::all_valid(4);
+        bm.set_null(1);
+        b1.columns[1].set_arrow_validity(Some(bm));
+        b1.raw_len = 4;
+
+        let mut b2 = VectorBatch::new_with_schema(&schema, 3);
+        if let ColumnData::FlatI64(v) = &mut b2.columns[0].data {
+            v.extend_from_slice(&[50, 60, 70]);
+        }
+        if let ColumnData::StringView { views, .. } = &mut b2.columns[1].data {
+            views.push(StringView::try_new_inline(b"d").unwrap());
+            views.push(StringView::try_new_inline(b"e").unwrap());
+            views.push(StringView::try_new_inline(b"f").unwrap());
+        }
+        b2.raw_len = 3;
+        // Selection vector leaves 2 logical rows in `b2` (total = 4 + 2 = 6).
+        b2.sel = Some(vec![0, 2]);
+
+        let batches = [b1, b2];
+
+        let sampled_opts = OutlineOptions {
+            max_sample_rows: 3,
+            sample_values: 3,
+            ..Default::default()
+        };
+        let rep = outline_batches("parquet", &names, &schema, &batches, &sampled_opts);
+        assert_eq!(rep.kind, OutlineKind::Table);
+        assert_eq!(rep.record_count, Some(6));
+        assert!(!rep.record_count_partial);
+        assert_eq!(rep.sampled_rows, Some(3));
+        assert_eq!(rep.column_count, Some(2));
+        assert!(rep.truncated);
+        assert_eq!(rep.columns[0].null_count, 0);
+        assert_eq!(rep.columns[0].samples, vec!["10", "20", "30"]);
+        assert_eq!(rep.columns[1].null_count, 1);
+        assert_eq!(rep.columns[1].samples, vec!["\"a\"", "\"b\""]);
+
+        let full_opts = OutlineOptions {
+            max_sample_rows: 10,
+            sample_values: 3,
+            ..Default::default()
+        };
+        let full = outline_batches("parquet", &names, &schema, &batches, &full_opts);
+        assert_eq!(full.record_count, Some(6));
+        assert!(!full.record_count_partial);
+        assert_eq!(full.sampled_rows, None);
+        assert!(!full.truncated);
+    }
 }

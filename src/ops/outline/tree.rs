@@ -6,12 +6,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::pointer::push_seg;
-use crate::model::write::write_json_escaped_str;
-use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape};
+use crate::model::{Node, NodeKind, NodeRole, TreeTape};
 
 use super::{
-    OutlineEntry, OutlineKind, OutlineOptions, OutlineReport, PathStyle, sanitize_preview,
-    truncate_to_utf8_budget,
+    OutlineEntry, OutlineKind, OutlineOptions, OutlineReport, PathStyle, push_json_str,
+    sanitize_preview, truncate_to_utf8_budget,
 };
 
 fn is_ident(s: &str) -> bool {
@@ -21,14 +20,6 @@ fn is_ident(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn push_escaped_key(out: &mut String, key: &str) {
-    let mut buf = Vec::with_capacity(key.len() + 2);
-    write_json_escaped_str(key.as_bytes(), false, &mut buf);
-    if let Ok(s) = core::str::from_utf8(&buf) {
-        out.push_str(s);
-    }
 }
 
 pub(crate) fn root_path(style: PathStyle) -> String {
@@ -52,7 +43,7 @@ pub(crate) fn join_key(parent: &str, key: &str, style: PathStyle) -> String {
             if is_ident(key) {
                 out.push_str(key);
             } else {
-                push_escaped_key(&mut out, key);
+                push_json_str(&mut out, key);
             }
         }
         PathStyle::Sq => {
@@ -61,7 +52,7 @@ pub(crate) fn join_key(parent: &str, key: &str, style: PathStyle) -> String {
             if is_ident(key) {
                 out.push_str(key);
             } else {
-                push_escaped_key(&mut out, key);
+                push_json_str(&mut out, key);
             }
         }
         PathStyle::JsonPointer => {
@@ -175,16 +166,106 @@ fn decode_key_text(tape: &TreeTape<'_>, node: Node, scratch: &mut Vec<u8>) -> St
     }
 }
 
-fn find_doc_root(tape: &TreeTape<'_>) -> Option<usize> {
+#[inline]
+fn is_doc_pi_pair(nodes: &[Node], cur: usize, end: usize) -> bool {
+    let cn = nodes[cur];
+    cn.kind() == Some(NodeKind::String)
+        && cn.role() == Some(NodeRole::Key)
+        && cur + 1 < end
+        && nodes[cur + 1].kind() == Some(NodeKind::Pi)
+}
+
+#[inline]
+fn is_doc_trivia(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        Some(NodeKind::Doctype | NodeKind::Comment | NodeKind::Pi)
+    ) || node.is_ws_only()
+}
+
+enum DocumentRoot {
+    Empty,
+    SingleElement(usize),
+    SemanticDocument,
+    MixedContainer {
+        child_indices: Vec<usize>,
+        total: u64,
+    },
+}
+
+fn inspect_document_root(tape: &TreeTape<'_>, max_children: usize) -> DocumentRoot {
     let nodes = tape.nodes();
-    let root = *nodes.first()?;
+    let end = (nodes[0].n() as usize).min(nodes.len());
+    let mut child_indices = Vec::new();
+    let mut total = 0u64;
+    let mut elem_count = 0usize;
+    let mut pi_count = 0usize;
+    let mut non_ws_text_count = 0usize;
+    let mut other_non_trivia = 0usize;
+    let mut single_elem_idx = None;
+    let mut cur = 1usize;
+    while cur < end {
+        if is_doc_pi_pair(nodes, cur, end) {
+            if child_indices.len() < max_children {
+                child_indices.push(cur + 1);
+            }
+            pi_count += 1;
+            total = total.saturating_add(1);
+            cur += 2;
+            continue;
+        }
+        if child_indices.len() < max_children {
+            child_indices.push(cur);
+        }
+        total = total.saturating_add(1);
+        let cn = nodes[cur];
+        match cn.kind() {
+            Some(NodeKind::Element) => {
+                elem_count += 1;
+                single_elem_idx = Some(cur);
+            }
+            Some(NodeKind::Pi) => {
+                pi_count += 1;
+            }
+            Some(NodeKind::Text) if !cn.is_ws_only() => {
+                non_ws_text_count += 1;
+            }
+            _ if !is_doc_trivia(cn) => {
+                other_non_trivia += 1;
+            }
+            _ => {}
+        }
+        cur = tape.next_sibling(cur);
+    }
+    let has_other_content = non_ws_text_count > 0 || other_non_trivia > 0;
+    if elem_count == 0 && pi_count == 0 && !has_other_content {
+        DocumentRoot::Empty
+    } else if let Some(elem_idx) = single_elem_idx
+        && elem_count == 1
+        && !has_other_content
+    {
+        DocumentRoot::SingleElement(elem_idx)
+    } else if (elem_count >= 2 && pi_count == 0 && !has_other_content)
+        || (elem_count == 0 && non_ws_text_count > 0 && pi_count == 0 && other_non_trivia == 0)
+    {
+        DocumentRoot::SemanticDocument
+    } else {
+        DocumentRoot::MixedContainer {
+            child_indices,
+            total,
+        }
+    }
+}
+
+fn find_doc_root(tape: &TreeTape<'_>) -> Option<usize> {
+    let root = *tape.nodes().first()?;
     if root.kind() != Some(NodeKind::Document) {
         return Some(0);
     }
-    match tape.doc_element_roots(0) {
-        DocElemRoots::Single(el) => Some(el),
-        DocElemRoots::Multi => Some(0),
-        DocElemRoots::Empty => None,
+    match inspect_document_root(tape, 0) {
+        DocumentRoot::Empty => None,
+        DocumentRoot::SingleElement(elem_idx) => Some(elem_idx),
+        DocumentRoot::SemanticDocument | DocumentRoot::MixedContainer { .. } => Some(0),
     }
 }
 
@@ -357,18 +438,80 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
     let max_children_per_container = (budget / 16).clamp(8, 256);
 
     let root_node = nodes[root_idx];
-    let root_kind = String::from(node_type_name(root_node));
+    let mut root_kind = String::from(node_type_name(root_node));
     let mut entries = Vec::new();
     let mut queue = VecDeque::new();
     let mut scratch = Vec::new();
     let mut omitted = 0u64;
     let mut truncated = false;
 
-    queue.push_back(QueueItem {
-        idx: root_idx,
-        path: root_path(opts.path_style),
-        depth: 0,
-    });
+    if root_node.kind() == Some(NodeKind::Document) {
+        match inspect_document_root(tape, max_children_per_container) {
+            DocumentRoot::Empty => {}
+            DocumentRoot::SingleElement(elem_idx) => {
+                root_kind = String::from(node_type_name(nodes[elem_idx]));
+                queue.push_back(QueueItem {
+                    idx: elem_idx,
+                    path: root_path(opts.path_style),
+                    depth: 0,
+                });
+            }
+            DocumentRoot::SemanticDocument => {
+                queue.push_back(QueueItem {
+                    idx: 0,
+                    path: root_path(opts.path_style),
+                    depth: 0,
+                });
+            }
+            DocumentRoot::MixedContainer {
+                child_indices,
+                total,
+            } => {
+                let root_p = root_path(opts.path_style);
+                let mut doc_omitted = 0u64;
+                let depth_allowed = opts.max_depth.is_none_or(|md| 0 < md);
+                if depth_allowed {
+                    let mut pushed = 0u64;
+                    for (shown, cidx) in child_indices.into_iter().enumerate() {
+                        if entries.len() + queue.len() + 1 >= max_entries {
+                            truncated = true;
+                            break;
+                        }
+                        queue.push_back(QueueItem {
+                            idx: cidx,
+                            path: join_index(&root_p, shown, opts.path_style),
+                            depth: 1,
+                        });
+                        pushed += 1;
+                    }
+                    if pushed < total {
+                        doc_omitted = total.saturating_sub(pushed);
+                        truncated = true;
+                    }
+                    omitted = omitted.saturating_add(doc_omitted);
+                } else if total > 0 {
+                    doc_omitted = total;
+                    omitted = omitted.saturating_add(total);
+                    truncated = true;
+                }
+                entries.push(OutlineEntry {
+                    path: root_p,
+                    depth: 0,
+                    value_type: root_kind.clone(),
+                    count: Some(total),
+                    preview: None,
+                    samples: Vec::new(),
+                    omitted_children: doc_omitted,
+                });
+            }
+        }
+    } else {
+        queue.push_back(QueueItem {
+            idx: root_idx,
+            path: root_path(opts.path_style),
+            depth: 0,
+        });
+    }
 
     while let Some(item) = queue.pop_front() {
         if entries.len() >= max_entries {
@@ -465,7 +608,8 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                         path: join_index(&item.path, fc_idx, opts.path_style),
                         depth: item.depth + 1,
                     });
-                    entry_omitted = total.saturating_sub(1);
+                    let shown = 1u64.saturating_add(samples.len() as u64);
+                    entry_omitted = total.saturating_sub(shown);
                     if entry_omitted > 0 {
                         truncated = true;
                         omitted = omitted.saturating_add(entry_omitted);
@@ -511,21 +655,26 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     )
                 });
                 if depth_allowed {
-                    let mut seen_tags: BTreeMap<String, usize> = BTreeMap::new();
-                    for (shown, (name, cidx)) in children.into_iter().enumerate() {
+                    let mut tag_totals: BTreeMap<&str, usize> = BTreeMap::new();
+                    for (name, _) in &children {
+                        *tag_totals.entry(name.as_str()).or_insert(0) += 1;
+                    }
+                    let mut seen_tags: BTreeMap<&str, usize> = BTreeMap::new();
+                    for (shown, (name, cidx)) in children.iter().enumerate() {
                         if entries.len() + queue.len() + 1 >= max_entries {
                             entry_omitted = total.saturating_sub(shown as u64);
                             truncated = true;
                             break;
                         }
-                        let seen = seen_tags.entry(name.clone()).or_insert(0);
-                        let mut cpath = join_key(&item.path, &name, opts.path_style);
-                        if *seen > 0 {
+                        let is_repeated = tag_totals.get(name.as_str()).is_some_and(|&c| c > 1);
+                        let seen = seen_tags.entry(name.as_str()).or_insert(0);
+                        let mut cpath = join_key(&item.path, name, opts.path_style);
+                        if is_repeated {
                             cpath = join_index(&cpath, *seen, opts.path_style);
                         }
                         *seen += 1;
                         queue.push_back(QueueItem {
-                            idx: cidx,
+                            idx: *cidx,
                             path: cpath,
                             depth: item.depth + 1,
                         });
@@ -614,6 +763,7 @@ pub fn outline_tapes(format: &str, tapes: &[TreeTape<'_>], opts: &OutlineOptions
 struct FieldStat {
     types: Vec<&'static str>,
     count: u64,
+    last_doc: u64,
     samples: Vec<String>,
 }
 
@@ -621,7 +771,9 @@ pub(crate) struct StreamMerger {
     fields: BTreeMap<String, FieldStat>,
     omitted_keys: BTreeSet<String>,
     omitted_overflow: bool,
+    doc_seq: u64,
     root_types: Vec<&'static str>,
+    root_samples: Vec<String>,
     max_fields: usize,
     scratch: Vec<u8>,
 }
@@ -633,13 +785,17 @@ impl StreamMerger {
             fields: BTreeMap::new(),
             omitted_keys: BTreeSet::new(),
             omitted_overflow: false,
+            doc_seq: 0,
             root_types: Vec::new(),
+            root_samples: Vec::new(),
             max_fields,
             scratch: Vec::new(),
         }
     }
 
     pub(crate) fn observe(&mut self, tape: &TreeTape<'_>, opts: &OutlineOptions) {
+        self.doc_seq = self.doc_seq.saturating_add(1);
+        let doc_seq = self.doc_seq;
         let nodes = tape.nodes();
         let Some(root_idx) = find_doc_root(tape) else {
             return;
@@ -650,6 +806,13 @@ impl StreamMerger {
             self.root_types.push(rt);
         }
         if root.kind() != Some(NodeKind::Object) {
+            if self.root_samples.len() < opts.sample_values
+                && let Some(pv) =
+                    scalar_preview(tape, root_idx, opts.max_preview_bytes, &mut self.scratch)
+                && !self.root_samples.contains(&pv)
+            {
+                self.root_samples.push(pv);
+            }
             return;
         }
         let end = root_idx.saturating_add(root.n() as usize).min(nodes.len());
@@ -668,42 +831,29 @@ impl StreamMerger {
             } else {
                 None
             };
-            let existing = if let Some(rk) = raw_key {
-                self.fields.get_mut(rk)
-            } else {
-                let decoded = decode_key_text(tape, kn, &mut self.scratch);
-                if self.fields.contains_key(&decoded) {
-                    self.fields.get_mut(&decoded)
-                } else if self.fields.len() >= self.max_fields {
-                    if self.omitted_keys.len() < self.max_fields {
-                        self.omitted_keys.insert(decoded);
-                    } else {
-                        self.omitted_overflow = true;
+            let key: alloc::borrow::Cow<'_, str> = raw_key.map_or_else(
+                || alloc::borrow::Cow::Owned(decode_key_text(tape, kn, &mut self.scratch)),
+                alloc::borrow::Cow::Borrowed,
+            );
+            let st = if let Some(existing) = self.fields.get_mut(key.as_ref()) {
+                existing
+            } else if self.fields.len() >= self.max_fields {
+                if self.omitted_keys.len() < self.max_fields {
+                    if !self.omitted_keys.contains(key.as_ref()) {
+                        self.omitted_keys.insert(key.into_owned());
                     }
-                    ki = tape.next_sibling(vi);
-                    continue;
-                } else {
-                    Some(self.fields.entry(decoded).or_default())
+                } else if !self.omitted_keys.contains(key.as_ref()) {
+                    self.omitted_overflow = true;
                 }
-            };
-            let st = if let Some(s) = existing {
-                s
+                ki = tape.next_sibling(vi);
+                continue;
             } else {
-                let rk = raw_key.unwrap_or("");
-                if self.fields.len() >= self.max_fields {
-                    if self.omitted_keys.len() < self.max_fields {
-                        if !self.omitted_keys.contains(rk) {
-                            self.omitted_keys.insert(String::from(rk));
-                        }
-                    } else {
-                        self.omitted_overflow = true;
-                    }
-                    ki = tape.next_sibling(vi);
-                    continue;
-                }
-                self.fields.entry(String::from(rk)).or_default()
+                self.fields.entry(key.into_owned()).or_default()
             };
-            st.count += 1;
+            if st.last_doc != doc_seq {
+                st.last_doc = doc_seq;
+                st.count += 1;
+            }
             let ty = node_type_name(nodes[vi]);
             if !st.types.contains(&ty) && st.types.len() < 4 {
                 st.types.push(ty);
@@ -726,7 +876,8 @@ impl StreamMerger {
         truncated: bool,
         opts: &OutlineOptions,
     ) -> OutlineReport {
-        let omitted_fields = self.omitted_keys.len() as u64;
+        let omitted_fields =
+            (self.omitted_keys.len() as u64).saturating_add(u64::from(self.omitted_overflow));
         let root_type = if self.root_types.is_empty() {
             String::from("empty")
         } else {
@@ -734,14 +885,15 @@ impl StreamMerger {
         };
         let mut entries = Vec::with_capacity(self.fields.len() + 1);
         let root_p = root_path(opts.path_style);
-        if !self.fields.is_empty() {
+        if !self.fields.is_empty() || !self.root_samples.is_empty() {
             entries.push(OutlineEntry {
                 path: root_p.clone(),
                 depth: 0,
                 value_type: root_type.clone(),
-                count: Some((self.fields.len() as u64) + omitted_fields),
+                count: (!self.fields.is_empty())
+                    .then_some((self.fields.len() as u64).saturating_add(omitted_fields)),
                 preview: None,
-                samples: Vec::new(),
+                samples: self.root_samples,
                 omitted_children: omitted_fields,
             });
             for (k, st) in self.fields {
@@ -768,7 +920,7 @@ impl StreamMerger {
             entries,
             columns: Vec::new(),
             omitted: omitted_fields,
-            truncated: truncated || omitted_fields > 0 || self.omitted_overflow,
+            truncated: truncated || omitted_fields > 0,
         }
     }
 }

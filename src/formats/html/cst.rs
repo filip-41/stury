@@ -392,7 +392,7 @@ impl CstEditDriver for HtmlCstAdapter {
     }
 
     fn patch_caps(&self) -> u8 {
-        patch_caps::SPECIAL_SEG
+        patch_caps::SPECIAL_SEG | patch_caps::MULTI_STEP
     }
 
     fn is_virtual_leaf_seg(&self, seg: &str) -> bool {

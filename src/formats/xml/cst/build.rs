@@ -16,9 +16,9 @@ use super::{
 use crate::model::cst::driver::ValueSpec as VS;
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    clone_subtree, clone_trivia, clone_trivia_self, detect_newline_with_ancestors,
-    ensure_trailing_nl, has_comment, push_indent_trivia, shift_interior_lines,
-    strip_trailing_hws_len,
+    canonical_decimal, clone_subtree, clone_trivia, clone_trivia_self,
+    detect_newline_with_ancestors, ensure_trailing_nl, has_comment, push_indent_trivia,
+    shift_interior_lines, strip_trailing_hws_len,
 };
 use crate::model::cst::layout::{EditError as EE, QuoteStyle};
 use crate::model::cst::source::SourceBuf;
@@ -98,6 +98,9 @@ pub(crate) fn format_xml_scalar_bytes(value: &VS) -> Result<Vec<u8>, EE> {
         VS::Int(n) => out.extend_from_slice(format!("{n}").as_bytes()),
         VS::Float(f) if f.is_finite() => out.extend_from_slice(format!("{f}").as_bytes()),
         VS::String(s) => escape_xml_text(s, &mut out)?,
+        VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => {
+            out.extend_from_slice(raw.as_bytes());
+        }
         _ => return Err(EE::UnspellableValue),
     }
     Ok(out)
@@ -257,6 +260,11 @@ pub(crate) fn build_xml_element(
             build_element_with_body(ed, name, flags, body, lead, &[], &[], trail)
         }
         VS::Array(_) => Err(EE::UnspellableValue),
+        VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => {
+            let tok = ed.synth_tok(TK::TEXT, 0, raw.as_bytes(), &[], &[])?;
+            let body = vec![ed.synth_node(SK::XML_TEXT, 0, 0, &[tok])?];
+            build_element_with_body(ed, name, flags, body, lead, &[], &[], trail)
+        }
         VS::Raw(raw) => {
             let parsed = parse_raw_xml_body(raw, scope, depth, ctx.preserve_space)?;
             let wrapper = root_element(&parsed).ok_or(EE::SyntaxError)?;

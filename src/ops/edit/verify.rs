@@ -67,11 +67,24 @@ pub fn verify_commit(
     };
     let has_typed = edited_tape.nodes().iter().any(|n| is_typed(n.kind()))
         || reparsed_tape.nodes().iter().any(|n| is_typed(n.kind()));
-    if has_typed
-        && crate::ops::diff::DiffValue::from_tape(&edited_tape, 0)
-            == crate::ops::diff::DiffValue::from_tape(&reparsed_tape, 0)
-    {
-        return Ok(());
+    if has_typed {
+        let ev = crate::ops::diff::from_tape_depth(
+            &edited_tape,
+            0,
+            0,
+            crate::ops::diff::DEFAULT_MAX_DEPTH,
+        )
+        .map_err(|()| EditError::InvalidResult)?;
+        let rv = crate::ops::diff::from_tape_depth(
+            &reparsed_tape,
+            0,
+            0,
+            crate::ops::diff::DEFAULT_MAX_DEPTH,
+        )
+        .map_err(|()| EditError::InvalidResult)?;
+        if ev == rv {
+            return Ok(());
+        }
     }
     if !cross_spec {
         return Err(EditError::InvalidResult);
@@ -212,7 +225,7 @@ fn tapes_semantically_equal_mode(
                     }
                     if a_key {
                         stack.push((ca, cb));
-                        (ca, cb) = (ca + 1, cb + 1);
+                        (ca, cb) = (next_tape_sibling(a, ca), next_tape_sibling(b, cb));
                     }
                     stack.push((ca, cb));
                     (ca, cb) = (next_tape_sibling(a, ca), next_tape_sibling(b, cb));

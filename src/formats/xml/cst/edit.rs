@@ -40,7 +40,7 @@ use crate::model::cst::driver::{
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
-    apply_hoisted_comment, check_depth_limit, clone_subtree, clone_trivia_self,
+    apply_hoisted_comment, canonical_decimal, check_depth_limit, clone_subtree, clone_trivia_self,
     compute_hoisted_comment, delete_entry_simple, detect_newline_with_ancestors, is_noop_move,
     make_indent_step, move_slot_in_parent, node_outer_trivia, node_parent_and_slot,
     push_indent_trivia, render_subtree_doc, resolve_position_in_slots, splice_reordered_slots,
@@ -137,8 +137,12 @@ impl CstEditDriver for XmlCstAdapter {
         if let Some(attr) = target.as_node().filter(|&n| tree.is_kind(n, SK::XML_ATTR)) {
             return set_attr_node_value(tree, attr, &value);
         }
-        if let VS::Raw(raw) = value {
-            return self.replace_raw(tree, target, &raw);
+        let is_canon_dec =
+            matches!(&value, VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some());
+        if let VS::Raw(raw) = &value
+            && !is_canon_dec
+        {
+            return self.replace_raw(tree, target, raw);
         }
         let elem = resolve_element_node(tree, target)?;
         if let VS::Array(items) = value {
@@ -148,7 +152,7 @@ impl CstEditDriver for XmlCstAdapter {
             let raw = render_xml_spec_string(elem_tag_str(tree, elem)?, &value)?;
             return self.replace_raw(tree, target, &raw);
         }
-        if value.is_scalar() {
+        if value.is_scalar() || is_canon_dec {
             let escaped =
                 format_xml_scalar_for_text(&value, XmlElement::has_xml_space_preserve(tree, elem))?;
             if matches!(value, VS::Null) {
@@ -388,6 +392,7 @@ fn validate_value_spec(v: &VS, sc: &EffectiveNsScope, depth: usize, pres: bool) 
         VS::Null | VS::Bool(_) | VS::Int(_) => Ok(()),
         VS::Float(f) if f.is_finite() => Ok(()),
         VS::String(s) if s.chars().all(is_xml_char) => Ok(()),
+        VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => Ok(()),
         VS::Raw(raw) => parse_raw_xml_body(raw, sc, depth, pres).map(|_| ()),
         VS::Object(sub) => validate_object_members_spec(sub, sc, depth + 1, pres),
         _ => Err(EE::UnspellableValue),
@@ -859,7 +864,7 @@ fn xml_spec_has_special_keys(val: &VS) -> bool {
 
 fn xml_spec_scalar_str(val: &VS) -> Result<String, EE> {
     match val {
-        VS::String(s) | VS::Raw(s) => Ok(s.clone()),
+        VS::String(s) => Ok(s.clone()),
         VS::Float(f) if *f == 0.0 => Ok(String::from("0")),
         _ => String::from_utf8(super::build::format_xml_scalar_bytes(val)?)
             .map_err(|_| EE::UnspellableValue),
@@ -1127,5 +1132,29 @@ mod tests {
         assert!(drv.validate_bytes(b"<root><a></root>").is_err());
         assert!(drv.validate_bytes(b"<a:root/>").is_err());
         assert!(drv.validate_bytes(b"<root a=\"1\" a=\"2\"/>").is_err());
+    }
+
+    #[test]
+    fn xml_spec_scalar_str_accepts_canonical_decimal_and_rejects_raw_markup() {
+        assert_eq!(
+            xml_spec_scalar_str(&VS::Raw(String::from("123.4500"))).unwrap(),
+            "123.4500"
+        );
+        assert_eq!(
+            xml_spec_scalar_str(&VS::Raw(String::from("-0.001e+2"))).unwrap(),
+            "-0.001e+2"
+        );
+        assert_eq!(
+            xml_spec_scalar_str(&VS::String(String::from("<ok>"))).unwrap(),
+            "<ok>"
+        );
+        assert!(matches!(
+            xml_spec_scalar_str(&VS::Raw(String::from("<bad>"))),
+            Err(EE::UnspellableValue)
+        ));
+        assert!(matches!(
+            xml_spec_scalar_str(&VS::Raw(String::from("not-a-decimal"))),
+            Err(EE::UnspellableValue)
+        ));
     }
 }
