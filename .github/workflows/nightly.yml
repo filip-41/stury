@@ -138,3 +138,49 @@ jobs:
           set -euo pipefail
           cargo build --target wasm32-wasip1 --bin stury --profile release-cli
           node playground/check.mjs
+
+  xml-conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nightly-xml-conformance
+      - name: Fetch and run W3C XML Conformance Test Suite
+        env:
+          STURY_REQUIRE_XML_CONFORMANCE: "1"
+        run: |
+          set -euo pipefail
+          python3 tests/fixtures/xml-conformance/fetch.py
+          cargo test --release --test it -- xml_w3c_conformance_suite
+
+  diff-harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: nightly-diff-harness
+      - name: Install external differential oracles
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxml2-utils python3-venv
+          curl -fsSL https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 -o "$HOME/.local/bin/jq"
+          chmod +x "$HOME/.local/bin/jq"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          python3 -m venv .venv-diff
+          .venv-diff/bin/pip install -q pyyaml cbor2 tomli-w
+      - name: Build release CLI and run differential harness
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cargo build --release --bin stury
+          .venv-diff/bin/python tools/diff_harness/run.py --bin target/release/stury --cases 50 --seed 42

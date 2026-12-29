@@ -22,8 +22,8 @@ const inferred = schema.infer('{"id":1,"name":"ada"}');
 ## Build & Optimize
 
 ```sh
-RUSTFLAGS="-C target-feature=+simd128" npm run build:core
-RUSTFLAGS="-C target-feature=+simd128" npm run build:all
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" npm run build:core
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" npm run build:all
 wasm-opt -O2 --skip-pass=memory-packing pkg/stury_wasm_bg.wasm -o pkg/stury_wasm_bg.wasm
 ```
 

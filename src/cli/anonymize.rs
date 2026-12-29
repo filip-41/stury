@@ -462,5 +462,6 @@ fn map_anon_err(e: AnonymizeError) -> CliError {
         | AnonymizeError::BudgetExceeded(_) => {
             CliError::with_code(EXIT_RUNTIME, format!("stury: {e}"))
         }
+        _ => CliError::with_code(EXIT_RUNTIME, format!("stury: {e}")),
     }
 }

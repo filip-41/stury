@@ -4051,4 +4051,54 @@ mod tests {
             desc.chars().count()
         );
     }
+
+    #[test]
+    fn mcp_http_rejects_smuggling_overflow_and_bad_origin() {
+        let srv = Mutex::new(ServerState::new(&CliOptions::default()));
+        let send = |raw: &[u8]| -> String {
+            let mut out = Vec::new();
+            handle_mcp_http_io(&srv, raw, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+
+        // Cross-origin Origin header must be rejected with 403.
+        let r_origin = send(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_origin.starts_with("HTTP/1.1 403 Forbidden"), "{r_origin}");
+
+        // Conflicting Content-Length headers must be rejected with 400.
+        let r_dup_cl = send(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}",
+        );
+        assert!(
+            r_dup_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "{r_dup_cl}"
+        );
+
+        // Overflowing Content-Length must be rejected with 400.
+        let r_ovf = send(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 999999999999999999999999\r\n\r\n{}",
+        );
+        assert!(r_ovf.starts_with("HTTP/1.1 400 Bad Request"), "{r_ovf}");
+
+        // Transfer-Encoding: chunked combined with Content-Length must be rejected (request smuggling).
+        let r_cl_te = send(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(
+            r_cl_te.starts_with("HTTP/1.1 400 Bad Request")
+                || r_cl_te.starts_with("HTTP/1.1 501 Not Implemented"),
+            "{r_cl_te}"
+        );
+
+        // Invalid UTF-8 JSON body must fail cleanly without panicking.
+        let r_utf8 = send(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc",
+        );
+        assert!(
+            r_utf8.starts_with("HTTP/1.1 400 Bad Request") || r_utf8.contains("-32700"),
+            "{r_utf8}"
+        );
+    }
 }

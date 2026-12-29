@@ -229,13 +229,15 @@ jobs:
             cp "target/${TARGET}/release/stury_c.lib" build/capi/stury_c.lib || true
           elif [ "$RUNNER_OS" = macOS ]; then
             strip -x build/stury
-            cp "target/${TARGET}/release/libstury_c.dylib" build/capi/libstury_c.dylib
+            cp "target/${TARGET}/release/libstury_c.dylib" build/capi/libstury_c.1.dylib
+            ln -sf libstury_c.1.dylib build/capi/libstury_c.dylib
             cp "target/${TARGET}/release/libstury_c.a" build/capi/libstury_c.a
           else
             strip build/stury
             cp "target/${TARGET}/release/libstury_c.a" build/capi/libstury_c.a
             if [ -f "target/${TARGET}/release/libstury_c.so" ]; then
-              cp "target/${TARGET}/release/libstury_c.so" build/capi/libstury_c.so
+              cp "target/${TARGET}/release/libstury_c.so" build/capi/libstury_c.so.1
+              ln -sf libstury_c.so.1 build/capi/libstury_c.so
             fi
           fi
       - name: Sign and notarize macOS binaries
@@ -260,7 +262,7 @@ jobs:
           done
 
           ver="${VERSION#v}"
-          dylib="build/capi/libstury_c.dylib"
+          dylib="build/capi/libstury_c.1.dylib"
 
           sign_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/stury-sign.XXXXXX")
           keychain="$sign_dir/signing.keychain-db"
@@ -324,7 +326,7 @@ jobs:
           else
             if [ "${{ matrix.name }}" = "macos-x86_64" ]; then
               file build/stury | grep -q x86_64
-              file build/capi/libstury_c.dylib | grep -q x86_64
+              file build/capi/libstury_c.1.dylib | grep -q x86_64
             fi
             py=python3
             [ "$RUNNER_OS" != Windows ] || py=python
@@ -425,6 +427,56 @@ jobs:
           name: wasm
           path: |
             stury-*-wasm32-wasip1.wasm*
+
+  build-wasm-pkg:
+    needs: [passed, gate]
+    if: >-
+      !cancelled() && needs.passed.result == 'success' &&
+      (needs.gate.result == 'success' || (needs.gate.result == 'skipped' && needs.passed.outputs.ci != 'none'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.passed.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.passed.outputs.ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-wasm-pkg
+          workspaces: bindings/wasm
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: wasm-pack
+      - name: Build, optimize, test, and pack @stury/wasm
+        working-directory: bindings/wasm
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+simd128
+          STURY_WASM_REQUIRE_BUILT: "1"
+        run: |
+          set -euo pipefail
+          npm run build:core
+          npm run build:all
+          if command -v wasm-opt >/dev/null 2>&1; then
+            wasm-opt -O2 --skip-pass=memory-packing pkg/stury_wasm_bg.wasm -o pkg/stury_wasm_bg.wasm
+            wasm-opt -O2 --skip-pass=memory-packing pkg-all/stury_wasm_bg.wasm -o pkg-all/stury_wasm_bg.wasm
+          fi
+          node test/smoke.mjs
+          ver="${VERSION#v}"
+          mkdir -p ../../dist-wasm-pkg
+          npm pack --pack-destination ../../dist-wasm-pkg
+          mv ../../dist-wasm-pkg/*.tgz "../../dist-wasm-pkg/stury-wasm-${ver}.tgz"
+          (cd ../../dist-wasm-pkg && sha256sum "stury-wasm-${ver}.tgz" > "stury-wasm-${ver}.tgz.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wasm-pkg
+          path: dist-wasm-pkg/
 
   build-python:
     needs: [passed, gate]
@@ -621,8 +673,8 @@ jobs:
           path: wheels-pyodide/
 
   release:
-    needs: [passed, build-cli, build-wasm, build-python, build-pyodide]
-    if: ${{ !cancelled() && needs.build-cli.result == 'success' && needs.build-wasm.result == 'success' && needs.build-python.result == 'success' }}
+    needs: [passed, build-cli, build-wasm, build-wasm-pkg, build-python, build-pyodide]
+    if: ${{ !cancelled() && needs.build-cli.result == 'success' && needs.build-wasm.result == 'success' && needs.build-wasm-pkg.result == 'success' && needs.build-python.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -675,7 +727,7 @@ jobs:
           set -euo pipefail
           cd dist
           rm -f SHA256SUMS.txt
-          for f in *.tar.gz *.zip *.deb *.rpm *.apk *.wasm *.whl; do
+          for f in *.tar.gz *.tgz *.zip *.deb *.rpm *.apk *.wasm *.whl; do
             [ -f "$f" ] || continue
             sha256sum "$f" >> SHA256SUMS.txt
           done
@@ -685,6 +737,7 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.tgz
             dist/*.zip
             dist/*.deb
             dist/*.rpm

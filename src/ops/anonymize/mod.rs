@@ -406,6 +406,7 @@ impl AnonymizeReport {
 
 /// Errors returned by `ops::anonymize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnonymizeError {
     /// Empty or malformed key material.
     InvalidKey(String),

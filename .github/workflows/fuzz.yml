@@ -64,6 +64,15 @@ jobs:
               dbsty::8192
               compress::16384
               cursor_serde:json:8192
+          - shard: new-formats-and-ops
+            specs: >-
+              sqlite_parse:sqlite:65536
+              orc_parse:orc:65536
+              avro_parse:avro:65536
+              protobuf_parse:protobuf:32768
+              markdown_parse:markdown:32768
+              logfmt_parse:logfmt:32768
+              join_and_ops:sql:16384
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
@@ -134,6 +143,13 @@ jobs:
             schema|write_and_escape|writers_transcode|cursor_serde) dict="json"; maxlen="8192" ;;
             cst_roundtrip_and_edit|diff_merge|config_cst_edit) dict="cst"; maxlen="8192" ;;
             compress) maxlen="16384" ;;
+            sqlite_parse) dict="sqlite"; maxlen="65536" ;;
+            orc_parse) dict="orc"; maxlen="65536" ;;
+            avro_parse) dict="avro"; maxlen="65536" ;;
+            protobuf_parse) dict="protobuf"; maxlen="32768" ;;
+            markdown_parse) dict="markdown"; maxlen="32768" ;;
+            logfmt_parse) dict="logfmt"; maxlen="32768" ;;
+            join_and_ops) dict="sql"; maxlen="16384" ;;
           esac
           args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
           if [ -n "$dict" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then

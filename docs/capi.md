@@ -38,7 +38,7 @@ cc -std=c99 -Wall -Wextra -Werror -pedantic \
    -o app
 ```
 
-For static linking, define `-DSTURY_STATIC` when compiling C sources and link `libstury_c.a` (or `stury_c.lib` on Windows) plus platform system libraries. On Windows DLL builds, `bindings/c/stury.def` lists all exported symbols.
+For static linking, define `-DSTURY_STATIC` when compiling C sources and link `libstury_c.a` (or `stury_c.lib` on Windows) plus platform system libraries. On Windows DLL builds, `bindings/c/stury.def` lists all exported symbols. Shared libraries ship with versioned SONAMEs (`libstury_c.so.1` on Unix with `libstury_c.so -> libstury_c.so.1`, and `@rpath/libstury_c.1.dylib` on macOS with `libstury_c.dylib -> libstury_c.1.dylib`).
 
 ## Types, constants, and enumerations
 

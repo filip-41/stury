@@ -3,33 +3,45 @@
 //! `stury` provides:
 //! - **Unified top-level facade** (`stury::*`): `sniff`, `validate`,
 //!   `convert`, `edit`, and `diff` across all enabled formats.
-//! - **Core data formats**: **JSON / NDJSON / JSONC / JSON5 / RFC 7464** (`formats::json`),
-//!   **CSV / TSV** (`formats::csv`), **Apache Parquet** (`formats::parquet`, with Page Index,
-//!   Bloom-filter pruning, coalesced [`host::ReadAt`] fetches, and VARIANT v1), **Apache Arrow
-//!   IPC** (`formats::arrow`), **CBOR** (`formats::cbor`), **MessagePack** (`formats::msgpack`),
-//!   and non-draining format/encoding sniffer (`formats::detect`).
+//! - **Core data formats (30 total)**: **JSON / NDJSON / JSONC / JSON5 / RFC 7464**
+//!   (`formats::json`), **logfmt / CLF / Combined logs** (`formats::logfmt`), **CSV / TSV**
+//!   (`formats::csv`), **Apache Parquet** (`formats::parquet`, with Page Index, Bloom-filter
+//!   pruning, coalesced [`host::ReadAt`] fetches, and VARIANT v1), **Apache ORC v0.12**
+//!   (`formats::orc`, RLEv1/v2, dictionary strings, and stripe zone-map pruning), **Apache Avro
+//!   1.11.1 OCF** (`formats::avro`), **Apache Arrow IPC** (`formats::arrow`), **SQLite 3**
+//!   (`formats::sqlite`, read-only B-tree page reader), **CBOR** (`formats::cbor`),
+//!   **MessagePack** (`formats::msgpack`), **Protobuf / Textproto** (`formats::protobuf`,
+//!   proto2/proto3 schema, binary wire, and lossless TextFormat CST), and non-draining
+//!   format/encoding sniffer (`formats::detect`).
 //! - **Markup, config & spreadsheet formats**: **YAML** (`formats::yaml`), **XML**
-//!   (`formats::xml`), **HTML5** (`formats::html`, with streaming serializer), **TOML 1.0/1.1**
-//!   (`formats::toml`), **HCL** (`formats::hcl`), **INI** (`formats::ini`), **Dotenv**
-//!   (`formats::dotenv`), **Java `.properties`** (`formats::properties`), **Lua tables**
+//!   (`formats::xml`), **HTML5** (`formats::html`, with streaming serializer and `ops::html_rewrite`),
+//!   **Markdown** (`formats::markdown`, CommonMark/GFM SIMD core with relational SQL views),
+//!   **TOML 1.0/1.1** (`formats::toml`), **HCL** (`formats::hcl`), **INI** (`formats::ini`),
+//!   **Dotenv** (`formats::dotenv`), **Java `.properties`** (`formats::properties`), **Lua tables**
 //!   (`formats::lua`), and **Excel/ODS workbooks** (`formats::sheet`, streaming reader, formula
 //!   engine, and surgical OOXML/ODS writeback).
-//! - **Lossless CST editing & semantic diff/merge** (`ops::edit`, `ops::diff`): byte-preserving
-//!   comment/style-aware edits across JSON, JSONC, JSON5, YAML, XML, TOML, HCL, INI, Dotenv,
-//!   `.properties`, and Lua, plus primary-key columnar & cross-format semantic `diff` and guarded
-//!   3-way `merge`.
+//! - **Lossless CST editing, diff/merge & agent/privacy ops** (`ops::edit`, `ops::diff`,
+//!   `ops::outline`, `ops::anonymize`, `ops::synth`): byte-preserving comment/style-aware edits
+//!   across JSON, JSONC, JSON5, YAML, XML, HTML5, TOML, HCL, INI, Dotenv, `.properties`, Lua, and
+//!   Textproto; primary-key columnar & cross-format semantic `diff` and guarded 3-way `merge`;
+//!   budget-bounded structural `outline` summaries; keyed deterministic `anonymize`
+//!   pseudonymization; and schema/sketch-driven `synth` synthetic data generation.
 //! - **Native storage & schemas** (`formats::sty`, `ops::store`, `ops::schema`): `.sty`
-//!   (`STYF v1.0`) Vortex-encoded columnar container with VARIANT auto-shredding and optional
-//!   lossless CST slabs; `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore with CoW B+Tree
-//!   primary/secondary indexes and `.sidx` BM25F/trigram search indexes; and the 3-tier Schema
-//!   Engine (JSON Schema Draft-04/07/2019-09/2020-12, XSD 1.0, SQL DDL, 0%-FP subsumption,
-//!   structural impact/migration planning, 2-pass MDL inference, and multi-target codegen).
+//!   (`STYF v1.0`, experimental) columnar container with VARIANT auto-shredding and optional
+//!   lossless CST slabs; `.dbsty/` (experimental) single-writer VLog/WAL/MVCC indexed filestore
+//!   with CoW B+Tree primary/secondary indexes and `.sidx` BM25F/trigram search indexes; and the
+//!   3-tier Schema Engine (JSON Schema Draft-04/06/07/2019-09/2020-12, XSD 1.0, XML DTD, SQL DDL,
+//!   0%-FP subsumption, structural impact/migration planning, 2-pass MDL inference, and multi-target
+//!   codegen).
 //! - **Typed Rust codecs** (opt-in `derive` & `serde` features): zero-`syn`
-//!   `#[derive(SturyDecode, SturyEncode)]` over [`formats::json::cursor::JsonCursor`] and an
-//!   opt-in zero-DOM `serde` bridge (`serde_bridge`, zero `serde` dependency in default builds).
-//! - **Unified Query & Execution Engine** (`ir`, `engine`, `lang`, `ops::query`): SQL, `jq`, `sq`
-//!   (with declarative `check` validation and lossless `doc update`), JSONPath, XPath, CSS, and
-//!   `~peg` grammars over Arrow-compatible `model::columnar::VectorBatch`es.
+//!   `#[derive(SturyDecode, SturyEncode, SturyModel)]` over [`formats::json::cursor::JsonCursor`]
+//!   and cross-format [`TapeDecode`]/[`TapeEncode`], plus an opt-in zero-DOM `serde` bridge
+//!   (`serde_bridge`, zero `serde` dependency in default builds).
+//! - **Unified Query & Execution Engine** (`ir`, `engine`, `lang`, `ops::query`): SQL (including
+//!   multi-ref CTE spooling, vectorized `ASOF`/range joins, and Hive-partitioned local file globs),
+//!   `jq 1.8.2`, `sq` (with declarative `check` validation and lossless `doc update`), JSONPath,
+//!   XPath, CSS (with `:icontains`/`:matches`), and `~peg` grammars over Arrow-compatible
+//!   `model::columnar::VectorBatch`es, all composable inline via `~lang{...}`.
 //!
 //! The crate is `no_std + alloc` compatible (disable default features and enable only the desired
 //! format/language/engine features), contains no global mutable state, and accepts concurrency,

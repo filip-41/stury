@@ -1,0 +1,4 @@
+ts=2026-12-29T10:00:00Z level=info service=api status=200 latency_ms=14 msg="ok"
+ts=2026-12-29T10:00:01Z level=error service=api status=503 latency_ms=412 msg="upstream timeout"
+ts=2026-12-29T10:00:02Z level=info service=web status=200 latency_ms=9 msg="cache hit"
+ts=2026-12-29T10:00:03Z level=error service=auth status=500 latency_ms=280 msg="db error"

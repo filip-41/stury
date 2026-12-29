@@ -130,6 +130,7 @@ impl OutlineOptions {
 
 /// Top-level shape kind of an outlined source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OutlineKind {
     /// Single tree/document format (JSON, YAML, TOML, XML, HTML, CBOR, ...).
     Tree,
@@ -250,6 +251,7 @@ impl OutlineReport {
 
 /// Errors produced while outlining an input document or table.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OutlineError {
     /// Source parsing or scanning failed.
     Source(SourceError),

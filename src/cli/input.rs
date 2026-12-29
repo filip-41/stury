@@ -1632,6 +1632,39 @@ pub(crate) fn table_source_from_input_ex(
             )
             .map_err(rt)?,
         )),
+        F::Markdown => {
+            let md_opts = stury::formats::markdown::MarkdownOptions {
+                max_depth: o
+                    .max_depth
+                    .unwrap_or(stury::formats::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
+                max_nodes: o
+                    .max_nodes
+                    .unwrap_or(stury::formats::markdown::DEFAULT_MARKDOWN_MAX_NODES),
+                ..Default::default()
+            };
+            let tbl_opts = stury::formats::markdown::MarkdownTableOptions {
+                view: if o.sheet.is_some() || o.all_sheets {
+                    stury::formats::markdown::MarkdownView::Tables
+                } else {
+                    stury::formats::markdown::MarkdownView::Sections
+                },
+                sheet: o.sheet.clone(),
+                all_sheets: o.all_sheets,
+                all_strings: o.all_strings,
+                ..Default::default()
+            };
+            let res = stury::formats::markdown::read_markdown_table_batches(
+                ra(src)?,
+                &md_opts,
+                &tbl_opts,
+                &stury::host::InlineExecutor,
+                cancel::token(),
+            )
+            .map_err(|e| E::rt_at(&nm, e))?;
+            let schema =
+                stury::lang::sql::TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
+            Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
+        }
         F::Xlsx | F::Ods => {
             let bytes = src.read_all_bounded(o.max_memory)?;
             let r = SheetReader::open(&bytes).ok();

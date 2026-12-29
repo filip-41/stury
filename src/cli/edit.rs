@@ -172,6 +172,9 @@ fn root_markup_tag(tape: &stury::model::TreeTape<'_>) -> Option<String> {
 }
 
 fn diagnose_edit_error(nm: &str, s: &mut EditSession, path: &[Step], err: EditError) -> E {
+    if err == EditError::AliasUnshare {
+        return E::rt_at(nm, format!("{err} (pass --edit-anchors to unshare safely)"));
+    }
     if !matches!(err, EditError::NotFound | EditError::InvalidTarget) || path.is_empty() {
         return E::rt_at(nm, err);
     }
@@ -1579,7 +1582,13 @@ pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&Projec
             let edits = edit_ops_to_cell_edits(raw, nm, &ops, o.sheet.as_deref())?;
             return patch_sheet_commit(raw, nm, &edits, o.max_memory).map(Ok);
         }
-        let ee = |e: EditError| E::rt_at(nm, e);
+        let ee = |e: EditError| {
+            if e == EditError::AliasUnshare {
+                E::rt_at(nm, format!("{e} (pass --edit-anchors to unshare safely)"))
+            } else {
+                E::rt_at(nm, e)
+            }
+        };
         if !o.create
             && matches!(fmt, F::Json | F::Hcl)
             && let Some(c) = try_fast_edit(fmt, raw, &ops, eo).map_err(ee)?

@@ -68,7 +68,7 @@ def check_shared_lib_exports(lib_path: pathlib.Path, hdr_path: pathlib.Path) -> 
         print("== note: nm not found; skipping shared-library symbol check")
         return
     cmd = [nm, "-g", "--defined-only", str(lib_path)]
-    if lib_path.suffix == ".so":
+    if ".so" in lib_path.name:
         cmd = [nm, "-D", "--defined-only", str(lib_path)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
@@ -87,6 +87,25 @@ def check_shared_lib_exports(lib_path: pathlib.Path, hdr_path: pathlib.Path) -> 
             f"FAIL: {lib_path} is missing STURY_API symbols declared in {hdr_path}: {missing}"
         )
     print(f"== {lib_path.name}: verified {len(expected)} exported STURY_API symbols")
+
+    if lib_path.suffix == ".dylib" or lib_path.name.endswith(".dylib"):
+        otool = shutil.which("otool")
+        if otool:
+            r = subprocess.run([otool, "-D", str(lib_path)], capture_output=True, text=True)
+            if r.returncode != 0 or "@rpath/libstury_c.1.dylib" not in r.stdout:
+                raise SystemExit(
+                    f"FAIL: expected @rpath/libstury_c.1.dylib install_name on {lib_path}, got: {r.stdout.strip()}"
+                )
+            print(f"== {lib_path.name}: verified install_name @rpath/libstury_c.1.dylib")
+    elif ".so" in lib_path.name:
+        readelf = shutil.which("readelf")
+        if readelf:
+            r = subprocess.run([readelf, "-d", str(lib_path)], capture_output=True, text=True)
+            if r.returncode != 0 or "libstury_c.so.1" not in r.stdout:
+                raise SystemExit(
+                    f"FAIL: expected SONAME libstury_c.so.1 on {lib_path}, got: {r.stdout.strip()}"
+                )
+            print(f"== {lib_path.name}: verified SONAME libstury_c.so.1")
 
 
 def build_header_abi_xml(
@@ -141,6 +160,21 @@ def main() -> int:
         default=str(DEFAULT_LIB),
         help="Path to compiled shared library (default: target/release/libstury_c.so)",
     )
+    ap.add_argument(
+        "--baseline-xml",
+        default="",
+        help="Optional abidw XML baseline file to diff against",
+    )
+    ap.add_argument(
+        "--write-baseline",
+        default="",
+        help="Write the generated abidw XML snapshot to this path",
+    )
+    ap.add_argument(
+        "--require-abigail",
+        action="store_true",
+        help="Fail instead of skipping if abidw/abidiff are not installed",
+    )
     args = ap.parse_args()
 
     cc = shutil.which("clang") or shutil.which("cc")
@@ -177,12 +211,29 @@ def main() -> int:
         abidiff = shutil.which("abidiff")
         abilint = shutil.which("abilint")
         if not abidw or not abidiff:
+            if args.require_abigail:
+                raise SystemExit("FAIL: abigail-tools (abidw/abidiff) required but not installed")
             print("== note: abigail-tools (abidw/abidiff) not installed; skipping DWARF ABI check")
             print("check_capi_abi: PASSED")
             return 0
 
         head_xml = build_header_abi_xml(REPO_ROOT, tmp / "head", cc, abidw, abilint)
+        if args.write_baseline:
+            out_path = pathlib.Path(args.write_baseline)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(head_xml, out_path)
+            print(f"== wrote ABI baseline to {out_path}")
         run([abidiff, str(head_xml), str(head_xml)], label="abidiff self-check (stury.h)")
+
+        baseline_xml = args.baseline_xml.strip()
+        if baseline_xml:
+            base_path = pathlib.Path(baseline_xml)
+            if not base_path.is_file():
+                raise SystemExit(f"FAIL: missing --baseline-xml file: {base_path}")
+            run(
+                [abidiff, str(base_path), str(head_xml)],
+                label=f"abidiff stury.h ({base_path.name} vs HEAD)",
+            )
 
         base_ref = args.base_ref.strip()
         if base_ref:

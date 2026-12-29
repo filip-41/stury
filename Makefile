@@ -3,7 +3,10 @@
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
+TARGET_DIR := $(abspath $(or $(CARGO_TARGET_DIR),target))
 SHLIB_EXT := $(if $(filter Darwin,$(shell uname -s)),dylib,so)
+SHLIB_SONAME_FILE := $(if $(filter Darwin,$(shell uname -s)),libstury_c.1.dylib,libstury_c.so.1)
+SHLIB_LINK_FILE := libstury_c.$(SHLIB_EXT)
 NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-orc,fmt-arrow,fmt-avro,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-markdown,fmt-config,fmt-binary,fmt-logfmt,fmt-protobuf,fmt-sqlite,query-nav,query-peg,query-core,schema,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
 ASAN_TESTS := --lib --test it --test dbsty_dst
@@ -27,21 +30,22 @@ test-capi:
 	printf '#include "stury.h"\n' | c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only -Ibindings/c/include -x c++ -
 	cc -std=c99 -Wall -Wextra -Werror -pedantic \
 		-Ibindings/c/include bindings/c/tests/smoke.c \
-		target/release/libstury_c.a -lpthread -ldl -lm \
-		-o target/release/stury_c_smoke_static
-	./target/release/stury_c_smoke_static /tmp/stury_make_smoke_db_static
+		$(TARGET_DIR)/release/libstury_c.a -lpthread -ldl -lm \
+		-o $(TARGET_DIR)/release/stury_c_smoke_static
+	$(TARGET_DIR)/release/stury_c_smoke_static /tmp/stury_make_smoke_db_static
 	rm -rf /tmp/stury_make_smoke_db_static
 	cc -std=c99 -Wall -Wextra -Werror -pedantic \
 		-Ibindings/c/include bindings/c/tests/smoke.c \
-		-Ltarget/release -lstury_c -Wl,-rpath,"$$PWD/target/release" \
-		-o target/release/stury_c_smoke_shared
-	./target/release/stury_c_smoke_shared /tmp/stury_make_smoke_db_shared
+		-L$(TARGET_DIR)/release -lstury_c -Wl,-rpath,"$(TARGET_DIR)/release" \
+		-o $(TARGET_DIR)/release/stury_c_smoke_shared
+	cp $(TARGET_DIR)/release/$(SHLIB_LINK_FILE) $(TARGET_DIR)/release/$(SHLIB_SONAME_FILE)
+	$(TARGET_DIR)/release/stury_c_smoke_shared /tmp/stury_make_smoke_db_shared
 	rm -rf /tmp/stury_make_smoke_db_shared
-	python3 tools/check_capi_abi.py --lib target/release/libstury_c.$(SHLIB_EXT)
+	python3 tools/check_capi_abi.py --lib $(TARGET_DIR)/release/$(SHLIB_SONAME_FILE)
 
 check-docs:
 	cargo build --bin stury
-	python3 tools/check_cli_docs.py --bin target/debug/stury
+	python3 tools/check_cli_docs.py --bin $(TARGET_DIR)/debug/stury
 
 msrv:
 	@if rustup toolchain list | grep -q '^1\.89\.0'; then \
@@ -143,7 +147,14 @@ fuzz-smoke:
 		dbsty::8192 \
 		compress::16384 \
 		cursor_serde:json:8192 \
-		schema:json:8192; do \
+		schema:json:8192 \
+		sqlite_parse:sqlite:16384 \
+		orc_parse:orc:16384 \
+		avro_parse:avro:16384 \
+		protobuf_parse:protobuf:8192 \
+		markdown_parse:markdown:8192 \
+		logfmt_parse:logfmt:8192 \
+		join_and_ops::8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \

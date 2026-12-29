@@ -393,4 +393,49 @@ stury schema impact --mode backward v1.schema.json v2.schema.json
 # Generate a phased migration plan between schema versions.
 stury schema migrate v1.schema.json v2.schema.json`,
   },
+
+  {
+    id: 'markdown-outline',
+    group: 'Formats & Tools',
+    title: 'Markdown SQL views and budgeted outline',
+    files: ['guide.md'],
+    script: `# Query Markdown headings and frontmatter as a structured SQL table.
+stury --from markdown --sql --to table "SELECT level, heading, task_open, task_done, link_count FROM input" guide.md
+
+# Query the first GFM pipe table inside the Markdown document with --sheet 0.
+stury --from markdown --sheet 0 --sql --to table "SELECT Tier, Team, SLA FROM input" guide.md
+
+# Generate a byte-budgeted structural outline for agents and quick inspection.
+stury outline --budget 512 guide.md`,
+  },
+  {
+    id: 'logfmt-textproto',
+    group: 'Formats & Tools',
+    title: 'Structured logfmt and lossless Textproto edit',
+    files: ['app.logfmt', 'service.textproto'],
+    script: `# Filter and aggregate logfmt rows directly with SQL.
+stury --from logfmt --sql --to table "SELECT service, COUNT(*) AS errs, AVG(latency_ms) AS avg_ms FROM input WHERE status >= 500 GROUP BY service" app.logfmt
+
+# Losslessly edit a TextFormat (.textproto) file while keeping comments.
+stury edit '.replicas = 5' service.textproto`,
+  },
+  {
+    id: 'asof-join',
+    group: 'Formats & Tools',
+    title: 'Analytical SQL: ASOF JOIN across CSV tables',
+    files: ['trades.csv', 'quotes.csv'],
+    script: `# Match each trade with the most recent quote at or before the trade timestamp.
+stury --sql --with quotes=quotes.csv --to table "SELECT t.symbol, t.ts, t.qty, q.ts AS quote_ts, q.bid FROM input AS t ASOF LEFT JOIN quotes AS q ON t.symbol = q.symbol AND t.ts >= q.ts ORDER BY t.symbol, t.ts" trades.csv`,
+  },
+  {
+    id: 'anonymize-synth',
+    group: 'Formats & Tools',
+    title: 'Anonymize PII and generate synthetic data',
+    files: ['users.ndjson', 'user.schema.json'],
+    script: `# Deterministically pseudonymize email addresses with a seeded key.
+stury anonymize --seed 42 --rule email=email users.ndjson
+
+# Generate deterministic synthetic NDJSON rows directly from a JSON Schema.
+stury synth --schema user.schema.json --rows 3 --seed 42`,
+  },
 ];

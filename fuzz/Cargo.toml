@@ -185,5 +185,54 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "sqlite_parse"
+path = "fuzz_targets/sqlite_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "orc_parse"
+path = "fuzz_targets/orc_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "avro_parse"
+path = "fuzz_targets/avro_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protobuf_parse"
+path = "fuzz_targets/protobuf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown_parse"
+path = "fuzz_targets/markdown_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "logfmt_parse"
+path = "fuzz_targets/logfmt_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_and_ops"
+path = "fuzz_targets/join_and_ops.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

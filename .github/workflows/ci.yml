@@ -90,6 +90,8 @@ jobs:
           c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only -Ibindings/c/include -x c++ - <<< '#include "stury.h"'
           cargo test -p stury-c
           cargo build -p stury-c --release
+          cp target/release/libstury_c.so target/release/libstury_c.so.1
+          ln -sf libstury_c.so.1 target/release/libstury_c.so
           cc -std=c99 -Wall -Wextra -Werror -pedantic \
             -Ibindings/c/include bindings/c/tests/smoke.c \
             target/release/libstury_c.a -lpthread -ldl -lm \
@@ -105,9 +107,15 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         name: Packaging, ABI, release consistency & CLI doc smoke tests
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends abigail-tools
           python3 -m unittest discover -s tools -p 'test_*.py'
           python3 tools/generators/html_entities.py --check
-          python3 tools/check_capi_abi.py --lib target/release/libstury_c.so
+          abi_args=(--require-abigail --lib target/release/libstury_c.so.1)
+          if [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
+            abi_args+=(--base-ref "origin/${GITHUB_BASE_REF}")
+          fi
+          python3 tools/check_capi_abi.py "${abi_args[@]}"
           python3 tools/release_check.py
           cargo build --bin stury
           python3 tools/check_cli_docs.py --bin target/debug/stury
@@ -170,6 +178,12 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: wasmtime
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: wasm-pack
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
       - run: cargo check --lib --no-default-features --target wasm32-unknown-unknown
       - run: cargo check --lib --no-default-features --features derive,serde,${{ env.NO_STD_ALL }} --target wasm32-unknown-unknown
       - env:
@@ -178,6 +192,16 @@ jobs:
       - run: |
           cargo fmt --manifest-path bindings/wasm/Cargo.toml -- --check
           cargo clippy --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown --all-features -- -D warnings
+      - name: Build and smoke-test @stury/wasm (core + all)
+        working-directory: bindings/wasm
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+simd128
+          STURY_WASM_REQUIRE_BUILT: "1"
+        run: |
+          set -euo pipefail
+          npm run build:core
+          npm run build:all
+          node test/smoke.mjs
       - env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
         run: cargo test --lib --target wasm32-wasip1
@@ -217,7 +241,7 @@ jobs:
           MIRIFLAGS: ${{ matrix.mode.flags }}
         run: |
           cargo +nightly miri test --lib --no-default-features \
-            --features std,cst,fmt-json,fmt-csv,query-core,io-gzip,io-zstd,libm/force-soft-floats \
+            --features std,cst,fmt-json,fmt-csv,fmt-logfmt,fmt-markdown,query-core,io-gzip,io-zstd,libm/force-soft-floats \
             -- ${{ matrix.shard.filter }}
 
   asan:

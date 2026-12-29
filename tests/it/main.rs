@@ -249,3 +249,28 @@ mod xml_conformance;
 
 #[cfg(all(feature = "cst", feature = "fmt-yaml", feature = "fmt-xml"))]
 mod yaml_conformance;
+
+#[cfg(all(
+    feature = "std",
+    feature = "cst",
+    feature = "fmt-json",
+    feature = "fmt-csv",
+    feature = "fmt-yaml",
+    feature = "fmt-config",
+    feature = "fmt-markdown",
+    feature = "fmt-sqlite",
+    feature = "fmt-orc",
+    feature = "fmt-avro",
+    feature = "fmt-protobuf"
+))]
+mod wild_corpus;
+
+#[cfg(all(
+    feature = "std",
+    feature = "cst",
+    feature = "fmt-json",
+    feature = "query-core",
+    feature = "schema-validate",
+    feature = "dbsty"
+))]
+mod api_stability;

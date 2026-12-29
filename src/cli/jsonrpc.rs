@@ -315,5 +315,45 @@ mod tests {
             read_rpc_message(&mut c, 1024, true).unwrap(),
             RpcRead::Msg(_, RpcFraming::Newline)
         ));
+
+        // Duplicate conflicting Content-Length headers must fail.
+        let mut c = Cursor::new(b"Content-Length: 2\r\nContent-Length: 5\r\n\r\n{}");
+        assert!(matches!(
+            read_rpc_message(&mut c, 1024, false).unwrap(),
+            RpcRead::Err(_, RpcFraming::ContentLength)
+        ));
+
+        // Integer overflow in Content-Length must fail cleanly.
+        let mut c = Cursor::new(b"Content-Length: 99999999999999999999999999999\r\n\r\n{}");
+        assert!(matches!(
+            read_rpc_message(&mut c, 1024, false).unwrap(),
+            RpcRead::Err(_, RpcFraming::ContentLength)
+        ));
+
+        // Truncated body under Content-Length must not panic or return partial message.
+        let mut c = Cursor::new(b"Content-Length: 10\r\n\r\n{}");
+        assert!(matches!(
+            read_rpc_message(&mut c, 1024, false).unwrap(),
+            RpcRead::Eof | RpcRead::Err(_, RpcFraming::ContentLength)
+        ));
+
+        // Too many headers (> MAX_RPC_HEADERS) must fail.
+        let mut many_hdrs = Vec::new();
+        for i in 0..=MAX_RPC_HEADERS {
+            many_hdrs.extend_from_slice(format!("X-H{i}: v\r\n").as_bytes());
+        }
+        many_hdrs.extend_from_slice(b"Content-Length: 2\r\n\r\n{}");
+        let mut c = Cursor::new(many_hdrs);
+        assert!(matches!(
+            read_rpc_message(&mut c, 1024, false).unwrap(),
+            RpcRead::Err(_, RpcFraming::ContentLength)
+        ));
+
+        // Non-UTF-8 Content-Length header value must fail.
+        let mut c = Cursor::new(&b"Content-Length: \xff\xfe\r\n\r\n{}"[..]);
+        assert!(matches!(
+            read_rpc_message(&mut c, 1024, false).unwrap(),
+            RpcRead::Err(_, RpcFraming::ContentLength)
+        ));
     }
 }

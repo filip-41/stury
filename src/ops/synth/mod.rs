@@ -122,6 +122,7 @@ impl Default for SynthOptions {
 
 /// Errors returned by `ops::synth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SynthError {
     /// Requested row count exceeds `max_rows`.
     MaxRowsExceeded {

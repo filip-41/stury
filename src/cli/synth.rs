@@ -588,5 +588,6 @@ fn map_synth_err(e: SynthError) -> CliError {
         | SynthError::UnsupportedPattern(_) => {
             CliError::with_code(EXIT_RUNTIME, format!("stury: {e}"))
         }
+        _ => CliError::with_code(EXIT_RUNTIME, format!("stury: {e}")),
     }
 }

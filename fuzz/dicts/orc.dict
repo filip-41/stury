@@ -1,0 +1,13 @@
+# Apache ORC v0.12 magic, footer, and codec tokens
+"ORC"
+"ZLIB"
+"SNAPPY"
+"LZO"
+"LZ4"
+"ZSTD"
+"NONE"
+"\x08\x00"
+"\x10\x00"
+"\x18\x00"
+"\x20\x00"
+"\x0a\x03ORC"

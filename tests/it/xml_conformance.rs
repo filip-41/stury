@@ -250,3 +250,87 @@ fn xml_conformance_manifest_present() {
         "fetch.py should reference W3C xmlts"
     );
 }
+
+#[test]
+fn xml_w3c_conformance_suite() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xml-conformance");
+    let files_dir = dir.join("files");
+    if !files_dir.is_dir() {
+        assert!(
+            std::env::var_os("STURY_REQUIRE_XML_CONFORMANCE").is_none(),
+            "STURY_REQUIRE_XML_CONFORMANCE is set, but {} is missing; run python3 tests/fixtures/xml-conformance/fetch.py",
+            files_dir.display()
+        );
+        return;
+    }
+
+    let cases_tsv = std::fs::read_to_string(dir.join("cases.tsv")).expect("read cases.tsv");
+    let (mut valid_ok, mut valid_fail) = (0usize, Vec::new());
+    let (mut not_wf_ok, mut not_wf_fail) = (0usize, Vec::new());
+    let (mut not_ns_ok, mut not_ns_fail) = (0usize, Vec::new());
+    let mut skipped_ext = 0usize;
+
+    for line in cases_tsv.lines() {
+        let mut parts = line.split('\t');
+        let (Some(kind), Some(rel), Some(entities)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if entities != "none" && kind == "valid" {
+            // External entity resolution is intentionally disabled by the offline XML security boundary.
+            skipped_ext += 1;
+            continue;
+        }
+        let Ok(raw) = std::fs::read(files_dir.join(rel)) else {
+            continue;
+        };
+        match kind {
+            "valid" => {
+                if parse_xml_to_tape(&raw).is_ok() {
+                    valid_ok += 1;
+                } else {
+                    valid_fail.push(rel.to_owned());
+                }
+            }
+            "not-wf" if entities == "none" => {
+                if parse_xml_to_tape(&raw).is_err() {
+                    not_wf_ok += 1;
+                } else {
+                    not_wf_fail.push(rel.to_owned());
+                }
+            }
+            "not-ns" if entities == "none" => {
+                if parse_xml_to_tape(&raw).is_err() {
+                    not_ns_ok += 1;
+                } else {
+                    not_ns_fail.push(rel.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let total_checked =
+        valid_ok + valid_fail.len() + not_wf_ok + not_wf_fail.len() + not_ns_ok + not_ns_fail.len();
+    assert!(
+        total_checked > 500,
+        "unexpectedly small W3C XML run: {total_checked}"
+    );
+    eprintln!(
+        "w3c xml conformance: valid={valid_ok}/{} not-wf={not_wf_ok}/{} not-ns={not_ns_ok}/{} skipped_ext={skipped_ext}",
+        valid_ok + valid_fail.len(),
+        not_wf_ok + not_wf_fail.len(),
+        not_ns_ok + not_ns_fail.len(),
+    );
+    assert!(
+        valid_fail.is_empty() && not_wf_fail.is_empty() && not_ns_fail.is_empty(),
+        "W3C XML failures: valid={} ({:?}) not-wf={} ({:?}) not-ns={} ({:?})",
+        valid_fail.len(),
+        &valid_fail[..valid_fail.len().min(10)],
+        not_wf_fail.len(),
+        &not_wf_fail[..not_wf_fail.len().min(10)],
+        not_ns_fail.len(),
+        &not_ns_fail[..not_ns_fail.len().min(10)],
+    );
+}

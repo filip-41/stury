@@ -1,0 +1,7 @@
+# primary API service config
+name: "api"
+port: 8080  # default listener
+replicas: 3
+tls {
+  enabled: true
+}
