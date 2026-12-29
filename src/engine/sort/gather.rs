@@ -309,11 +309,12 @@ pub(crate) fn push_default_slot(data: &mut ColumnData<'_>) {
 }
 
 #[inline]
-pub(crate) fn copy_non_null_row_checked(
+pub(crate) fn copy_non_null_row_budgeted(
     src: &ColumnVector<'_>,
     phys: usize,
     dst: &mut ColumnData<'static>,
     str_arena: &mut Vec<u8>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<usize, EngineError> {
     macro_rules! push_flat {
         ($($var:ident),+) => {
@@ -329,13 +330,13 @@ pub(crate) fn copy_non_null_row_checked(
                         Ok(0)
                     } else {
                         let b = sv.as_bytes(sb.as_slice());
-                        d.push(append_arena_view(b, str_arena, db, None)?);
+                        d.push(append_arena_view(b, str_arena, db, budget)?);
                         Ok(b.len())
                     }
                 }
                 (ColumnData::Variant(s), ColumnData::Variant(d)) => {
                     let raw = s.raw_value(phys);
-                    let sv = append_arena_view(raw, str_arena, &mut d.buffers, None)?;
+                    let sv = append_arena_view(raw, str_arena, &mut d.buffers, budget)?;
                     let meta_added = d
                         .metadata
                         .push_row_meta_tracked(d.values.len(), s.meta_for_row(phys));
@@ -344,19 +345,29 @@ pub(crate) fn copy_non_null_row_checked(
                     Ok(val_added.saturating_add(meta_added))
                 }
                 (ColumnData::Dictionary { keys, values }, dst_data) => {
-                    copy_non_null_row_checked(values, keys.get(phys), dst_data, str_arena)
+                    copy_non_null_row_budgeted(values, keys.get(phys), dst_data, str_arena, budget)
                 }
                 (ColumnData::Constant { value, .. }, dst_data) => {
-                    push_scalar_into_col_data_budgeted(value, dst_data, str_arena, None)
+                    push_scalar_into_col_data_budgeted(value, dst_data, str_arena, budget)
                 }
                 (_, dst_data) => {
                     let scalar = src.slice_row_typed_scalar(phys);
-                    push_scalar_into_col_data_budgeted(&scalar, dst_data, str_arena, None)
+                    push_scalar_into_col_data_budgeted(&scalar, dst_data, str_arena, budget)
                 }
             }
         };
     }
     with_flat_fixed!(push_flat)
+}
+
+#[inline]
+pub(crate) fn copy_non_null_row_checked(
+    src: &ColumnVector<'_>,
+    phys: usize,
+    dst: &mut ColumnData<'static>,
+    str_arena: &mut Vec<u8>,
+) -> Result<usize, EngineError> {
+    copy_non_null_row_budgeted(src, phys, dst, str_arena, None)
 }
 
 #[inline]
@@ -390,7 +401,7 @@ pub(crate) fn push_scalar_into_col_data(
 }
 
 #[inline]
-fn push_scalar_into_col_data_budgeted(
+pub(crate) fn push_scalar_into_col_data_budgeted(
     val: &ScalarValue,
     dst: &mut ColumnData<'static>,
     str_arena: &mut Vec<u8>,

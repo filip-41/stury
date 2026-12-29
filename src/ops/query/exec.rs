@@ -4025,18 +4025,19 @@ impl ExecState<'_> {
     ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
         if spec.is_asof() {
             let mut sink = make_collect_sink(&self.budget);
-            asof_merge_join_batches_into_sink(
+            let spilled = asof_merge_join_batches_into_sink(
                 l_batches,
                 l_schema,
                 r_batches,
                 r_schema,
                 spec,
                 &self.budget,
+                self.seed(),
                 self.exec,
                 self.cancel,
                 &mut sink,
             )?;
-            return Ok((sink.into_batches(), 0));
+            return Ok((sink.into_batches(), spilled));
         }
         if let Some(range) = spec.range {
             let mut sink = make_collect_sink(&self.budget);
@@ -4048,6 +4049,7 @@ impl ExecState<'_> {
                 spec,
                 range,
                 &self.budget,
+                self.seed(),
                 self.exec,
                 self.cancel,
                 &mut sink,

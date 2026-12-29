@@ -2,8 +2,12 @@
 //! Grace `ProbeAndSpill` with `>= 80%` skew horizontal chunk-sliced rounds) and streaming
 //! `SortMergeJoin`.
 
+mod asof_join;
+mod asof_keys;
+mod asof_sort;
 mod merge_join;
 mod probe;
+mod range_join;
 mod spill;
 mod table;
 
@@ -233,17 +237,19 @@ pub(crate) fn asof_merge_join_batches_into_sink(
     right_schema: &[LogicalType],
     spec: &JoinSpec,
     budget: &BudgetPool,
+    hash_seed: u64,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
-) -> Result<(), EngineError> {
-    merge_join::execute_asof_merge_join(
+) -> Result<u64, EngineError> {
+    asof_join::execute_asof_merge_join(
         left_batches,
         left_schema,
         right_batches,
         right_schema,
         spec,
         budget,
+        hash_seed,
         exec,
         cancel,
         sink,
@@ -261,11 +267,12 @@ pub(crate) fn range_merge_join_batches_into_sink(
     spec: &JoinSpec,
     range: crate::ir::RangeJoinSpec,
     budget: &BudgetPool,
+    hash_seed: u64,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    merge_join::execute_range_merge_join(
+    range_join::execute_range_merge_join(
         left_batches,
         left_schema,
         right_batches,
@@ -273,6 +280,7 @@ pub(crate) fn range_merge_join_batches_into_sink(
         spec,
         range,
         budget,
+        hash_seed,
         exec,
         cancel,
         sink,
