@@ -157,15 +157,15 @@ impl UngroupedState {
         Ok(())
     }
 
-    pub(crate) fn finish(self, out_schema: &[LogicalType]) -> OwnedBatch {
+    pub(crate) fn finish(self, out_schema: &[LogicalType]) -> Result<OwnedBatch, EngineError> {
         let cols: Vec<_> = self
             .states
             .cols
             .into_iter()
             .zip(out_schema)
             .map(|(c, ty)| c.into_column(ty.clone()))
-            .collect();
-        VectorBatch::dense(cols, 1, 0)
+            .collect::<Result<_, _>>()?;
+        Ok(VectorBatch::dense(cols, 1, 0))
     }
 }
 

@@ -17,24 +17,26 @@ use crate::model::columnar::{
 use super::super::EngineError;
 #[cfg(test)]
 pub(super) use super::super::eval_ops::decimal_to_f64_wide;
-pub(super) use super::super::eval_ops::{
+use super::super::eval_ops::{
     VariantNum, cmp_framed_variant_minmax, cmp_scalars, decimal_to_f64,
-    extract_col_bit_i64 as extract_bit_i64, extract_col_bool as extract_bool,
-    extract_col_bytes as extract_bytes, extract_col_f64 as extract_f64,
-    extract_col_i64 as extract_i64, extract_col_i128 as extract_i128, extract_variant_num, f64_max,
-    f64_min,
+    extract_col_bit_i64 as extract_bit_i64, extract_variant_num,
+};
+pub(super) use super::super::eval_ops::{
+    extract_col_bool as extract_bool, extract_col_bytes as extract_bytes,
+    extract_col_f64 as extract_f64, extract_col_i64 as extract_i64,
+    extract_col_i128 as extract_i128, f64_max, f64_min,
 };
 use super::super::row_store::{append_arena_view, flush_arena_chunk};
 use super::super::sketches::{DdSketch, KLL_DEFAULT_K, KllSketch, UltraLogLog};
 use super::super::sort::{
-    col_row_is_null, flush_col_arena, push_default_slot, push_scalar_into_col_data,
+    col_row_is_null, flush_col_arena, push_default_slot, push_scalar_into_col_data_checked,
 };
 use super::super::spill::{decode_scalar_slice, encode_scalar_into};
 use super::super::unwrap_dict_type;
 
 pub(super) use crate::model::columnar::prefetch_read;
 
-pub(super) const SKETCH_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+const SKETCH_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 const DEC38: LogicalType = LogicalType::Decimal {
     precision: 38,
     scale: 0,
@@ -171,9 +173,9 @@ pub(crate) enum WelfordKind {
 
 #[derive(Debug, Clone)]
 pub(super) struct ArgWin {
-    pub(super) seq: (u64, u32, u32),
-    pub(super) ord: ScalarValue,
-    pub(super) val: ScalarValue,
+    seq: (u64, u32, u32),
+    ord: ScalarValue,
+    val: ScalarValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,11 +359,7 @@ pub(crate) fn agg_state_kind(
 }
 
 #[inline]
-pub(super) fn extract_numeric_f64(
-    col: &ColumnVector<'_>,
-    phys: usize,
-    dec_scale: Option<i8>,
-) -> Option<f64> {
+fn extract_numeric_f64(col: &ColumnVector<'_>, phys: usize, dec_scale: Option<i8>) -> Option<f64> {
     dec_scale.map_or_else(
         || extract_f64(col, phys),
         |sc| extract_i128(col, phys).map(|x| decimal_to_f64(x, sc)),
@@ -369,7 +367,7 @@ pub(super) fn extract_numeric_f64(
 }
 
 #[inline]
-pub(super) fn col_decimal_scale(col: &ColumnVector<'_>) -> Option<i8> {
+fn col_decimal_scale(col: &ColumnVector<'_>) -> Option<i8> {
     match unwrap_dict_type(&col.logical_type) {
         LogicalType::Decimal { scale, .. } => Some(scale),
         _ => None,
@@ -738,7 +736,10 @@ impl GroupAggCol {
         }
     }
 
-    pub(super) fn into_partial_columns(self, out: &mut Vec<ColumnVector<'static>>) {
+    pub(super) fn into_partial_columns(
+        self,
+        out: &mut Vec<ColumnVector<'static>>,
+    ) -> Result<(), EngineError> {
         macro_rules! push_mm {
             ($ty:expr, $var:ident, $v:expr, $h:expr) => {
                 out.push(ColumnVector::with_validity(
@@ -784,7 +785,7 @@ impl GroupAggCol {
             Self::MinMaxF64(v, h, _) => push_mm!(LogicalType::Float64, FlatF64, v, h),
             Self::MinMaxBytes(v, _, true) => out.push(build_variant_column_from_framed(v)),
             Self::MinMaxBytes(v, _, false) => {
-                out.push(Self::MinMaxBytes(v, false, false).into_column(LogicalType::Binary));
+                out.push(Self::MinMaxBytes(v, false, false).into_column(LogicalType::Binary)?);
             }
             Self::ApproxCountDistinct(v) => push_sketches!(v),
             Self::ApproxQuantile(v, _) => push_sketches!(v),
@@ -873,9 +874,13 @@ impl GroupAggCol {
                 }));
             }
         }
+        Ok(())
     }
 
-    pub(super) fn into_column(self, out_ty: LogicalType) -> ColumnVector<'static> {
+    pub(super) fn into_column(
+        self,
+        out_ty: LogicalType,
+    ) -> Result<ColumnVector<'static>, EngineError> {
         macro_rules! flat_valid {
             ($var:ident, $val:expr, $has:expr) => {
                 ColumnVector::with_validity(
@@ -885,7 +890,7 @@ impl GroupAggCol {
                 )
             };
         }
-        match self {
+        Ok(match self {
             Self::Count(v) | Self::Grouping(v) => {
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
             }
@@ -894,18 +899,17 @@ impl GroupAggCol {
                 ColumnData::FlatI64(v.iter().map(UltraLogLog::estimate_i64).collect()),
             ),
             Self::ApproxQuantile(v, q) => {
-                let (n, mut dst, mut bm, mut any_null, mut arena) = (
-                    v.len(),
+                let (mut dst, mut bm, mut any_null, mut arena) = (
                     ColumnVector::new_empty(out_ty, v.len()),
                     ValidityBitmap::all_valid(v.len()),
                     false,
                     Vec::new(),
                 );
-                let _ = n;
                 for (i, sk) in v.iter().enumerate() {
                     match sk.quantile(q) {
                         Some(val) if !val.is_null_or_absent() => {
-                            push_scalar_into_col_data(&val, &mut dst.data, &mut arena);
+                            let _ =
+                                push_scalar_into_col_data_checked(&val, &mut dst.data, &mut arena)?;
                         }
                         _ => {
                             bm.set_null(i);
@@ -914,7 +918,7 @@ impl GroupAggCol {
                         }
                     }
                 }
-                let _ = flush_col_arena(&mut dst.data, &mut arena, None);
+                flush_col_arena(&mut dst.data, &mut arena, None)?;
                 dst.set_arrow_validity(any_null.then_some(bm));
                 dst
             }
@@ -959,11 +963,11 @@ impl GroupAggCol {
                 })
             }),
             Self::StringAgg(v) => finalize_string_agg(v),
-            Self::ArrayAgg(v) => finalize_array_agg(v, out_ty),
+            Self::ArrayAgg(v) => finalize_array_agg(v, out_ty)?,
             Self::ArgMinMax(v, _) => {
-                finalize_opt_scalars(out_ty, v.into_iter().map(|o| o.map(|w| w.val)))
+                finalize_opt_scalars(out_ty, v.into_iter().map(|o| o.map(|w| w.val)))?
             }
-            Self::AnyValue(v) => finalize_opt_scalars(out_ty, v.into_iter()),
+            Self::AnyValue(v) => finalize_opt_scalars(out_ty, v.into_iter())?,
             Self::BoolAgg(v, _) => {
                 let (mut vals, mut bm, mut any_null) = (
                     Vec::with_capacity(v.len()),
@@ -1001,8 +1005,8 @@ impl GroupAggCol {
             Self::ExactQuantileDisc(v, q) => finalize_opt_scalars(
                 out_ty,
                 v.into_iter().map(|blob| exact_quantile_disc(&blob, q)),
-            ),
-        }
+            )?,
+        })
     }
 
     pub(super) fn merge_slot0(&mut self, other: &Self) -> Result<(), EngineError> {
@@ -1618,7 +1622,7 @@ impl GroupAggStates {
         self.cols.iter().map(GroupAggCol::estimated_bytes).sum()
     }
 
-    pub(super) fn into_partial_columns(self) -> Vec<ColumnVector<'static>> {
+    pub(super) fn into_partial_columns(self) -> Result<Vec<ColumnVector<'static>>, EngineError> {
         if let Some(v) = self.fused_cs {
             let n = v.len();
             let (mut cnts, mut sums, mut has) = (
@@ -1631,17 +1635,17 @@ impl GroupAggStates {
                 sums.push(e.sum);
                 has.push(u64::from((e.count_and_has & CS_HAS_BIT) != 0));
             }
-            return alloc::vec![
+            return Ok(alloc::vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(cnts)),
                 ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(sums)),
                 ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(has)),
-            ];
+            ]);
         }
         let mut out = Vec::with_capacity(self.cols.len() * 2);
         for c in self.cols {
-            c.into_partial_columns(&mut out);
+            c.into_partial_columns(&mut out)?;
         }
-        out
+        Ok(out)
     }
 
     /// Vectorized merge of columnar partial aggregate states into `group_ids`.
@@ -2102,7 +2106,10 @@ fn decode_seq_scalars(blob: &[u8]) -> Vec<((u64, u32, u32), ScalarValue)> {
     out
 }
 
-fn finalize_array_agg(blobs: Vec<Vec<u8>>, out_ty: LogicalType) -> ColumnVector<'static> {
+fn finalize_array_agg(
+    blobs: Vec<Vec<u8>>,
+    out_ty: LogicalType,
+) -> Result<ColumnVector<'static>, EngineError> {
     let inner_ty = match &out_ty {
         LogicalType::List(inner) => (**inner).clone(),
         _ => LogicalType::Variant,
@@ -2138,21 +2145,21 @@ fn finalize_array_agg(blobs: Vec<Vec<u8>>, out_ty: LogicalType) -> ColumnVector<
         all_vals
             .into_iter()
             .map(|sc| (!sc.is_null_or_absent()).then_some(sc)),
-    );
-    ColumnVector::with_validity(
+    )?;
+    Ok(ColumnVector::with_validity(
         out_ty,
         ColumnData::List {
             offsets,
             values: Box::new(values),
         },
         any_null.then_some(bm),
-    )
+    ))
 }
 
 fn finalize_opt_scalars(
     out_ty: LogicalType,
     items: impl ExactSizeIterator<Item = Option<ScalarValue>>,
-) -> ColumnVector<'static> {
+) -> Result<ColumnVector<'static>, EngineError> {
     let n = items.len();
     let mut dst = ColumnVector::new_empty(out_ty, n);
     let mut bm = ValidityBitmap::all_valid(n);
@@ -2161,7 +2168,7 @@ fn finalize_opt_scalars(
     for (i, opt) in items.enumerate() {
         match opt {
             Some(val) if !val.is_null_or_absent() => {
-                push_scalar_into_col_data(&val, &mut dst.data, &mut arena);
+                let _ = push_scalar_into_col_data_checked(&val, &mut dst.data, &mut arena)?;
             }
             _ => {
                 bm.set_null(i);
@@ -2170,9 +2177,9 @@ fn finalize_opt_scalars(
             }
         }
     }
-    let _ = flush_col_arena(&mut dst.data, &mut arena, None);
+    flush_col_arena(&mut dst.data, &mut arena, None)?;
     dst.set_arrow_validity(any_null.then_some(bm));
-    dst
+    Ok(dst)
 }
 
 fn encode_arg_win(w: &ArgWin, buf: &mut Vec<u8>) -> bool {
@@ -2236,7 +2243,7 @@ fn arg_win_is_better(cand: &ArgWin, cur: &ArgWin, is_max: bool) -> bool {
 }
 
 #[inline]
-pub(super) fn update_arg_slot(slot: &mut Option<ArgWin>, cand: ArgWin, is_max: bool) {
+fn update_arg_slot(slot: &mut Option<ArgWin>, cand: ArgWin, is_max: bool) {
     if slot
         .as_ref()
         .is_none_or(|cur| arg_win_is_better(&cand, cur, is_max))
@@ -2246,7 +2253,7 @@ pub(super) fn update_arg_slot(slot: &mut Option<ArgWin>, cand: ArgWin, is_max: b
 }
 
 #[inline]
-pub(super) fn combine_bool_state(cur: u8, cand: u8, is_or: bool) -> u8 {
+fn combine_bool_state(cur: u8, cand: u8, is_or: bool) -> u8 {
     if cur == 0 {
         return cand;
     }
@@ -2257,7 +2264,7 @@ pub(super) fn combine_bool_state(cur: u8, cand: u8, is_or: bool) -> u8 {
 }
 
 #[inline]
-pub(super) fn update_bit_slot(val: &mut i64, has: &mut u8, cand: i64, bop: BitOp) {
+fn update_bit_slot(val: &mut i64, has: &mut u8, cand: i64, bop: BitOp) {
     if *has == 0 {
         *has = 1;
         *val = cand;
@@ -2271,10 +2278,7 @@ pub(super) fn update_bit_slot(val: &mut i64, has: &mut u8, cand: i64, bop: BitOp
 }
 
 #[inline]
-pub(super) fn update_welford(
-    (mut n, mut mean, mut m2): (u64, f64, f64),
-    x: f64,
-) -> (u64, f64, f64) {
+fn update_welford((mut n, mut mean, mut m2): (u64, f64, f64), x: f64) -> (u64, f64, f64) {
     n += 1;
     let delta = x - mean;
     mean += delta / (n as f64);
@@ -2363,10 +2367,7 @@ pub(super) fn exact_quantile_cont(vals: &mut [f64], q: f64) -> Option<f64> {
 }
 
 /// Computes exact discrete quantile honoring `divergences.tsv` (`NaN` sorts before `-inf`).
-pub(super) fn exact_quantile_disc_scalars(
-    mut vals: Vec<ScalarValue>,
-    q: f64,
-) -> Option<ScalarValue> {
+fn exact_quantile_disc_scalars(mut vals: Vec<ScalarValue>, q: f64) -> Option<ScalarValue> {
     let n = vals.len();
     if n == 0 {
         return None;

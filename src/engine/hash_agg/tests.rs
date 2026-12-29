@@ -3,6 +3,7 @@ use crate::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
 use crate::model::columnar::{
     BufferBacking, BufferBackingList, ColumnVector, ScalarValue, StringView, ValidityBitmap,
 };
+use alloc::string::String;
 use alloc::sync::Arc;
 use core::cmp::Ordering;
 
@@ -979,7 +980,9 @@ fn scaled_decimal_avg_timestamp64_parallel_hash_and_nested_group_keys() {
     )
     .unwrap();
     ug.consume_batch(&b_dec).unwrap();
-    let ug_out = ug.finish(&[LogicalType::Float64, LogicalType::Float64]);
+    let ug_out = ug
+        .finish(&[LogicalType::Float64, LogicalType::Float64])
+        .unwrap();
     assert_eq!(
         ug_out.columns[0].slice_row_scalar(0),
         ScalarValue::Float64(3.0)

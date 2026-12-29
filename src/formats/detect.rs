@@ -73,7 +73,7 @@ pub enum TextEncoding {
     Binary,
 }
 
-/// Format detection outcome produced by [`sniff_bytes`] or [`PeekReader`].
+/// Format detection outcome produced by [`sniff_bytes`] or `PeekReader`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffResult {
     /// Primary detected structured format, or `None` if unknown / generic archive.

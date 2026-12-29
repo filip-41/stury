@@ -30,9 +30,8 @@ pub(crate) use gather::{
     DictOwnedCache, append_indexed_col_rows, concat_to_owned_batch, concat_to_owned_batch_parallel,
     copy_non_null_row, copy_non_null_row_budgeted, flush_col_arena, gather_to_owned_batch_cached,
     gather_to_owned_batch_ex, gather_to_owned_batches_chunked, push_default_slot,
-    push_scalar_into_col_data, push_scalar_into_col_data_budgeted,
-    push_scalar_into_col_data_checked, record_null_absent, spill_chunk_rows_for_budget,
-    split_dense_owned_batch,
+    push_scalar_into_col_data_budgeted, push_scalar_into_col_data_checked, record_null_absent,
+    spill_chunk_rows_for_budget, split_dense_owned_batch,
 };
 pub(crate) use merge::SortCollector;
 pub use merge::sort_batches;

@@ -1043,8 +1043,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 arrow_schema
                     .fields
                     .iter()
-                    .enumerate()
-                    .map(|(i, f)| (f.name.clone(), first.columns[i].logical_type.clone())),
+                    .zip(&first.columns)
+                    .map(|(f, col)| (f.name.clone(), col.logical_type.clone())),
             );
             Ok(BatchTableSource::new(schema, batches))
         };

@@ -22,7 +22,7 @@ use crate::model::columnar::{
 use crate::model::value_view::ValueView;
 
 use super::EngineError;
-use super::sort::{col_row_is_null, push_default_slot, push_scalar_into_col_data};
+use super::sort::{col_row_is_null, push_default_slot, push_scalar_into_col_data_checked};
 use super::spill::{SpillBatchWriter, SpillSegment, decode_scalar_slice, encode_scalar_into};
 use super::unwrap_dict_type;
 
@@ -1727,11 +1727,11 @@ impl RowBlockStore {
                             )?);
                         }
                         (SlotKind::VarNested, dst) => {
-                            push_scalar_into_col_data(
+                            let _ = push_scalar_into_col_data_checked(
                                 &self.read_nested_scalar(row, c_idx)?,
                                 dst,
                                 &mut arena,
-                            );
+                            )?;
                         }
                         _ => push_default_slot(&mut col.data),
                     }

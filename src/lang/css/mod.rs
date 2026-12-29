@@ -28,6 +28,19 @@ const fn is_css_ws(b: u8) -> bool {
 }
 
 #[inline]
+fn skip_css_comment(bytes: &[u8], i: &mut usize) -> bool {
+    if bytes.get(*i) != Some(&b'/') || bytes.get(*i + 1) != Some(&b'*') {
+        return false;
+    }
+    *i += 2;
+    while *i + 1 < bytes.len() && !(bytes[*i] == b'*' && bytes[*i + 1] == b'/') {
+        *i += 1;
+    }
+    *i = (*i + 2).min(bytes.len());
+    true
+}
+
+#[inline]
 const fn syn(offset: usize, msg: &'static str) -> CompileError {
     CompileError::new(offset, CompileErrorKind::Syntax, msg)
 }
@@ -99,14 +112,7 @@ fn split_css_trailing_embeds(
                 i += 2;
                 continue;
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
+            b'/' if skip_css_comment(bytes, &mut i) => continue,
             b':' if bytes
                 .get(i + 1..i + 9)
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"matches(")) =>
@@ -115,13 +121,7 @@ fn split_css_trailing_embeds(
                 while j < bytes.len() {
                     if is_css_ws(bytes[j]) {
                         j += 1;
-                    } else if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
-                        j += 2;
-                        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-                            j += 1;
-                        }
-                        j = (j + 2).min(bytes.len());
-                    } else {
+                    } else if !skip_css_comment(bytes, &mut j) {
                         break;
                     }
                 }
@@ -407,15 +407,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_comments(&mut self) {
-        while self.peek() == Some(b'/') && self.bytes.get(self.pos + 1) == Some(&b'*') {
-            self.pos += 2;
-            while self.pos + 1 < self.bytes.len()
-                && !(self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/')
-            {
-                self.pos += 1;
-            }
-            self.pos = (self.pos + 2).min(self.bytes.len());
-        }
+        while skip_css_comment(self.bytes, &mut self.pos) {}
     }
 
     fn skip_ws(&mut self) -> bool {

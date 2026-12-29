@@ -1,4 +1,4 @@
-//! Layer-3 streaming writer contracts ([`FormatWriter`], [`FormatBatchWriter`]), options,
+//! Layer-3 streaming writer contracts ([`FormatWriter`], `FormatBatchWriter`), options,
 //! error classification, shared JSON formatting primitives, and fact-presence inspection
 //! (`no_std + alloc`, zero engine dependency).
 

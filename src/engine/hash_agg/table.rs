@@ -19,7 +19,7 @@ use crate::model::columnar::{
 use super::super::EngineError;
 use super::super::eval_ops::{cmp_scalars, hash_batch_key_cols};
 use super::super::sort::{
-    col_row_is_null, flush_col_arena, push_default_slot, push_scalar_into_col_data,
+    col_row_is_null, flush_col_arena, push_default_slot, push_scalar_into_col_data_checked,
     split_dense_owned_batch,
 };
 use super::super::spill::{decode_scalar_slice, encode_scalar_into};
@@ -215,7 +215,7 @@ fn finalize_agg_batches(
             columns.push(sum_col);
         } else {
             for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
-                columns.push(agg_col.into_column(ty.clone()));
+                columns.push(agg_col.into_column(ty.clone())?);
             }
         }
         return Ok(vec![VectorBatch::dense(columns, raw_len, 0)]);
@@ -254,7 +254,7 @@ fn finalize_agg_batches(
         }
     } else {
         for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
-            push_col(agg_col.into_column(ty.clone()))?;
+            push_col(agg_col.into_column(ty.clone())?)?;
         }
     }
     Ok(out_batches)
@@ -668,10 +668,10 @@ macro_rules! impl_single_key_common {
                     .merge_partial_columns(&batch.columns[2..], sel, group_ids)
             }
 
-            pub(super) fn into_partial_batch(mut self) -> Option<OwnedBatch> {
+            pub(super) fn into_partial_batch(mut self) -> Result<Option<OwnedBatch>, EngineError> {
                 let n = self.keys.len();
                 if n == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 let null_gid = self.null_group;
                 let hashes: Vec<u64> = self
@@ -688,7 +688,7 @@ macro_rules! impl_single_key_common {
                     .collect();
                 self.slots = Vec::new();
                 let key_col = self.build_key_col();
-                Some(build_partial_batch(hashes, vec![key_col], self.aggs, n))
+                Ok(Some(build_partial_batch(hashes, vec![key_col], self.aggs, n)?))
             }
 
             pub(super) fn into_batches(
@@ -901,8 +901,8 @@ impl KeyArenaCol {
         ty: LogicalType,
         str_arena: &[u8],
         shared_arena: Option<&BufferBacking<'static>>,
-    ) -> ColumnVector<'static> {
-        match self {
+    ) -> Result<ColumnVector<'static>, EngineError> {
+        Ok(match self {
             Self::I64(v, n) => {
                 let bm = ValidityBitmap::from_byte_flags(&n, false);
                 if matches!(ty, LogicalType::Float64) {
@@ -948,12 +948,12 @@ impl KeyArenaCol {
                     if is_null != 0 {
                         push_default_slot(&mut col.data);
                     } else if let Ok(val) = decode_scalar_slice(view_slice(sv, str_arena)) {
-                        push_scalar_into_col_data(&val, &mut col.data, &mut arena);
+                        let _ = push_scalar_into_col_data_checked(&val, &mut col.data, &mut arena)?;
                     } else {
                         push_default_slot(&mut col.data);
                     }
                 }
-                let _ = flush_col_arena(&mut col.data, &mut arena, None);
+                flush_col_arena(&mut col.data, &mut arena, None)?;
                 col.set_arrow_validity(ValidityBitmap::from_byte_flags(&n, false));
                 col
             }
@@ -964,7 +964,7 @@ impl KeyArenaCol {
                     len,
                 },
             ),
-        }
+        })
     }
 }
 
@@ -1278,7 +1278,7 @@ impl GeneralAggTable {
         key_arena: Vec<KeyArenaCol>,
         key_types: Vec<LogicalType>,
         str_arena: &[u8],
-    ) -> Vec<ColumnVector<'static>> {
+    ) -> Result<Vec<ColumnVector<'static>>, EngineError> {
         let shared = (key_arena
             .iter()
             .any(|ka| matches!(ka, KeyArenaCol::Bytes(_, _, false)))
@@ -1291,13 +1291,18 @@ impl GeneralAggTable {
             .collect()
     }
 
-    pub(super) fn into_partial_batch(self) -> Option<OwnedBatch> {
+    pub(super) fn into_partial_batch(self) -> Result<Option<OwnedBatch>, EngineError> {
         let n = self.hashes.len();
         if n == 0 {
-            return None;
+            return Ok(None);
         }
-        let key_cols = Self::build_key_cols(self.key_arena, self.key_types, &self.str_arena);
-        Some(build_partial_batch(self.hashes, key_cols, self.aggs, n))
+        let key_cols = Self::build_key_cols(self.key_arena, self.key_types, &self.str_arena)?;
+        Ok(Some(build_partial_batch(
+            self.hashes,
+            key_cols,
+            self.aggs,
+            n,
+        )?))
     }
 
     pub(super) fn into_batches(
@@ -1311,7 +1316,7 @@ impl GeneralAggTable {
         drop(self.dir);
         drop(self.hashes);
         let n_keys = self.key_arena.len();
-        let key_cols = Self::build_key_cols(self.key_arena, self.key_types, &self.str_arena);
+        let key_cols = Self::build_key_cols(self.key_arena, self.key_types, &self.str_arena)?;
         drop(self.str_arena);
         finalize_agg_batches(key_cols, self.aggs, &out_schema[n_keys..], n)
     }
@@ -2021,15 +2026,15 @@ fn build_partial_batch(
     key_cols: Vec<ColumnVector<'static>>,
     aggs: GroupAggStates,
     n: usize,
-) -> OwnedBatch {
+) -> Result<OwnedBatch, EngineError> {
     let mut columns = Vec::with_capacity(1 + key_cols.len() + aggs.ops.len() * 2);
     columns.push(ColumnVector::new(
         LogicalType::UInt64,
         ColumnData::FlatU64(hashes),
     ));
     columns.extend(key_cols);
-    columns.extend(aggs.into_partial_columns());
-    VectorBatch::dense(columns, n, 0)
+    columns.extend(aggs.into_partial_columns()?);
+    Ok(VectorBatch::dense(columns, n, 0))
 }
 
 pub(super) enum LocalTable {
@@ -2149,7 +2154,7 @@ impl LocalTable {
         delegate_local!(self, |t| t.merge_partial_batch(batch, group_ids))
     }
 
-    pub(super) fn into_partial_batch(self) -> Option<OwnedBatch> {
+    pub(super) fn into_partial_batch(self) -> Result<Option<OwnedBatch>, EngineError> {
         delegate_local!(self, |t| t.into_partial_batch())
     }
 
@@ -2226,7 +2231,7 @@ mod tests {
         assert_eq!(t1.num_groups(), n_keys + 1);
         t2.consume_batch_with_hashes(&batch, None, &mut gids)
             .unwrap();
-        let partial = t1.into_partial_batch().unwrap();
+        let partial = t1.into_partial_batch().unwrap().unwrap();
         t2.merge_partial_batch(&partial, &mut gids).unwrap();
         assert_eq!(t2.num_groups(), n_keys + 1);
 
@@ -2429,7 +2434,7 @@ mod tests {
         t2.consume_batch_with_hashes(&sel_batch, None, &mut gids)
             .unwrap();
         assert_eq!(t1.num_groups(), t2.num_groups());
-        let p1 = t1.into_partial_batch().unwrap();
+        let p1 = t1.into_partial_batch().unwrap().unwrap();
         t2.merge_partial_batch(&p1, &mut gids).unwrap();
         assert_eq!(t2.num_groups(), n.min(77));
     }

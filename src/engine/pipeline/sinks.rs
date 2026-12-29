@@ -1008,7 +1008,7 @@ impl PipelineSink for Sink {
                     for st in parts {
                         combined.merge(&st)?;
                     }
-                    out_sink.push_batch(combined.finish(&out_schema))?;
+                    out_sink.push_batch(combined.finish(&out_schema)?)?;
                 } else {
                     merge_grouped_workers_into_sink(
                         take_builtin!(BuiltInWorker::GroupedAgg(st, _) => *st),

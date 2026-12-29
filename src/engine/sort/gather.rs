@@ -391,16 +391,6 @@ pub(crate) fn push_scalar_into_col_data_checked(
 }
 
 #[inline]
-pub(crate) fn push_scalar_into_col_data(
-    val: &ScalarValue,
-    dst: &mut ColumnData<'static>,
-    str_arena: &mut Vec<u8>,
-) {
-    let _ = push_scalar_into_col_data_budgeted(val, dst, str_arena, None)
-        .expect("scalar arena append overflow or OOM");
-}
-
-#[inline]
 pub(crate) fn push_scalar_into_col_data_budgeted(
     val: &ScalarValue,
     dst: &mut ColumnData<'static>,

@@ -99,20 +99,13 @@ pub fn render_markdown(report: &RunReport) -> String {
                 };
                 let ratio = match stury_ns {
                     Some(s_ns) if s_ns > 0.0 && e.median_ns > 0.0 => {
+                        let r = e.median_ns / s_ns;
                         if e.tool.starts_with("stury") {
-                            let r = e.median_ns / s_ns;
-                            if (e.median_ns - s_ns).abs() < 1e-9 {
-                                "1.00x".to_owned()
-                            } else {
-                                format!("{r:.2}x")
-                            }
+                            format!("{r:.2}x")
+                        } else if r >= 1.0 {
+                            format!("**{r:.2}x faster**")
                         } else {
-                            let r = e.median_ns / s_ns;
-                            if r >= 1.0 {
-                                format!("**{r:.2}x faster**")
-                            } else {
-                                format!("{r:.2}x (peer faster)")
-                            }
+                            format!("{r:.2}x (peer faster)")
                         }
                     }
                     _ => "—".to_owned(),

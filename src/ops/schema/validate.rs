@@ -5364,6 +5364,7 @@ impl BatchCtx<'_> {
                     if r >= self.raw_len
                         || self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r))
                         || col.is_absent(r)
+                        || (!leaf_null_ok && !col.is_valid(r))
                     {
                         continue;
                     }
@@ -5371,7 +5372,10 @@ impl BatchCtx<'_> {
                         && let ColumnData::Dictionary { keys, values } = &col.data
                     {
                         let c = keys.get(r);
-                        if c >= values.len() || values.is_absent(c) {
+                        if c >= values.len()
+                            || values.is_absent(c)
+                            || (!leaf_null_ok && values.is_null(c))
+                        {
                             continue;
                         }
                     }
@@ -11005,6 +11009,88 @@ mod tests {
         assert!(
             rep_tier.valid && rep_tier.max_tier_used == ExecTier::Tier3Dynamic,
             "fast_obj must propagate Tier3Dynamic from eval_cell: {rep_tier:?}"
+        );
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn type_guard_explicit_null_with_max_steps_1_does_not_double_charge() {
+        let doc = load_json_schema(
+            br#"{"type":"object","properties":{"x":{"type":"integer"}}}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let mut sc = ValidateScratch::default();
+        let opts = ValidateOptions {
+            max_steps: 1,
+            ..ValidateOptions::default()
+        };
+
+        // 1-row explicit null (flat column): charged once in null pass, not again in TypeGuard.
+        let mut bm = ValidityBitmap::all_valid(1);
+        bm.set_null(0);
+        let null_col =
+            ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(vec![0]), Some(bm));
+        let rep = validate_batch_named(
+            &doc,
+            &VectorBatch::dense(vec![null_col], 1, 0),
+            &["x"],
+            &opts,
+            &mut sc,
+        );
+        assert!(!rep.valid, "explicit null must fail integer TypeGuard");
+        assert!(
+            !rep.truncated && !rep.details.iter().any(|d| d.rule_id == "max-steps"),
+            "1-row explicit null with max_steps=1 must not emit trailing max-steps: {rep:?}"
+        );
+
+        // 1-row explicit null via Dictionary column: same single charge.
+        let mut dbm = ValidityBitmap::all_valid(1);
+        dbm.set_null(0);
+        let dvals = ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![0]),
+            Some(dbm),
+        );
+        let dcol = ColumnVector::wrap_dictionary(vec![0], &dvals);
+        let drep = validate_batch_named(
+            &doc,
+            &VectorBatch::dense(vec![dcol], 1, 0),
+            &["x"],
+            &opts,
+            &mut sc,
+        );
+        assert!(!drep.valid, "dictionary null must fail integer TypeGuard");
+        assert!(
+            !drep.truncated && !drep.details.iter().any(|d| d.rule_id == "max-steps"),
+            "1-row dict null with max_steps=1 must not emit trailing max-steps: {drep:?}"
+        );
+
+        // Large dictionary (> MAX_DICT_PUSH) with null at index 0: exercises TypeGuard dict branch.
+        let n = MAX_DICT_PUSH + 1;
+        let mut ldbm = ValidityBitmap::all_valid(n);
+        ldbm.set_null(0);
+        let ldvals = ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![0; n]),
+            Some(ldbm),
+        );
+        let ldcol = ColumnVector::wrap_dictionary(vec![0], &ldvals);
+        let ldrep = validate_batch_named(
+            &doc,
+            &VectorBatch::dense(vec![ldcol], 1, 0),
+            &["x"],
+            &opts,
+            &mut sc,
+        );
+        assert!(
+            !ldrep.valid,
+            "large dictionary null must fail integer TypeGuard"
+        );
+        assert!(
+            !ldrep.truncated && !ldrep.details.iter().any(|d| d.rule_id == "max-steps"),
+            "1-row large dict null with max_steps=1 must not emit trailing max-steps: {ldrep:?}"
         );
     }
 }

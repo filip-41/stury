@@ -88,6 +88,23 @@ impl InputBytes {
     }
 }
 
+impl stury::host::ReadAt for InputBytes {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.as_slice().len() as u64
+    }
+
+    #[inline]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), stury::host::IoError> {
+        stury::host::SliceReadAt::new(self.as_slice()).read_exact_at(offset, buf)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[u8]> {
+        Some(self.as_slice())
+    }
+}
+
 /// Caller-owned reusable scoped thread pool (`ThreadPool(max_workers=None)`).
 ///
 /// Zero global pools are created; pass an instance explicitly via `executor=` to parallel paths.

@@ -2746,7 +2746,9 @@ fn parquet_count_star_uses_zero_io_metadata_fast_path() {
 fn read_at_csv_ndjson_union_all_and_hash_join_dag_execution() {
     use stury::host::MemSpillIo;
     #[cfg(any(feature = "fmt-csv", feature = "fmt-json"))]
-    use stury::host::{OwnedReadAt, ThreadPoolExecutor};
+    use stury::host::OwnedReadAt;
+    #[cfg(feature = "fmt-csv")]
+    use stury::host::ThreadPoolExecutor;
     #[cfg(any(feature = "fmt-csv", feature = "fmt-json"))]
     use stury::ops::query::TableSource;
 

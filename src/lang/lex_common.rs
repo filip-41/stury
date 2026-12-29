@@ -2,16 +2,19 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 use alloc::string::String;
 
 #[cfg(feature = "query-core")]
 use crate::lang::decode_json_unicode_escape;
 
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 #[inline]
 pub(crate) const fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 #[inline]
 pub(crate) const fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -24,6 +27,7 @@ pub(crate) fn scan_while(bytes: &[u8], i: &mut usize, pred: impl Fn(u8) -> bool)
     }
 }
 
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 #[inline]
 pub(crate) fn push_utf8_char(src: &str, i: &mut usize, out: &mut String) {
     let ch = src[*i..].chars().next().unwrap();
@@ -32,6 +36,7 @@ pub(crate) fn push_utf8_char(src: &str, i: &mut usize, out: &mut String) {
 }
 
 /// Scans a doubled-delimiter quoted literal (`''`, `""`, `` `` ``, `]]`) after its opening byte.
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 pub(crate) fn scan_doubled_quote(src: &str, i: &mut usize, end_b: u8) -> Option<String> {
     let (bytes, mut out) = (src.as_bytes(), String::new());
     while *i < bytes.len() {
@@ -111,6 +116,7 @@ pub(crate) fn scan_balanced(
 }
 
 /// Skips a nested `/* ... */` block comment starting immediately after `/*`.
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 pub(crate) fn skip_block_comment(bytes: &[u8], i: &mut usize) -> bool {
     let mut depth = 1usize;
     while *i < bytes.len() && depth > 0 {
@@ -158,6 +164,7 @@ pub(crate) fn decode_json_escape(
 }
 
 /// Scans a decimal integer or floating-point literal starting at `*i`, returning `is_float`.
+#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
 pub(crate) fn scan_number_span(
     bytes: &[u8],
     i: &mut usize,

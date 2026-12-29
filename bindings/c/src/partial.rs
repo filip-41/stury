@@ -58,8 +58,8 @@ pub unsafe extern "C" fn stury_partial_feed(
     out_consumed_opt: *mut u64,
 ) -> SturyErr {
     ffi_guard!(mut ps, |p| {
-        // SAFETY: Caller guarantees non-NULL `chunk[..chunk_len]` is readable.
         p.parser
+            // SAFETY: Caller guarantees non-NULL `chunk[..chunk_len]` is readable.
             .feed(unsafe { opt_bytes(chunk, chunk_len, "chunk")? })
             .map_err(map_partial_err)?;
         if is_last {

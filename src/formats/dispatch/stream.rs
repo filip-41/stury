@@ -20,12 +20,7 @@ use crate::io::compress::{
 };
 #[cfg(all(
     feature = "__columnar",
-    any(
-        feature = "fmt-json",
-        feature = "fmt-csv",
-        feature = "fmt-arrow",
-        feature = "fmt-avro"
-    )
+    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
 ))]
 use crate::model::columnar::{LogicalType, VectorBatch};
 #[cfg(any(
@@ -70,16 +65,6 @@ use crate::model::{SourceError, SourceErrorKind as K};
 use super::read::csv_options_for;
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
 use super::read::{compile_ndjson_plan, infer_json_stream_schema, scan_json_stream_with_plan};
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-csv",
-    feature = "fmt-arrow",
-    feature = "fmt-logfmt",
-    feature = "fmt-avro"
-))]
-use super::write::make_tree_writer;
-#[cfg(feature = "fmt-json")]
-use super::write::{json_indent_step, write_json_array_elem};
 #[cfg(all(
     feature = "__columnar",
     any(
@@ -89,7 +74,22 @@ use super::write::{json_indent_step, write_json_array_elem};
         feature = "fmt-avro"
     )
 ))]
-use super::write::{make_batch_writer, write_batches_to_tree};
+use super::write::make_batch_writer;
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-csv",
+    feature = "fmt-arrow",
+    feature = "fmt-logfmt",
+    feature = "fmt-avro"
+))]
+use super::write::make_tree_writer;
+#[cfg(all(
+    feature = "__columnar",
+    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
+))]
+use super::write::write_batches_to_tree;
+#[cfg(feature = "fmt-json")]
+use super::write::{json_indent_step, write_json_array_elem};
 use super::{ReadOptions, se, validate_bytes};
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-logfmt"))]

@@ -753,6 +753,27 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
         })
 }
 
+#[cfg(any(feature = "fmt-html", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[inline]
+pub(crate) fn push_src_tok(
+    b: &mut crate::model::cst::tree::CstBuilder,
+    k: crate::model::cst::TokenKind,
+    fl: u8,
+    lo: usize,
+    hi: usize,
+    tr: (u32, u32, u32),
+) -> Result<(), EE> {
+    b.push_token_marked(
+        k,
+        fl,
+        crate::model::cst::source::SpanRef::source(lo, hi - lo)?,
+        tr.0,
+        tr.1,
+        tr.2,
+    )?;
+    Ok(())
+}
+
 #[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
 #[allow(dead_code)]
 mod config {
@@ -877,7 +898,6 @@ mod config {
         #[inline] fn push_hws_trivia(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let mut i = i; loop { let s = b.source_bytes(); let Some(&ch) = s.get(i) else { return Ok(i) }; if !is_hws(ch) { return Ok(i); } let lo = i; i += 1 + s[i + 1..].iter().take_while(|&&c| c == ch).count(); b.push_src_trivia(if ch == b'\t' { TrK::Tab } else { TrK::Space }, lo, i - lo)?; } };
         #[inline] fn push_eol_trivia(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let s = b.source_bytes(); if i < s.len() && matches!(s[i], b'\n' | b'\r') { let l = eol_len(s, i); b.push_src_trivia(TrK::Newline, i, l)?; return Ok(i + l); } Ok(i) };
         #[inline] fn push_line_comment_trivia(b: &mut CstBuilder, p: usize) -> Result<usize, EE> = { let s = b.source_bytes(); let ce = s[p..].iter().position(|&c| matches!(c, b'\n' | b'\r')).map_or(s.len(), |d| p + d); b.push_src_trivia(TrK::LineComment, p, ce - p)?; push_eol_trivia(b, ce) };
-        #[inline] fn push_src_tok(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, tr: (u32, u32, u32)) -> Result<(), EE> = { b.push_token_marked(k, fl, SpanRef::source(lo, hi - lo)?, tr.0, tr.1, tr.2)?; Ok(()) };
         #[inline] fn push_src_leaf(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, t0: u32) -> Result<(), EE> = { let t1 = b.mark_trivia(); b.push_leaf_node_marked(SK::SCALAR, 0, k, fl, SpanRef::source(lo, hi - lo)?, (t0, t0, t1))?; Ok(()) };
         #[inline] fn parse_hex_u32(b: &[u8], n: usize) -> Option<u32> = b.get(..n)?.iter().try_fold(0u32, |v, &c| { let d = hex_nibble(c); (d < 16).then_some((v << 4) | u32::from(d)) });
         fn decode_unicode_escape(b: &[u8], i: usize) -> Result<(char, usize), EE> = { let hi = parse_hex_u32(&b[i + 2..], 4).ok_or(EE::SyntaxError)?; if !(0xD800..=0xDBFF).contains(&hi) { return Ok((char::from_u32(hi).ok_or(EE::SyntaxError)?, 6)); } let lo = (b.get(i + 6..i + 8) == Some(b"\\u")).then(|| parse_hex_u32(&b[i + 8..], 4)).flatten().filter(|v| (0xDC00..=0xDFFF).contains(v)).ok_or(EE::SyntaxError)?; Ok((char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).ok_or(EE::SyntaxError)?, 12)) };

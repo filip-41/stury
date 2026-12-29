@@ -46,8 +46,7 @@ pub(crate) use grouping_sets::{WorkerGroupingSetsState, merge_grouping_sets_work
 use spill::{SpillRun, external_sort_merge_runs_into_sink, write_sorted_partial_run};
 pub(crate) use state::agg_state_kind;
 use state::{
-    AggStateKind, GroupAggStates, VariantNum, extract_bytes, extract_f64, extract_i64,
-    partial_batch_schema,
+    AggStateKind, GroupAggStates, extract_bytes, extract_f64, extract_i64, partial_batch_schema,
 };
 use table::LocalTable;
 pub(crate) use ungrouped::UngroupedState;
@@ -760,7 +759,7 @@ impl WorkerGroupedState {
         let groups = table.num_groups();
         let rows = core::mem::take(&mut self.rows_since_flush);
         let store_hashes = matches!(table, LocalTable::General(_));
-        let partial_opt = table.into_partial_batch();
+        let partial_opt = table.into_partial_batch()?;
         self.reservation.set_usage(0)?;
         if let Some(pb) = partial_opt {
             let pool = self.reservation.pool().clone();
@@ -940,7 +939,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
         fresh.set_dict_cache_budget(budget.limit());
         let drained = core::mem::replace(table, fresh);
         res.set_usage(0)?;
-        if let Some(tb) = drained.into_partial_batch()
+        if let Some(tb) = drained.into_partial_batch()?
             && let Some(seg) = write_sorted_partial_run(
                 tb,
                 spec.group_by.len(),
@@ -1010,7 +1009,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
         );
         for mut w in iter {
             if let Some(tbl) = w.local.take() {
-                let pb_opt = tbl.into_partial_batch();
+                let pb_opt = tbl.into_partial_batch()?;
                 drop(w.reservation);
                 if let Some(pb) = pb_opt {
                     if runs.is_empty() {
@@ -1072,7 +1071,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
 
     for mut w in workers {
         if let Some(tbl) = w.local.take()
-            && let Some(pb) = tbl.into_partial_batch()
+            && let Some(pb) = tbl.into_partial_batch()?
         {
             let pstore = w.partial_partitions.get_or_insert_with(|| {
                 RadixPartitionStore::new(
@@ -1409,7 +1408,16 @@ pub fn aggregate_batches(
             AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_)
         )
     }) {
-        return aggregate_batches_with_distinct(batches, input_schema, spec, &out_schema, cancel);
+        return aggregate_batches_with_distinct(
+            batches,
+            input_schema,
+            spec,
+            &out_schema,
+            budget,
+            hash_seed,
+            exec,
+            cancel,
+        );
     }
     fn feed_batches(
         batches: &[VectorBatch<'_>],
@@ -1452,7 +1460,7 @@ pub fn aggregate_batches(
     if spec.group_by.is_empty() {
         let mut st = UngroupedState::new(&spec.aggs, input_schema, budget.register_reservation(0))?;
         feed_batches(batches, cancel, |b| st.consume_batch(b))?;
-        return Ok((vec![st.finish(&out_schema)], 0));
+        return Ok((vec![st.finish(&out_schema)?], 0));
     }
 
     let spilled = AtomicU64::new(0);
@@ -1491,11 +1499,15 @@ pub fn aggregate_batches(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn aggregate_batches_with_distinct(
     batches: &[VectorBatch<'_>],
     input_schema: &[LogicalType],
     spec: &AggregateSpec,
     out_schema: &[LogicalType],
+    budget: &BudgetPool,
+    hash_seed: u64,
+    exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
     use super::eval_ops::OrdScalar;
@@ -1508,368 +1520,196 @@ fn aggregate_batches_with_distinct(
         spec.grouping_sets.clone()
     };
     let g_len = spec.group_by.len();
-    let mut out_cols: Vec<Vec<ScalarValue>> = vec![Vec::new(); out_schema.len()];
+    let mut non_distinct: Vec<(usize, AggOp)> = Vec::new();
+    let mut grouping_ops: Vec<(usize, AggOp)> = Vec::new();
+    let mut distinct_by_col: Vec<(usize, Vec<(usize, AggOp)>)> = Vec::new();
+    for (ai, &agg) in spec.aggs.iter().enumerate() {
+        match agg {
+            AggOp::CountDistinct(c) | AggOp::SumDistinct(c) | AggOp::AvgDistinct(c) => {
+                if let Some((_, ops)) = distinct_by_col.iter_mut().find(|(col, _)| *col == c) {
+                    ops.push((ai, agg));
+                } else {
+                    distinct_by_col.push((c, vec![(ai, agg)]));
+                }
+            }
+            AggOp::Grouping(_) | AggOp::GroupingOrdered { .. } => grouping_ops.push((ai, agg)),
+            other => non_distinct.push((ai, other)),
+        }
+    }
 
-    type SeqRow = ((u64, u32, u32), Vec<ScalarValue>);
-    for active in &sets {
-        let mut groups: BTreeMap<Vec<OrdScalar>, Vec<SeqRow>> = BTreeMap::new();
-        for b in batches {
+    let mut out_cols: Vec<Vec<ScalarValue>> = Vec::new();
+    let mut total_spilled = 0u64;
+    let merge_rows = |groups: &mut BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>>,
+                      a_len: usize,
+                      res_batches: &[OwnedBatch],
+                      slots: &[(usize, AggOp)]|
+     -> Result<(), EngineError> {
+        for b in res_batches {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             for r in 0..b.len() {
-                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                let mut key = Vec::with_capacity(g_len);
-                for &gc in &spec.group_by {
-                    let v = if active.contains(&gc) {
-                        b.columns[gc].slice_row_typed_scalar(phys)
-                    } else {
-                        ScalarValue::Null
-                    };
-                    key.push(OrdScalar(v));
+                if (r & 1023) == 0 && cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
                 }
-                let row: Vec<ScalarValue> = b
-                    .columns
-                    .iter()
-                    .map(|c| c.slice_row_typed_scalar(phys))
+                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                let key: Vec<OrdScalar> = (0..a_len)
+                    .map(|p| OrdScalar(b.columns[p].slice_row_typed_scalar(phys)))
                     .collect();
-                groups
+                let row = groups
                     .entry(key)
-                    .or_default()
-                    .push(((b.batch_seq, b.batch_sub_seq, r as u32), row));
+                    .or_insert_with(|| vec![ScalarValue::Null; spec.aggs.len()]);
+                for (si, &(ai, _)) in slots.iter().enumerate() {
+                    row[ai] = b.columns[a_len + si].slice_row_typed_scalar(phys);
+                }
             }
         }
-        if groups.is_empty() && active.is_empty() {
-            groups.insert(vec![OrdScalar(ScalarValue::Null); g_len], Vec::new());
+        Ok(())
+    };
+
+    let single_distinct_fast = non_distinct.is_empty()
+        && grouping_ops.is_empty()
+        && distinct_by_col.len() == 1
+        && spec.grouping_sets.is_empty();
+
+    for active in &sets {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
         }
-        for (key, rows) in groups {
-            for (gi, k) in key.into_iter().enumerate() {
-                out_cols[gi].push(k.0);
+        let mut groups: BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>> = BTreeMap::new();
+        if !non_distinct.is_empty() {
+            let nd_ops: Vec<AggOp> = non_distinct.iter().map(|&(_, op)| op).collect();
+            let (nd_batches, sp) = aggregate_batches(
+                batches,
+                input_schema,
+                &AggregateSpec::new(active.clone(), nd_ops),
+                budget,
+                hash_seed,
+                exec,
+                cancel,
+            )?;
+            total_spilled = total_spilled.saturating_add(sp);
+            merge_rows(&mut groups, active.len(), &nd_batches, &non_distinct)?;
+        }
+        for &(c, ref ops_for_c) in &distinct_by_col {
+            let mut dedup_group = active.clone();
+            let c_pos = if let Some(pos) = dedup_group.iter().position(|&gc| gc == c) {
+                pos
+            } else {
+                dedup_group.push(c);
+                dedup_group.len() - 1
+            };
+            let (dedup_batches, sp1) = aggregate_batches(
+                batches,
+                input_schema,
+                &AggregateSpec::new(dedup_group.clone(), Vec::new()),
+                budget,
+                hash_seed,
+                exec,
+                cancel,
+            )?;
+            let dedup_schema: Vec<LogicalType> = dedup_group
+                .iter()
+                .map(|&gc| unwrap_dict_type(&input_schema[gc]))
+                .collect();
+            let sub_aggs: Vec<AggOp> = ops_for_c
+                .iter()
+                .map(|&(_, op)| match op {
+                    AggOp::CountDistinct(_) => AggOp::Count(c_pos),
+                    AggOp::SumDistinct(_) => AggOp::Sum(c_pos),
+                    AggOp::AvgDistinct(_) => AggOp::Avg(c_pos),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let active_pos: Vec<usize> = (0..active.len()).collect();
+            let (res_batches, sp2) = aggregate_batches(
+                &dedup_batches,
+                &dedup_schema,
+                &AggregateSpec::new(active_pos, sub_aggs),
+                budget,
+                hash_seed,
+                exec,
+                cancel,
+            )?;
+            total_spilled = total_spilled.saturating_add(sp1).saturating_add(sp2);
+            if single_distinct_fast {
+                return Ok((res_batches, total_spilled));
             }
-            for (ai, &agg) in spec.aggs.iter().enumerate() {
-                let out_ty = &out_schema[g_len + ai];
-                let val = eval_group_agg(agg, &rows, input_schema, out_ty, &spec.group_by, active)?;
-                out_cols[g_len + ai].push(val);
+            merge_rows(&mut groups, active.len(), &res_batches, ops_for_c)?;
+        }
+        let key_map: Vec<Option<usize>> = spec
+            .group_by
+            .iter()
+            .map(|&gc| active.iter().position(|&ac| ac == gc))
+            .collect();
+        let g_vals: Vec<(usize, i64)> = grouping_ops
+            .iter()
+            .map(|&(ai, op)| {
+                let v = match op {
+                    AggOp::Grouping(mask) => eval_grouping_bitmask(&spec.group_by, active, mask)?,
+                    AggOp::GroupingOrdered { args, len } => grouping_sets::eval_grouping_ordered(
+                        &spec.group_by,
+                        active,
+                        &args[..usize::from(len).min(args.len())],
+                    )?,
+                    _ => unreachable!(),
+                };
+                Ok((ai, v))
+            })
+            .collect::<Result<_, EngineError>>()?;
+        if out_cols.is_empty() {
+            out_cols.resize_with(out_schema.len(), Vec::new);
+        }
+        let g_count = groups.len();
+        if g_count > 0 {
+            for col in &mut out_cols {
+                col.reserve(g_count);
+            }
+        }
+        let mut last_use = vec![usize::MAX; active.len()];
+        for (gi, &pos) in key_map.iter().enumerate() {
+            if let Some(p) = pos {
+                last_use[p] = gi;
+            }
+        }
+        for (ri, (mut key, mut vals)) in groups.into_iter().enumerate() {
+            if (ri & 1023) == 0 && cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            for &(ai, gv) in &g_vals {
+                vals[ai] = ScalarValue::Int64(gv);
+            }
+            for (gi, &pos) in key_map.iter().enumerate() {
+                let v = match pos {
+                    None => ScalarValue::Null,
+                    Some(p) if last_use[p] == gi => {
+                        core::mem::replace(&mut key[p].0, ScalarValue::Null)
+                    }
+                    Some(p) => key[p].0.clone(),
+                };
+                out_cols[gi].push(v);
+            }
+            for (ai, v) in vals.into_iter().enumerate() {
+                out_cols[g_len + ai].push(v);
             }
         }
     }
     let nrows = out_cols.first().map_or(0, Vec::len);
     if nrows == 0 {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), total_spilled));
     }
     let cols: Vec<ColumnVector<'static>> = out_schema
         .iter()
         .zip(&out_cols)
         .map(|(ty, vals)| crate::engine::stdlib::scalars_to_column(ty.clone(), vals))
         .collect::<Result<_, _>>()?;
-    Ok((vec![OwnedBatch::dense(cols, nrows, 0)], 0))
-}
-
-type DistinctSeqRow = ((u64, u32, u32), Vec<crate::model::columnar::ScalarValue>);
-
-fn eval_group_agg(
-    agg: AggOp,
-    rows: &[DistinctSeqRow],
-    _input_schema: &[LogicalType],
-    out_ty: &LogicalType,
-    full_group_by: &[usize],
-    active_cols: &[usize],
-) -> Result<crate::model::columnar::ScalarValue, EngineError> {
-    use super::eval_ops::OrdScalar;
-    use crate::model::columnar::ScalarValue;
-    use alloc::collections::BTreeSet;
-
-    let vals_for = |c: usize, distinct: bool| -> Vec<ScalarValue> {
-        let iter = rows
-            .iter()
-            .filter(|(_, r)| !r[c].is_null_or_absent())
-            .map(|(_, r)| r[c].clone());
-        if distinct {
-            iter.map(OrdScalar)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(|o| o.0)
-                .collect()
-        } else {
-            iter.collect()
-        }
+    let batch = OwnedBatch::dense(cols, nrows, 0);
+    let out_batches = if nrows > BATCH_SIZE {
+        super::sort::split_dense_owned_batch(batch)?
+    } else {
+        vec![batch]
     };
-    let f64_sum_count = |vals: &[ScalarValue]| {
-        vals.iter()
-            .filter_map(scalar_try_f64)
-            .fold((0.0, 0usize), |(s, c), f| (s + f, c + 1))
-    };
-    let sum_vals = |vals: &[ScalarValue]| -> Result<ScalarValue, EngineError> {
-        if let LogicalType::Decimal { precision, scale } = *out_ty {
-            let (mut sum, mut count) = (0i128, 0usize);
-            for v in vals {
-                let x = match *v {
-                    ScalarValue::Int32(x) => i128::from(x),
-                    ScalarValue::Int64(x) => i128::from(x),
-                    ScalarValue::UInt64(x) => i128::from(x),
-                    ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => x,
-                    _ => continue,
-                };
-                sum = sum.checked_add(x).ok_or(EngineError::Overflow)?;
-                count += 1;
-            }
-            Ok(if count != 0 {
-                ScalarValue::Decimal128 {
-                    value: sum,
-                    precision,
-                    scale,
-                }
-            } else {
-                ScalarValue::Null
-            })
-        } else {
-            let (sum, count) = f64_sum_count(vals);
-            Ok(if count != 0 {
-                ScalarValue::Float64(sum)
-            } else {
-                ScalarValue::Null
-            })
-        }
-    };
-    let avg_vals = |vals: &[ScalarValue]| {
-        let (sum, count) = f64_sum_count(vals);
-        if count == 0 {
-            ScalarValue::Null
-        } else {
-            ScalarValue::Float64(sum / count as f64)
-        }
-    };
-
-    Ok(match agg {
-        AggOp::CountStar => ScalarValue::Int64(rows.len() as i64),
-        AggOp::Count(c) => ScalarValue::Int64(vals_for(c, false).len() as i64),
-        AggOp::CountDistinct(c) | AggOp::ApproxCountDistinct(c) => {
-            ScalarValue::Int64(vals_for(c, true).len() as i64)
-        }
-        AggOp::Sum(c) | AggOp::SumDistinct(c) => {
-            sum_vals(&vals_for(c, matches!(agg, AggOp::SumDistinct(_))))?
-        }
-        AggOp::Avg(c) | AggOp::AvgDistinct(c) => {
-            avg_vals(&vals_for(c, matches!(agg, AggOp::AvgDistinct(_))))
-        }
-        AggOp::Min(c) => vals_for(c, false)
-            .into_iter()
-            .map(OrdScalar)
-            .min()
-            .map_or(ScalarValue::Null, |m| m.0),
-        AggOp::Max(c) => vals_for(c, false)
-            .into_iter()
-            .map(OrdScalar)
-            .max()
-            .map_or(ScalarValue::Null, |m| m.0),
-        AggOp::Grouping(mask) => {
-            ScalarValue::Int64(eval_grouping_bitmask(full_group_by, active_cols, mask)?)
-        }
-        AggOp::GroupingOrdered { args, len } => {
-            ScalarValue::Int64(grouping_sets::eval_grouping_ordered(
-                full_group_by,
-                active_cols,
-                &args[..usize::from(len).min(args.len())],
-            )?)
-        }
-        AggOp::ApproxQuantile { col, q } | AggOp::ApproxQuantileRel { col, q, .. } => {
-            let mut vals: Vec<_> = vals_for(col, false).into_iter().map(OrdScalar).collect();
-            if vals.is_empty() {
-                ScalarValue::Null
-            } else {
-                vals.sort();
-                vals[(((vals.len() - 1) as f64 * q) as usize).min(vals.len() - 1)]
-                    .0
-                    .clone()
-            }
-        }
-        AggOp::StringAgg { col, sep } => {
-            let mut items: Vec<(
-                (u64, u32, u32),
-                alloc::string::String,
-                alloc::string::String,
-            )> = rows
-                .iter()
-                .filter(|(_, r)| !r[col].is_null_or_absent())
-                .map(|(seq, r)| {
-                    let vs = crate::engine::stdlib::scalar_to_string(&r[col]);
-                    let ss = if r[sep].is_null_or_absent() {
-                        alloc::string::String::new()
-                    } else {
-                        crate::engine::stdlib::scalar_to_string(&r[sep])
-                    };
-                    (*seq, vs, ss)
-                })
-                .collect();
-            if items.is_empty() {
-                ScalarValue::Null
-            } else {
-                items.sort_unstable_by_key(|e| e.0);
-                let mut out = items[0].1.clone();
-                for e in &items[1..] {
-                    out.push_str(&e.2);
-                    out.push_str(&e.1);
-                }
-                ScalarValue::Utf8(out)
-            }
-        }
-        AggOp::ArrayAgg { col, filter_col } => {
-            let mut items: Vec<((u64, u32, u32), ScalarValue)> = rows
-                .iter()
-                .filter(|(_, r)| {
-                    filter_col.is_none_or(|fc| matches!(r[fc], ScalarValue::Bool(true)))
-                })
-                .map(|(seq, r)| {
-                    let v = if r[col].is_null_or_absent() {
-                        ScalarValue::Null
-                    } else {
-                        r[col].clone()
-                    };
-                    (*seq, v)
-                })
-                .collect();
-            if items.is_empty() {
-                ScalarValue::Null
-            } else {
-                items.sort_unstable_by_key(|e| e.0);
-                ScalarValue::List(items.into_iter().map(|(_, v)| v).collect())
-            }
-        }
-        AggOp::ArgMin {
-            val,
-            ord,
-            filter_col,
-        }
-        | AggOp::ArgMax {
-            val,
-            ord,
-            filter_col,
-        } => {
-            let is_max = matches!(agg, AggOp::ArgMax { .. });
-            let mut best: Option<state::ArgWin> = None;
-            for (seq, r) in rows {
-                if let Some(fc) = filter_col
-                    && !matches!(r[fc], ScalarValue::Bool(true))
-                {
-                    continue;
-                }
-                if r[ord].is_null_or_absent() {
-                    continue;
-                }
-                let v = if r[val].is_null_or_absent() {
-                    ScalarValue::Null
-                } else {
-                    r[val].clone()
-                };
-                state::update_arg_slot(
-                    &mut best,
-                    state::ArgWin {
-                        seq: *seq,
-                        ord: r[ord].clone(),
-                        val: v,
-                    },
-                    is_max,
-                );
-            }
-            best.map_or(ScalarValue::Null, |w| w.val)
-        }
-        AggOp::AnyValue(c) => vals_for(c, false)
-            .into_iter()
-            .next()
-            .unwrap_or(ScalarValue::Null),
-        AggOp::BoolAnd(c) | AggOp::BoolOr(c) => {
-            let is_or = matches!(agg, AggOp::BoolOr(_));
-            let mut st = 0u8;
-            for v in vals_for(c, false) {
-                if let ScalarValue::Bool(b) = v {
-                    st = state::combine_bool_state(st, if b { 2 } else { 1 }, is_or);
-                }
-            }
-            match st {
-                0 => ScalarValue::Null,
-                1 => ScalarValue::Bool(false),
-                _ => ScalarValue::Bool(true),
-            }
-        }
-        AggOp::BitAnd(c) | AggOp::BitOr(c) | AggOp::BitXor(c) => {
-            let bop = match agg {
-                AggOp::BitAnd(_) => state::BitOp::And,
-                AggOp::BitOr(_) => state::BitOp::Or,
-                _ => state::BitOp::Xor,
-            };
-            let (mut val, mut has) = (0i64, 0u8);
-            for v in vals_for(c, false) {
-                let x = match v {
-                    ScalarValue::Int32(i) => i64::from(i),
-                    ScalarValue::Int64(i) => i,
-                    ScalarValue::UInt64(u) => u as i64,
-                    _ => continue,
-                };
-                state::update_bit_slot(&mut val, &mut has, x, bop);
-            }
-            if has == 0 {
-                ScalarValue::Null
-            } else {
-                match out_ty {
-                    LogicalType::Int32 => ScalarValue::Int32(val as i32),
-                    LogicalType::UInt64 => ScalarValue::UInt64(val as u64),
-                    _ => ScalarValue::Int64(val),
-                }
-            }
-        }
-        AggOp::StddevSamp(c) | AggOp::StddevPop(c) | AggOp::VarSamp(c) | AggOp::VarPop(c) => {
-            let wk = match agg {
-                AggOp::StddevSamp(_) => state::WelfordKind::StddevSamp,
-                AggOp::StddevPop(_) => state::WelfordKind::StddevPop,
-                AggOp::VarSamp(_) => state::WelfordKind::VarSamp,
-                _ => state::WelfordKind::VarPop,
-            };
-            let mut st = (0u64, 0.0, 0.0);
-            for v in vals_for(c, false) {
-                if let Some(x) = scalar_try_f64(&v) {
-                    st = state::update_welford(st, x);
-                }
-            }
-            state::finalize_welford(st.0, st.2, wk).map_or(ScalarValue::Null, ScalarValue::Float64)
-        }
-        AggOp::Median(c) | AggOp::QuantileCont { col: c, .. } => {
-            let q = match agg {
-                AggOp::Median(_) => 0.5,
-                AggOp::QuantileCont { q, .. } => q,
-                _ => unreachable!(),
-            };
-            let mut xs: Vec<f64> = vals_for(c, false)
-                .iter()
-                .filter_map(scalar_try_f64)
-                .collect();
-            state::exact_quantile_cont(&mut xs, q).map_or(ScalarValue::Null, ScalarValue::Float64)
-        }
-        AggOp::QuantileDisc { col, q } => {
-            state::exact_quantile_disc_scalars(vals_for(col, false), q).unwrap_or(ScalarValue::Null)
-        }
-    })
-}
-
-fn scalar_try_f64(v: &crate::model::columnar::ScalarValue) -> Option<f64> {
-    use crate::model::columnar::ScalarValue;
-    match v {
-        ScalarValue::Int32(x) => Some(f64::from(*x)),
-        ScalarValue::Int64(x) => Some(*x as f64),
-        ScalarValue::UInt64(x) => Some(*x as f64),
-        ScalarValue::Float64(x) => Some(*x),
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            Some(crate::engine::eval_ops::decimal_to_f64(*value, *scale))
-        }
-        ScalarValue::Int128(x) => Some(*x as f64),
-        ScalarValue::Variant(framed) => crate::model::columnar::decode_variant_framed(framed)
-            .and_then(|(m, raw)| crate::model::columnar::VariantRef::decode(m, raw))
-            .and_then(crate::engine::eval_ops::decode_variant_num)
-            .map(|n| match n {
-                VariantNum::Int(i) => i as f64,
-                VariantNum::Float(f) => f,
-            }),
-        _ => None,
-    }
+    Ok((out_batches, total_spilled))
 }
 
 #[cfg(test)]

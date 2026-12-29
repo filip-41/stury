@@ -29,7 +29,7 @@
 //!   opt-in zero-DOM `serde` bridge (`serde_bridge`, zero `serde` dependency in default builds).
 //! - **Unified Query & Execution Engine** (`ir`, `engine`, `lang`, `ops::query`): SQL, `jq`, `sq`
 //!   (with declarative `check` validation and lossless `doc update`), JSONPath, XPath, CSS, and
-//!   `~peg` grammars over Arrow-compatible [`model::columnar::VectorBatch`]es.
+//!   `~peg` grammars over Arrow-compatible `model::columnar::VectorBatch`es.
 //!
 //! The crate is `no_std + alloc` compatible (disable default features and enable only the desired
 //! format/language/engine features), contains no global mutable state, and accepts concurrency,

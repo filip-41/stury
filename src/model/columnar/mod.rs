@@ -1,8 +1,8 @@
 //! Arrow-compatible columnar data model (`no_std + alloc`, Miri-verified).
 //!
-//! Provides fixed-size 2,048-row [`VectorBatch`] chunks, zero-copy [`BufferBacking`] slices backed
-//! by budget-tracked [`TrackedBuf`] allocations, relocatable 16-byte [`StringView`] values,
-//! LSB-ordered [`ValidityBitmap`]s, format-agnostic [`ScanPredicate`] evaluation and statistics
+//! Provides fixed-size 2,048-row `VectorBatch` chunks, zero-copy `BufferBacking` slices backed
+//! by budget-tracked `TrackedBuf` allocations, relocatable 16-byte `StringView` values,
+//! LSB-ordered `ValidityBitmap`s, format-agnostic `ScanPredicate` evaluation and statistics
 //! pruning, and seeded hashing/sortable encodings.
 
 #[cfg(feature = "__columnar")]
@@ -121,7 +121,7 @@ pub use vector::{ColumnData, ColumnVector, DictKeys};
 /// Default row capacity for vectorized morsel batches.
 pub const BATCH_SIZE: usize = 2048;
 
-/// Memory-budget accounting hook for [`TrackedBuf`] reservations.
+/// Memory-budget accounting hook for `TrackedBuf` reservations.
 ///
 /// Defined in `crate::model::columnar` so higher modules (such as `crate::engine::BudgetPool`) can
 /// attach memory reservations to owned buffers without creating an upward module dependency.
@@ -130,7 +130,7 @@ pub trait BudgetAccount: Send + Sync {
     /// exceeded.
     fn try_reserve(&self, bytes: usize) -> bool;
 
-    /// Releases `bytes` previously reserved for a [`TrackedBuf`].
+    /// Releases `bytes` previously reserved for a `TrackedBuf`.
     fn release(&self, bytes: usize);
 }
 

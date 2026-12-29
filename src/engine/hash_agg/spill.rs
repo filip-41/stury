@@ -96,11 +96,11 @@ fn merge_partial_run_group(
         let columns = if let Some(agg_out_ty) = out_agg_schema {
             let mut cols = kb.columns.split_off(1);
             for (c, ty) in prev.cols.into_iter().zip(agg_out_ty.iter()) {
-                cols.push(c.into_column(ty.clone()));
+                cols.push(c.into_column(ty.clone())?);
             }
             cols
         } else {
-            kb.columns.extend(prev.into_partial_columns());
+            kb.columns.extend(prev.into_partial_columns()?);
             kb.columns
         };
         on_batch(VectorBatch::dense(columns, n, 0))

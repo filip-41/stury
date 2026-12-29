@@ -1,5 +1,5 @@
 //! Streaming JSON / NDJSON / RFC 7464 writers implementing
-//! [`crate::model::write::FormatWriter`] and [`crate::model::write::FormatBatchWriter`] directly
+//! [`crate::model::write::FormatWriter`] and `crate::model::write::FormatBatchWriter` directly
 //! over [`crate::host::ByteWrite`] (`no_std + alloc`, zero global state).
 
 #![forbid(unsafe_code)]

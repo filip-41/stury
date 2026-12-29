@@ -262,7 +262,7 @@ pub(crate) fn merge_grouping_sets_workers_into_sink(
                 }
             };
             let sub_out_schema = &out_schema[spec.group_by.len()..];
-            pad.push_batch(combined.finish(sub_out_schema))?;
+            pad.push_batch(combined.finish(sub_out_schema)?)?;
         } else {
             let sub_spec = AggregateSpec::new(gs.clone(), spec.aggs.clone());
             let sub_out_schema = aggregate_output_schema(input_schema, &sub_spec)?;

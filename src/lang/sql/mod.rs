@@ -272,6 +272,7 @@ mod tests {
     use crate::ir::PlanOp;
     use crate::model::columnar::LogicalType;
     use alloc::format;
+    use alloc::vec;
     use alloc::vec::Vec;
 
     #[test]

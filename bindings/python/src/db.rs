@@ -423,6 +423,7 @@ fn validate_search_args(
         k1,
         b,
         field_weights,
+        field_b: Vec::new(),
     })
 }
 

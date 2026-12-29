@@ -2852,6 +2852,20 @@ impl ExecState<'_> {
         ))))
     }
 
+    #[inline]
+    fn lookup_shared_cte(
+        &self,
+        cte_id: u32,
+        preferred_names: &[String],
+    ) -> Result<EvalOut, QueryError> {
+        let (d_names, schema, batches) = self
+            .shared_cte_tables
+            .get(&cte_id)
+            .ok_or_else(|| invalid_plan("SharedCteScan referenced unbound cte_id"))?;
+        let names = pick_names(preferred_names, d_names, schema.len());
+        Ok((names, schema.clone(), batches.clone()))
+    }
+
     fn lower_dag_node(
         &mut self,
         plan: &PlanArena,
@@ -2899,12 +2913,7 @@ impl ExecState<'_> {
             // When the enclosing `WithCte` ran in `eval_node` (e.g. wrapping a `CROSS JOIN`,
             // `RecursiveCte`, or `Pivot`), serve the pre-materialized batches from
             // `self.shared_cte_tables`.
-            let (d_names, schema, batches) = self
-                .shared_cte_tables
-                .get(cte_id)
-                .cloned()
-                .ok_or_else(|| invalid_plan("SharedCteScan referenced unbound cte_id"))?;
-            let names = pick_names(&node.output_names, &d_names, schema.len());
+            let (names, schema, batches) = self.lookup_shared_cte(*cte_id, &node.output_names)?;
             return Ok(dag.open_batches(batches, dialect, names, schema));
         }
 
@@ -3659,15 +3668,7 @@ impl ExecState<'_> {
                 }
                 b_res
             }
-            PlanOp::SharedCteScan { cte_id } => {
-                let (d_names, schema, batches) = self
-                    .shared_cte_tables
-                    .get(cte_id)
-                    .cloned()
-                    .ok_or_else(|| invalid_plan("SharedCteScan referenced unbound cte_id"))?;
-                let names = pick_names(&node.output_names, &d_names, schema.len());
-                Ok((names, schema, batches))
-            }
+            PlanOp::SharedCteScan { cte_id } => self.lookup_shared_cte(*cte_id, &node.output_names),
             PlanOp::RecursiveCte {
                 name,
                 anchor,

@@ -956,12 +956,6 @@ impl<K: Ord + Copy> TagGroups<K> {
     }
 
     #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-    }
-
-    #[inline]
     pub(crate) fn into_vec(self) -> Vec<(K, Vec<usize>)> {
         self.groups
     }

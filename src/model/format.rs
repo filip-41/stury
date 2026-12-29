@@ -130,7 +130,7 @@ impl CapFlags {
     pub const COMMENTS: Self = Self(1 << 10);
     /// Format has a streaming [`crate::model::write::FormatWriter`] implementation.
     pub const WRITE_TREE: Self = Self(1 << 11);
-    /// Format has a streaming [`crate::model::write::FormatBatchWriter`] implementation.
+    /// Format has a streaming `crate::model::write::FormatBatchWriter` implementation.
     pub const WRITE_BATCH: Self = Self(1 << 12);
     /// Format writer supports multi-line pretty indentation (`--indent` / `--tab`).
     pub const WRITE_PRETTY: Self = Self(1 << 13);

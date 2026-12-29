@@ -233,7 +233,7 @@ pub(crate) enum EmbedScanErrKind {
     Depth,
 }
 
-#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+#[cfg(feature = "query-core")]
 impl EmbedScanErrKind {
     #[inline]
     pub(crate) fn map<T>(self, syntax: T, semantic: T, depth: T) -> T {
@@ -249,6 +249,7 @@ impl EmbedScanErrKind {
 pub(crate) struct EmbedScanError {
     pub offset: usize,
     pub kind: EmbedScanErrKind,
+    #[cfg(feature = "query-core")]
     pub message: String,
 }
 
@@ -354,10 +355,11 @@ pub(crate) fn scan_embed(
 ) -> Result<ScannedEmbed, EmbedScanError> {
     use crate::ir::EmbedMode;
     use lex_common::{Q_BS, Q_SQ, Q_SQL, scan_balanced, scan_while};
-    let err = |offset, kind, msg: String| EmbedScanError {
+    let err = |offset, kind, _msg: String| EmbedScanError {
         offset,
         kind,
-        message: msg,
+        #[cfg(feature = "query-core")]
+        message: _msg,
     };
     let (bytes, n, mut i) = (src.as_bytes(), src.len(), start + 1);
     let lstart = i;

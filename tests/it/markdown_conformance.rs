@@ -797,6 +797,7 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     assert_eq!(tape.doc_element_roots(0), stury::model::DocElemRoots::Multi);
 
     let wo = WriteOptions::default();
+    let _ = (&facts, &wo);
 
     // 2. JSON conversion preserves frontmatter AND both sections.
     #[cfg(feature = "fmt-json")]
@@ -1032,6 +1033,7 @@ fn raw_html_only_markdown_doc_diff_and_conversions() {
     );
 
     let wo = WriteOptions::default();
+    let _ = &wo;
 
     #[cfg(feature = "fmt-json")]
     {
