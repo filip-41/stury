@@ -80,7 +80,7 @@ pub(crate) enum ResolvedKey<'a> {
     Int(Cow<'a, [u8]>),
     Float(Cow<'a, [u8]>),
     String(Cow<'a, [u8]>),
-    Complex(Vec<u8>),
+    Complex(Cow<'a, [u8]>),
 }
 
 impl<'a> ResolvedKey<'a> {
@@ -217,6 +217,13 @@ pub(crate) fn decode_double_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EE> 
                             while i < inner.len() && is_hws(inner[i]) {
                                 i += 1;
                             }
+                            while i < inner.len() && is_nl(inner[i]) {
+                                i += eol_len(inner, i);
+                                out.push(b'\n');
+                                while i < inner.len() && is_hws(inner[i]) {
+                                    i += 1;
+                                }
+                            }
                         }
                         _ => return Err(EE::SyntaxError),
                     }
@@ -313,20 +320,25 @@ pub fn decode_block_scalar(raw: &[u8], parent_indent: usize) -> Result<DecodedBl
         lines.push(l);
         true
     });
-    let content_indent = hdr.explicit_indent.map_or_else(
-        || {
+    let content_indent = match hdr.explicit_indent {
+        Some(m) => parent_indent + m,
+        None => {
             let mut max_empty = 0;
+            let mut found = None;
             for &l in &lines {
                 let sp = count_leading_spaces(l);
                 if sp < l.len() {
-                    return sp;
+                    if max_empty > sp {
+                        return Err(EE::SyntaxError);
+                    }
+                    found = Some(sp);
+                    break;
                 }
                 max_empty = max_empty.max(sp);
             }
-            max_empty
-        },
-        |m| parent_indent + m,
-    );
+            found.unwrap_or(max_empty)
+        }
+    };
     let is_empty = |l: &[u8]| {
         let sp = count_leading_spaces(l);
         sp == l.len() && sp <= content_indent
@@ -518,6 +530,7 @@ fn format_core_float(
     out
 }
 
+#[cfg(feature = "cst")]
 pub(crate) fn resolve_yaml_scalar<'a>(
     decoded: Cow<'a, [u8]>,
     style: YamlScalarStyle,
@@ -1159,7 +1172,63 @@ pub(crate) fn format_yaml_string_ctx(
     if !matches!(preferred, Some(YamlScalarStyle::Double)) && !needs_q {
         return (TK::SCALAR, 0, s.as_bytes().to_vec());
     }
-    (TK::STRING, TF::DOUBLE_QUOTED, format_double_quoted(s))
+    (
+        TK::STRING,
+        TF::DOUBLE_QUOTED,
+        format_double_quoted(s, false),
+    )
+}
+
+#[must_use]
+fn is_valid_yaml_uri(bytes: &[u8], tag_char_only: bool) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if !bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                || !bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+            {
+                return false;
+            }
+            i += 3;
+        } else if !matches!(b, 0x21..=0x7E)
+            || matches!(
+                b,
+                b'<' | b'>' | b'"' | b'\\' | b'`' | b'^' | b'|' | b'{' | b'}'
+            )
+            || (tag_char_only && matches!(b, b'!' | b',' | b'[' | b']'))
+        {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    !bytes.is_empty()
+}
+
+#[must_use]
+pub(crate) fn is_valid_yaml_tag(raw: &[u8]) -> bool {
+    if raw == b"!" {
+        return true;
+    }
+    let Some(rest) = raw.strip_prefix(b"!") else {
+        return is_valid_yaml_uri(raw, true);
+    };
+    if let Some(inner) = rest.strip_prefix(b"<").and_then(|s| s.strip_suffix(b">")) {
+        return is_valid_yaml_uri(inner, false);
+    }
+    let suffix = if let Some(suf) = rest.strip_prefix(b"!") {
+        suf
+    } else if let Some(bang) = rest.iter().position(|&b| b == b'!') {
+        let h = &rest[..bang];
+        if h.is_empty() || !h.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+        &rest[bang + 1..]
+    } else {
+        rest
+    };
+    is_valid_yaml_uri(suffix, true)
 }
 
 #[must_use]
@@ -1178,14 +1247,14 @@ pub(crate) fn format_single_quoted(s: &str) -> Vec<u8> {
 }
 
 #[must_use]
-pub(crate) fn format_double_quoted(s: &str) -> Vec<u8> {
+pub(crate) fn format_double_quoted(s: &str, ascii: bool) -> Vec<u8> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let (mut out, mut cbuf) = (Vec::with_capacity(s.len() + 2), [0u8; 4]);
     out.push(b'"');
     for ch in s.chars() {
         if let Some(&(esc, _)) = DQ_ESCAPES.iter().find(|&&(_, c)| c == ch) {
             out.extend_from_slice(&[b'\\', esc]);
-        } else if !is_yaml_printable_char(ch) {
+        } else if !is_yaml_printable_char(ch) || (ascii && !ch.is_ascii()) {
             let cp = ch as u32;
             let (pfx, digits) = if cp <= 0xFF {
                 (b'x', 2)
@@ -1272,6 +1341,7 @@ pub(crate) fn format_literal_block_scalar(
     Some(out)
 }
 
+#[cfg(feature = "cst")]
 #[must_use]
 pub(crate) fn format_yaml_f64(v: f64) -> Vec<u8> {
     if v.is_nan() {
@@ -1333,4 +1403,24 @@ fn is_yaml_printable_char(ch: char) -> bool {
         || ((0xA1..=0xD7FF).contains(&cp) && !matches!(cp, 0x2028 | 0x2029))
         || ((0xE000..=0xFFFD).contains(&cp) && cp != 0xFEFF)
         || (0x1_0000..=0x10_FFFF).contains(&cp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_quoted_escaped_newline_with_empty_lines() {
+        assert_eq!(decode_double_quoted(b"\"a\\\nb\"").unwrap(), b"ab");
+        assert_eq!(decode_double_quoted(b"\"a\\\n\nb\"").unwrap(), b"a\nb");
+        assert_eq!(decode_double_quoted(b"\"a\\\n\n\nb\"").unwrap(), b"a\n\nb");
+        assert_eq!(decode_double_quoted(b"\"a\\\n  \n  b\"").unwrap(), b"a\nb");
+        assert_eq!(decode_double_quoted(b"\"a\\\r\n\r\nb\"").unwrap(), b"a\nb");
+    }
+
+    #[test]
+    fn standalone_block_scalar_rejects_overindented_leading_empty_line() {
+        assert!(decode_block_scalar(b"|\n  \n x\n", 0).is_err());
+        assert!(decode_block_scalar(b"|\n \n  x\n", 0).is_ok());
+    }
 }

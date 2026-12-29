@@ -96,11 +96,16 @@ pub(crate) use parse::parse_yaml_cst_with_depth_offset;
 pub(crate) use parse::validate_yaml_with_depth_schema_dups_offset;
 #[cfg(feature = "cst")]
 pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
-pub use parse::{validate_yaml, validate_yaml_with_depth, validate_yaml_with_depth_and_schema};
+pub use parse::{
+    validate_yaml, validate_yaml_with_depth, validate_yaml_with_depth_and_schema,
+    validate_yaml_with_limits, validate_yaml_with_limits_and_schema,
+};
 pub use project::{
     DuplicateKeyPolicy, YamlProjectionLimits, for_each_yaml_doc_tape,
+    for_each_yaml_doc_tape_with_limits, for_each_yaml_doc_tape_with_limits_and_schema,
     for_each_yaml_doc_tape_with_schema, parse_yaml_to_tape, parse_yaml_to_tape_with_depth,
-    parse_yaml_to_tape_with_schema,
+    parse_yaml_to_tape_with_limits, parse_yaml_to_tape_with_limits_and_schema,
+    parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_schema,
 };
 pub(crate) use project::{
     YamlErrorInfo, for_each_yaml_doc_tape_with_schema_offset, parse_yaml_to_tape_with_schema_offset,
@@ -120,7 +125,9 @@ pub use scalar::{
     DecodedBlockScalar, YamlScalarStyle, decode_block_scalar, decode_double_quoted,
     decode_single_quoted, needs_quoting,
 };
-pub(crate) use scalar::{format_yaml_string_bytes, needs_quoting_for_schema};
+pub(crate) use scalar::{
+    format_double_quoted, format_yaml_string_bytes, is_valid_yaml_tag, needs_quoting_for_schema,
+};
 
 /// YAML 1.2 format adapter providing `Yaml11Safe` quoting, style inheritance, and
 /// byte-preserving CST editing support.
@@ -189,20 +196,9 @@ impl YamlCstAdapter {
     }
 
     pub(crate) fn validate_tag(tag: &str) -> Result<(), EE> {
-        let rest = tag.strip_prefix('!').ok_or(EE::BadName)?;
-        let ok = if let Some(inner) = rest.strip_prefix('<') {
-            inner.strip_suffix('>').is_some_and(|u| {
-                !u.is_empty()
-                    && !u
-                        .bytes()
-                        .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'<' | b'>'))
-            })
-        } else {
-            !rest
-                .bytes()
-                .any(|b| b <= 0x20 || b == 0x7F || is_flow_indicator(b))
-        };
-        ok.then_some(()).ok_or(EE::BadName)
+        (tag.starts_with('!') && is_valid_yaml_tag(tag.as_bytes()))
+            .then_some(())
+            .ok_or(EE::BadName)
     }
 
     #[must_use]
@@ -769,5 +765,62 @@ mod tests {
                 .unwrap()
                 .contains("flag: \"yes\"")
         );
+    }
+
+    #[test]
+    fn detect_indent_step_preserved_with_tagged_scalar_4_spaces() {
+        let src = b"root:\n    child: !custom 123\n    block: !!str |\n        old\n    nested:\n        val: !other hello\n";
+        let driver = yaml_driver();
+        let mut tree = driver
+            .parse(SourceBuf::from_utf8(src.to_vec()).unwrap())
+            .unwrap();
+        let root = driver.root_value_node(&tree).unwrap();
+        let top = driver
+            .resolve_step(&mut tree, root, EditStep::Key("root"))
+            .unwrap();
+        let child = driver
+            .resolve_step(&mut tree, top, EditStep::Key("child"))
+            .unwrap();
+        let block = driver
+            .resolve_step(&mut tree, top, EditStep::Key("block"))
+            .unwrap();
+        let nested = driver
+            .resolve_step(&mut tree, top, EditStep::Key("nested"))
+            .unwrap();
+        assert_eq!(YamlCstAdapter::detect_indent_step(&tree, top), 4);
+        assert_eq!(YamlCstAdapter::detect_indent_step(&tree, child), 4);
+        assert_eq!(YamlCstAdapter::detect_indent_step(&tree, block), 4);
+        assert_eq!(YamlCstAdapter::detect_indent_step(&tree, nested), 4);
+
+        driver
+            .set(
+                &mut tree,
+                ChildId::node(block).unwrap(),
+                ValueSpec::String("line1\nline2\n".into()),
+            )
+            .unwrap();
+        let rendered = alloc::string::String::from_utf8(tree.render()).unwrap();
+        assert!(
+            rendered.contains("    block: !!str |\n        line1\n        line2\n"),
+            "expected 4-space block scalar indentation, got:\n{rendered}"
+        );
+        driver.validate_bytes(rendered.as_bytes()).unwrap();
+
+        let block_again = driver
+            .resolve_step(&mut tree, top, EditStep::Key("block"))
+            .unwrap();
+        driver
+            .set(
+                &mut tree,
+                ChildId::node(block_again).unwrap(),
+                ValueSpec::String(" lead\nline2\n".into()),
+            )
+            .unwrap();
+        let rendered_lead = alloc::string::String::from_utf8(tree.render()).unwrap();
+        assert!(
+            rendered_lead.contains("    block: !!str |4\n         lead\n        line2\n"),
+            "expected explicit 4-space block scalar indent indicator, got:\n{rendered_lead}"
+        );
+        driver.validate_bytes(rendered_lead.as_bytes()).unwrap();
     }
 }

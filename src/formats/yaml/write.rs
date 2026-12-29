@@ -19,8 +19,8 @@ use crate::model::write::{
 use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{
-    QuotingPolicy, YamlScalarStyle, format_yaml_string_bytes, is_yaml_anchor_char,
-    needs_quoting_for_schema,
+    QuotingPolicy, YamlScalarStyle, format_double_quoted, format_yaml_string_bytes,
+    is_valid_yaml_tag, is_yaml_anchor_char, needs_quoting_for_schema,
 };
 
 #[cfg(feature = "__columnar")]
@@ -223,19 +223,7 @@ impl<'a, 'b> YamlSink<'a, 'b> {
         mut at_ind: bool,
     ) -> Result<(), WriteError> {
         for &raw in comments {
-            let Ok(s) = core::str::from_utf8(raw) else {
-                return Err(WriteError::UnsupportedValue(
-                    "invalid UTF-8 in YAML comment",
-                ));
-            };
-            if s.chars().any(|c| {
-                ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
-                    || matches!(c, '\x7F' | '\u{0085}' | '\u{2028}' | '\u{2029}')
-            }) {
-                return Err(WriteError::UnsupportedValue(
-                    "YAML comment contains forbidden control character",
-                ));
-            }
+            validate_yaml_comment(raw)?;
             let mut rest = raw.trim_ascii_end();
             loop {
                 let pos = rest.iter().position(|&b| matches!(b, b'\n' | b'\r'));
@@ -273,34 +261,8 @@ impl<'a, 'b> YamlSink<'a, 'b> {
             return Err(WriteError::UnsupportedValue("invalid UTF-8 string in YAML"));
         };
         if self.cfg.ascii && !s.is_ascii() {
-            let dq = format_yaml_string_bytes(
-                s,
-                Some(YamlScalarStyle::Double),
-                true,
-                false,
-                self.cfg.quoting,
-                0,
-                b"\n",
-            );
-            return self.emit_buf(|out| {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                for ch in core::str::from_utf8(&dq).unwrap_or("").chars() {
-                    if ch.is_ascii() {
-                        out.push(ch as u8);
-                        continue;
-                    }
-                    let cp = ch as u32;
-                    let (pfx, n) = match cp {
-                        0..=0xFF => (b'x', 2),
-                        0x100..=0xFFFF => (b'u', 4),
-                        _ => (b'U', 8),
-                    };
-                    out.extend_from_slice(&[b'\\', pfx]);
-                    for sh in (0..n).rev() {
-                        out.push(HEX[((cp >> (sh * 4)) & 0xF) as usize]);
-                    }
-                }
-            });
+            let dq = format_double_quoted(s, true);
+            return self.push_bytes(&dq);
         }
         let eff = (!flow && !is_key && preferred.is_none() && s.contains('\n'))
             .then_some(YamlScalarStyle::Literal)
@@ -344,58 +306,29 @@ impl<'a, 'b> YamlSink<'a, 'b> {
     }
 }
 
+fn validate_yaml_comment(raw: &[u8]) -> Result<(), WriteError> {
+    let Ok(s) = core::str::from_utf8(raw) else {
+        return Err(WriteError::UnsupportedValue(
+            "invalid UTF-8 in YAML comment",
+        ));
+    };
+    if s.chars().any(|c| {
+        ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
+            || matches!(
+                c,
+                '\x7F'
+                    ..='\u{009F}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}'
+            )
+    }) {
+        return Err(WriteError::UnsupportedValue(
+            "YAML comment contains forbidden control character",
+        ));
+    }
+    Ok(())
+}
+
 fn is_valid_yaml_anchor(raw: &[u8]) -> bool {
     core::str::from_utf8(raw).is_ok_and(|s| !s.is_empty() && s.chars().all(is_yaml_anchor_char))
-}
-
-fn is_valid_yaml_uri(bytes: &[u8], tag_char_only: bool) -> bool {
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            if !bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
-                || !bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
-            {
-                return false;
-            }
-            i += 3;
-        } else if !matches!(b, 0x21..=0x7E)
-            || matches!(
-                b,
-                b'<' | b'>' | b'"' | b'\\' | b'`' | b'^' | b'|' | b'{' | b'}'
-            )
-            || (tag_char_only && matches!(b, b'!' | b',' | b'[' | b']'))
-        {
-            return false;
-        } else {
-            i += 1;
-        }
-    }
-    !bytes.is_empty()
-}
-
-fn is_valid_yaml_tag(raw: &[u8]) -> bool {
-    if raw == b"!" {
-        return true;
-    }
-    let Some(rest) = raw.strip_prefix(b"!") else {
-        return is_valid_yaml_uri(raw, true);
-    };
-    if let Some(inner) = rest.strip_prefix(b"<").and_then(|s| s.strip_suffix(b">")) {
-        return is_valid_yaml_uri(inner, false);
-    }
-    let suffix = if let Some(suf) = rest.strip_prefix(b"!") {
-        suf
-    } else if let Some(bang) = rest.iter().position(|&b| b == b'!') {
-        let h = &rest[..bang];
-        if h.is_empty() || !h.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-') {
-            return false;
-        }
-        &rest[bang + 1..]
-    } else {
-        rest
-    };
-    is_valid_yaml_uri(suffix, true)
 }
 
 #[derive(Default)]
@@ -790,8 +723,11 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
                 self.sink.push_bytes(b": ")?;
                 let (vstart, wbefore) = (self.sink.buf.len(), self.sink.written);
                 self.emit_node(v_idx, child_ind, false, depth + 1)?;
-                if let Some(&first_c) = vdec.comments.first() {
-                    let t = first_c.trim_ascii_end();
+                if !vdec.comments.is_empty() {
+                    for &c in &vdec.comments {
+                        validate_yaml_comment(c)?;
+                    }
+                    let t = vdec.comments[0].trim_ascii_end();
                     let ok = self.sink.written == wbefore
                         && !self.sink.buf[vstart..].contains(&b'\n')
                         && vdec.comments.len() == 1
@@ -1269,5 +1205,144 @@ impl FormatBatchWriter for YamlBatchWriter {
 
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
         finish_report(out, self.bytes_written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DemandSink, TapeSink};
+
+    #[test]
+    fn inline_comment_sanitization_rejects_control_and_line_sep() {
+        let mut sink = TapeSink::new(b"");
+        let r = sink.init_regs();
+        let (r, _) = sink.on_open(r, 0, NodeKind::Object, NodeRole::Value);
+        let (r, _) = sink.on_scalar_bytes(r, b"a", NodeKind::String, NodeRole::Key, 0);
+        let (r, _) = sink.on_scalar(r, 0, 0, NodeKind::True, NodeRole::Value, 0);
+        let (r, _) = sink.on_close(r, 0, NodeKind::Object);
+        sink.finish_regs(r);
+        let tape = sink.finish(0).unwrap();
+
+        for bad in [
+            b"# bad\x00note".as_slice(),
+            b"# bad\x0C".as_slice(),
+            "# bad\u{0080}note".as_bytes(),
+            "# bad\u{0085}note".as_bytes(),
+            "# bad\u{009F}note".as_bytes(),
+            "# bad\u{2028}note".as_bytes(),
+            "# bad\u{FEFF}note".as_bytes(),
+            "# bad\u{FFFE}note".as_bytes(),
+            "# bad\u{FFFF}note".as_bytes(),
+        ] {
+            let mut facts = TreeFacts::new();
+            let sp = facts.push_arena(bad).unwrap();
+            facts.push(2, FactKind::Comment(sp));
+            facts.finalize();
+            let mut out = Vec::new();
+            let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+            let res = w
+                .write_tree(&tape, Some(&facts), &mut out)
+                .and_then(|_| w.finish(&mut out));
+            assert!(
+                res.is_err(),
+                "expected error for bad inline comment {:?}",
+                bad
+            );
+
+            // Bad comment in a secondary (`vdec.comments[1..]`) slot must also be rejected
+            // rather than silently ignored when multi-comment inline slots are dropped.
+            let mut multi_bad = TreeFacts::new();
+            let ok_sp = multi_bad.push_arena(b"# ok").unwrap();
+            let bad_sp = multi_bad.push_arena(bad).unwrap();
+            multi_bad.push(2, FactKind::Comment(ok_sp));
+            multi_bad.push(2, FactKind::Comment(bad_sp));
+            multi_bad.finalize();
+            let mut out2 = Vec::new();
+            let mut w2 = YamlWriter::new(WriteOptions::default()).unwrap();
+            let res2 = w2
+                .write_tree(&tape, Some(&multi_bad), &mut out2)
+                .and_then(|_| w2.finish(&mut out2));
+            assert!(
+                res2.is_err(),
+                "expected error for bad secondary inline comment {:?}",
+                bad
+            );
+        }
+
+        // Valid multi-comment inline slots succeed and drop comments cleanly.
+        let mut multi_ok = TreeFacts::new();
+        let sp1 = multi_ok.push_arena(b"# ok1").unwrap();
+        let sp2 = multi_ok.push_arena(b"# ok2").unwrap();
+        multi_ok.push(2, FactKind::Comment(sp1));
+        multi_ok.push(2, FactKind::Comment(sp2));
+        multi_ok.finalize();
+        let mut out = Vec::new();
+        let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+        let rep = w
+            .write_tree(&tape, Some(&multi_ok), &mut out)
+            .expect("valid multi-comment inline slot must succeed");
+        w.finish(&mut out).expect("finish");
+        assert_eq!(out, b"a: true\n");
+        assert!(rep.dropped_facts.contains(FactMask::COMMENT));
+    }
+
+    #[test]
+    fn block_comment_sanitization_rejects_control_and_line_sep() {
+        let mut sink = TapeSink::new(b"");
+        let r = sink.init_regs();
+        let (r, _) = sink.on_open(r, 0, NodeKind::Object, NodeRole::Value);
+        let (r, _) = sink.on_scalar_bytes(r, b"a", NodeKind::String, NodeRole::Key, 0);
+        let (r, _) = sink.on_scalar(r, 0, 0, NodeKind::True, NodeRole::Value, 0);
+        let (r, _) = sink.on_close(r, 0, NodeKind::Object);
+        sink.finish_regs(r);
+        let tape = sink.finish(0).unwrap();
+
+        // Node 0 = root block comment (`write_tree` -> `emit_comments`),
+        // Node 1 = key block comment (`emit_block_lead` -> `emit_comments`).
+        for node_idx in [0u32, 1u32] {
+            let mut ok_facts = TreeFacts::new();
+            let sp = ok_facts.push_arena(b"# good comment").unwrap();
+            ok_facts.push(node_idx, FactKind::Comment(sp));
+            ok_facts.finalize();
+            let mut out = Vec::new();
+            let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+            w.write_tree(&tape, Some(&ok_facts), &mut out)
+                .and_then(|_| w.finish(&mut out))
+                .expect("valid block comment must succeed");
+            assert!(
+                core::str::from_utf8(&out)
+                    .unwrap()
+                    .contains("# good comment")
+            );
+
+            for bad in [
+                b"# bad\x00note".as_slice(),
+                b"# bad\x0C".as_slice(),
+                b"# ok\n# bad\x0C".as_slice(),
+                "# bad\u{0080}note".as_bytes(),
+                "# bad\u{0085}note".as_bytes(),
+                "# bad\u{009F}note".as_bytes(),
+                "# bad\u{2028}note".as_bytes(),
+                "# bad\u{FEFF}note".as_bytes(),
+                "# bad\u{FFFE}note".as_bytes(),
+                "# bad\u{FFFF}note".as_bytes(),
+            ] {
+                let mut facts = TreeFacts::new();
+                let sp = facts.push_arena(bad).unwrap();
+                facts.push(node_idx, FactKind::Comment(sp));
+                facts.finalize();
+                let mut out = Vec::new();
+                let mut w = YamlWriter::new(WriteOptions::default()).unwrap();
+                let res = w
+                    .write_tree(&tape, Some(&facts), &mut out)
+                    .and_then(|_| w.finish(&mut out));
+                assert!(
+                    res.is_err(),
+                    "expected error for bad block comment {:?} on node {node_idx}",
+                    bad
+                );
+            }
+        }
     }
 }

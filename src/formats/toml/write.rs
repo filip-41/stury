@@ -241,7 +241,7 @@ impl<'a> TomlEmitCtx<'a> {
                     Some(NK::Array) if self.is_aot(vi) => subs.push((k, ki, vi, true)),
                     _ => {
                         self.emit_comments(ki, d, false);
-                        let v_end = vi.saturating_add(ns[vi].n().max(1) as usize).min(ns.len());
+                        let v_end = self.tape.next_sibling(vi).min(ns.len());
                         for ci in (vi + 1)..v_end {
                             self.emit_comments(ci, d, false);
                         }

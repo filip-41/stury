@@ -33,7 +33,10 @@ pub use scalar::{
 };
 pub(crate) use tape::parse_toml_tape_with_options_offset;
 pub(crate) use tape::validate_with_options_offset;
-pub use tape::{parse_toml_tape, parse_toml_tape_with_options, validate_with_options};
+pub use tape::{
+    parse_toml_tape, parse_toml_tape_with_options, parse_toml_tape_with_options_and_seed,
+    validate_with_options, validate_with_options_and_seed,
+};
 pub use write::{TomlWriter, write_toml};
 
 /// TOML-specific CST syntax node kind for a standard `[table]` header and its owned entries.
@@ -117,7 +120,6 @@ const TOML_DRIVER_V11: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_1);
 
 /// Returns the default TOML 1.1 [`CstEditDriver`] for `ops::edit::EditSession`.
 #[cfg(feature = "cst")]
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn toml_driver() -> &'static dyn CstEditDriver {
     &TOML_DRIVER_V11
@@ -215,5 +217,269 @@ mod tests {
             assert!(validate(src).is_err());
             assert!(parse_toml_tape(src).is_err());
         }
+    }
+
+    #[cfg(feature = "cst")]
+    #[test]
+    fn toml_writer_raw_replace_depth_comments_and_aot_self_rename() {
+        use crate::model::NodeKind;
+        use crate::model::cst::driver::{CstEditDriver, EditStep, InsertSpec, Position, ValueSpec};
+        use crate::model::write::WriteOptions;
+        use alloc::vec::Vec;
+
+        // 1. Writer does not misuse Node::n() on scalars (would emit bogus comments / panic).
+        let src = b"a = \"hello world!\"\n# b comment\nb = 2\n";
+        let tree = parse_toml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).unwrap();
+        let (tape, facts, _) = project_toml_tape(&tree).unwrap();
+        let mut out = Vec::new();
+        write_toml(&tape, facts.as_ref(), WriteOptions::default(), &mut out).unwrap();
+        let out_str = core::str::from_utf8(&out).unwrap();
+        assert_eq!(out_str.matches("# b comment").count(), 1, "got:\n{out_str}");
+        assert!(out_str.contains("a = \"hello world!\""), "got:\n{out_str}");
+        assert!(out_str.contains("b = 2"), "got:\n{out_str}");
+
+        // 2. replace_raw & ValueSpec::Raw clone validated subtree (preserving SK::ARRAY / TK::NUMBER).
+        let ad = TomlCstAdapter::new(TomlSpec::V1_1);
+        let mut t2 =
+            parse_toml_cst(SourceBuf::from_utf8(b"a = 1 # keep\n".to_vec()).unwrap()).unwrap();
+        let target = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
+        ad.set(
+            &mut t2,
+            crate::model::cst::tree::ChildId::node(target).unwrap(),
+            ValueSpec::Raw("42".into()),
+        )
+        .unwrap();
+        let (tp2, _, _) = project_toml_tape(&t2).unwrap();
+        assert_eq!(tp2.nodes()[2].kind(), Some(NodeKind::Int));
+        assert_eq!(tp2.nodes()[2].lo(), 42);
+        let rendered2 = t2.render();
+        assert_eq!(core::str::from_utf8(&rendered2).unwrap(), "a = 42 # keep\n");
+
+        let target2 = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
+        ad.replace_raw(
+            &mut t2,
+            crate::model::cst::tree::ChildId::node(target2).unwrap(),
+            "[1, 2]",
+        )
+        .unwrap();
+        let (tp3, _, _) = project_toml_tape(&t2).unwrap();
+        assert_eq!(tp3.nodes()[2].kind(), Some(NodeKind::Array));
+        assert_eq!(tp3.container_len(2), Some(2));
+        let rendered3 = t2.render();
+        assert_eq!(
+            core::str::from_utf8(&rendered3).unwrap(),
+            "a = [1, 2] # keep\n"
+        );
+
+        let target3 = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
+        ad.replace_raw(
+            &mut t2,
+            crate::model::cst::tree::ChildId::node(target3).unwrap(),
+            "{ x = 1 }",
+        )
+        .unwrap();
+        let (tp4, _, _) = project_toml_tape(&t2).unwrap();
+        assert_eq!(tp4.nodes()[2].kind(), Some(NodeKind::Object));
+        assert_eq!(tp4.container_len(2), Some(1));
+        assert_eq!(
+            core::str::from_utf8(&t2.render()).unwrap(),
+            "a = { x = 1 } # keep\n"
+        );
+        let root2 = crate::model::cst::tree::ChildId::node(t2.root()).unwrap();
+        ad.insert(
+            &mut t2,
+            root2,
+            Position::Last,
+            InsertSpec::Member {
+                key: "arr".into(),
+                value: ValueSpec::Raw("[1, 2]".into()),
+            },
+        )
+        .unwrap();
+        ad.insert(
+            &mut t2,
+            root2,
+            Position::Last,
+            InsertSpec::Member {
+                key: "obj".into(),
+                value: ValueSpec::Raw("{ x = 1 }".into()),
+            },
+        )
+        .unwrap();
+        let (tp_ins, _, _) = project_toml_tape(&t2).unwrap();
+        assert_eq!(tp_ins.container_len(0), Some(3));
+        let arr_val = tp_ins
+            .nodes()
+            .iter()
+            .enumerate()
+            .find_map(|(i, &n)| (tp_ins.raw_bytes(n) == Some(b"arr")).then_some(i + 1))
+            .expect("inserted arr key");
+        assert_eq!(tp_ins.nodes()[arr_val].kind(), Some(NodeKind::Array));
+        assert_eq!(tp_ins.container_len(arr_val as u32), Some(2));
+        let obj_val = tp_ins
+            .nodes()
+            .iter()
+            .enumerate()
+            .find_map(|(i, &n)| (tp_ins.raw_bytes(n) == Some(b"obj")).then_some(i + 1))
+            .expect("inserted obj key");
+        assert_eq!(tp_ins.nodes()[obj_val].kind(), Some(NodeKind::Object));
+        assert_eq!(tp_ins.container_len(obj_val as u32), Some(1));
+        assert_eq!(
+            core::str::from_utf8(&t2.render()).unwrap(),
+            "a = { x = 1 } # keep\narr = [1, 2]\nobj = { x = 1 }\n"
+        );
+        for bad in ["42 # bad", "42\n", "1\nb = 2"] {
+            let target_bad = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
+            assert!(
+                ad.replace_raw(
+                    &mut t2,
+                    crate::model::cst::tree::ChildId::node(target_bad).unwrap(),
+                    bad,
+                )
+                .is_err(),
+                "V1_1 must reject invalid raw payload {bad:?}"
+            );
+        }
+        let ad_v10 = TomlCstAdapter::new(TomlSpec::V1_0);
+        let mut t_v10 = parse_toml_cst_with_spec(
+            SourceBuf::from_utf8(b"a = 1\n".to_vec()).unwrap(),
+            TomlSpec::V1_0,
+        )
+        .unwrap();
+        let target_v10 = ad_v10.resolve_path(&t_v10, &[EditStep::Key("a")]).unwrap();
+        assert!(
+            ad_v10
+                .replace_raw(
+                    &mut t_v10,
+                    crate::model::cst::tree::ChildId::node(target_v10).unwrap(),
+                    "{ \n x = 1 \n }",
+                )
+                .is_err(),
+            "V1_0 must reject multiline inline table raw payload"
+        );
+
+        // 3. Unbounded dotted-key scan enforces max_depth eagerly.
+        let tight = TomlParseOptions {
+            spec: TomlSpec::V1_1,
+            limits: TomlLimits {
+                max_depth: 2,
+                max_nodes: 0,
+            },
+        };
+        assert!(parse_toml_tape_with_options(b"a.b = 1\n", &tight).is_ok());
+        assert!(parse_toml_tape_with_options(b"a.b.c = 1\n", &tight).is_err());
+
+        // 4. Section header inline comments preserved on projection and rewrite.
+        for sec_src in [
+            b"[sec] # header note\nk = 1\n".as_slice(),
+            b"[[aot]] # header note\nk = 1\n".as_slice(),
+        ] {
+            let stree = parse_toml_cst(SourceBuf::from_utf8(sec_src.to_vec()).unwrap()).unwrap();
+            let (stape, sfacts, _) = project_toml_tape(&stree).unwrap();
+            let mut sout = Vec::new();
+            write_toml(&stape, sfacts.as_ref(), WriteOptions::default(), &mut sout).unwrap();
+            let sstr = core::str::from_utf8(&sout).unwrap();
+            assert!(
+                sstr.contains("# header note"),
+                "missing header comment for {:?}:\n{sstr}",
+                core::str::from_utf8(sec_src)
+            );
+        }
+
+        // 5. No-op AOT self-rename allowed.
+        let mut aot_tree = parse_toml_cst(
+            SourceBuf::from_utf8(b"[[items]]\nx = 1\n[[items]]\nx = 2\n".to_vec()).unwrap(),
+        )
+        .unwrap();
+        let first_aot = ad
+            .resolve_path(&aot_tree, &[EditStep::Key("items"), EditStep::Index(0)])
+            .unwrap();
+        assert!(
+            ad.rename(
+                &mut aot_tree,
+                crate::model::cst::tree::ChildId::node(first_aot).unwrap(),
+                "items"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn toml_explicit_seed_entry_points() {
+        use alloc::string::String;
+        use core::fmt::Write;
+
+        let opts = TomlParseOptions::default();
+        // Cross the 16-key `INDEXED_AFTER` hash threshold (24 keys + dotted table lookup hit).
+        let mut wide = String::new();
+        for i in 0..24 {
+            writeln!(wide, "k{i:02} = {i}").unwrap();
+        }
+        wide.push_str("sub.x = 1\nsub.y = 2\n");
+        let src = wide.as_bytes();
+
+        let tape_a = parse_toml_tape_with_options_and_seed(src, &opts, 0x1234_5678_9ABC_DEF0)
+            .expect("seeded tape parse A");
+        let tape_b = parse_toml_tape_with_options_and_seed(src, &opts, 0x0FED_CBA9_8765_4321)
+            .expect("seeded tape parse B");
+        assert_eq!(tape_a.container_len(0), Some(25));
+        assert_eq!(tape_a.nodes().len(), tape_b.nodes().len());
+        validate_with_options_and_seed(src, &opts, 0x1234_5678_9ABC_DEF0)
+            .expect("seeded validate A");
+        validate_with_options_and_seed(src, &opts, 0x0FED_CBA9_8765_4321)
+            .expect("seeded validate B");
+
+        let mut dup_early = wide.clone();
+        dup_early.push_str("k05 = 999\n");
+        let mut dup_late = wide;
+        dup_late.push_str("k20 = 999\n");
+        for dup in [dup_early.as_bytes(), dup_late.as_bytes()] {
+            assert!(parse_toml_tape_with_options_and_seed(dup, &opts, 7).is_err());
+            assert!(validate_with_options_and_seed(dup, &opts, 7).is_err());
+        }
+    }
+
+    #[cfg(feature = "cst")]
+    #[test]
+    fn toml_cst_reseed_index_projects_wide_table() {
+        use crate::host::SplitMix64;
+        use alloc::string::String;
+        use core::fmt::Write;
+
+        let mut wide = String::new();
+        for i in 0..24 {
+            writeln!(wide, "k{i:02} = {i}").unwrap();
+        }
+        wide.push_str("sub.x = 1\nsub.y = 2\n");
+        let src = wide.as_bytes();
+
+        let mut tree = parse_toml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
+            .expect("wide TOML CST parse");
+        let orig_seed = tree.index_seed();
+
+        let mut rng_a = SplitMix64::new(0x1234_5678_9ABC_DEF0);
+        tree.seed_from_rng(&mut rng_a);
+        let seed_a = tree.index_seed();
+        assert_ne!(seed_a, orig_seed);
+        let (len_a, nodes_a) = {
+            let (tape_a, _, _) = project_toml_tape(&tree).expect("reseeded CST project A");
+            (tape_a.container_len(0), tape_a.nodes().len())
+        };
+
+        let mut rng_b = SplitMix64::new(0x0FED_CBA9_8765_4321);
+        tree.seed_from_rng(&mut rng_b);
+        assert_ne!(tree.index_seed(), seed_a);
+        let (len_b, nodes_b) = {
+            let (tape_b, _, _) = project_toml_tape(&tree).expect("reseeded CST project B");
+            (tape_b.container_len(0), tape_b.nodes().len())
+        };
+
+        let direct =
+            parse_toml_tape_with_options_and_seed(src, &TomlParseOptions::default(), seed_a)
+                .expect("direct seeded parse");
+        assert_eq!(len_a, Some(25));
+        assert_eq!(len_b, Some(25));
+        assert_eq!(nodes_a, nodes_b);
+        assert_eq!(nodes_a, direct.nodes().len());
     }
 }

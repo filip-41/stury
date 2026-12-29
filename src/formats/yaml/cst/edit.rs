@@ -136,7 +136,8 @@ impl CstEditDriver for YamlCstAdapter {
             (Err(EE::NotFound), EditStep::Key(k))
                 if tree.is_kind(cur, SK::MAPPING) && tree.node_has_flag(cur, NF::MERGED_MAP) =>
             {
-                let (src_en, anc) = find_inherited_merge_entry(tree, cur, k).ok_or(EE::NotFound)?;
+                let (src_en, anc) =
+                    find_inherited_merge_entry(tree, cur, k)?.ok_or(EE::NotFound)?;
                 unshare_with(
                     allow,
                     anc,
@@ -256,7 +257,7 @@ impl CstEditDriver for YamlCstAdapter {
                     flow: in_flow,
                     policy: self.quoting_policy(),
                     block_indent: 0,
-                    indent_step: 2,
+                    indent_step: Self::detect_indent_step(tree, val_nid),
                     nl: b"\n",
                 };
                 let (_, flags, bytes) = format_scalar_value(&value, None, None, sctx)?;
@@ -554,7 +555,7 @@ impl CstEditDriver for YamlCstAdapter {
                 flow: in_flow,
                 policy: self.quoting_policy(),
                 block_indent: 0,
-                indent_step: 2,
+                indent_step: Self::detect_indent_step(tree, key_nid),
                 nl: b"\n",
             },
         );

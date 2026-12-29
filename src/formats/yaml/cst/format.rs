@@ -390,7 +390,7 @@ pub(super) fn build_flow_from_node(
             let raw = ed.tree().token_bytes(tid).to_vec();
             let dq = |b: &[u8]| {
                 core::str::from_utf8(b)
-                    .map(format_double_quoted)
+                    .map(|s| format_double_quoted(s, false))
                     .map_err(|_| EE::SyntaxError)
             };
             let (nk, nf, nb) = match detect_token_style(&tok, Some(&raw)) {
@@ -402,7 +402,11 @@ pub(super) fn build_flow_from_node(
                     let dec = decode_scalar_token(&raw, YSS::Plain, 0)?;
                     let s = core::str::from_utf8(&dec).map_err(|_| EE::SyntaxError)?;
                     if needs_quoting(s, true, false, QuotingPolicy::Yaml11Safe) {
-                        (TK::STRING, TF::DOUBLE_QUOTED, format_double_quoted(s))
+                        (
+                            TK::STRING,
+                            TF::DOUBLE_QUOTED,
+                            format_double_quoted(s, false),
+                        )
                     } else {
                         (TK::SCALAR, 0, dec)
                     }

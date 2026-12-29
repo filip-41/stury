@@ -839,6 +839,7 @@ impl CstTree {
     }
 
     /// Allocates a detached synthetic branch node.
+    #[allow(dead_code)] // Used under format CST feature slices.
     pub(crate) fn alloc_synth_node(
         &mut self,
         kind: SyntaxKind,

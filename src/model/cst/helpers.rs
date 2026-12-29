@@ -35,7 +35,12 @@ use crate::model::cst::layout::QuoteStyle;
     feature = "fmt-protobuf"
 ))]
 use crate::model::cst::source::SourceBuf;
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "fmt-config"
+))]
 use crate::model::cst::tree::node_flags as NF;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece};
 #[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
@@ -70,9 +75,11 @@ use crate::model::write::write_quoted_escaped_str;
 #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::write::{JsonSink, WriteError, write_tape_json};
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
+#[cfg(feature = "fmt-json")]
 pub(crate) use crate::model::diag::{MAX_RADIX_DIGITS, radix_to_decimal};
 pub(crate) use crate::model::diag::{canonical_decimal, eol_len};
+#[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
+pub(crate) use crate::model::hex_nibble;
 
 macro_rules! crate_helpers {
     ($($(#[$m:meta])* fn $name:ident($($a:ident : $t:ty),* $(,)?) $(-> $r:ty)? = $b:expr;)*) => {$(
@@ -82,17 +89,15 @@ macro_rules! crate_helpers {
 
 crate_helpers!(
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
-    #[inline] fn hex_nibble(b: u8) -> u8 = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xFF };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config", feature = "fmt-protobuf"))]
     #[inline] fn synth_tok(ed: &mut BatchEditor<'_>, kind: TK, flags: u8, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, EE> = Ok(ChildId::token(ed.alloc_synth_token(kind, flags, b, l, t)?)?);
     /// Length of `pieces` with any trailing horizontal-whitespace trivia omitted.
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
     #[inline] fn strip_trailing_hws_len(pieces: &[TriviaPiece]) -> usize = { let mut e = pieces.len(); while e > 0 && pieces[e - 1].kind().is_horizontal_ws() { e -= 1; } e };
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
     #[inline] fn pop_trailing_hws(pieces: &mut Vec<TriviaPiece>) = pieces.truncate(strip_trailing_hws_len(pieces));
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     fn clone_trivia(ed: &mut BatchEditor<'_>, src: &CstTree, pieces: &[TriviaPiece]) -> Result<Vec<TriviaPiece>, EE> = pieces.iter().map(|&p| Ok(ed.make_synth_trivia(p.kind(), src.trivia_bytes(p))?)).collect();
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     fn clone_trivia_self(ed: &mut BatchEditor<'_>, pieces: &[TriviaPiece]) -> Result<Vec<TriviaPiece>, EE> = pieces.iter().map(|&p| { let b = ed.tree().trivia_bytes(p).to_vec(); Ok(ed.make_synth_trivia(p.kind(), &b)?) }).collect();
     #[cfg(feature = "fmt-json")]
     fn pre_comma_last_token(tree: &CstTree, entry_nid: NodeId, skip_tok: Option<TokenId>) -> Option<TokenId> = edge_non_skip_token(tree, entry_nid, skip_tok, true);
@@ -338,7 +343,12 @@ pub(crate) fn replace_single_token(
     Ok(())
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "fmt-config"
+))]
 fn edge_non_skip_token(
     tree: &CstTree,
     root: NodeId,
@@ -370,7 +380,12 @@ fn edge_non_skip_token(
     None
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "fmt-config"
+))]
 fn copy_or_override_trivia(
     ed: &mut BatchEditor<'_>,
     external_src: Option<&CstTree>,
@@ -398,7 +413,12 @@ fn copy_or_override_trivia(
 }
 
 /// Iteratively clones a CST subtree, replacing outer trivia and optionally omitting `skip_tok`.
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "fmt-config"
+))]
 pub(crate) fn clone_subtree(
     ed: &mut BatchEditor<'_>,
     external_src: Option<&CstTree>,

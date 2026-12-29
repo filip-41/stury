@@ -8,7 +8,7 @@ use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use super::project::{MAX_EXPANDED_TAG_BYTES, decode_scalar_token_cow};
+use super::project::decode_scalar_token_cow;
 use super::scalar::{
     YamlScalarStyle as YSS, classify_plain_token_kind_fast, decode_double_quoted_cow,
     parse_block_scalar_header, resolve_yaml_scalar_with_schema,
@@ -96,6 +96,10 @@ pub(super) trait YamlModePolicy: Sized {
     type Props;
 
     fn src(s: &Self::Sink) -> &[u8];
+    #[inline(always)]
+    fn tag_limits(_s: &Self::Sink) -> (usize, usize) {
+        (MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES)
+    }
     fn empty_props() -> Self::Props;
     fn props_is_empty(p: &Self::Props) -> bool;
     fn props_last_ended_line(p: &Self::Props) -> bool;
@@ -270,11 +274,13 @@ pub(super) fn record_fast_tag_directive<'a>(
     start: usize,
     end: usize,
     handles: &mut BTreeMap<&'a str, &'a str>,
+    max_handles: usize,
+    max_prefix_bytes: usize,
 ) -> Result<(), EE> {
     if let Ok(text) = core::str::from_utf8(&src[start..end])
-        && let Some((handle, pfx)) = parse_tag_directive(text, MAX_TAG_PREFIX_BYTES)?
+        && let Some((handle, pfx)) = parse_tag_directive(text, max_prefix_bytes)?
     {
-        if handles.len() >= MAX_TAG_HANDLES_PER_DOC {
+        if handles.len() >= max_handles {
             return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
         }
         if handles.insert(handle, pfx).is_some() {
@@ -455,15 +461,28 @@ pub(super) fn parse_yaml_with_policy_offset<P: YamlModePolicy>(
     };
     let res = (|| -> Result<(), EE> {
         P::start_root(&mut p.sink)?;
-        if p.src().starts_with(b"\xEF\xBB\xBF") {
-            if P::COLLECT_TRIVIA {
-                push_trivia(&mut p.st.pending, TrK::Other, 0, 3)?;
-            }
-            p.st.has_pending = true;
-            p.st.pos = 3;
-        }
         let (mut doc_idx, mut prev_had_end) = (0usize, false);
         loop {
+            while {
+                let la_bom = p.peek_next_content();
+                !la_bom.eof
+                    && la_bom.at_col0
+                    && p.st.last_bom_end != Some(la_bom.pos)
+                    && p.src().get(la_bom.pos..la_bom.pos + 3) == Some(b"\xEF\xBB\xBF")
+                    && ((doc_idx == 0 && la_bom.pos == 0)
+                        || prev_had_end
+                        || yaml_is_doc_marker_at(p.src(), la_bom.pos + 3, 0, b"---"))
+            } {
+                p.eat_leading_trivia(false)?;
+                if P::COLLECT_TRIVIA {
+                    push_trivia(&mut p.st.pending, TrK::Other, p.st.pos, 3)?;
+                }
+                p.st.has_pending = true;
+                p.st.pos += 3;
+                p.st.last_bom_end = Some(p.st.pos);
+                p.st.col = 0;
+                p.st.at_line_start = true;
+            }
             if p.peek_next_content().eof {
                 if doc_idx == 0 {
                     P::start_doc(&mut p.sink)?;
@@ -550,28 +569,69 @@ pub fn validate_yaml_with_depth_and_schema(
     .map_err(|e| e.err)
 }
 
+/// Strictly validates a YAML 1.2 document or stream with explicit [`super::YamlProjectionLimits`].
+pub fn validate_yaml_with_limits(
+    src: &[u8],
+    limits: super::project::YamlProjectionLimits,
+) -> Result<(), EE> {
+    validate_yaml_with_limits_and_schema(src, limits, YamlSchema::Core)
+}
+
+/// Strictly validates a YAML document or stream with explicit [`super::YamlProjectionLimits`]
+/// and `schema`.
+pub fn validate_yaml_with_limits_and_schema(
+    src: &[u8],
+    limits: super::project::YamlProjectionLimits,
+    schema: YamlSchema,
+) -> Result<(), EE> {
+    validate_yaml_with_limits_schema_dups_offset(
+        src,
+        limits,
+        super::project::DuplicateKeyPolicy::Last,
+        schema,
+    )
+    .map_err(|e| e.err)
+}
+
 pub(crate) fn validate_yaml_with_depth_schema_dups_offset(
     src: &[u8],
     max_depth: usize,
     dup_policy: super::project::DuplicateKeyPolicy,
     schema: YamlSchema,
 ) -> Result<(), super::project::YamlErrorInfo> {
+    let limits = super::project::YamlProjectionLimits {
+        max_depth,
+        ..super::project::YamlProjectionLimits::for_source_len(src.len())
+    };
+    validate_yaml_with_limits_schema_dups_offset(src, limits, dup_policy, schema)
+}
+
+fn validate_yaml_with_limits_schema_dups_offset(
+    src: &[u8],
+    limits: super::project::YamlProjectionLimits,
+    dup_policy: super::project::DuplicateKeyPolicy,
+    schema: YamlSchema,
+) -> Result<(), super::project::YamlErrorInfo> {
     if dup_policy == super::project::DuplicateKeyPolicy::Refuse {
-        return super::project::validate_yaml_refuse_dups_offset(src, max_depth, schema);
+        return super::project::validate_yaml_refuse_dups_with_limits_offset(src, limits, schema);
     }
     check_yaml_input_bytes(src).map_err(|err| super::project::YamlErrorInfo::syntax(err, 0))?;
     let st = ValidateState {
         src,
         tag_handles: BTreeMap::new(),
         expanded_tag_bytes: 0,
+        max_tag_handles: limits.max_tag_handles,
+        max_tag_prefix_bytes: limits.max_tag_prefix_bytes,
+        max_expanded_tag_bytes: limits.max_expanded_tag_bytes,
+        allow_aliases: limits.allow_aliases,
         needs_full_resolve: false,
         schema,
     };
-    let (done, _, _) = parse_yaml_with_policy_offset::<ValidatePolicy<'_>>(st, max_depth)
+    let (done, _, _) = parse_yaml_with_policy_offset::<ValidatePolicy<'_>>(st, limits.max_depth)
         .map_err(|(err, offset, _)| super::project::YamlErrorInfo::syntax(err, offset))?;
     if done.needs_full_resolve {
-        super::project::validate_yaml_docs_fast_with_schema_offset(
-            src, max_depth, dup_policy, schema,
+        super::project::validate_yaml_docs_fast_with_limits_offset(
+            src, limits, dup_policy, schema,
         )?;
     }
     Ok(())
@@ -792,12 +852,16 @@ struct ValidateState<'a> {
     src: &'a [u8],
     tag_handles: BTreeMap<&'a str, &'a str>,
     expanded_tag_bytes: usize,
+    max_tag_handles: usize,
+    max_tag_prefix_bytes: usize,
+    max_expanded_tag_bytes: usize,
+    allow_aliases: bool,
     needs_full_resolve: bool,
     schema: YamlSchema,
 }
 
 impl<'a> ValidateState<'a> {
-    #[cold]
+    #[inline(never)]
     fn check_tag(&mut self, ts: u32, te: u32) -> Result<Cow<'a, str>, EE> {
         let raw = core::str::from_utf8(&self.src[ts as usize..te as usize])
             .map_err(|_| EE::SyntaxError)?;
@@ -805,7 +869,7 @@ impl<'a> ValidateState<'a> {
             raw,
             &self.tag_handles,
             &mut self.expanded_tag_bytes,
-            MAX_EXPANDED_TAG_BYTES,
+            self.max_expanded_tag_bytes,
         )
     }
 }
@@ -823,9 +887,12 @@ impl<'a> YamlModePolicy for ValidatePolicy<'a> {
         s.src
     }
     #[inline(always)]
+    fn tag_limits(s: &Self::Sink) -> (usize, usize) {
+        (s.max_tag_handles, s.max_tag_prefix_bytes)
+    }
+    #[inline(always)]
     fn start_doc(s: &mut Self::Sink) -> Result<(), EE> {
         s.tag_handles.clear();
-        s.expanded_tag_bytes = 0;
         Ok(())
     }
     fn on_directive(
@@ -835,7 +902,14 @@ impl<'a> YamlModePolicy for ValidatePolicy<'a> {
         _: &mut Vec<TriviaPiece>,
         _: &[TriviaPiece],
     ) -> Result<(), EE> {
-        record_fast_tag_directive(s.src, start, end, &mut s.tag_handles)
+        record_fast_tag_directive(
+            s.src,
+            start,
+            end,
+            &mut s.tag_handles,
+            s.max_tag_handles,
+            s.max_tag_prefix_bytes,
+        )
     }
     #[inline(always)]
     fn start_container(
@@ -887,6 +961,9 @@ impl<'a> YamlModePolicy for ValidatePolicy<'a> {
         _: &mut Vec<TriviaPiece>,
         _: &[TriviaPiece],
     ) -> Result<(), EE> {
+        if !s.allow_aliases {
+            return Err(EE::SyntaxError);
+        }
         s.needs_full_resolve = true;
         Ok(())
     }
@@ -959,6 +1036,7 @@ struct YamlState {
     at_line_start: bool,
     has_pending: bool,
     last_token_end: usize,
+    last_bom_end: Option<usize>,
     pending: Vec<TriviaPiece>,
     trail_scratch: Vec<TriviaPiece>,
     la_cache: Option<(usize, Lookahead)>,
@@ -979,6 +1057,7 @@ impl YamlState {
             at_line_start: true,
             has_pending: false,
             last_token_end: 0,
+            last_bom_end: None,
             pending: if collect_trivia {
                 Vec::with_capacity(16)
             } else {
@@ -998,6 +1077,17 @@ impl YamlState {
             max_depth,
             depth: 0,
         }
+    }
+
+    #[inline(always)]
+    fn is_any_doc_marker(&self, src: &[u8], pos: usize, col: usize) -> bool {
+        if col != 0 {
+            return false;
+        }
+        if self.last_bom_end == Some(pos) && src.get(pos..pos + 3) == Some(b"\xEF\xBB\xBF") {
+            return false;
+        }
+        yaml_is_any_doc_marker(src, pos, 0)
     }
 
     #[inline(always)]
@@ -1170,7 +1260,7 @@ impl YamlState {
                             } else {
                                 (sp as isize) <= self.flow_min_indent
                             };
-                        if (sp == 0 && !saw_tab && yaml_is_any_doc_marker(src, self.pos, 0))
+                        if (sp == 0 && !saw_tab && self.is_any_doc_marker(src, self.pos, 0))
                             || bad_indent
                         {
                             return Err(EE::SyntaxError);
@@ -1229,6 +1319,8 @@ impl YamlState {
         src: &[u8],
         seen_yaml: &mut bool,
         seen_tags: &mut BTreeSet<Vec<u8>>,
+        max_tag_handles: usize,
+        max_tag_prefix_bytes: usize,
     ) -> Result<(usize, usize), EE> {
         let (start, mut end) = (self.pos, self.pos);
         while end < src.len()
@@ -1240,7 +1332,13 @@ impl YamlState {
         while end > start && is_hws(src[end - 1]) {
             end -= 1;
         }
-        validate_directive(&src[start..end], seen_yaml, seen_tags)?;
+        validate_directive(
+            &src[start..end],
+            seen_yaml,
+            seen_tags,
+            max_tag_handles,
+            max_tag_prefix_bytes,
+        )?;
         self.advance(end - start);
         self.at_line_start = false;
         self.last_token_end = end;
@@ -1287,7 +1385,7 @@ impl YamlState {
             saw_esc_or_nl = true;
             self.pos += eol_len(src, self.pos);
             self.col = 0;
-            if yaml_is_any_doc_marker(src, self.pos, 0) {
+            if self.is_any_doc_marker(src, self.pos, 0) {
                 return Err(EE::SyntaxError);
             }
             if min_indent >= 0 {
@@ -1324,7 +1422,7 @@ impl YamlState {
                 .map(|m| parent_indent.max(0) as usize + m),
             0usize,
         );
-        while cur < src.len() && !yaml_is_any_doc_marker(src, cur, 0) {
+        while cur < src.len() && !self.is_any_doc_marker(src, cur, 0) {
             let sp = count_leading_spaces(&src[cur..]);
             cur += sp;
             if src.get(cur).is_none_or(|&b| is_nl(b)) {
@@ -1431,7 +1529,7 @@ impl YamlState {
             scan += next_col;
             if scan >= src.len()
                 || src[scan] == b'#'
-                || yaml_is_any_doc_marker(src, scan, next_col)
+                || self.is_any_doc_marker(src, scan, next_col)
                 || (min_indent >= 0 && (next_col as isize) <= min_indent)
                 || (in_flow && is_flow_indicator(src[scan]))
                 || yaml_is_indicator_at(src, scan, b':', in_flow)
@@ -1468,6 +1566,11 @@ impl YamlState {
                 }
                 b']' | b'}' => {
                     let open_pos = opens.pop()?;
+                    let expect = if src[open_pos] == b'[' { b']' } else { b'}' };
+                    if src[i] != expect {
+                        opens.push(open_pos);
+                        break;
+                    }
                     i += 1;
                     self.flow_close_cache.insert(open_pos, i);
                     if opens.is_empty() {
@@ -1598,7 +1701,16 @@ fn yaml_is_doc_marker_at(src: &[u8], pos: usize, col: usize, m: &[u8; 3]) -> boo
 }
 #[inline(always)]
 fn yaml_is_any_doc_marker(src: &[u8], pos: usize, col: usize) -> bool {
-    yaml_is_doc_marker_at(src, pos, col, b"---") || yaml_is_doc_marker_at(src, pos, col, b"...")
+    if col != 0 {
+        return false;
+    }
+    let Some(head) = src.get(pos..pos + 3) else {
+        return false;
+    };
+    if matches!(head, b"---" | b"...") {
+        return yaml_is_sep(src, pos + 3, false);
+    }
+    head == b"\xEF\xBB\xBF" && yaml_is_doc_marker_at(src, pos + 3, 0, b"---")
 }
 fn yaml_peek_content_from(src: &[u8], mut i: usize, mut col: usize, mut at_ls: bool) -> Lookahead {
     loop {
@@ -1824,7 +1936,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
     }
     #[inline(always)]
     fn is_any_doc_marker_la(&self, la: Lookahead) -> bool {
-        la.at_col0 && yaml_is_any_doc_marker(self.src(), la.pos, 0)
+        la.at_col0 && self.st.is_any_doc_marker(self.src(), la.pos, 0)
     }
     #[inline(always)]
     fn eat_same_line_trailing(
@@ -1920,9 +2032,14 @@ impl<P: YamlModePolicy> YamlParser<P> {
             !la.eof && la.at_col0 && self.src()[la.pos] == b'%'
         } {
             self.eat_leading_trivia(false)?;
-            let (start, end) =
-                self.st
-                    .scan_directive(P::src(&self.sink), &mut seen_yaml, &mut seen_tags)?;
+            let (max_tag_handles, max_tag_prefix_bytes) = P::tag_limits(&self.sink);
+            let (start, end) = self.st.scan_directive(
+                P::src(&self.sink),
+                &mut seen_yaml,
+                &mut seen_tags,
+                max_tag_handles,
+                max_tag_prefix_bytes,
+            )?;
             self.with_trail(true, true, |s, pend, tr| {
                 P::on_directive(s, start, end, pend, tr)
             })?;
@@ -2075,7 +2192,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
             let src = self.src();
             let la = yaml_peek_content_from(src, yaml_next_line_start(src, self.st.pos), 0, true);
             !la.eof
-                && (!la.at_col0 || !yaml_is_any_doc_marker(src, la.pos, 0))
+                && (!la.at_col0 || !self.st.is_any_doc_marker(src, la.pos, 0))
                 && (la.col > map_col
                     || (la.col == map_col && yaml_is_indicator_at(src, la.pos, b'-', false)))
         };
@@ -2312,7 +2429,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                             }
                             if pos >= src.len()
                                 || col != seq_col
-                                || (at_col0 && yaml_is_any_doc_marker(src, pos, 0))
+                                || (at_col0 && self.st.is_any_doc_marker(src, pos, 0))
                                 || !yaml_is_indicator_at(src, pos, b'-', false)
                             {
                                 self.finish_container()?;
@@ -2434,7 +2551,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                             }
                             if pos >= src.len()
                                 || col != map_col
-                                || (at_col0 && yaml_is_any_doc_marker(src, pos, 0))
+                                || (at_col0 && self.st.is_any_doc_marker(src, pos, 0))
                             {
                                 self.finish_container()?;
                                 finished = true;
@@ -2803,6 +2920,8 @@ fn validate_directive(
     raw: &[u8],
     seen_yaml: &mut bool,
     seen_tags: &mut BTreeSet<Vec<u8>>,
+    max_tag_handles: usize,
+    max_tag_prefix_bytes: usize,
 ) -> Result<(), EE> {
     let text = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?;
     let mut parts = text.split_ascii_whitespace();
@@ -2826,8 +2945,8 @@ fn validate_directive(
         }
         Some("%TAG") => {
             let (handle, _) =
-                parse_tag_directive(text, MAX_TAG_PREFIX_BYTES)?.ok_or(EE::SyntaxError)?;
-            if seen_tags.len() >= MAX_TAG_HANDLES_PER_DOC {
+                parse_tag_directive(text, max_tag_prefix_bytes)?.ok_or(EE::SyntaxError)?;
+            if seen_tags.len() >= max_tag_handles {
                 return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
             }
             seen_tags

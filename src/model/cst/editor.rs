@@ -142,7 +142,7 @@ impl<'a> BatchEditor<'a> {
 
     editor_methods!(
         /// Allocates a detached synthetic branch node in the underlying tree.
-        #[inline] pub(crate) fn alloc_synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, children: &[ChildId]) -> Result<NodeId, CstLimitError> = self.tree.alloc_synth_node(kind, flags, meta, children);
+        #[inline] #[allow(dead_code)] pub(crate) fn alloc_synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, children: &[ChildId]) -> Result<NodeId, CstLimitError> = self.tree.alloc_synth_node(kind, flags, meta, children);
         /// Allocates a detached synthetic leaf token in the underlying tree.
         #[inline] pub(crate) fn alloc_synth_token(&mut self, kind: TokenKind, flags: u8, bytes: &[u8], leading: &[TriviaPiece], trailing: &[TriviaPiece]) -> Result<TokenId, CstLimitError> = self.tree.alloc_synth_token(kind, flags, bytes, leading, trailing);
         /// Interns synthetic trivia bytes into the underlying tree's arena.
@@ -151,7 +151,7 @@ impl<'a> BatchEditor<'a> {
         pub(crate) fn sp(&mut self) -> Result<TriviaPiece, CstLimitError> = self.make_synth_trivia(TriviaKind::Space, b" ");
         #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
         pub(crate) fn synth_punct(&mut self, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, CstLimitError> = self.synth_tok(TokenKind::PUNCT, 0, b, l, t);
-        #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+        #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
         pub(crate) fn synth_tok(&mut self, kind: TokenKind, flags: u8, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, CstLimitError> = ChildId::token(self.alloc_synth_token(kind, flags, b, l, t)?);
         #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
         pub(crate) fn synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, kids: &[ChildId]) -> Result<ChildId, CstLimitError> = ChildId::node(self.alloc_synth_node(kind, flags, meta, kids)?);
@@ -167,6 +167,7 @@ impl<'a> BatchEditor<'a> {
         /// Queues a copy-on-write child slice splice on `parent`.
         pub(crate) fn splice_children(&mut self, parent: NodeId, range: Range<usize>, replacement: Vec<ChildId>) = self.ops.push(QueuedOp::Splice(parent, range, replacement));
         /// Queues replacing a single child at `child_index` under `parent`.
+        #[allow(dead_code)] // Used under format CST feature slices.
         pub(crate) fn replace_subtree(&mut self, parent: NodeId, child_index: usize, new_child: ChildId) = self.splice_children(parent, child_index..child_index + 1, vec![new_child]);
         /// Queues updating [`CstNode::meta`](crate::model::cst::CstNode::meta) on `node`.
         pub(crate) fn set_node_meta(&mut self, node: NodeId, meta: u32) = self.ops.push(QueuedOp::NodeMeta(node, meta));

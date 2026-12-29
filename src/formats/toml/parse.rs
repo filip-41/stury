@@ -21,7 +21,8 @@ use crate::model::diag::EditError;
 use super::tape::validate_with_options;
 #[cfg(feature = "cst")]
 use super::tape::{
-    KeyStyle, NodeEv, ScalarStyle, TomlModePolicy, TomlParser, scan_comment_end, sealed,
+    KeyStyle, NodeEv, ScalarStyle, TomlModePolicy, TomlParser, default_seed, scan_comment_end,
+    sealed,
 };
 #[cfg(feature = "cst")]
 use super::{
@@ -75,14 +76,17 @@ pub(crate) fn parse_toml_cst_with_limits_offset(
     spec: TomlSpec,
     limits: TomlLimits,
 ) -> Result<CstTree, (EditError, usize)> {
-    if src.as_bytes().len() > u32::MAX as usize {
+    let src_len = src.as_bytes().len();
+    if src_len > u32::MAX as usize {
         return Err((EditError::Limit(CstLimitError::SourceTooLarge), 0));
     }
     let sink = CstSink {
         b: CstBuilder::new(FormatId::Toml, src),
         section_open: false,
     };
-    let (done, _) = TomlParser::<CstPolicy>::new(sink, spec, limits).parse_with_offset()?;
+    let (done, _) =
+        TomlParser::<CstPolicy>::new_with_seed(sink, spec, limits, default_seed(src_len))
+            .parse_with_offset()?;
     done.b.finish().map_err(|e| (EditError::from(e), 0))
 }
 

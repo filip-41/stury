@@ -565,6 +565,9 @@ pub(crate) fn scan_toml_datetime(
     } else if let Ok(v) = i64::try_from(secs * 1_000_000_000 + i128::from(ns)) {
         (v, 3)
     } else {
+        // `Timestamp64` holds signed 64-bit ticks: nanosecond precision (`unit = 3`) only covers
+        // roughly 1677-09-21 through 2262-04-11, so out-of-range sub-microsecond timestamps degrade
+        // to saturated microsecond ticks (`unit = 2`).
         (
             (secs * 1_000_000 + i128::from(ns / 1_000))
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,

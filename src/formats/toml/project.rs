@@ -290,11 +290,15 @@ impl<'t, 'a> Projector<'t, 'a> {
             _ => FS::Block,
         });
         let oi = self.p.open_styled(0, NK::Object, cst, st)?;
-        if !is_root
-            && mode == MODE_HEADER
-            && let Some(ft) = self.p.tree.first_token(cst)
-        {
-            self.p.trivia_comments(self.p.tree.leading_trivia(ft), oi);
+        if !is_root && mode == MODE_HEADER {
+            if let Some(ft) = self.p.tree.first_token(cst) {
+                self.p.trivia_comments(self.p.tree.leading_trivia(ft), oi);
+            }
+            if let Some(hdr) = child_of_kind(self.p.tree, cst, SK_HEADER)
+                && let Some(lt) = self.p.tree.last_token(hdr)
+            {
+                self.p.trivia_comments(self.p.tree.trailing_trivia(lt), oi);
+            }
         }
         Ok(())
     }
@@ -450,7 +454,7 @@ pub fn project_toml_tape(
     let (arena, meta) = CstDomBuilder {
         tree,
         spec,
-        arena: DomArena::new(0, TomlLimits::default()),
+        arena: DomArena::new_with_seed(0, TomlLimits::default(), tree.index_seed()),
         meta: vec![CstMeta {
             cst: tree.root(),
             owner: None,

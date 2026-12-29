@@ -106,8 +106,13 @@ fn walk_merge_entries(
     tree: &CstTree,
     map_nid: NodeId,
     mut on_entry: impl FnMut(NodeId, ChildId, &str) -> bool,
-) {
-    let mut stack: Vec<(NodeId, String)> = tree
+) -> Result<(), EE> {
+    enum MergeWalk {
+        Visit(NodeId, String),
+        Pop,
+    }
+
+    let mut stack: Vec<MergeWalk> = tree
         .children_of(map_nid)
         .iter()
         .rev()
@@ -115,39 +120,64 @@ fn walk_merge_entries(
             let en = c
                 .as_node()
                 .filter(|&n| tree.is_kind(n, SK::YAML_MERGE_KEY))?;
-            Some((entry_value_node(tree, en)?, String::new()))
+            Some(MergeWalk::Visit(entry_value_node(tree, en)?, String::new()))
         })
         .collect();
     let mut visited = Vec::new();
-    while let Some((cur, mut anc)) = stack.pop() {
-        if visited.len() > 64 || visited.contains(&cur) {
+    let mut active = vec![map_nid];
+    while let Some(task) = stack.pop() {
+        let (cur, mut anc) = match task {
+            MergeWalk::Pop => {
+                active.pop();
+                continue;
+            }
+            MergeWalk::Visit(cur, anc) => (cur, anc),
+        };
+        if active.contains(&cur) {
+            return Err(EE::SyntaxError);
+        }
+        if visited.contains(&cur) {
             continue;
         }
         visited.push(cur);
+        if visited.len() > 64 {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
         match tree.kind_of(cur) {
             Some(SK::YAML_ALIAS) => {
-                if let Ok((name, target)) = find_anchor_for_alias(tree, cur) {
-                    if anc.is_empty() {
-                        anc = name;
-                    }
-                    stack.push((target, anc));
+                let (name, target) = find_anchor_for_alias(tree, cur)?;
+                if tree.is_ancestor_of(target, cur)
+                    || tree.is_ancestor_of(target, map_nid)
+                    || active.contains(&target)
+                {
+                    return Err(EE::SyntaxError);
                 }
+                if anc.is_empty() {
+                    anc = name;
+                }
+                active.push(cur);
+                stack.push(MergeWalk::Pop);
+                stack.push(MergeWalk::Visit(target, anc));
             }
             Some(SK::SEQUENCE) => {
+                active.push(cur);
+                stack.push(MergeWalk::Pop);
                 for &c in tree.children_of(cur).iter().rev() {
                     if let Some(el) = c.as_node().and_then(|item| entry_value_node(tree, item)) {
-                        stack.push((el, anc.clone()));
+                        stack.push(MergeWalk::Visit(el, anc.clone()));
                     }
                 }
             }
             Some(SK::MAPPING) => {
+                active.push(cur);
+                stack.push(MergeWalk::Pop);
                 let mut nested = Vec::new();
                 for &c in tree.children_of(cur) {
                     let Some(en) = c.as_node() else { continue };
                     match tree.kind_of(en) {
                         Some(SK::ENTRY) => {
                             if !on_entry(en, c, &anc) {
-                                return;
+                                return Ok(());
                             }
                         }
                         Some(SK::YAML_MERGE_KEY) => {
@@ -159,49 +189,21 @@ fn walk_merge_entries(
                     }
                 }
                 for mv in nested.into_iter().rev() {
-                    stack.push((mv, anc.clone()));
+                    stack.push(MergeWalk::Visit(mv, anc.clone()));
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
-pub(super) fn prepare_mutation(
-    tree: &mut CstTree,
-    mut target: ChildId,
+fn collect_anchored_nodes(
+    tree: &CstTree,
+    anchor_root: NodeId,
+    parent: NodeId,
     kind: MK,
-    allow_unshare: bool,
-    unshared: &mut Vec<UnshareEvent>,
-) -> Result<ChildId, EE> {
-    let mut budget = CloneBudget::default();
-    if let Ok(val_nid) = resolve_value_node(tree, target, entry_value_node)
-        && tree.is_kind(val_nid, SK::YAML_ALIAS)
-    {
-        let (name, anchor_node) = find_anchor_for_alias(tree, val_nid)?;
-        if !allow_unshare {
-            return Err(EE::AliasUnshare);
-        }
-        let was_direct = target.as_node() == Some(val_nid);
-        let new_nid = materialize_alias_site_budgeted(tree, val_nid, anchor_node, &mut budget)?;
-        unshared.push(UnshareEvent {
-            anchor: name,
-            reason: "unshared YAML alias target",
-        });
-        if was_direct {
-            target = ChildId::node(new_nid)?;
-        }
-    }
-
-    let Ok(anchor_root) = resolve_value_node(tree, target, entry_value_node)
-        .or_else(|_| target.as_node().ok_or(EE::InvalidTarget))
-    else {
-        return Ok(target);
-    };
-    if !matches!(kind, MK::RenameKey) && is_inside_implicit_block_key(tree, anchor_root) {
-        return Err(EE::LayoutConflict);
-    }
-
+) -> Vec<(NodeId, String)> {
     let mut seen_anchored: BTreeSet<NodeId> = BTreeSet::new();
     let mut anchored: Vec<(NodeId, String)> = Vec::new();
     let mut push_anc = |t: &CstTree, nid: NodeId| {
@@ -211,7 +213,6 @@ pub(super) fn prepare_mutation(
             anchored.push((nid, name));
         }
     };
-    let parent = tree.parent_of(anchor_root);
     let entry_key = matches!(tree.kind_of(parent), Some(SK::ENTRY | SK::YAML_MERGE_KEY))
         .then(|| entry_key_node(tree, parent))
         .flatten();
@@ -238,56 +239,161 @@ pub(super) fn prepare_mutation(
             cur = tree.parent_of(cur);
         }
     }
+    anchored
+}
 
-    if !anchored.is_empty()
-        && let Some(doc) = enclosing_document(tree, anchor_root)
+pub(super) fn prepare_mutation(
+    tree: &mut CstTree,
+    mut target: ChildId,
+    kind: MK,
+    allow_unshare: bool,
+    unshared: &mut Vec<UnshareEvent>,
+) -> Result<ChildId, EE> {
+    let target_alias = if let Ok(val_nid) = resolve_value_node(tree, target, entry_value_node)
+        && tree.is_kind(val_nid, SK::YAML_ALIAS)
     {
-        let refs_by_target = find_live_aliases_for_anchors(tree, doc, &anchored);
-        for ((anc_nid, anc_name), refs) in anchored.into_iter().zip(refs_by_target) {
+        let (name, anchor_node) = find_anchor_for_alias(tree, val_nid)?;
+        if !allow_unshare {
+            return Err(EE::AliasUnshare);
+        }
+        if tree.is_ancestor_of(anchor_node, val_nid) {
+            return Err(EE::SyntaxError);
+        }
+        Some((
+            val_nid,
+            name,
+            anchor_node,
+            target.as_node() == Some(val_nid),
+        ))
+    } else {
+        None
+    };
+
+    let Ok(initial_anchor_root) = resolve_value_node(tree, target, entry_value_node)
+        .or_else(|_| target.as_node().ok_or(EE::InvalidTarget))
+    else {
+        return Ok(target);
+    };
+    if !matches!(kind, MK::RenameKey) && is_inside_implicit_block_key(tree, initial_anchor_root) {
+        return Err(EE::LayoutConflict);
+    }
+
+    let parent = tree.parent_of(initial_anchor_root);
+    let pending_merge_map =
+        if matches!(kind, MK::DeleteEntry | MK::RenameKey) && tree.is_kind(parent, SK::ENTRY) {
+            let map_nid = tree.parent_of(parent);
+            if tree.is_kind(map_nid, SK::MAPPING)
+                && tree.node_has_flag(map_nid, NF::MERGED_MAP)
+                && let Some(kb) =
+                    decoded_entry_key(tree, ChildId::node(parent)?).map(|c| c.into_owned())
+                && let Ok(key_str) = core::str::from_utf8(&kb)
+                && find_inherited_merge_entry(tree, map_nid, key_str)?.is_some()
+            {
+                if !allow_unshare {
+                    return Err(EE::AliasUnshare);
+                }
+                Some(map_nid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    let precomputed_anchored = if target_alias.is_none() {
+        let anchored = collect_anchored_nodes(tree, initial_anchor_root, parent, kind);
+        let refs_by_target = if !anchored.is_empty()
+            && let Some(doc) = enclosing_document(tree, initial_anchor_root)
+        {
+            find_live_aliases_for_anchors(tree, doc, &anchored)
+        } else {
+            Vec::new()
+        };
+        let mut has_live_anchored_refs = false;
+        for ((anc_nid, _), refs) in anchored.iter().zip(&refs_by_target) {
             if refs.is_empty() {
                 continue;
             }
             if !allow_unshare {
                 return Err(EE::AliasUnshare);
             }
-            for alias_site in refs.into_iter().rev() {
-                if tree.is_node_reachable_from_root(alias_site)
-                    && !tree.is_ancestor_of(anc_nid, alias_site)
-                {
-                    materialize_alias_site_budgeted(tree, alias_site, anc_nid, &mut budget)?;
-                }
+            if refs.iter().any(|&alias_site| {
+                tree.is_node_reachable_from_root(alias_site)
+                    && !tree.is_ancestor_of(*anc_nid, alias_site)
+            }) {
+                has_live_anchored_refs = true;
             }
-            unshared.push(UnshareEvent {
+        }
+        if pending_merge_map.is_none() && !has_live_anchored_refs {
+            return Ok(target);
+        }
+        Some((anchored, refs_by_target))
+    } else {
+        None
+    };
+
+    let mut staged = tree.clone();
+    let mut staged_unshared = Vec::new();
+    let mut budget = CloneBudget::default();
+
+    let (anchored, refs_by_target) =
+        if let Some((val_nid, name, anchor_node, was_direct)) = target_alias {
+            let new_nid =
+                materialize_alias_site_budgeted(&mut staged, val_nid, anchor_node, &mut budget)?;
+            staged_unshared.push(UnshareEvent {
+                anchor: name,
+                reason: "unshared YAML alias target",
+            });
+            if was_direct {
+                target = ChildId::node(new_nid)?;
+            }
+            let anchored = collect_anchored_nodes(&staged, new_nid, parent, kind);
+            let refs_by_target = if !anchored.is_empty()
+                && let Some(doc) = enclosing_document(&staged, new_nid)
+            {
+                find_live_aliases_for_anchors(&staged, doc, &anchored)
+            } else {
+                Vec::new()
+            };
+            (anchored, refs_by_target)
+        } else {
+            precomputed_anchored.unwrap_or_default()
+        };
+
+    for ((anc_nid, anc_name), refs) in anchored.into_iter().zip(refs_by_target) {
+        if refs.is_empty() {
+            continue;
+        }
+        let mut unshared_any = false;
+        for alias_site in refs.into_iter().rev() {
+            if staged.is_node_reachable_from_root(alias_site)
+                && !staged.is_ancestor_of(anc_nid, alias_site)
+            {
+                materialize_alias_site_budgeted(&mut staged, alias_site, anc_nid, &mut budget)?;
+                unshared_any = true;
+            }
+        }
+        if unshared_any {
+            staged_unshared.push(UnshareEvent {
                 anchor: anc_name,
                 reason: "unshared aliases referencing mutated anchor",
             });
         }
     }
 
-    if matches!(kind, MK::DeleteEntry | MK::RenameKey) && tree.is_kind(parent, SK::ENTRY) {
-        let map_nid = tree.parent_of(parent);
-        if tree.is_kind(map_nid, SK::MAPPING)
-            && tree.node_has_flag(map_nid, NF::MERGED_MAP)
-            && let Some(kb) =
-                decoded_entry_key(tree, ChildId::node(parent)?).map(|c| c.into_owned())
-            && let Ok(key_str) = core::str::from_utf8(&kb)
-            && find_inherited_merge_entry(tree, map_nid, key_str).is_some()
-        {
-            if !allow_unshare {
-                return Err(EE::AliasUnshare);
-            }
-            expand_and_remove_merge_keys(tree, map_nid, unshared, &mut budget)?;
-        }
+    if let Some(map_nid) = pending_merge_map {
+        expand_and_remove_merge_keys(&mut staged, map_nid, &mut staged_unshared, &mut budget)?;
     }
+
+    *tree = staged;
+    unshared.extend(staged_unshared);
     Ok(target)
 }
 
-fn expand_and_remove_merge_keys(
-    tree: &mut CstTree,
+fn collect_merge_materializations(
+    tree: &CstTree,
     map_nid: NodeId,
-    unshared: &mut Vec<UnshareEvent>,
-    budget: &mut CloneBudget,
-) -> Result<(), EE> {
+) -> Result<Vec<(NodeId, String)>, EE> {
     let mut seen_keys: BTreeSet<Vec<u8>> = tree
         .children_of(map_nid)
         .iter()
@@ -297,14 +403,32 @@ fn expand_and_remove_merge_keys(
         })
         .collect();
     let mut to_materialize = Vec::new();
+    let mut cyclic = false;
     walk_merge_entries(tree, map_nid, |en, cid, anc| {
+        if tree.is_ancestor_of(en, map_nid) || tree.is_ancestor_of(tree.parent_of(en), map_nid) {
+            cyclic = true;
+            return false;
+        }
         if let Some(kb) = decoded_entry_key(tree, cid).map(|k| k.into_owned())
             && seen_keys.insert(kb)
         {
             to_materialize.push((en, String::from(anc)));
         }
         true
-    });
+    })?;
+    if cyclic {
+        return Err(EE::SyntaxError);
+    }
+    Ok(to_materialize)
+}
+
+fn expand_and_remove_merge_keys(
+    tree: &mut CstTree,
+    map_nid: NodeId,
+    unshared: &mut Vec<UnshareEvent>,
+    budget: &mut CloneBudget,
+) -> Result<(), EE> {
+    let to_materialize = collect_merge_materializations(tree, map_nid)?;
     for (src_entry, anchor) in to_materialize {
         materialize_inherited_entry_budgeted(tree, map_nid, src_entry, budget)?;
         unshared.push(UnshareEvent {
@@ -433,7 +557,7 @@ pub(super) fn find_inherited_merge_entry(
     tree: &CstTree,
     map_nid: NodeId,
     key: &str,
-) -> Option<(NodeId, String)> {
+) -> Result<Option<(NodeId, String)>, EE> {
     let mut found = None;
     walk_merge_entries(tree, map_nid, |en, cid, anc| {
         if decoded_entry_key(tree, cid).is_some_and(|k| k.as_ref() == key.as_bytes()) {
@@ -441,8 +565,8 @@ pub(super) fn find_inherited_merge_entry(
             return false;
         }
         true
-    });
-    found
+    })?;
+    Ok(found)
 }
 
 pub(super) fn materialize_alias_site(
@@ -460,6 +584,9 @@ fn materialize_alias_site_budgeted(
     anchor_node: NodeId,
     budget: &mut CloneBudget,
 ) -> Result<NodeId, EE> {
+    if tree.is_ancestor_of(anchor_node, alias_site) {
+        return Err(EE::SyntaxError);
+    }
     budget.charge_subtree(tree, anchor_node)?;
     let (parent, slot) = node_parent_and_slot(tree, alias_site)?;
     check_yaml_depth_for_subtree(tree, parent, tree, anchor_node)?;
@@ -561,6 +688,9 @@ fn materialize_inherited_entry_budgeted(
     source_entry: NodeId,
     budget: &mut CloneBudget,
 ) -> Result<NodeId, EE> {
+    if tree.is_ancestor_of(source_entry, target_map) {
+        return Err(EE::SyntaxError);
+    }
     budget.charge_subtree(tree, source_entry)?;
     check_yaml_depth_for_subtree(tree, target_map, tree, source_entry)?;
     let (src_map, nl) = (
@@ -654,4 +784,229 @@ fn materialize_inherited_entry_budgeted(
         ed.push_child(target_map, ChildId::node(new_en)?);
         Ok(new_en)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::yaml::cst::parse::DEFAULT_YAML_MAX_DEPTH;
+    use crate::formats::yaml::cst::parse_yaml_cst;
+    use crate::model::cst::source::SourceBuf;
+
+    fn find_entry_by_key(tree: &CstTree, key: &[u8]) -> NodeId {
+        (0..tree.nodes().len() as u32)
+            .map(NodeId)
+            .find(|&n| {
+                tree.is_kind(n, SK::ENTRY)
+                    && ChildId::node(n)
+                        .ok()
+                        .and_then(|cid| decoded_entry_key(tree, cid))
+                        .is_some_and(|k| k.as_ref() == key)
+            })
+            .expect("entry with key present")
+    }
+
+    fn nested_flow_seq(depth: usize, inner: &str) -> String {
+        let mut s = String::with_capacity(depth * 2 + inner.len());
+        for _ in 0..depth {
+            s.push('[');
+        }
+        s.push_str(inner);
+        for _ in 0..depth {
+            s.push(']');
+        }
+        s
+    }
+
+    fn assert_prepare_fails_atomically(
+        src: &[u8],
+        find_target: impl FnOnce(&CstTree) -> ChildId,
+        kind: MK,
+        expected: EE,
+    ) {
+        let mut tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
+            .expect("test YAML must parse into CST");
+        let orig_bytes = tree.render();
+        let orig_nodes = tree.nodes().len();
+        let target = find_target(&tree);
+        let mut unshared = Vec::new();
+        assert_eq!(
+            prepare_mutation(&mut tree, target, kind, true, &mut unshared),
+            Err(expected),
+        );
+        assert!(unshared.is_empty(), "expected no unshare events on failure");
+        assert_eq!(
+            tree.render(),
+            orig_bytes,
+            "CST output must remain completely untouched on failure"
+        );
+        assert_eq!(
+            tree.nodes().len(),
+            orig_nodes,
+            "CST node slab must remain completely untouched on failure"
+        );
+    }
+
+    #[test]
+    fn prepare_mutation_atomic_when_target_alias_succeeds_and_enclosing_anchor_fails() {
+        // 1. Cascading height growth: materializing `*leaf` inside `&outer` raises `outer`'s
+        //    height from 1 to 2, causing `*outer` at depth `DEFAULT_YAML_MAX_DEPTH - 1` to fail
+        //    depth validation even though it passed prior to `*leaf` materialization.
+        let deep_ref = nested_flow_seq(DEFAULT_YAML_MAX_DEPTH - 2, "*outer");
+        let cascading =
+            alloc::format!("leaf: &leaf [1]\nouter: &outer {{ a: *leaf }}\nd: {deep_ref}\n");
+        let pre = parse_yaml_cst(SourceBuf::from_utf8(cascading.as_bytes().to_vec()).unwrap())
+            .expect("cascading YAML parses");
+        let outer_node = entry_value_node(&pre, find_entry_by_key(&pre, b"outer")).unwrap();
+        let outer_alias = (0..pre.nodes().len() as u32)
+            .map(NodeId)
+            .find(|&n| {
+                pre.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&pre, n) == Some(b"outer".as_slice())
+            })
+            .expect("`*outer` alias present");
+        let (alias_parent, _) = node_parent_and_slot(&pre, outer_alias).unwrap();
+        assert!(
+            check_yaml_depth_for_subtree(&pre, alias_parent, &pre, outer_node).is_ok(),
+            "pre-mutation depth must pass so failure is strictly due to cascading growth"
+        );
+        assert_prepare_fails_atomically(
+            cascading.as_bytes(),
+            |t| {
+                let en = find_entry_by_key(t, b"a");
+                ChildId::node(entry_value_node(t, en).unwrap()).unwrap()
+            },
+            MK::ValueReplace,
+            EE::Limit(CstLimitError::NodeLimitExceeded),
+        );
+
+        // 2. Enclosing `&outer` already exceeds depth at `*outer` while `target_alias` succeeds.
+        let static_overflow =
+            alloc::format!("leaf: &leaf 1\nouter: &outer {{ a: *leaf, b: [1] }}\nd: {deep_ref}\n");
+        assert_prepare_fails_atomically(
+            static_overflow.as_bytes(),
+            |t| {
+                let en = find_entry_by_key(t, b"a");
+                ChildId::node(entry_value_node(t, en).unwrap()).unwrap()
+            },
+            MK::ValueReplace,
+            EE::Limit(CstLimitError::NodeLimitExceeded),
+        );
+    }
+
+    #[test]
+    fn prepare_mutation_atomic_on_nested_anchor_and_merge_cascading_failures() {
+        // 1. Nested-anchor cascading growth: unsharing `*inner` inside `nest: [*inner]` grows
+        //    `&outer` from height 2 to height 3, pushing `*outer` over `DEFAULT_YAML_MAX_DEPTH`.
+        let deep_outer = nested_flow_seq(DEFAULT_YAML_MAX_DEPTH - 3, "*outer");
+        let nested_growth = alloc::format!(
+            "outer: &outer {{ inner: &inner [1], nest: [*inner] }}\nd: {deep_outer}\n"
+        );
+        let pre = parse_yaml_cst(SourceBuf::from_utf8(nested_growth.as_bytes().to_vec()).unwrap())
+            .expect("nested-growth YAML parses");
+        let outer_node = entry_value_node(&pre, find_entry_by_key(&pre, b"outer")).unwrap();
+        let outer_alias = (0..pre.nodes().len() as u32)
+            .map(NodeId)
+            .find(|&n| {
+                pre.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&pre, n) == Some(b"outer".as_slice())
+            })
+            .expect("`*outer` alias present");
+        let (alias_parent, _) = node_parent_and_slot(&pre, outer_alias).unwrap();
+        assert!(
+            check_yaml_depth_for_subtree(&pre, alias_parent, &pre, outer_node).is_ok(),
+            "pre-mutation depth must pass so failure is strictly due to inner->outer growth"
+        );
+        assert_prepare_fails_atomically(
+            nested_growth.as_bytes(),
+            |t| {
+                let en = find_entry_by_key(t, b"inner");
+                ChildId::node(entry_value_node(t, en).unwrap()).unwrap()
+            },
+            MK::ValueReplace,
+            EE::Limit(CstLimitError::NodeLimitExceeded),
+        );
+
+        // 2. `target_alias` (`*leaf`) and `anchored` (`copy: *outer`) both succeed, then
+        //    `pending_merge_map` expansion into deeply nested `&outer` exceeds depth limit.
+        let deep_merged = nested_flow_seq(
+            DEFAULT_YAML_MAX_DEPTH - 3,
+            "&outer { <<: *base, target_key: *leaf }",
+        );
+        let anchored_into_merge = alloc::format!(
+            "leaf: &leaf 2\nbase: &base {{ target_key: 1, z: [[1]] }}\nd: {deep_merged}\ncopy: *outer\n"
+        );
+        assert_prepare_fails_atomically(
+            anchored_into_merge.as_bytes(),
+            |t| {
+                let m_map = (0..t.nodes().len() as u32)
+                    .map(NodeId)
+                    .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
+                    .expect("merged mapping `outer` present");
+                let en = t
+                    .children_of(m_map)
+                    .iter()
+                    .filter_map(|c| c.as_node())
+                    .find(|&n| t.is_kind(n, SK::ENTRY))
+                    .expect("direct `target_key` entry present in `outer`");
+                ChildId::node(en).unwrap()
+            },
+            MK::DeleteEntry,
+            EE::Limit(CstLimitError::NodeLimitExceeded),
+        );
+    }
+
+    #[test]
+    fn prepare_mutation_rejects_cyclic_and_oversized_merge_walks_atomically() {
+        let cyclic_cases: &[&[u8]] = &[
+            b"a: &a { x: 1 }\nm: { x: 2, <<: &s [*a, *s] }\n",
+            b"a: &a { x: 1 }\nm: &m { x: 2, <<: &s [*a, *s] }\nr: *m\n",
+            b"a: &a { x: 1 }\nm: { x: 2, <<: [*a, &c { <<: *c }] }\n",
+            b"a: &a { x: 1 }\nm: &m { x: 2, <<: [*a, &c { <<: *c }] }\nr: *m\n",
+        ];
+        for &src in cyclic_cases {
+            assert_prepare_fails_atomically(
+                src,
+                |t| {
+                    let m_map = (0..t.nodes().len() as u32)
+                        .map(NodeId)
+                        .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
+                        .expect("merged mapping `m` present");
+                    let x_entry = t
+                        .children_of(m_map)
+                        .iter()
+                        .filter_map(|c| c.as_node())
+                        .find(|&n| t.is_kind(n, SK::ENTRY))
+                        .expect("direct `x` entry present in `m`");
+                    ChildId::node(x_entry).unwrap()
+                },
+                MK::DeleteEntry,
+                EE::SyntaxError,
+            );
+        }
+
+        // More than 64 visited merge nodes must fail with `NodeLimitExceeded` instead of
+        // silently truncating.
+        let mut oversized = String::from("a: &a { x: 1 }\nm: { x: 2, <<: [*a");
+        for _ in 0..64 {
+            oversized.push_str(", {}");
+        }
+        oversized.push_str("] }\n");
+        assert_prepare_fails_atomically(
+            oversized.as_bytes(),
+            |t| {
+                let m_map = (0..t.nodes().len() as u32)
+                    .map(NodeId)
+                    .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
+                    .expect("merged mapping `m` present");
+                let x_entry = t
+                    .children_of(m_map)
+                    .iter()
+                    .filter_map(|c| c.as_node())
+                    .find(|&n| t.is_kind(n, SK::ENTRY))
+                    .expect("direct `x` entry present in `m`");
+                ChildId::node(x_entry).unwrap()
+            },
+            MK::DeleteEntry,
+            EE::Limit(CstLimitError::NodeLimitExceeded),
+        );
+    }
 }
