@@ -86,11 +86,23 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.check => "--check";
             o.diff_preview => "--diff";
         ),
-        Subcommand::Merge => ban!("'merge'":
-            o.check => "--check";
-            o.diff_preview => "--diff";
-            o.keys.len() > 1 => "composite --key with multiple columns";
-        ),
+        Subcommand::Merge => {
+            ban!("'merge'":
+                o.check => "--check";
+                o.diff_preview => "--diff";
+                o.keys.len() > 1 => "composite --key with multiple columns";
+            );
+            deny! {
+                o.merge_install_git && o.merge_uninstall_git => "--install-git and --uninstall-git cannot be combined";
+                o.merge_global && o.merge_repo_attributes => "--global and --repo-attributes cannot be combined";
+                (o.merge_install_git || o.merge_uninstall_git) && o.merge_git => "--install-git/--uninstall-git cannot be combined with --git";
+                (o.merge_install_git || o.merge_uninstall_git) && !o.files.is_empty() => "--install-git/--uninstall-git does not accept BASE OURS THEIRS inputs";
+                !o.merge_install_git && (o.merge_enable_xml || o.merge_enable_lua || o.merge_formats.is_some() || o.merge_stury_bin.is_some())
+                    => "--enable-xml/--enable-lua/--formats/--stury-bin require --install-git";
+                !(o.merge_install_git || o.merge_uninstall_git) && (o.merge_global || o.merge_repo_attributes || o.merge_dry_run || o.merge_driver_name.is_some())
+                    => "--global/--repo-attributes/--dry-run/--driver-name require --install-git or --uninstall-git";
+            }
+        }
         Subcommand::Fmt => {
             if o.files.len() > 1
                 && let Some(OutputFormat::Format(
@@ -192,6 +204,10 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.serve_db.is_some() => "--db is not supported with 'mcp'";
             o.serve_stdio && o.serve_http.is_some() => "--stdio and --http cannot be combined";
         },
+        Subcommand::Lsp => deny! {
+            o.in_place || o.check || o.diff_preview || o.follow || o.repl || o.mcp => "--in-place/--check/--diff/--follow/--repl/--mcp not supported with 'lsp'";
+            o.serve_socket.is_some() || o.serve_http.is_some() || o.serve_db.is_some() => "--socket/--http/--db not supported with 'lsp' (use --stdio)";
+        },
         Subcommand::Repl => deny! {
             o.in_place || o.check || o.diff_preview || o.follow || o.mcp => "--in-place/--check/--diff/--follow/--mcp not supported with 'repl'";
             o.files.len() > 1 => "repl accepts at most one initial FILE (use :load inside REPL to switch files)";
@@ -200,15 +216,23 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     }
 
     let is_serve_or_mcp = matches!(o.subcommand, Subcommand::Serve | Subcommand::Mcp);
+    let is_stdio_subcmd = matches!(
+        o.subcommand,
+        Subcommand::Serve | Subcommand::Mcp | Subcommand::Lsp
+    );
     deny! {
         o.subcommand != Subcommand::Serve && o.serve_db.is_some()
             => "--db requires 'serve'";
         o.subcommand != Subcommand::Mcp && o.serve_http.is_some()
             => "--http requires 'mcp'";
-        !is_serve_or_mcp && (o.serve_stdio || o.serve_socket.is_some() || o.serve_max_cache.is_some() || o.serve_max_request_bytes.is_some()
+        !is_stdio_subcmd && (o.serve_stdio || o.serve_max_request_bytes.is_some())
+            => "--stdio/--max-request-bytes require 'serve', 'mcp', or 'lsp'";
+        !is_serve_or_mcp && (o.serve_socket.is_some() || o.serve_max_cache.is_some()
             || o.serve_conn_timeout.is_some() || o.serve_idle_timeout.is_some()
             || o.serve_request_timeout.is_some() || o.serve_max_conns.is_some())
-            => "--stdio/--socket/--max-cache/--max-request-bytes/--conn-timeout/--idle-timeout/--request-timeout/--max-conns require 'serve' or 'mcp'";
+            => "--socket/--max-cache/--conn-timeout/--idle-timeout/--request-timeout/--max-conns require 'serve' or 'mcp'";
+        o.subcommand != Subcommand::Lsp && (o.lsp_no_formatting || o.lsp_max_doc_bytes.is_some() || o.lsp_max_docs.is_some())
+            => "--no-formatting/--max-doc-bytes/--max-docs require 'lsp'";
         !o.follow && (o.follow_poll_ms.is_some() || o.from_start || o.follow_max_events.is_some())
             => "--follow-poll-ms/--from-start/--follow-max-events require -F/--follow";
         o.subcommand != Subcommand::Rewrite && (o.rewrite_html || !o.rewrite_rules.is_empty())
@@ -219,8 +243,12 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--ignore-path is only supported with 'diff'";
         o.subcommand != Subcommand::Merge && (o.merge_diff3 || o.merge_base_label.is_some()
             || o.merge_ours_label.is_some() || o.merge_theirs_label.is_some()
-            || o.merge_marker_size.is_some() || o.merge_favor.is_some() || o.merge_git)
-            => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--ours/--theirs/--git are only supported with 'merge'";
+            || o.merge_marker_size.is_some() || o.merge_favor.is_some() || o.merge_git
+            || o.merge_install_git || o.merge_uninstall_git || o.merge_global
+            || o.merge_repo_attributes || o.merge_dry_run || o.merge_enable_xml
+            || o.merge_enable_lua || o.merge_formats.is_some() || o.merge_driver_name.is_some()
+            || o.merge_stury_bin.is_some())
+            => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--ours/--theirs/--git/--install-git/--uninstall-git/--global/--repo-attributes/--dry-run/--enable-xml/--enable-lua/--formats/--driver-name/--stury-bin are only supported with 'merge'";
         o.canonical_jcs && o.to.is_some_and(|t| t != OutputFormat::Format(FormatId::Json))
             => "--canonical-jcs requires JSON output (--to json or --to json:jcs)";
         o.all_sheets && o.sheet.is_some() => "--all-sheets and --sheet cannot be combined";
@@ -279,9 +307,9 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         Subcommand::Db(Some(DbSubcmd::Index(Some(DbIndexSubcmd::Create))))
     );
     deny! {
-        o.schema_path.is_some() && o.subcommand != Subcommand::Validate => "--schema is only supported with 'check'/'validate'";
+        o.schema_path.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Lsp) => "--schema is only supported with 'check'/'validate' or 'lsp'";
         !is_schema && has_sf => "schema option requires 'stury schema <subcmd>'";
-        o.schema_json.is_some() && !is_schema && o.schema_path.is_none() => "--format requires 'check --schema' or 'schema'";
+        o.schema_json.is_some() && !is_schema && !(o.subcommand == Subcommand::Validate && o.schema_path.is_some()) => "--format requires 'check --schema' or 'schema'";
         o.budget_bytes.is_some() && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Compact)) | Subcommand::Outline) => "--budget/--budget-bytes is only supported with 'outline' or 'db compact'";
         (o.search_limit.is_some() || o.search_require_all) && !matches!(o.subcommand, Subcommand::Db(Some(DbSubcmd::Search))) => "--limit/--require-all are only supported with 'db search'";
         o.budget_tokens.is_some() && o.subcommand != Subcommand::Outline => "--budget-tokens is only supported with 'outline'";

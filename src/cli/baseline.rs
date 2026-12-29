@@ -273,7 +273,7 @@ pub(crate) fn write_baseline(
         sf("version", SV::Int64(BASELINE_VERSION)),
         sf("entries", SV::List(entries)),
     ]));
-    let mut w = AtomicFileWriter::create(path, false)?;
+    let mut w = AtomicFileWriter::create(path, false, true)?;
     w.write_all(out.as_bytes()).map_err(|e| E::rt_at(path, e))?;
     w.commit().map_err(|e| E::rt_at(path, e))?;
     Ok((unique_written, idxs.len(), total_prev.saturating_sub(kept)))

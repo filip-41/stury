@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -56,6 +56,12 @@ use super::input::{
     ReadLineOutcome, Res, StrErr, read_bounded_line, read_opts_from_cli, s_obj, sb, sf, ss, su,
 };
 use super::io::{detect_format_from_path, write_in_place_atomic};
+use super::jsonrpc::{
+    MAX_RPC_HEADERS as MAX_MCP_HEADERS, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
+    RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR, RPC_REQUEST_TIMEOUT,
+    RPC_RESOURCE_NOT_FOUND, RPC_SERVER_OVERLOADED, RpcFraming, RpcRead, parse_cl_header,
+    read_rpc_message, rpc_err, rpc_ok,
+};
 use super::out::compact_json_scalar;
 use super::parity::merge_patch_to_diff_ops;
 
@@ -66,7 +72,6 @@ const DEFAULT_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
 const DEFAULT_MAX_CONNS: usize = 64;
-const MAX_MCP_HEADERS: usize = 64;
 const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MCP_VERSION: &str = SUPPORTED_MCP_VERSIONS[0];
 const MAX_WORKSPACE_RESOURCES: usize = 64;
@@ -96,15 +101,6 @@ const MCP_HELP_RESOURCE_TOPICS: &[&str] = &[
 #[cfg(unix)]
 #[rustfmt::skip]
 const HTTP_PREFIXES: &[&[u8]] = &[b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"PATCH ", b"OPTIONS ", b"HTTP/"];
-
-const RPC_PARSE_ERROR: i64 = -32700;
-const RPC_INVALID_REQUEST: i64 = -32600;
-const RPC_METHOD_NOT_FOUND: i64 = -32601;
-const RPC_INVALID_PARAMS: i64 = -32602;
-const RPC_INTERNAL_ERROR: i64 = -32603;
-const RPC_SERVER_OVERLOADED: i64 = -32000;
-const RPC_REQUEST_TIMEOUT: i64 = -32001;
-const RPC_RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Connection concurrency and timeout limits for `stury serve`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,9 +166,6 @@ fn format_overload_reply(is_http: bool) -> String {
 
 fn obj<const N: usize>(fs: [(Box<str>, SV); N]) -> SV {
     s_obj(fs.into())
-}
-fn j_obj<const N: usize>(fs: [(Box<str>, SV); N]) -> String {
-    compact_json_scalar(&obj(fs))
 }
 fn s_get<'a>(v: &'a SV, key: &str) -> Option<&'a SV> {
     let SV::Struct(fs) = v else { return None };
@@ -244,13 +237,6 @@ fn serve_err(id: Option<SV>, code: &str, msg: impl Into<String>) -> String {
         sf("error", obj([ss("code", code), ss("message", msg)])),
     ]);
     compact_json_scalar(&s_obj(fs))
-}
-fn rpc_ok(id: SV, result: SV) -> String {
-    j_obj([ss("jsonrpc", "2.0"), sf("id", id), sf("result", result)])
-}
-fn rpc_err(id: SV, code: i64, msg: &str) -> String {
-    let err = obj([sf("code", SV::Int64(code)), ss("message", msg)]);
-    j_obj([ss("jsonrpc", "2.0"), sf("id", id), sf("error", err)])
 }
 fn mcp_text(id: SV, text: String, is_err: bool) -> String {
     let item = obj([ss("type", "text"), ss("text", text)]);
@@ -2831,100 +2817,6 @@ fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum McpFraming {
-    Newline,
-    ContentLength,
-}
-enum McpRead {
-    Eof,
-    Msg(Vec<u8>, McpFraming),
-    Err(String, McpFraming),
-}
-
-fn parse_cl_header(line: &[u8]) -> Option<Result<usize, ()>> {
-    let c = memchr::memchr(b':', line)?;
-    line[..c].eq_ignore_ascii_case(b"content-length").then(|| {
-        std::str::from_utf8(&line[c + 1..]).map_or(Err(()), |s| s.trim().parse().map_err(|_| ()))
-    })
-}
-
-fn read_mcp_message<R: BufRead>(r: &mut R, max_bytes: usize) -> io::Result<McpRead> {
-    let err = |m: String, fr| Ok(McpRead::Err(m, fr));
-    let too_big = |fr| {
-        err(
-            format!("Request exceeds --max-request-bytes ({max_bytes})"),
-            fr,
-        )
-    };
-    let bad_hdr = || {
-        err(
-            "Invalid Content-Length header".into(),
-            McpFraming::ContentLength,
-        )
-    };
-    loop {
-        let line = match read_bounded_line(r, max_bytes, true)? {
-            ReadLineOutcome::Eof => return Ok(McpRead::Eof),
-            ReadLineOutcome::TooLarge => return too_big(McpFraming::Newline),
-            ReadLineOutcome::Line(l) => l,
-        };
-        let t = line.trim_ascii();
-        if t.is_empty() {
-            continue;
-        }
-        let is_hdr = memchr::memchr(b':', t).is_some_and(|c| {
-            c > 0
-                && t[..c]
-                    .iter()
-                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        });
-        if !is_hdr {
-            return Ok(McpRead::Msg(line, McpFraming::Newline));
-        }
-        let (mut cl, mut bad, mut hdrs) = (None, false, 1usize);
-        let apply = |h: &[u8], cl: &mut Option<usize>, bad: &mut bool| {
-            if let Some(res) = parse_cl_header(h) {
-                match res {
-                    Ok(n) if cl.is_none() || *cl == Some(n) => *cl = Some(n),
-                    _ => *bad = true,
-                }
-            }
-        };
-        apply(t, &mut cl, &mut bad);
-        loop {
-            match read_bounded_line(r, 8192, true)? {
-                ReadLineOutcome::Eof => return Ok(McpRead::Eof),
-                ReadLineOutcome::TooLarge => bad = true,
-                ReadLineOutcome::Line(h) if h.trim_ascii().is_empty() => break,
-                ReadLineOutcome::Line(h) => {
-                    hdrs += 1;
-                    if hdrs > MAX_MCP_HEADERS {
-                        return bad_hdr();
-                    }
-                    apply(h.trim_ascii(), &mut cl, &mut bad);
-                }
-            }
-        }
-        let Some(clen) = cl.filter(|_| !bad) else {
-            return bad_hdr();
-        };
-        if clen > max_bytes {
-            if io::copy(&mut r.take(clen as u64), &mut io::sink())? < clen as u64 {
-                return Ok(McpRead::Eof);
-            }
-            return too_big(McpFraming::ContentLength);
-        }
-        let mut body = Vec::with_capacity(clen.min(4096));
-        r.take(clen as u64).read_to_end(&mut body)?;
-        return Ok(if body.len() < clen {
-            McpRead::Eof
-        } else {
-            McpRead::Msg(body, McpFraming::ContentLength)
-        });
-    }
-}
-
 fn parse_loopback_addr(raw: &str) -> Result<SocketAddr, E> {
     let bad = |m: &str| {
         E::usage(format!(
@@ -3361,10 +3253,10 @@ pub(crate) fn run_mcp(o: &CliOptions) -> Res {
     let (stdin, stdout) = (io::stdin(), io::stdout());
     let (mut br, mut bw) = (BufReader::new(stdin.lock()), stdout.lock());
     while !cancel::is_cancelled() {
-        let out = match read_mcp_message(&mut br, srv.max_request_bytes) {
-            Ok(McpRead::Eof) => break,
-            Ok(McpRead::Err(m, fr)) => Some((rpc_err(SV::Null, RPC_INVALID_REQUEST, &m), fr)),
-            Ok(McpRead::Msg(body, fr)) => handle_mcp_message(&mut srv, &body).map(|r| (r, fr)),
+        let out = match read_rpc_message(&mut br, srv.max_request_bytes, true) {
+            Ok(RpcRead::Eof) => break,
+            Ok(RpcRead::Err(m, fr)) => Some((rpc_err(SV::Null, RPC_INVALID_REQUEST, &m), fr)),
+            Ok(RpcRead::Msg(body, fr)) => handle_mcp_message(&mut srv, &body).map(|r| (r, fr)),
             Err(e) => {
                 if matches!(
                     e.kind(),
@@ -3377,8 +3269,8 @@ pub(crate) fn run_mcp(o: &CliOptions) -> Res {
         };
         if let Some((resp, fr)) = out {
             let wres = match fr {
-                McpFraming::Newline => writeln!(bw, "{resp}"),
-                McpFraming::ContentLength => {
+                RpcFraming::Newline => writeln!(bw, "{resp}"),
+                RpcFraming::ContentLength => {
                     write!(bw, "Content-Length: {}\r\n\r\n{resp}", resp.len())
                 }
             }

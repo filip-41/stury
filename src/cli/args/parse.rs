@@ -343,6 +343,7 @@ fn handle_positional(
             "repl" => Some(Subcommand::Repl),
             "serve" => Some(Subcommand::Serve),
             "mcp" => Some(Subcommand::Mcp),
+            "lsp" => Some(Subcommand::Lsp),
             "completions" => Some(Subcommand::Completions(None)),
             _ => None,
         };
@@ -362,7 +363,7 @@ fn handle_positional(
                 "completions takes a single shell argument, unexpected '{s}'"
             )));
         }
-        Subcommand::Serve | Subcommand::Mcp => {
+        Subcommand::Serve | Subcommand::Mcp | Subcommand::Lsp => {
             return Err(uerr(format!("unexpected positional argument '{s}'")));
         }
         Subcommand::Db(None) => {
@@ -1077,6 +1078,19 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 o.merge_favor = Some(next);
             }
             Long("git") => o.merge_git = true,
+            Long("install-git") => o.merge_install_git = true,
+            Long("uninstall-git") => o.merge_uninstall_git = true,
+            Long("global") => o.merge_global = true,
+            Long("repo-attributes") => o.merge_repo_attributes = true,
+            Long("dry-run") => o.merge_dry_run = true,
+            Long("enable-xml") => o.merge_enable_xml = true,
+            Long("enable-lua") => o.merge_enable_lua = true,
+            Long("formats") => set_str!(merge_formats, "--formats"),
+            Long("driver-name") => set_str!(merge_driver_name, "--driver-name"),
+            Long("stury-bin") => set_str!(merge_stury_bin, "--stury-bin"),
+            Long("no-formatting") => o.lsp_no_formatting = true,
+            Long("max-doc-bytes") => set_pos!(lsp_max_doc_bytes, "--max-doc-bytes"),
+            Long("max-docs") => set_pos!(lsp_max_docs, "--max-docs"),
             Long(f @ ("budget-bytes" | "budget")) => {
                 let flag = if f == "budget" {
                     "--budget"

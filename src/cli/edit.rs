@@ -703,7 +703,7 @@ fn ensure_unique_targets(staged: &[StagedEdit]) -> Result<(), E> {
 }
 
 fn rollback_one_file(target_path: &str, orig_bytes: &[u8]) -> Result<(), String> {
-    let mut w = AtomicFileWriter::create(target_path, true).map_err(|e| e.message)?;
+    let mut w = AtomicFileWriter::create(target_path, true, false).map_err(|e| e.message)?;
     w.write_all(orig_bytes).map_err(|e| e.to_string())?;
     w.sync_all().map_err(|e| e.to_string())?;
     w.commit().map_err(|e| e.to_string())
@@ -871,7 +871,7 @@ fn commit_staged_with(
             if !item.dirty {
                 continue;
             }
-            let mut w = AtomicFileWriter::create(&item.target_path, true)?;
+            let mut w = AtomicFileWriter::create(&item.target_path, true, false)?;
             w.write_all(&item.new_bytes)
                 .map_err(|e| E::rt_at(&item.label, e))?;
             w.sync_all().map_err(|e| E::rt_at(&item.label, e))?;

@@ -20,6 +20,8 @@ use crate::model::format::FormatId as F;
 use crate::model::{SourceError, SourceErrorKind as K, TreeTape};
 
 #[cfg(feature = "cst")]
+pub use cst::format_cst_bytes;
+#[cfg(feature = "cst")]
 pub(crate) use cst::{CstFormatError, cst_driver, try_format_json_cst};
 #[cfg(feature = "__columnar")]
 pub(crate) use read::read_table_batches;

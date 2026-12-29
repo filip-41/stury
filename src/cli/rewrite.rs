@@ -81,7 +81,7 @@ pub(crate) fn run_rewrite(o: &CliOptions) -> Res {
             let p = fp.unwrap();
             let src = open_input_cli(Some(p), o)?;
             refuse_compressed_in_place(&src, o)?;
-            let aw = AtomicFileWriter::create(p, true)?;
+            let aw = AtomicFileWriter::create(p, true, false)?;
             let mut dst = rewrite_stream(&mut *into_br(src), p, o, StdWrite::new(aw))?.into_inner();
             dst.commit().map_err(|e| E::rt_at(p, e))?;
         }

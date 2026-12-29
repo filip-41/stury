@@ -187,6 +187,7 @@ pub(crate) enum Subcommand {
     Repl,
     Serve,
     Mcp,
+    Lsp,
     Completions(Option<Shell>),
     Help(Option<HelpTopic>),
 }
@@ -224,6 +225,7 @@ impl Subcommand {
             Self::Repl => Some(HelpTopic::Repl),
             Self::Serve => Some(HelpTopic::Serve),
             Self::Mcp => Some(HelpTopic::Mcp),
+            Self::Lsp => Some(HelpTopic::Lsp),
             Self::Completions(_) => Some(HelpTopic::Completions),
             Self::Query | Self::Help(_) => None,
         }
@@ -513,6 +515,19 @@ pub(crate) struct CliOptions {
     pub(crate) merge_marker_size: Option<usize>,
     pub(crate) merge_favor: Option<MergeFavor>,
     pub(crate) merge_git: bool,
+    pub(crate) merge_install_git: bool,
+    pub(crate) merge_uninstall_git: bool,
+    pub(crate) merge_global: bool,
+    pub(crate) merge_repo_attributes: bool,
+    pub(crate) merge_dry_run: bool,
+    pub(crate) merge_enable_xml: bool,
+    pub(crate) merge_enable_lua: bool,
+    pub(crate) merge_formats: Option<String>,
+    pub(crate) merge_driver_name: Option<String>,
+    pub(crate) merge_stury_bin: Option<String>,
+    pub(crate) lsp_no_formatting: bool,
+    pub(crate) lsp_max_doc_bytes: Option<usize>,
+    pub(crate) lsp_max_docs: Option<usize>,
     pub(crate) cli_set: CliFlagsSet,
 }
 
@@ -724,6 +739,19 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "ours",
     "theirs",
     "git",
+    "install-git",
+    "uninstall-git",
+    "global",
+    "repo-attributes",
+    "dry-run",
+    "enable-xml",
+    "enable-lua",
+    "formats",
+    "driver-name",
+    "stury-bin",
+    "no-formatting",
+    "max-doc-bytes",
+    "max-docs",
 ];
 
 pub(crate) const KNOWN_FORMATS: &[&str] = &[
@@ -1242,5 +1270,16 @@ mod tests {
             usage_err(&["outline", "--to", "yaml", "a.json"]).contains("only supports '--to json'")
         );
         assert!(usage_err(&["outline", "--budget", "0", "a.json"]).contains("--budget"));
+        for flag in [
+            &["merge", "--uninstall-git", "--enable-xml"][..],
+            &["merge", "--uninstall-git", "--enable-lua"][..],
+            &["merge", "--uninstall-git", "--formats", "json"][..],
+            &["merge", "--uninstall-git", "--stury-bin", "/bin/stury"][..],
+        ] {
+            assert!(
+                usage_err(flag).contains("require --install-git"),
+                "args={flag:?}"
+            );
+        }
     }
 }

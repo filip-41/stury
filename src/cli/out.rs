@@ -108,7 +108,7 @@ impl LazyFile {
                     .open(&self.path)?;
                 ActiveFile::Direct(BufWriter::with_capacity(256 * 1024, f))
             } else if self.atomic {
-                let aw = AtomicFileWriter::create(&self.path, false)
+                let aw = AtomicFileWriter::create(&self.path, false, true)
                     .map_err(|e| io::Error::other(e.message))?;
                 ActiveFile::Atomic(BufWriter::with_capacity(256 * 1024, aw))
             } else {

@@ -369,6 +369,7 @@ fn wrap_stream_pipeline(
     explicit_fmt: Option<FormatId>,
     max_memory: Option<usize>,
     transcode: (bool, Option<StreamEncoding>, bool),
+    allow_decomp: bool,
 ) -> Result<(PeekByteRead, CompressionKind, SniffResult), E> {
     let (transcode_text, explicit_enc, lossy) = transcode;
     let (mut head, mut eof, mut rest) =
@@ -382,7 +383,7 @@ fn wrap_stream_pipeline(
         comp_to_kind(outer_c)
     };
     let mut cur: Box<dyn Read + Send> = Box::new(Cursor::new(head.clone()).chain(rest));
-    if outer_c != Compression::None {
+    if allow_decomp && outer_c != Compression::None {
         let mut decomp: Box<dyn Read + Send> = match outer_c {
             #[cfg(all(feature = "io-gzip", not(target_family = "wasm")))]
             Compression::Gzip => Box::new(GzipReader {
@@ -895,6 +896,7 @@ fn open_input_with_opts(
         explicit_fmt,
         max_memory,
         (transcode_text, explicit_enc, lossy),
+        allow_decomp,
     )?;
     Ok(InputSource::Stream {
         reader,
@@ -1053,13 +1055,22 @@ pub(crate) struct AtomicFileWriter {
 }
 
 impl AtomicFileWriter {
-    pub(crate) fn create(path: &str, refuse_symlink: bool) -> Result<Self, E> {
+    pub(crate) fn create(path: &str, refuse_symlink: bool, allow_create: bool) -> Result<Self, E> {
+        Self::create_with_label(path, refuse_symlink, allow_create, "--in-place")
+    }
+
+    pub(crate) fn create_with_label(
+        path: &str,
+        refuse_symlink: bool,
+        allow_create: bool,
+        label: &str,
+    ) -> Result<Self, E> {
         let orig = PathBuf::from(path);
         let (target, perms) = match fs::symlink_metadata(&orig) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 if refuse_symlink {
                     return Err(E::runtime(format!(
-                        "stury: --in-place refuses to overwrite symlink '{path}'"
+                        "stury: {label} refuses to overwrite symlink '{path}'"
                     )));
                 }
                 let res = fs::canonicalize(&orig).unwrap_or(orig);
@@ -1067,7 +1078,7 @@ impl AtomicFileWriter {
                 (res, perms)
             }
             Ok(meta) => (orig, Some(meta.permissions())),
-            Err(e) if !refuse_symlink && e.kind() == io::ErrorKind::NotFound => (orig, None),
+            Err(e) if allow_create && e.kind() == io::ErrorKind::NotFound => (orig, None),
             Err(e) => return Err(io_use(path, e)),
         };
         let parent = target
@@ -1156,7 +1167,7 @@ pub(crate) fn write_in_place_atomic(path: &str, bytes: &[u8]) -> Result<(), E> {
             "stury: --in-place cannot be used with stdin ('-')",
         ));
     }
-    let mut w = AtomicFileWriter::create(path, true)?;
+    let mut w = AtomicFileWriter::create(path, true, false)?;
     w.write_all(bytes).map_err(|e| E::rt_at(path, e))?;
     w.commit().map_err(|e| E::rt_at(path, e))
 }

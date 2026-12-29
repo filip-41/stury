@@ -36,6 +36,12 @@ mod cli_conformance;
 #[cfg(feature = "cli")]
 mod cli_interactive_serve;
 
+#[cfg(feature = "cli")]
+mod cli_lsp;
+
+#[cfg(feature = "cli")]
+mod cli_merge_git;
+
 #[cfg(all(feature = "fmt-config", feature = "fmt-json"))]
 mod config_kv_lua_conformance;
 

@@ -118,3 +118,38 @@ pub(crate) fn try_format_json_cst(
     }
     Ok(Some(out))
 }
+
+/// Formats `bytes` losslessly via the Layer-5 CST driver's [`CstEditDriver::reflow_root`].
+///
+/// Only formats with verified lossless `reflow_root` implementations (`Json`, `Jsonc`, `Json5`,
+/// `Yaml`, `Xml`) are allowlisted; unsupported formats and [`EditError::LayoutConflict`] return
+/// `Ok(None)` without falling back to comment-stripping tree writers.
+pub fn format_cst_bytes(
+    bytes: &[u8],
+    fmt: F,
+    indent: u8,
+    tab: bool,
+) -> Result<Option<Vec<u8>>, SourceError> {
+    if !matches!(fmt, F::Json | F::Jsonc | F::Json5 | F::Yaml | F::Xml) {
+        return Ok(None);
+    }
+    let Some(drv) = cst_driver(fmt) else {
+        return Ok(None);
+    };
+    let src = source_buf(fmt, bytes)?;
+    let mut tree = drv.parse(src).map_err(|e| ed(fmt, e))?;
+    match drv.reflow_root(&mut tree, indent as usize, tab) {
+        Ok(()) => {}
+        Err(EditError::LayoutConflict) => return Ok(None),
+        Err(e) => return Err(ed(fmt, e)),
+    }
+    let mut out = if tree.is_clean() {
+        tree.source().as_bytes().to_vec()
+    } else {
+        tree.render()
+    };
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    Ok(Some(out))
+}

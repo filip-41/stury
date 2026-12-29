@@ -580,7 +580,7 @@ impl<'src> TreeTape<'src> {
     /// bytes matching [`super::write`].
     #[cfg(feature = "__columnar")]
     #[inline]
-    pub(crate) fn decode_key_bytes<'a>(&'a self, kn: Node, buf: &'a mut Vec<u8>) -> &'a [u8] {
+    pub fn decode_key_bytes<'a>(&'a self, kn: Node, buf: &'a mut Vec<u8>) -> &'a [u8] {
         if kn.kind() == Some(NodeKind::String) {
             if (kn.flags & node_flags::NEEDS_DECODE) == 0 {
                 return self.raw_bytes(kn).unwrap_or(&[]);

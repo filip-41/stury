@@ -77,14 +77,14 @@ pub use parse_xsd::parse_xsd_schema;
 pub use subsumption::{
     Counterexample, SubsumptionOptions, SubsumptionVerdict, UnknownReason, is_subschema,
 };
-#[cfg(feature = "fmt-xml")]
-pub use validate::validate_xml_bytes;
 pub use validate::{
     ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
-    validate_json_bytes, validate_tape,
+    validate_json_bytes, validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
 };
 #[cfg(feature = "__columnar")]
 pub use validate::{validate_batch, validate_batch_named};
+#[cfg(feature = "fmt-xml")]
+pub use validate::{validate_xml_bytes, validate_xml_bytes_with_cancel};
 /// Source schema language / specification dialect.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
 #[repr(u8)]

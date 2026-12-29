@@ -35,7 +35,7 @@ VALIDATE & SCHEMA:
 LOCAL DB & SERVERS:
   db                Manage .dbsty/ DBs (init, import, export, search, get, delete, drop, compact, verify, status, index)
   repl              Interactive cancellable query REPL (also: stury --repl)
-  serve | mcp       JSON-RPC/NDJSON daemon (--stdio/--socket) and MCP server (--mcp)
+  serve|mcp|lsp     JSON-RPC daemon (--stdio/--socket), MCP (--mcp), and stdio LSP
 TOOLING:
   config            Inspect, validate, or emit JSON Schema for stury.toml
   completions       Generate shell completions (bash, zsh, fish, powershell, elvish)
@@ -60,7 +60,7 @@ COMMON OPTIONS:
 
 MORE HELP: Run 'stury <subcommand> --help' (or 'stury help <db|schema> <subcmd>').
   Subcommands: validate|check fmt edit patch rewrite diff merge inspect outline schema config db
-               repl serve mcp completions
+               repl serve mcp lsp completions
   Languages:   languages jq sq sql jsonpath xpath css peg
   Topics:      formats follow ci streaming joins exit-codes all
 ";
@@ -87,6 +87,7 @@ USAGE:
   stury repl [OPTIONS] [FILE]
   stury serve <--stdio|--socket PATH> [OPTIONS]
   stury mcp [OPTIONS]
+  stury lsp [--stdio] [--schema PATH] [OPTIONS]
   stury completions <bash|zsh|fish|powershell|elvish>
   stury help [SUBCOMMAND|TOPIC|all]
   stury help <db|schema> <SUBCMD>
@@ -267,6 +268,8 @@ LOCAL DB, SERVERS & MCP:
   --conn-timeout S, --idle-timeout S, --request-timeout S, --max-conns N
                                Connection and concurrency limits for 'stury serve'
   --mcp                        Run Model Context Protocol server (default stdio; same as 'stury mcp')
+  --no-formatting/--max-doc-bytes/--max-docs
+                               Options for 'stury lsp' (stdio JSON-RPC LSP server)
 
 LIMITS, DIAGNOSTICS & MISC:
   --explain / --explain-analyze
@@ -306,6 +309,7 @@ pub(crate) const HELP_TOPICS: &[&str] = &[
     "follow",
     "serve",
     "mcp",
+    "lsp",
     "completions",
     "formats",
     "languages",
@@ -356,6 +360,7 @@ pub(crate) enum HelpTopic {
     Follow,
     Serve,
     Mcp,
+    Lsp,
     Completions,
     Formats,
     Languages,
@@ -391,6 +396,7 @@ pub(crate) fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "follow" => Some(HelpTopic::Follow),
         "serve" => Some(HelpTopic::Serve),
         "mcp" => Some(HelpTopic::Mcp),
+        "lsp" => Some(HelpTopic::Lsp),
         "completions" | "completion" => Some(HelpTopic::Completions),
         "formats" | "format" => Some(HelpTopic::Formats),
         "languages" | "language" | "lang" => Some(HelpTopic::Languages),
@@ -795,6 +801,16 @@ OPTIONS:
   --base-label/--ours-label/--theirs-label LABEL
   --marker-size N      Conflict marker repeat width (1..=64, default: 7)
   --git                Git merge driver mode (write result in-place to OURS; exit 0/1)
+  --install-git        Register stury as a git merge driver (local info/attributes by default)
+  --uninstall-git      Remove managed stury git merge driver config and attributes block
+  --global             Target user global git config and core.attributesFile
+  --repo-attributes    Target tracked .gitattributes instead of info/attributes
+  --dry-run            Print planned git config and attributes changes without writing
+  --enable-xml         Opt in to *.xml merge driver (auto-excludes OOXML/ODF extensions)
+  --enable-lua         Opt in to *.lua merge driver
+  --formats LIST       Comma-separated CST format allowlist for --install-git
+  --driver-name NAME   Custom git merge driver name (default: stury)
+  --stury-bin PATH     Explicit stury executable path for --install-git
   --key COL            Primary key field for keyed array merging
   --encoding ENC, --encoding-lossy, --decompress
   -i/--in-place        Atomically write merged output back to OURS (refuses compressed files)
@@ -1419,6 +1435,38 @@ SEE ALSO:
         Some(HelpTopic::Follow) => HELP_FOLLOW,
         Some(HelpTopic::Serve) => HELP_SERVE,
         Some(HelpTopic::Mcp) => HELP_MCP,
+        Some(HelpTopic::Lsp) => {
+            "\
+stury lsp - lightweight synchronous stdio Language Server Protocol server
+
+USAGE:
+  stury lsp [--stdio] [--schema PATH] [--from FMT] [--no-formatting]
+            [--max-doc-bytes N] [--max-docs N] [--max-request-bytes N]
+
+OPTIONS:
+  --stdio                Use strict Content-Length JSON-RPC 2.0 over stdio (default)
+  --schema PATH          Offline schema file (JSON Schema, SQL DDL, XSD, or DTD)
+  --from FMT             Force document format when URI extension is absent
+  --no-formatting        Disable textDocument/formatting capability
+  --max-doc-bytes N      Maximum open document size in bytes (default: 8 MiB)
+  --max-docs N           Maximum simultaneously open documents (default: 64)
+  --max-request-bytes N  Maximum incoming JSON-RPC body size in bytes (default: 16 MiB)
+
+EXAMPLES:
+  stury lsp --stdio
+  stury lsp --schema config.schema.json --from yaml
+  stury lsp --no-formatting --max-docs 16
+
+EXIT CODES:
+  0    Clean shutdown after LSP 'shutdown' + 'exit'
+  1    EOF or 'exit' before 'shutdown', or framing error
+  2    CLI usage, invalid option, or schema load error
+  5    Runtime or resource-limit error
+
+SEE ALSO:
+  stury help serve, stury help mcp, stury help validate, stury help exit-codes
+"
+        }
         Some(HelpTopic::Completions) => HELP_COMPLETIONS,
         Some(HelpTopic::Formats) => HELP_FORMATS,
         Some(HelpTopic::Languages) => HELP_LANGUAGES,

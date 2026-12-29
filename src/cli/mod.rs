@@ -16,6 +16,9 @@ pub(crate) mod input;
 pub(crate) mod inspect;
 pub(crate) mod io;
 pub(crate) mod jq;
+pub(crate) mod jsonrpc;
+pub(crate) mod lsp;
+pub(crate) mod merge_git;
 pub(crate) mod nav_peg;
 pub(crate) mod out;
 pub(crate) mod outline;
@@ -215,6 +218,7 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Repl => repl::run_repl(&opts),
         Subcommand::Serve => serve::run_serve(&opts),
         Subcommand::Mcp => serve::run_mcp(&opts),
+        Subcommand::Lsp => lsp::run_lsp(&opts),
         Subcommand::Query => run_query(&opts, cfg.as_ref()),
     };
 

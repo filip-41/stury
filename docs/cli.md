@@ -51,8 +51,9 @@ stury config [show|validate|schema] [OPTIONS]
 stury repl [OPTIONS] [FILE]
 stury serve <--stdio|--socket PATH> [OPTIONS]
 stury mcp [OPTIONS]
+stury lsp [--stdio] [--schema PATH] [OPTIONS]
 stury completions <bash|zsh|fish|powershell|elvish> [-o FILE]
-stury help [SUBCOMMAND|config|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|ci|streaming|joins|follow|exit-codes|all]
+stury help [SUBCOMMAND|config|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|ci|streaming|joins|follow|lsp|exit-codes|all]
 stury help <db|schema> <SUBCMD>
 stury -h | --help | -V | --version
 ```
@@ -113,8 +114,9 @@ stury inspect --table warehouse.parquet
 | `repl` | Interactive cancellable multi-language query REPL (equivalent to `stury --repl`). |
 | `serve` | Persistent NDJSON / JSON-RPC 2.0 daemon over `--stdio` or Unix domain `--socket PATH` with bounded LRU caching. |
 | `mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 stdio server exposing 13 `stury_*` tools with workspace-jailed file paths (equivalent to `stury --mcp`). |
+| `lsp` | Lightweight synchronous stdio Language Server Protocol (LSP) server with offline schema diagnostics, hover, document symbols, completion, code actions, and lossless CST formatting. |
 | `completions` | Emit shell completion scripts for `bash`, `zsh`, `fish`, `powershell`, or `elvish`. |
-| `help` | Show focused help for a subcommand, language, or topic (`validate`, `check`, `edit`, `patch`, `rewrite`, `fmt`, `diff`, `merge`, `inspect`, `outline`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `completions`, `formats`, `languages`, `jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`, `ci`, `streaming`, `joins`, `exit-codes`, `all`), plus sub-subcommand help via `stury help db <subcmd>`, `stury help schema <subcmd>`, or `stury <subcmd> <sub-subcmd> --help`. |
+| `help` | Show focused help for a subcommand, language, or topic (`validate`, `check`, `edit`, `patch`, `rewrite`, `fmt`, `diff`, `merge`, `inspect`, `outline`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `lsp`, `completions`, `formats`, `languages`, `jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`, `ci`, `streaming`, `joins`, `exit-codes`, `all`), plus sub-subcommand help via `stury help db <subcmd>`, `stury help schema <subcmd>`, or `stury <subcmd> <sub-subcmd> --help`. |
 
 ### Subcommand details
 
@@ -667,6 +669,20 @@ See [Using stury as an MCP server](guides/mcp.md) for client configs (Claude Cod
   - `stury_schema_check`: validate against JSON Schema, SQL DDL, or XSD.
   - `stury_schema_infer`: infer JSON Schema or SQL DDL from sample data.
   - `stury_schema_impact`: check schema compatibility and return verified counterexamples.
+
+### `stury lsp`
+
+Runs a synchronous stdio Language Server Protocol (LSP) server using strict `Content-Length` JSON-RPC 2.0 framing (no `--socket` or `--http`). Provides syntax and offline schema diagnostics (`--schema PATH` supporting JSON Schema, SQL DDL, XSD, and DTD with cooperative cancellation and debounce), hover, document symbols, completion, strict-JSON quick-fix/sort-keys code actions, and lossless CST formatting.
+
+| Option | Description |
+| --- | --- |
+| `--stdio` | Use strict `Content-Length` JSON-RPC 2.0 over stdio (default). |
+| `--schema PATH` | Offline schema file (JSON Schema, SQL DDL, XSD, or DTD). |
+| `--from FMT` | Force document format when URI extension is absent. |
+| `--no-formatting` | Disable `textDocument/formatting` capability. |
+| `--max-doc-bytes N` | Maximum open document size in bytes (default: `8 MiB`). |
+| `--max-docs N` | Maximum simultaneously open documents (default: `64`). |
+| `--max-request-bytes N` | Maximum incoming JSON-RPC body size in bytes (default: `16 MiB`). |
 
 ## Resource limits
 

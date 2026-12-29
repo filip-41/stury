@@ -30,6 +30,7 @@ use regex_automata::util::start;
 use regex_automata::{Anchored, Input};
 
 use crate::formats::json::{self, ParseOptions};
+use crate::host::CancelToken;
 use crate::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 #[cfg(feature = "__columnar")]
 use crate::model::write::write_json_escaped_str;
@@ -187,8 +188,10 @@ pub struct ValidationReport {
     pub details: Vec<ValidationDetail>,
     /// Highest execution tier actually invoked during validation.
     pub max_tier_used: ExecTier,
-    /// `true` if validation stopped early due to `fail_fast`, `max_errors`, `max_steps`, or `max_depth`.
+    /// `true` if validation stopped early due to `fail_fast`, `max_errors`, `max_steps`, `max_depth`, or cancellation.
     pub truncated: bool,
+    /// `true` if validation was aborted via a caller-supplied [`CancelToken`].
+    pub cancelled: bool,
     /// Execution statistics.
     pub stats: ValidationStats,
 }
@@ -211,6 +214,7 @@ fn ok_report(max_tier_used: ExecTier, stats: ValidationStats) -> Rep {
         details: Vec::new(),
         max_tier_used,
         truncated: false,
+        cancelled: false,
         stats,
     }
 }
@@ -233,6 +237,7 @@ struct Diag {
     result: SqCheckResult,
     details: Vec<ValidationDetail>,
     truncated: bool,
+    cancelled: bool,
     silent: bool,
     silent_failed: bool,
 }
@@ -259,6 +264,9 @@ impl Diag {
         so
     }
     fn at_limit(&self) -> bool {
+        if self.cancelled {
+            return true;
+        }
         if self.silent {
             self.silent_failed
         } else {
@@ -342,6 +350,7 @@ impl Diag {
     }
     fn merge(&mut self, rep: ValidationReport, row_pfx: Option<(usize, Option<&str>)>) {
         self.truncated |= rep.truncated;
+        self.cancelled |= rep.cancelled;
         for (f, mut d) in rep.result.findings.into_iter().zip(rep.details) {
             if self.result.error_count >= self.max_errors {
                 self.truncated = true;
@@ -361,11 +370,12 @@ impl Diag {
     }
     fn finish(self, max_tier_used: ExecTier, stats: ValidationStats) -> Rep {
         Rep {
-            valid: self.result.is_ok(),
+            valid: !self.cancelled && self.result.is_ok(),
             result: self.result,
             details: self.details,
             max_tier_used,
-            truncated: self.truncated,
+            truncated: self.truncated || self.cancelled,
+            cancelled: self.cancelled,
             stats,
         }
     }
@@ -381,7 +391,19 @@ pub fn validate_json_bytes(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
-    validate_json_node(doc, doc.root, src, opts, scratch)
+    validate_json_node_with_cancel(doc, doc.root, src, opts, scratch, None)
+}
+
+/// Validates raw UTF-8 RFC 8259 JSON bytes against a compiled [`SchemaDoc`] with cooperative cancellation.
+#[must_use]
+pub fn validate_json_bytes_with_cancel(
+    doc: &SchemaDoc,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
+    validate_json_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
 }
 
 pub(crate) fn validate_json_node(
@@ -391,18 +413,44 @@ pub(crate) fn validate_json_node(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
+    validate_json_node_with_cancel(doc, root, src, opts, scratch, None)
+}
+
+fn cancelled_report(max_tier_used: ExecTier) -> Rep {
+    ValidationReport {
+        valid: false,
+        result: SqCheckResult::default(),
+        details: Vec::new(),
+        max_tier_used,
+        truncated: true,
+        cancelled: true,
+        stats: ValidationStats::default(),
+    }
+}
+
+pub(crate) fn validate_json_node_with_cancel(
+    doc: &SchemaDoc,
+    root: SchemaNodeId,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
     if root.is_none() || doc.nodes.is_empty() {
         return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
     }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return cancelled_report(ExecTier::Tier1Stream);
+    }
     if can_stream_node(doc, root) {
-        return validate_json_tier1(doc, root, src, opts, scratch);
+        return validate_json_tier1(doc, root, src, opts, scratch, cancel);
     }
     let po = ParseOptions {
         max_depth: opts.max_depth.max(1),
         ..ParseOptions::default()
     };
     match json::build_with_options(src, po) {
-        Ok(tape) => validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, ""),
+        Ok(tape) => validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, "", cancel),
         Err(e) => syntax_err(
             opts,
             "json",
@@ -426,13 +474,28 @@ pub fn validate_tape(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
+    validate_tape_with_cancel(doc, tape, opts, scratch, None)
+}
+
+/// Validates a parsed [`TreeTape`] against a compiled [`SchemaDoc`] with cooperative cancellation.
+#[must_use]
+pub fn validate_tape_with_cancel(
+    doc: &SchemaDoc,
+    tape: &TreeTape<'_>,
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
     if doc.root.is_none() || doc.nodes.is_empty() {
         return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return cancelled_report(ExecTier::Tier2TapeVec);
     }
     if tape.nodes().is_empty() {
         return empty_tape_err(opts, "tape", doc.root);
     }
-    validate_tape_node(doc, doc.root, tape, 0, opts, scratch, 0, "")
+    validate_tape_node(doc, doc.root, tape, 0, opts, scratch, 0, "", cancel)
 }
 
 /// Validates raw UTF-8 XML 1.0 + Namespaces bytes against a compiled XSD 1.0 [`SchemaDoc`].
@@ -444,7 +507,20 @@ pub fn validate_xml_bytes(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
-    validate_xml_node(doc, doc.root, src, opts, scratch)
+    validate_xml_node_with_cancel(doc, doc.root, src, opts, scratch, None)
+}
+
+/// Validates raw UTF-8 XML 1.0 + Namespaces bytes against a compiled XSD 1.0 [`SchemaDoc`] with cooperative cancellation.
+#[cfg(feature = "fmt-xml")]
+#[must_use]
+pub fn validate_xml_bytes_with_cancel(
+    doc: &SchemaDoc,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
+    validate_xml_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
 }
 
 #[cfg(feature = "fmt-xml")]
@@ -455,8 +531,23 @@ pub(crate) fn validate_xml_node(
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
 ) -> ValidationReport {
+    validate_xml_node_with_cancel(doc, root, src, opts, scratch, None)
+}
+
+#[cfg(feature = "fmt-xml")]
+pub(crate) fn validate_xml_node_with_cancel(
+    doc: &SchemaDoc,
+    root: SchemaNodeId,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
     if root.is_none() || doc.nodes.is_empty() {
         return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return cancelled_report(ExecTier::Tier2TapeVec);
     }
     let stripped = (doc.dialect == super::SchemaDialect::XmlDtd)
         .then(|| super::dtd::strip_doctype_preserving_offsets(src))
@@ -464,7 +555,7 @@ pub(crate) fn validate_xml_node(
     let effective = stripped.as_deref().unwrap_or(src);
     match crate::formats::xml::parse_xml_to_tape_with_depth(effective, opts.max_depth.max(1)) {
         Ok((tape, _)) if tape.nodes().is_empty() => empty_tape_err(opts, "xml", root),
-        Ok((tape, _)) => validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, ""),
+        Ok((tape, _)) => validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, "", cancel),
         Err(e) => syntax_err(opts, "xml", 0, &format!("XML syntax error: {e:?}")),
     }
 }
@@ -668,6 +759,7 @@ struct T1Sink<'a> {
     src: &'a [u8],
     opts: &'a ValidateOptions,
     scratch: &'a mut ValidateScratch,
+    cancel: Option<&'a dyn CancelToken>,
     diag: Diag,
     frames: Vec<StreamFrame>,
     stats: ValidationStats,
@@ -720,6 +812,11 @@ impl T1Sink<'_> {
     }
     #[inline]
     fn step(&mut self) -> bool {
+        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
+            self.diag.cancelled = true;
+            self.diag.truncated = true;
+            return false;
+        }
         self.stats.steps += 1;
         if self.stats.steps > self.opts.max_steps {
             return self.step_overflow();
@@ -795,7 +892,17 @@ impl T1Sink<'_> {
         };
         let so = self.diag.sub_opts(self.opts, Some(self.stats.steps));
         let pfx = self.fmt_path();
-        let rep = validate_tape_node(self.doc, sid, &tape, 0, &so, self.scratch, s0, &pfx);
+        let rep = validate_tape_node(
+            self.doc,
+            sid,
+            &tape,
+            0,
+            &so,
+            self.scratch,
+            s0,
+            &pfx,
+            self.cancel,
+        );
         self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps);
         self.tier = self.tier.max(rep.max_tier_used);
         self.diag.merge(rep, None);
@@ -942,6 +1049,9 @@ impl T1Sink<'_> {
         let matched = !self.diag.silent_failed;
         self.diag.silent = ps;
         self.diag.silent_failed = pf;
+        if self.diag.cancelled {
+            return;
+        }
         if matched
             && let Some(StreamFrame::Arr(_, arr_idx, _, _, _, c_active, c_count)) =
                 self.frames.last_mut()
@@ -1441,6 +1551,10 @@ impl T1Sink<'_> {
         (self.diag.silent, self.diag.silent_failed) = (true, false);
         let r = self.eval_scalar_node(cid, sc, off, depth);
         (self.diag.silent, self.diag.silent_failed) = (ps, pf);
+        if self.diag.cancelled {
+            self.diag.truncated = true;
+            return Some(Err(()));
+        }
         if self.stats.steps > self.opts.max_steps {
             self.diag.truncated = true;
             if ps {
@@ -1567,6 +1681,7 @@ fn validate_json_tier1(
     src: &[u8],
     opts: &Opts,
     scratch: &mut Sc,
+    cancel: Option<&dyn CancelToken>,
 ) -> ValidationReport {
     let mut frames = core::mem::take(&mut scratch.t1_frames);
     frames.clear();
@@ -1577,6 +1692,7 @@ fn validate_json_tier1(
         src,
         opts,
         scratch,
+        cancel,
         diag: Diag::new(opts, "json"),
         frames,
         stats: ValidationStats::default(),
@@ -2549,6 +2665,7 @@ struct TapeVal<'a, 'src> {
     tape: &'a TreeTape<'src>,
     opts: &'a ValidateOptions,
     sc: &'a mut ValidateScratch,
+    cancel: Option<&'a dyn CancelToken>,
     diag: Diag,
     dyn_sc: DynScope,
     stats: ValidationStats,
@@ -2564,6 +2681,7 @@ fn validate_tape_node(
     sc: &mut Sc,
     base: usize,
     pfx: &str,
+    cancel: Option<&dyn CancelToken>,
 ) -> Rep {
     let mut diag = Diag::new(opts, if doc.dialect.is_xml() { "xml" } else { "json" });
     (diag.base_offset, diag.prefix) = (base, String::from(pfx));
@@ -2572,6 +2690,7 @@ fn validate_tape_node(
         tape,
         opts,
         sc,
+        cancel,
         diag,
         dyn_sc: DynScope::new(doc),
         stats: ValidationStats::default(),
@@ -2594,6 +2713,11 @@ impl TapeVal<'_, '_> {
         true
     }
     fn step(&mut self) -> bool {
+        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
+            self.diag.cancelled = true;
+            self.diag.truncated = true;
+            return false;
+        }
         self.stats.steps += 1;
         if self.stats.steps > self.opts.max_steps {
             self.diag.truncated = true;
@@ -2717,13 +2841,20 @@ impl TapeVal<'_, '_> {
             NodeKind::AnyOf => self.eval_any_of(sid, n, i, d, a),
             NodeKind::OneOf => self.eval_one_of(sid, n, i, d, a),
             NodeKind::Not => {
-                !self.eval_silent(Id(n.payload_a), i, d + 1, &mut Ann::default())
-                    || self.fail("not", sid, i, "matched `not`")
+                let matched = self.eval_silent(Id(n.payload_a), i, d + 1, &mut Ann::default());
+                if self.diag.cancelled {
+                    return false;
+                }
+                !matched || self.fail("not", sid, i, "matched `not`")
             }
             NodeKind::IfThenElse => {
                 let cs = self.doc.cond_specs[n.payload_a as usize];
                 let mut ca = Ann::default();
-                let br = if self.eval_silent(cs.cond, i, d + 1, &mut ca) {
+                let cond_ok = self.eval_silent(cs.cond, i, d + 1, &mut ca);
+                if self.diag.cancelled {
+                    return false;
+                }
+                let br = if cond_ok {
                     a.merge(&ca);
                     cs.then_branch
                 } else {
@@ -2823,7 +2954,11 @@ impl TapeVal<'_, '_> {
         let (mut any, mut merged) = (false, Ann::default());
         for &cid in ch {
             let mut ba = Ann::default();
-            if self.eval_silent(cid, idx, d + 1, &mut ba) {
+            let matched = self.eval_silent(cid, idx, d + 1, &mut ba);
+            if self.diag.cancelled {
+                return false;
+            }
+            if matched {
                 any = true;
                 merged.merge(&ba);
                 if self.doc.max_tier() != ExecTier::Tier3Dynamic {
@@ -2842,7 +2977,11 @@ impl TapeVal<'_, '_> {
         let (mut m, mut win) = (0usize, Ann::default());
         for &cid in self.doc.node_list(n) {
             let mut ba = Ann::default();
-            if self.eval_silent(cid, idx, d + 1, &mut ba) {
+            let matched = self.eval_silent(cid, idx, d + 1, &mut ba);
+            if self.diag.cancelled {
+                return false;
+            }
+            if matched {
                 m += 1;
                 if m == 1 {
                     win = ba;
@@ -3105,7 +3244,11 @@ impl TapeVal<'_, '_> {
         if let Some(cid) = arr.contains {
             let (mut mc, ann) = (0u32, (fl & node_flags::CONTAINS_ANNOTATES) != 0);
             for (i, &iti) in items.iter().enumerate() {
-                if self.eval_silent(cid, iti, d + 1, &mut Ann::default()) {
+                let matched = self.eval_silent(cid, iti, d + 1, &mut Ann::default());
+                if self.diag.cancelled {
+                    return false;
+                }
+                if matched {
                     mc += 1;
                     if ann {
                         loc.mark(i);
@@ -3504,11 +3647,19 @@ impl<'a> TapeVal<'a, '_> {
                 }
                 XsdSimpleVariety::Union => {
                     let (ps, pf) = (self.diag.silent, self.diag.silent_failed);
-                    let ok = spec.member_types.is_empty()
-                        || spec.member_types.iter().any(|&m| {
-                            (self.diag.silent, self.diag.silent_failed) = (true, false);
-                            self.eval_xsd_simple(m, s, sp, d + 1)
-                        });
+                    let mut ok = spec.member_types.is_empty();
+                    for &m in &spec.member_types {
+                        (self.diag.silent, self.diag.silent_failed) = (true, false);
+                        let matched = self.eval_xsd_simple(m, s, sp, d + 1);
+                        if self.diag.cancelled {
+                            (self.diag.silent, self.diag.silent_failed) = (ps, pf);
+                            return false;
+                        }
+                        if matched {
+                            ok = true;
+                            break;
+                        }
+                    }
                     (self.diag.silent, self.diag.silent_failed) = (ps, pf);
                     if !ok {
                         self.diag.err("xsd-union", sid, sp, "union mismatch");
@@ -4025,7 +4176,7 @@ impl BatchCtx<'_> {
         b.clear();
         Self::row_json(c, r, b);
         match json::build(b) {
-            Ok(t) => validate_tape_node(d, s, &t, 0, o, sc, 0, ""),
+            Ok(t) => validate_tape_node(d, s, &t, 0, o, sc, 0, "", None),
             Err(e) => syntax_err(
                 o,
                 "json",
@@ -5113,6 +5264,7 @@ mod tests {
                 src: b"{bad",
                 opts: &def,
                 scratch: &mut s,
+                cancel: None,
                 diag: Diag::new(&def, "json"),
                 frames: Vec::new(),
                 stats: ValidationStats::default(),
@@ -5130,6 +5282,7 @@ mod tests {
                 src: b"{bad",
                 opts: &def,
                 scratch: &mut s,
+                cancel: None,
                 diag: Diag::new(&def, "json"),
                 frames: Vec::new(),
                 stats: ValidationStats::default(),
@@ -5515,6 +5668,7 @@ mod tests {
             src: uq_src,
             opts: &uq_opts,
             scratch: &mut s,
+            cancel: None,
             diag: Diag::new(&uq_opts, "json"),
             frames: Vec::new(),
             stats: ValidationStats::default(),
@@ -5536,5 +5690,103 @@ mod tests {
             !uq_rep.valid && uq_rep.truncated && uq_rep.result.error_count == 1,
             "finish_unique_large_or_container parse error must fail closed, got {uq_rep:?}"
         );
+    }
+
+    #[test]
+    fn cancel_token_aborts_tier1_and_tier2_without_inverting_silent_probes() {
+        struct AlwaysCancel;
+        impl CancelToken for AlwaysCancel {
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        let opts = ValidateOptions::default();
+        let mut sc = ValidateScratch::new();
+
+        // Tier 1 JSON with `not` (must not invert cancel to valid=true).
+        let t1_doc = load_json_schema(
+            br#"{"not":{"type":"string"}}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let rep1 = validate_json_bytes_with_cancel(
+            &t1_doc,
+            br#""hello""#,
+            &opts,
+            &mut sc,
+            Some(&AlwaysCancel),
+        );
+        assert!(rep1.cancelled && rep1.truncated && !rep1.valid, "{rep1:?}");
+
+        // Tier 2 JSON cancels before parsing invalid JSON syntax.
+        let t2_json_doc = load_json_schema(
+            br#"{"type":"object","unevaluatedProperties":false}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let rep1_t2 = validate_json_bytes_with_cancel(
+            &t2_json_doc,
+            br#"{not valid json"#,
+            &opts,
+            &mut sc,
+            Some(&AlwaysCancel),
+        );
+        assert!(rep1_t2.cancelled && rep1_t2.truncated && !rep1_t2.valid, "{rep1_t2:?}");
+
+        // Tier 2 Tape with `not`, `if/then/else`, `anyOf`, `oneOf`, `contains`.
+        let t2_doc = load_json_schema(
+            br#"{"allOf":[{"not":{"type":"integer"}},{"if":{"type":"array"},"then":{"contains":{"type":"integer"}},"else":{"type":"null"}},{"anyOf":[{"type":"array"},{"type":"string"}]},{"oneOf":[{"type":"array"},{"type":"object"}]}]}"#,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let tape = json::build(br#"[1,2]"#).unwrap();
+        let rep2 = validate_tape_with_cancel(&t2_doc, &tape, &opts, &mut sc, Some(&AlwaysCancel));
+        assert!(rep2.cancelled && rep2.truncated && !rep2.valid, "{rep2:?}");
+
+        // Diag::merge propagates cancelled.
+        let mut parent = Diag::new(&opts, "json");
+        parent.merge(rep2, None);
+        let merged = parent.finish(ExecTier::Tier2TapeVec, ValidationStats::default());
+        assert!(
+            merged.cancelled && merged.truncated && !merged.valid,
+            "{merged:?}"
+        );
+
+        // XSD union cancellation (when fmt-xml enabled).
+        #[cfg(feature = "fmt-xml")]
+        {
+            let xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="v">
+                <xs:simpleType><xs:union memberTypes="xs:integer xs:boolean"/></xs:simpleType>
+              </xs:element>
+            </xs:schema>"#;
+            let xdoc = crate::ops::schema::load_xsd_schema(
+                xsd,
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .unwrap();
+            let xrep = validate_xml_bytes_with_cancel(
+                &xdoc,
+                br#"<v>42</v>"#,
+                &opts,
+                &mut sc,
+                Some(&AlwaysCancel),
+            );
+            assert!(xrep.cancelled && xrep.truncated && !xrep.valid, "{xrep:?}");
+
+            // XML cancels before parsing malformed XML.
+            let xrep_bad = validate_xml_bytes_with_cancel(
+                &xdoc,
+                br#"<unclosed"#,
+                &opts,
+                &mut sc,
+                Some(&AlwaysCancel),
+            );
+            assert!(xrep_bad.cancelled && xrep_bad.truncated && !xrep_bad.valid, "{xrep_bad:?}");
+        }
     }
 }

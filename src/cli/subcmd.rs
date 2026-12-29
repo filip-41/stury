@@ -30,7 +30,8 @@ use super::input::{
     su, table_source_from_input,
 };
 use super::io::{
-    InputSource, LazyExecutor, open_input_cli, refuse_compressed_in_place, write_in_place_atomic,
+    InputSource, LazyExecutor, detect_format_from_path, open_input_cli, open_input_raw,
+    refuse_compressed_in_place, write_in_place_atomic,
 };
 use super::out::{
     OutWriter, build_write_options_for, check_binary_stdout_tty, compact_json_scalar,
@@ -1199,6 +1200,9 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         ConflictStrategy as CS, DEFAULT_MAX_DEPTH, MergeOptions, MergeResult, merge_cst,
         merge_values,
     };
+    if o.merge_install_git || o.merge_uninstall_git {
+        return super::merge_git::run_merge_git_install(o);
+    }
     if o.files.len() != 3 {
         return Err(E::usage(
             "stury: merge expects three inputs: stury merge [OPTIONS] BASE OURS THEIRS",
@@ -1209,17 +1213,30 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         o.files[1].as_str(),
         o.files[2].as_str(),
     );
-    let (sb, mut so, st) = (
-        open_input_cli(Some(pb), o)?,
-        open_input_cli(Some(po), o)?,
-        open_input_cli(Some(pt), o)?,
-    );
-    if o.in_place || o.merge_git {
-        refuse_compressed_in_place(&so, o)?;
+    if o.merge_git {
+        for p in [pb, po, pt] {
+            super::merge_git::check_packaged_extension(p)?;
+        }
     }
-    let fmt = so.detect_format(o.from, Some(po));
-    if !o.merge_git {
-        check_binary_stdout_tty(o, fmt)?;
+    let (sb, mut so, st) = if o.merge_git {
+        (
+            open_input_raw(Some(pb), o.max_memory, o.from)?,
+            open_input_raw(Some(po), o.max_memory, o.from)?,
+            open_input_raw(Some(pt), o.max_memory, o.from)?,
+        )
+    } else {
+        (
+            open_input_cli(Some(pb), o)?,
+            open_input_cli(Some(po), o)?,
+            open_input_cli(Some(pt), o)?,
+        )
+    };
+    if o.merge_git {
+        refuse_compressed_in_place(&sb, o)?;
+        refuse_compressed_in_place(&so, o)?;
+        refuse_compressed_in_place(&st, o)?;
+    } else if o.in_place {
+        refuse_compressed_in_place(&so, o)?;
     }
     let strategy = match o.merge_strategy {
         MS::Strict if o.merge_git => CS::Markers,
@@ -1228,17 +1245,37 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         MS::Theirs => CS::Theirs,
         MS::ConflictMarkers => CS::Markers,
     };
+    let explicit_or_ext = o.from.or_else(|| detect_format_from_path(Some(po)));
+    let non_git_fmt = if o.merge_git {
+        None
+    } else {
+        Some(so.detect_format(o.from, Some(po)))
+    };
+    let (base, ours, theirs) = (
+        sb.read_all_bounded(o.max_memory)?,
+        so.read_all_bounded(o.max_memory)?,
+        st.read_all_bounded(o.max_memory)?,
+    );
+    let fmt = if o.merge_git {
+        super::merge_git::check_git_merge_buffer(pb, &base, explicit_or_ext)?;
+        super::merge_git::check_git_merge_buffer(po, &ours, explicit_or_ext)?;
+        super::merge_git::check_git_merge_buffer(pt, &theirs, explicit_or_ext)?;
+        match explicit_or_ext {
+            Some(f) => f,
+            None => super::merge_git::sniff_merge_format(&base, &ours, &theirs)?,
+        }
+    } else {
+        non_git_fmt.unwrap_or(F::Json)
+    };
+    if !o.merge_git {
+        check_binary_stdout_tty(o, fmt)?;
+    }
     if strategy == CS::Markers && !fmt.caps().flags.contains(C::HAS_CST) {
         return Err(E::usage(format!(
             "stury: merge --strategy conflict-markers is not supported for non-CST format '{}'",
             fmt.name()
         )));
     }
-    let (base, ours, theirs) = (
-        sb.read_all_bounded(o.max_memory)?,
-        so.read_all_bounded(o.max_memory)?,
-        st.read_all_bounded(o.max_memory)?,
-    );
     let mopts = MergeOptions {
         strategy,
         favor: o.merge_favor.unwrap_or_default(),
