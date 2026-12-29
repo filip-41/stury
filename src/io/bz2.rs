@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteRead, IoError};
-use crate::io::compress::{CompressError, drain_reader_to_vec};
+use crate::io::compress::{CompressError, drain_reader_to_vec, ok_io, reserve_io};
 
 const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 const EOS_MAGIC: u64 = 0x1772_4538_5090;
@@ -29,16 +29,6 @@ const BZ2_CRC_TABLE: [u32; 256] = {
     }
     t
 };
-
-#[inline(always)]
-fn ok(cond: bool) -> Result<(), IoError> {
-    cond.then_some(()).ok_or(IoError::Corrupt)
-}
-
-#[inline(always)]
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), IoError> {
-    v.try_reserve(n).map_err(|_| IoError::OutOfMemory)
-}
 
 #[inline(always)]
 fn crc_byte(crc: u32, b: u8) -> u32 {
@@ -97,7 +87,7 @@ impl HuffTable {
         let (mut count, mut min_len, mut max_len) = ([0u32; MAX_LEN + 1], MAX_LEN, 1);
         for &l in lens {
             let l = l as usize;
-            ok((1..=MAX_LEN).contains(&l))?;
+            ok_io((1..=MAX_LEN).contains(&l))?;
             count[l] += 1;
             (min_len, max_len) = (min_len.min(l), max_len.max(l));
         }
@@ -106,7 +96,7 @@ impl HuffTable {
         for l in 1..=MAX_LEN {
             (first_code[l], first_sym[l]) = (code, idx);
             code = code.checked_add(count[l]).ok_or(IoError::Corrupt)?;
-            ok(code <= (1u32 << l))?;
+            ok_io(code <= (1u32 << l))?;
             (idx, code) = (idx + count[l], code << 1);
         }
         let (mut next, mut perm) = (first_sym, [0u16; 258]);
@@ -133,7 +123,7 @@ impl HuffTable {
                 return Ok(self.perm[(self.first_sym[len] + off) as usize]);
             }
             len += 1;
-            ok(len <= self.max_len)?;
+            ok_io(len <= self.max_len)?;
             code = (code << 1) | br.bits(1)?;
         }
     }
@@ -152,6 +142,7 @@ struct Bz2State {
     rle: [u8; 3], // [run_byte, run_len, pending_reps]
     total_out: u64,
     max_out: Option<u64>,
+    err: Option<IoError>,
 }
 
 /// Streaming pure-Rust BZip2 (`.bz2`) reader implementing [`ByteRead`] (`no_std + alloc`,
@@ -204,14 +195,14 @@ impl<R: ByteRead> Bzip2Reader<R> {
     }
 
     fn start_stream(&mut self) -> Result<bool, IoError> {
-        if self.br.nbits < 8 && !self.br.refill()? {
+        if self.br.nbits == 0 && !self.br.refill()? {
             self.st.flags |= 8;
             return ((self.st.flags & 2) != 0)
                 .then_some(false)
                 .ok_or(IoError::Corrupt);
         }
         let h = self.br.bits(32)?.to_be_bytes();
-        ok(&h[..3] == b"BZh" && (b'1'..=b'9').contains(&h[3]))?;
+        ok_io(&h[..3] == b"BZh" && (b'1'..=b'9').contains(&h[3]))?;
         self.st.max_block = usize::from(h[3] - b'0') * 100_000;
         self.st.combined_crc = 0;
         self.st.flags |= 3;
@@ -221,12 +212,12 @@ impl<R: ByteRead> Bzip2Reader<R> {
     fn read_next_block(&mut self) -> Result<(), IoError> {
         let magic = (u64::from(self.br.bits(24)?) << 24) | u64::from(self.br.bits(24)?);
         if magic == EOS_MAGIC {
-            ok(self.br.bits(32)? == self.st.combined_crc)?;
+            ok_io(self.br.bits(32)? == self.st.combined_crc)?;
             self.br.nbits -= self.br.nbits % 8;
             self.st.flags &= !1;
             return Ok(());
         }
-        ok(magic == BLOCK_MAGIC)?;
+        ok_io(magic == BLOCK_MAGIC)?;
         let exp_crc = self.br.bits(32)?;
         if self.br.bits(1)? != 0 {
             return Err(IoError::Unsupported);
@@ -245,16 +236,16 @@ impl<R: ByteRead> Bzip2Reader<R> {
             }
         }
         let (n_groups, n_sel) = (self.br.bits(3)? as usize, self.br.bits(15)? as usize);
-        ok(n_in_use > 0 && (2..=6).contains(&n_groups) && n_sel > 0)?;
+        ok_io(n_in_use > 0 && (2..=6).contains(&n_groups) && n_sel > 0)?;
         let (alpha, eob) = (n_in_use + 2, (n_in_use + 1) as u16);
 
         let (mut sel_mtf, mut selectors) = ([0u8, 1, 2, 3, 4, 5], Vec::new());
-        reserve(&mut selectors, n_sel)?;
+        reserve_io(&mut selectors, n_sel)?;
         for _ in 0..n_sel {
             let mut idx = 0usize;
             while self.br.bits(1)? != 0 {
                 idx += 1;
-                ok(idx < n_groups)?;
+                ok_io(idx < n_groups)?;
             }
             let g = sel_mtf[idx];
             sel_mtf.copy_within(0..idx, 1);
@@ -267,10 +258,10 @@ impl<R: ByteRead> Bzip2Reader<R> {
             let mut curr = self.br.bits(5)? as i32;
             for l in &mut lens[..alpha] {
                 while self.br.bits(1)? != 0 {
-                    ok((1..=MAX_LEN as i32).contains(&curr))?;
+                    ok_io((1..=MAX_LEN as i32).contains(&curr))?;
                     curr += if self.br.bits(1)? == 0 { 1 } else { -1 };
                 }
-                ok((1..=MAX_LEN as i32).contains(&curr))?;
+                ok_io((1..=MAX_LEN as i32).contains(&curr))?;
                 *l = curr as u8;
             }
             tables.push(HuffTable::build(&lens[..alpha])?);
@@ -300,31 +291,31 @@ impl<R: ByteRead> Bzip2Reader<R> {
                         .checked_mul(mult)
                         .ok_or(IoError::Corrupt)?;
                     run = run.checked_add(add).ok_or(IoError::Corrupt)?;
-                    ok(run <= self.st.max_block)?;
+                    ok_io(run <= self.st.max_block)?;
                     mult = mult.checked_shl(1).ok_or(IoError::Corrupt)?;
                     sym = next_sym(&mut self.br)?;
                 }
                 let ch = mtf[0];
                 let new_len = self.st.tt.len().checked_add(run).ok_or(IoError::Corrupt)?;
-                ok(new_len <= self.st.max_block)?;
-                reserve(&mut self.st.tt, run)?;
+                ok_io(new_len <= self.st.max_block)?;
+                reserve_io(&mut self.st.tt, run)?;
                 self.st.tt.resize(new_len, u32::from(ch));
                 unzftab[usize::from(ch)] += run as u32;
                 continue;
             }
             let idx = usize::from(sym) - 1;
-            ok(idx < n_in_use && self.st.tt.len() < self.st.max_block)?;
+            ok_io(idx < n_in_use && self.st.tt.len() < self.st.max_block)?;
             let ch = mtf[idx];
             mtf.copy_within(0..idx, 1);
             mtf[0] = ch;
-            reserve(&mut self.st.tt, 1)?;
+            reserve_io(&mut self.st.tt, 1)?;
             self.st.tt.push(u32::from(ch));
             unzftab[usize::from(ch)] += 1;
             sym = next_sym(&mut self.br)?;
         }
 
         let nblock = self.st.tt.len();
-        ok((orig_ptr as usize) < nblock)?;
+        ok_io((orig_ptr as usize) < nblock)?;
         let (mut cftab, mut sum) = ([0u32; 256], 0u32);
         for b in 0..256 {
             (cftab[b], sum) = (sum, sum + unzftab[b]);
@@ -362,7 +353,7 @@ impl<R: ByteRead> Bzip2Reader<R> {
             if st.rem == 0 {
                 st.flags &= !4;
                 let actual = !st.blk_crc;
-                ok(actual == st.exp_crc)?;
+                ok_io(actual == st.exp_crc)?;
                 st.combined_crc = st.combined_crc.rotate_left(1) ^ actual;
                 return Ok(written);
             }
@@ -387,13 +378,7 @@ impl<R: ByteRead> Bzip2Reader<R> {
         }
         Ok(written)
     }
-}
-
-impl<R: ByteRead> ByteRead for Bzip2Reader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+    fn read_inner(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         loop {
             if (self.st.flags & 4) != 0 {
                 let n = self.drain_block(buf)?;
@@ -406,6 +391,27 @@ impl<R: ByteRead> ByteRead for Bzip2Reader<R> {
                 self.read_next_block()?;
             } else if !self.start_stream()? {
                 return Ok(0);
+            }
+        }
+    }
+}
+
+impl<R: ByteRead> ByteRead for Bzip2Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if let Some(e) = self.st.err {
+            return Err(e);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.read_inner(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.st.err = Some(e);
+                self.st.flags &= !4;
+                self.st.tt.clear();
+                self.st.rem = 0;
+                Err(e)
             }
         }
     }
@@ -526,6 +532,55 @@ mod tests {
             Err(CompressError::OutOfMemory)
         );
         assert!(out.len() <= 4096);
+    }
+
+    #[test]
+    fn bz2_reader_sticky_fault_after_error() {
+        let mut bad_crc = BZ2_HELLO.to_vec();
+        bad_crc[10] ^= 0x01;
+        let mut r = Bzip2Reader::new(bad_crc.as_slice());
+        let mut buf = [0u8; 64];
+        let first = r.read(&mut buf);
+        assert_eq!(first, Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
+
+        let mut capped = Bzip2Reader::new(BZ2_HELLO).with_max_output_bytes(4);
+        assert_eq!(capped.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(capped.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(capped.read(&mut []), Err(IoError::OutOfMemory));
+
+        for tail_len in 1..=3usize {
+            let mut trailing = BZ2_HELLO.to_vec();
+            trailing.extend_from_slice(&[0xAA, 0xBB, 0xCC][..tail_len]);
+            let mut r = Bzip2Reader::new(trailing.as_slice());
+            let mut out = Vec::new();
+            let err = loop {
+                match r.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) => break Err(e),
+                }
+            };
+            assert_eq!(err, Err(IoError::UnexpectedEof));
+            assert_eq!(r.read(&mut buf), Err(IoError::UnexpectedEof));
+            assert_eq!(r.read(&mut []), Err(IoError::UnexpectedEof));
+        }
+
+        let mut bad_next = BZ2_HELLO.to_vec();
+        bad_next.extend_from_slice(b"NOPE");
+        let mut r = Bzip2Reader::new(bad_next.as_slice());
+        let mut out = Vec::new();
+        let err = loop {
+            match r.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) => break Err(e),
+            }
+        };
+        assert_eq!(err, Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
     }
 
     #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]

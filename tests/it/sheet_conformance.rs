@@ -1450,11 +1450,12 @@ fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budge
     zw.add_deflated("a.bin", &payload).unwrap();
     zw.add_deflated("b.bin", &payload).unwrap();
     let mut zbytes = zw.finish().unwrap();
-    // Corrupt CRC of `a.bin` in Central Directory so read_entry fails AFTER inflating 40 KiB.
+    // Corrupt CRC of `a.bin` in both LFH and Central Directory so read_entry fails AFTER inflating 40 KiB.
     let cd_pos = zbytes
         .windows(4)
         .position(|w| w == 0x0201_4B50u32.to_le_bytes())
         .unwrap();
+    zbytes[14] ^= 0xFF;
     zbytes[cd_pos + 16] ^= 0xFF;
     let arc2 = ZipArchive::open(
         &zbytes,
@@ -2914,8 +2915,15 @@ fn xlsx_streaming_security_limits_and_crc_enforced() {
     let arc = ZipArchive::open(&good_xlsx, &SheetLimits::default()).unwrap();
     let ws_entry = arc.find_entry("xl/worksheets/sheet1.xml").unwrap();
     let crc_bytes = ws_entry.crc32.to_le_bytes();
-    // Flip a byte inside the CDFH CRC-32 field for xl/worksheets/sheet1.xml.
+    // Flip a byte inside both the LFH and CDFH CRC-32 fields for xl/worksheets/sheet1.xml.
     let needle = b"xl/worksheets/sheet1.xml";
+    let lfh_name_pos = good_xlsx
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap();
+    let lfh_crc_pos = lfh_name_pos - 16;
+    assert_eq!(&good_xlsx[lfh_crc_pos..lfh_crc_pos + 4], &crc_bytes);
+    good_xlsx[lfh_crc_pos] ^= 0xFF;
     let cd_name_pos = good_xlsx
         .windows(needle.len())
         .rposition(|w| w == needle)
@@ -3201,7 +3209,17 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
     zw.add_stored("forged.bin", &forged_payload).unwrap();
     zw.add_stored("ok.bin", &ok_payload).unwrap();
     let mut zbytes = zw.finish().unwrap();
-    // Mutate CDFH uncomp_size of `forged.bin` from 32 KiB to 4 bytes while comp_size stays 32 KiB.
+    // Mutate LFH and CDFH uncomp_size of `forged.bin` from 32 KiB to 4 bytes while comp_size stays 32 KiB.
+    let lfh_uncomp_pos = 22;
+    assert_eq!(
+        u32::from_le_bytes(
+            zbytes[lfh_uncomp_pos..lfh_uncomp_pos + 4]
+                .try_into()
+                .unwrap()
+        ),
+        32 * 1024
+    );
+    zbytes[lfh_uncomp_pos..lfh_uncomp_pos + 4].copy_from_slice(&4u32.to_le_bytes());
     let name_pos = zbytes
         .windows(10)
         .rposition(|w| w == b"forged.bin")

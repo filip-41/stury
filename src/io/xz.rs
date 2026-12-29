@@ -6,16 +6,17 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteRead, IoError};
 use crate::io::checksum::{Crc32, Sha256, crc32_ieee};
-use crate::io::compress::{CompressError, drain_reader_to_vec};
+use crate::io::compress::{CompressError, drain_reader_to_vec, ok_io, read_exact_from, reserve_io};
 
 /// Default maximum LZMA2 dictionary size (`64 MiB`, covering `xz -0` through `xz -9`).
 pub const DEFAULT_XZ_MAX_DICT_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum number of block index records retained per XZ stream.
+const DEFAULT_XZ_MAX_BLOCKS: usize = 65_536;
 
 const XZ_MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 const PROB_INIT: u16 = 1024;
@@ -34,16 +35,6 @@ const CRC64_TABLE: [u64; 256] = {
     }
     t
 };
-
-#[inline(always)]
-fn ok(cond: bool) -> Result<(), IoError> {
-    cond.then_some(()).ok_or(IoError::Corrupt)
-}
-
-#[inline(always)]
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), IoError> {
-    v.try_reserve(n).map_err(|_| IoError::OutOfMemory)
-}
 
 #[inline(always)]
 fn le32(b: &[u8]) -> u32 {
@@ -109,7 +100,7 @@ struct RangeDec<'a> {
 
 impl<'a> RangeDec<'a> {
     fn new(src: &'a [u8]) -> Result<Self, IoError> {
-        ok(src.len() >= 5 && src[0] == 0)?;
+        ok_io(src.len() >= 5 && src[0] == 0)?;
         let code = u32::from_be_bytes([src[1], src[2], src[3], src[4]]);
         Ok(Self {
             src,
@@ -213,18 +204,18 @@ impl LzmaDict {
     #[inline(always)]
     fn get(&self, dist: u32) -> Result<u8, IoError> {
         let (d, avail) = (dist as usize, if self.full { self.cap } else { self.pos });
-        ok(d < avail)?;
+        ok_io(d < avail)?;
         Ok(self.buf[if self.pos > d {
             self.pos - 1 - d
         } else {
-            self.cap + self.pos - 1 - d
+            self.cap - 1 - d + self.pos
         }])
     }
 
     #[inline(always)]
     fn push(&mut self, b: u8, out: &mut Vec<u8>) -> Result<(), IoError> {
         if self.pos == self.buf.len() {
-            reserve(&mut self.buf, 1)?;
+            reserve_io(&mut self.buf, 1)?;
             self.buf.push(b);
         } else {
             self.buf[self.pos] = b;
@@ -239,10 +230,10 @@ impl LzmaDict {
     }
 
     fn copy(&mut self, dist: u32, len: usize, out: &mut Vec<u8>) -> Result<(), IoError> {
-        ok((dist as usize) < if self.full { self.cap } else { self.pos })?;
+        ok_io((dist as usize) < if self.full { self.cap } else { self.pos })?;
         if !self.full {
             let grow = len.min(self.cap.saturating_sub(self.buf.len()));
-            reserve(&mut self.buf, grow)?;
+            reserve_io(&mut self.buf, grow)?;
         }
         for _ in 0..len {
             let b = self.get(dist)?;
@@ -284,15 +275,21 @@ impl Default for LzmaState {
     }
 }
 
+#[inline]
+fn decode_lzma_props(prop: u8) -> Result<[u32; 3], IoError> {
+    let (lc, rem) = (u32::from(prop % 9), prop / 9);
+    let (lp, pb) = (u32::from(rem % 5), u32::from(rem / 5));
+    ok_io(prop < 225 && lc + lp <= 4)?;
+    Ok([lc, lp, pb])
+}
+
 impl LzmaState {
     fn set_props(&mut self, prop: u8) -> Result<(), IoError> {
-        let (lc, rem) = (u32::from(prop % 9), prop / 9);
-        let (lp, pb) = (u32::from(rem % 5), u32::from(rem / 5));
-        ok(prop < 225 && lc + lp <= 4)?;
-        self.props = [lc, lp, pb];
+        let props @ [lc, lp, _] = decode_lzma_props(prop)?;
+        self.props = props;
         let n = 0x300usize << (lc + lp);
         self.lit.clear();
-        reserve(&mut self.lit, n)?;
+        reserve_io(&mut self.lit, n)?;
         self.lit.resize(n, PROB_INIT);
         Ok(())
     }
@@ -315,7 +312,7 @@ impl LzmaState {
         out: &mut Vec<u8>,
     ) -> Result<(), IoError> {
         let mut rc = RangeDec::new(comp)?;
-        reserve(out, uncomp)?;
+        reserve_io(out, uncomp)?;
         let [lc, lp, pb] = self.props;
         let (pos_mask, lp_mask, mut rem) = ((1usize << pb) - 1, (1usize << lp) - 1, uncomp);
         while rem > 0 {
@@ -368,7 +365,7 @@ impl LzmaState {
                             + rc.tree(&mut self.pos_align, 4, true)?
                     }
                 };
-                ok(dist != u32::MAX)?;
+                ok_io(dist != u32::MAX)?;
                 self.reps = [dist, self.reps[0], self.reps[1], self.reps[2]];
                 self.state = if self.state < 7 { 7 } else { 10 };
                 len
@@ -392,11 +389,11 @@ impl LzmaState {
                 self.state = if self.state < 7 { 8 } else { 11 };
                 2 + self.lens[1].decode(&mut rc, ps)?
             };
-            ok(len <= rem)?;
+            ok_io(len <= rem)?;
             dict.copy(self.reps[0], len, out)?;
             rem -= len;
         }
-        ok(rc.code == 0 && rc.pos == rc.src.len())
+        ok_io(rc.code == 0 && rc.pos == rc.src.len())
     }
 }
 
@@ -425,6 +422,8 @@ struct XzState {
     total_out: u64,
     max_out: Option<u64>,
     max_dict: usize,
+    max_blocks: usize,
+    err: Option<IoError>,
 }
 
 /// Streaming pure-Rust XZ / LZMA2 (`.xz`) reader implementing [`ByteRead`] (`no_std + alloc`,
@@ -451,6 +450,7 @@ impl<R: ByteRead> XzReader<R> {
             reader,
             st: XzState {
                 max_dict: DEFAULT_XZ_MAX_DICT_BYTES,
+                max_blocks: DEFAULT_XZ_MAX_BLOCKS,
                 ..XzState::default()
             },
         }
@@ -472,6 +472,14 @@ impl<R: ByteRead> XzReader<R> {
         self
     }
 
+    /// Caps the maximum number of XZ blocks allowed per stream.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_blocks(mut self, max_blocks: usize) -> Self {
+        self.st.max_blocks = max_blocks;
+        self
+    }
+
     /// Consumes this reader and returns the underlying byte stream.
     #[inline]
     #[must_use]
@@ -479,37 +487,23 @@ impl<R: ByteRead> XzReader<R> {
         self.reader
     }
 
-    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), IoError> {
-        while !dst.is_empty() {
-            let n = self.reader.read(dst)?;
-            if n == 0 {
-                return Err(IoError::UnexpectedEof);
-            }
-            dst = &mut dst[n..];
-        }
-        Ok(())
-    }
-
     fn read_u8(&mut self) -> Result<u8, IoError> {
         let mut b = [0u8; 1];
-        self.read_exact(&mut b)?;
+        read_exact_from(&mut self.reader, &mut b)?;
         Ok(b[0])
     }
 
     fn read_u16_be(&mut self) -> Result<u16, IoError> {
         let mut b = [0u8; 2];
-        self.read_exact(&mut b)?;
+        read_exact_from(&mut self.reader, &mut b)?;
         Ok(u16::from_be_bytes(b))
     }
 
     fn read_comp_buf(&mut self, len: usize) -> Result<(), IoError> {
         self.st.comp_buf.clear();
-        reserve(&mut self.st.comp_buf, len)?;
+        reserve_io(&mut self.st.comp_buf, len)?;
         self.st.comp_buf.resize(len, 0);
-        let mut tmp = core::mem::take(&mut self.st.comp_buf);
-        let res = self.read_exact(&mut tmp);
-        self.st.comp_buf = tmp;
-        res
+        read_exact_from(&mut self.reader, &mut self.st.comp_buf)
     }
 
     fn check_budget(&self, add: u64) -> Result<u64, IoError> {
@@ -538,28 +532,30 @@ impl<R: ByteRead> XzReader<R> {
     }
 
     fn start_stream(&mut self) -> Result<bool, IoError> {
-        let mut pad = 0usize;
+        let mut pad = 0u8;
         let first = loop {
             let mut b = [0u8; 1];
             if self.reader.read(&mut b)? == 0 {
                 self.st.sflags |= 4;
-                return ((self.st.sflags & 2) != 0 && pad.is_multiple_of(4))
+                return ((self.st.sflags & 2) != 0 && pad == 0)
                     .then_some(false)
                     .ok_or(IoError::Corrupt);
             }
             if b[0] == 0 && (self.st.sflags & 2) != 0 {
-                pad += 1;
+                pad = (pad + 1) & 3;
             } else {
                 break b[0];
             }
         };
         let mut hdr = [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        self.read_exact(&mut hdr[1..])?;
-        ok(pad.is_multiple_of(4)
-            && hdr[..6] == XZ_MAGIC
-            && hdr[6] == 0
-            && (hdr[7] & 0xF0) == 0
-            && le32(&hdr[8..12]) == crc32_ieee(&hdr[6..8]))?;
+        read_exact_from(&mut self.reader, &mut hdr[1..])?;
+        ok_io(
+            pad == 0
+                && hdr[..6] == XZ_MAGIC
+                && hdr[6] == 0
+                && (hdr[7] & 0xF0) == 0
+                && le32(&hdr[8..12]) == crc32_ieee(&hdr[6..8]),
+        )?;
         let _ = CheckHasher::from_id(hdr[7] & 0x0F)?;
         self.st.records.clear();
         (self.st.hdr_flags, self.st.sflags) = ([hdr[6], hdr[7]], self.st.sflags | 3);
@@ -571,23 +567,25 @@ impl<R: ByteRead> XzReader<R> {
         if ind == 0 {
             return self.finish_stream();
         }
+        if self.st.records.len() >= self.st.max_blocks {
+            return Err(IoError::OutOfMemory);
+        }
         let hsz = (usize::from(ind) + 1) * 4;
-        let mut hdr = vec![0u8; hsz];
+        let mut hdr_buf = [0u8; 1024];
+        let hdr = &mut hdr_buf[..hsz];
         hdr[0] = ind;
-        self.read_exact(&mut hdr[1..])?;
-        ok(le32(&hdr[hsz - 4..]) == crc32_ieee(&hdr[..hsz - 4]))?;
+        read_exact_from(&mut self.reader, &mut hdr[1..])?;
+        ok_io(le32(&hdr[hsz - 4..]) == crc32_ieee(&hdr[..hsz - 4]))?;
         let (body, mut pos) = (&hdr[1..hsz - 4], 1usize);
         let flags = body[0];
-        ok((flags & 0x3C) == 0)?;
+        ok_io((flags & 0x3C) == 0)?;
         let exp_comp = ((flags & 0x40) != 0)
             .then(|| parse_vli(body, &mut pos))
             .transpose()?;
+        ok_io(exp_comp.is_none_or(|c| c >= 1))?;
         let exp_uncomp = ((flags & 0x80) != 0)
             .then(|| parse_vli(body, &mut pos))
             .transpose()?;
-        if let Some(u) = exp_uncomp {
-            let _ = self.check_budget(u)?;
-        }
         if (flags & 0x03) != 0 {
             return Err(IoError::Unsupported);
         }
@@ -596,7 +594,8 @@ impl<R: ByteRead> XzReader<R> {
             return Err(IoError::Unsupported);
         }
         let &dp = body.get(pos).ok_or(IoError::Corrupt)?;
-        ok(plen == 1 && dp <= 40 && body[pos + 1..].iter().all(|&b| b == 0))?;
+        ok_io(plen == 1 && dp <= 40 && body[pos + 1..].iter().all(|&b| b == 0))?;
+        ok_io(exp_uncomp.is_none_or(|u| u == 0 || exp_comp.is_none_or(|c| c >= 5)))?;
         let dict_u64 = if dp == 40 {
             u64::from(u32::MAX)
         } else {
@@ -604,6 +603,9 @@ impl<R: ByteRead> XzReader<R> {
         };
         if dict_u64 > self.st.max_dict as u64 {
             return Err(IoError::OutOfMemory);
+        }
+        if let Some(u) = exp_uncomp {
+            let _ = self.check_budget(u)?;
         }
         self.st.block = Some(ActiveBlock {
             header_size: hsz as u64,
@@ -624,92 +626,122 @@ impl<R: ByteRead> XzReader<R> {
         crc.update(&[0u8]);
         let (n_rec, nb) = self.read_vli_crc(&mut crc)?;
         len += nb;
-        ok(n_rec == self.st.records.len() as u64)?;
+        ok_io(n_rec == self.st.records.len() as u64)?;
         for i in 0..self.st.records.len() {
             let ((up, b1), (uc, b2)) = (self.read_vli_crc(&mut crc)?, self.read_vli_crc(&mut crc)?);
             len += b1 + b2;
-            ok((up, uc) == self.st.records[i])?;
+            ok_io((up, uc) == self.st.records[i])?;
         }
         let (pad_len, mut pad) = ((4 - (len % 4)) % 4, [0u8; 3]);
-        self.read_exact(&mut pad[..pad_len])?;
+        read_exact_from(&mut self.reader, &mut pad[..pad_len])?;
         crc.update(&pad[..pad_len]);
         let (mut idx_crc, mut ftr) = ([0u8; 4], [0u8; 12]);
-        self.read_exact(&mut idx_crc)?;
-        self.read_exact(&mut ftr)?;
+        read_exact_from(&mut self.reader, &mut idx_crc)?;
+        read_exact_from(&mut self.reader, &mut ftr)?;
         let bsz = (u64::from(le32(&ftr[4..8])) + 1) * 4;
-        ok(pad[..pad_len].iter().all(|&b| b == 0)
-            && le32(&idx_crc) == crc.finalize()
-            && le32(&ftr[0..4]) == crc32_ieee(&ftr[4..10])
-            && bsz == (len + pad_len + 4) as u64
-            && ftr[8..10] == self.st.hdr_flags
-            && &ftr[10..12] == b"YZ")
+        ok_io(
+            pad[..pad_len].iter().all(|&b| b == 0)
+                && le32(&idx_crc) == crc.finalize()
+                && le32(&ftr[0..4]) == crc32_ieee(&ftr[4..10])
+                && bsz == (len + pad_len + 4) as u64
+                && ftr[8..10] == self.st.hdr_flags
+                && &ftr[10..12] == b"YZ",
+        )
+    }
+
+    fn check_block_chunk_limits(&self, comp_add: u64, ulen: u64) -> Result<(u64, u64), IoError> {
+        let blk = self.st.block.as_ref().ok_or(IoError::Corrupt)?;
+        let new_comp = blk
+            .comp_read
+            .checked_add(comp_add)
+            .ok_or(IoError::Corrupt)?;
+        let new_uncomp = blk
+            .uncomp_written
+            .checked_add(ulen)
+            .ok_or(IoError::Corrupt)?;
+        ok_io(
+            blk.exp_comp.is_none_or(|c| new_comp < c)
+                && blk.exp_uncomp.is_none_or(|u| new_uncomp <= u),
+        )?;
+        Ok((new_comp, new_uncomp))
     }
 
     fn decode_chunk(&mut self) -> Result<(), IoError> {
         let ctrl = self.read_u8()?;
         if ctrl == 0 {
             let mut blk = self.st.block.take().ok_or(IoError::Corrupt)?;
-            blk.comp_read += 1;
+            blk.comp_read = blk.comp_read.checked_add(1).ok_or(IoError::Corrupt)?;
             let (pad_len, mut pad) = (((4 - (blk.comp_read % 4)) % 4) as usize, [0u8; 3]);
-            self.read_exact(&mut pad[..pad_len])?;
+            read_exact_from(&mut self.reader, &mut pad[..pad_len])?;
             let (csz, mut chk) = (CheckHasher::size(self.st.hdr_flags[1] & 0x0F), [0u8; 32]);
-            self.read_exact(&mut chk[..csz])?;
-            ok(blk.exp_comp.is_none_or(|c| c == blk.comp_read)
-                && blk.exp_uncomp.is_none_or(|u| u == blk.uncomp_written)
-                && pad[..pad_len].iter().all(|&b| b == 0)
-                && blk.hasher.verify(&chk[..csz]))?;
+            read_exact_from(&mut self.reader, &mut chk[..csz])?;
+            ok_io(
+                blk.exp_comp.is_none_or(|c| c == blk.comp_read)
+                    && blk.exp_uncomp.is_none_or(|u| u == blk.uncomp_written)
+                    && pad[..pad_len].iter().all(|&b| b == 0)
+                    && blk.hasher.verify(&chk[..csz]),
+            )?;
             let up = blk
-                .header_size
-                .checked_add(blk.comp_read + csz as u64)
+                .comp_read
+                .checked_add(csz as u64)
+                .and_then(|v| blk.header_size.checked_add(v))
                 .ok_or(IoError::Corrupt)?;
+            reserve_io(&mut self.st.records, 1)?;
             self.st.records.push((up, blk.uncomp_written));
             return Ok(());
         }
 
         self.st.out_buf.clear();
         self.st.out_pos = 0;
-        let (comp_add, ulen, next) = if ctrl == 1 || ctrl == 2 {
+        let (new_comp, new_uncomp, next) = if ctrl == 1 || ctrl == 2 {
             let ulen = usize::from(self.read_u16_be()?) + 1;
+            let (new_comp, new_uncomp) =
+                self.check_block_chunk_limits(3 + ulen as u64, ulen as u64)?;
+            if ctrl == 2 {
+                ok_io((self.st.block.as_ref().ok_or(IoError::Corrupt)?.need & 1) == 0)?;
+            }
             let next = self.check_budget(ulen as u64)?;
             self.read_comp_buf(ulen)?;
             let blk = self.st.block.as_mut().ok_or(IoError::Corrupt)?;
             if ctrl == 1 {
                 self.st.dict.reset(blk.dict_size);
                 blk.need = (blk.need & !1) | 2;
-            } else {
-                ok((blk.need & 1) == 0)?;
             }
-            reserve(&mut self.st.out_buf, ulen)?;
+            reserve_io(&mut self.st.out_buf, ulen)?;
             for &b in &self.st.comp_buf {
                 self.st.dict.push(b, &mut self.st.out_buf)?;
             }
-            (3 + ulen as u64, ulen as u64, next)
+            (new_comp, new_uncomp, next)
         } else {
-            ok(ctrl >= 0x80)?;
+            ok_io(ctrl >= 0x80)?;
             let mode = (ctrl >> 5) & 3;
             let ulen = (usize::from(ctrl & 0x1F) << 16) + usize::from(self.read_u16_be()?) + 1;
             let clen = usize::from(self.read_u16_be()?) + 1;
             let prop = (mode >= 2).then(|| self.read_u8()).transpose()?;
+            let comp_add = 5 + u64::from(mode >= 2) + clen as u64;
+            let (new_comp, new_uncomp) = self.check_block_chunk_limits(comp_add, ulen as u64)?;
+            let need = self.st.block.as_ref().ok_or(IoError::Corrupt)?.need;
+            ok_io(
+                clen >= 5
+                    && (mode == 3 || (need & 1) == 0)
+                    && (mode >= 2 || (need & 4) == 0)
+                    && (mode >= 1 || (need & 2) == 0)
+                    && prop.is_none_or(|p| decode_lzma_props(p).is_ok()),
+            )?;
             let next = self.check_budget(ulen as u64)?;
             self.read_comp_buf(clen)?;
             let blk = self.st.block.as_mut().ok_or(IoError::Corrupt)?;
             if mode == 3 {
                 self.st.dict.reset(blk.dict_size);
                 blk.need &= !1;
-            } else {
-                ok((blk.need & 1) == 0)?;
             }
             if let Some(p) = prop {
                 self.st.lzma.set_props(p)?;
                 blk.need &= !4;
-            } else {
-                ok((blk.need & 4) == 0)?;
             }
             if mode >= 1 {
                 self.st.lzma.reset_probs();
                 blk.need &= !2;
-            } else {
-                ok((blk.need & 2) == 0)?;
             }
             self.st.lzma.decode_chunk(
                 &self.st.comp_buf,
@@ -717,11 +749,10 @@ impl<R: ByteRead> XzReader<R> {
                 &mut self.st.dict,
                 &mut self.st.out_buf,
             )?;
-            (5 + u64::from(mode >= 2) + clen as u64, ulen as u64, next)
+            (new_comp, new_uncomp, next)
         };
         let blk = self.st.block.as_mut().ok_or(IoError::Corrupt)?;
-        (blk.comp_read, blk.uncomp_written, self.st.total_out) =
-            (blk.comp_read + comp_add, blk.uncomp_written + ulen, next);
+        (blk.comp_read, blk.uncomp_written, self.st.total_out) = (new_comp, new_uncomp, next);
         blk.hasher.update(&self.st.out_buf);
         Ok(())
     }
@@ -740,11 +771,8 @@ fn parse_vli(buf: &[u8], pos: &mut usize) -> Result<u64, IoError> {
     Err(IoError::Corrupt)
 }
 
-impl<R: ByteRead> ByteRead for XzReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+impl<R: ByteRead> XzReader<R> {
+    fn read_inner(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
         loop {
             if self.st.out_pos < self.st.out_buf.len() {
                 let n = buf.len().min(self.st.out_buf.len() - self.st.out_pos);
@@ -761,6 +789,27 @@ impl<R: ByteRead> ByteRead for XzReader<R> {
                 self.start_block_or_finish()?;
             } else if !self.start_stream()? {
                 return Ok(0);
+            }
+        }
+    }
+}
+
+impl<R: ByteRead> ByteRead for XzReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if let Some(e) = self.st.err {
+            return Err(e);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.read_inner(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                self.st.err = Some(e);
+                self.st.out_buf.clear();
+                self.st.out_pos = 0;
+                self.st.block = None;
+                Err(e)
             }
         }
     }
@@ -923,6 +972,328 @@ mod tests {
             decompress_xz_with_limits(XZ_HELLO_CRC64, &mut out, 1024, 64 * 1024),
             Err(CompressError::OutOfMemory)
         );
+    }
+
+    #[test]
+    fn xz_max_blocks_cap_and_sticky_fault_state() {
+        let mut s = Vec::new();
+        // Stream header: check=None (0x00)
+        s.extend_from_slice(&XZ_MAGIC);
+        s.extend_from_slice(&[0x00, 0x00]);
+        s.extend_from_slice(&crc32_ieee(&[0x00, 0x00]).to_le_bytes());
+        // 5 minimal empty blocks (ind=2 => hdr=12 bytes, payload=[0x00, 0x00, 0x00, 0x00], check=0 bytes)
+        for _ in 0..5 {
+            let mut bh = [0x02, 0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            let crc = crc32_ieee(&bh[..8]).to_le_bytes();
+            bh[8..12].copy_from_slice(&crc);
+            s.extend_from_slice(&bh);
+            s.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        }
+        // Reject block N + 1 before parsing its header, allocating a dict, or yielding bytes.
+        let mut r = XzReader::new(s.as_slice()).with_max_blocks(3);
+        let mut buf = [0u8; 64];
+        assert_eq!(r.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r.read(&mut []), Err(IoError::OutOfMemory));
+
+        // with_max_blocks(0) rejects even the first block before reading its header/dict/output,
+        // while a complete 0-block stream (ind == 0 immediately) succeeds.
+        let mut r0 = XzReader::new(XZ_HELLO_CRC64).with_max_blocks(0);
+        assert_eq!(r0.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r0.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r0.read(&mut []), Err(IoError::OutOfMemory));
+        let mut r0_empty = XzReader::new(XZ_EMPTY_CRC64).with_max_blocks(0);
+        assert_eq!(r0_empty.read(&mut buf), Ok(0));
+
+        // Complete 2-block stream with Index + Stream Footer:
+        // with_max_blocks(1) yields block 1 and rejects block 2 before yielding its bytes;
+        // with_max_blocks(2) succeeds through Index/Footer when ind == 0 arrives at records.len() == 2.
+        let mut two = Vec::new();
+        two.extend_from_slice(&XZ_MAGIC);
+        two.extend_from_slice(&[0x00, 0x00]);
+        two.extend_from_slice(&crc32_ieee(&[0x00, 0x00]).to_le_bytes());
+        for payload in [b"blk1", b"blk2"] {
+            let mut bh = [0x02, 0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            let crc = crc32_ieee(&bh[..8]).to_le_bytes();
+            bh[8..12].copy_from_slice(&crc);
+            two.extend_from_slice(&bh);
+            // Uncompressed LZMA2 chunk with dict reset (ctrl=0x01), len-1=3, payload, end (0x00); comp_read=8 (aligned).
+            two.extend_from_slice(&[0x01, 0x00, 0x03]);
+            two.extend_from_slice(payload);
+            two.push(0x00);
+        }
+        // Index: ind=0x00, 2 records of (unpadded=12+8=20, uncomp=4), 2-byte zero pad, CRC32 (12 bytes total).
+        let idx_body = [0x00u8, 0x02, 20, 4, 20, 4, 0x00, 0x00];
+        two.extend_from_slice(&idx_body);
+        two.extend_from_slice(&crc32_ieee(&idx_body).to_le_bytes());
+        // Stream Footer: CRC32, backward_size = (12 / 4) - 1 = 2, flags = [0, 0], magic = "YZ".
+        let ftr_body = [2u8, 0, 0, 0, 0x00, 0x00];
+        two.extend_from_slice(&crc32_ieee(&ftr_body).to_le_bytes());
+        two.extend_from_slice(&ftr_body);
+        two.extend_from_slice(b"YZ");
+
+        let mut r1 = XzReader::new(two.as_slice()).with_max_blocks(1);
+        assert_eq!(r1.read(&mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"blk1");
+        assert_eq!(r1.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r1.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r1.read(&mut []), Err(IoError::OutOfMemory));
+
+        let mut r2_exact = XzReader::new(two.as_slice()).with_max_blocks(2);
+        let mut all_two = Vec::new();
+        loop {
+            let n = r2_exact.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            all_two.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(all_two, b"blk1blk2");
+
+        // Sticky fault after corrupt CRC-64
+        let mut bad_crc64 = XZ_HELLO_CRC64.to_vec();
+        bad_crc64[56] ^= 0x01;
+        let mut r2 = XzReader::new(bad_crc64.as_slice());
+        assert_eq!(r2.read(&mut buf), Ok(17));
+        assert_eq!(r2.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r2.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r2.read(&mut []), Err(IoError::Corrupt));
+    }
+
+    #[test]
+    fn xz_block_header_validity_checked_before_uncomp_budget() {
+        let make_block_hdr_stream = |flags: u8, sizes: &[u8], filter: &[u8]| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.extend_from_slice(&XZ_MAGIC);
+            s.extend_from_slice(&[0x00, 0x00]); // Check = None
+            s.extend_from_slice(&crc32_ieee(&[0x00, 0x00]).to_le_bytes());
+            let mut body = alloc::vec![flags];
+            body.extend_from_slice(sizes);
+            body.extend_from_slice(filter);
+            while (body.len() + 5) % 4 != 0 {
+                body.push(0x00);
+            }
+            let ind = ((body.len() + 5) / 4 - 1) as u8;
+            let mut bh = alloc::vec![ind];
+            bh.extend_from_slice(&body);
+            bh.extend_from_slice(&crc32_ieee(&bh).to_le_bytes());
+            s.extend_from_slice(&bh);
+            s
+        };
+
+        let mut buf = [0u8; 64];
+        // VLI encoding of 1000 = 0x3E8 -> [0xE8, 0x07] (> max_output_bytes = 500).
+        // 1. exp_comp = 0 with exp_uncomp = 1000 returns Corrupt (not OutOfMemory).
+        let zero_comp = make_block_hdr_stream(0xC0, &[0x00, 0xE8, 0x07], &[0x21, 0x01, 0x00]);
+        let mut r = XzReader::new(zero_comp.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
+
+        // 1b. exp_comp = 0 with unsupported filter ID 0x04 returns Corrupt (not Unsupported).
+        let zero_comp_unsup = make_block_hdr_stream(0xC0, &[0x00, 0xE8, 0x07], &[0x04, 0x00]);
+        let mut r = XzReader::new(zero_comp_unsup.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
+
+        // 2. Invalid dict property dp = 41 with exp_uncomp = 1000 returns Corrupt (not OutOfMemory).
+        let bad_dp = make_block_hdr_stream(0x80, &[0xE8, 0x07], &[0x21, 0x01, 41]);
+        let mut r = XzReader::new(bad_dp.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
+
+        // 3. Unsupported filter ID 0x04 with exp_uncomp = 1000 returns Unsupported (not OutOfMemory).
+        let unsup_fid = make_block_hdr_stream(0x80, &[0xE8, 0x07], &[0x04, 0x00]);
+        let mut r = XzReader::new(unsup_fid.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Err(IoError::Unsupported));
+        assert_eq!(r.read(&mut []), Err(IoError::Unsupported));
+
+        // 4. Valid block header with exp_uncomp = 1000 > max_output_bytes = 500 returns OutOfMemory.
+        let valid_over = make_block_hdr_stream(0x80, &[0xE8, 0x07], &[0x21, 0x01, 0x00]);
+        let mut r = XzReader::new(valid_over.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r.read(&mut []), Err(IoError::OutOfMemory));
+
+        // 5. Non-empty LZMA2 block with exp_comp < 5 (1 or 4) and exp_uncomp = 1000 returns
+        //    Corrupt (not OutOfMemory), while exp_comp = 5 reaches budget check (OutOfMemory).
+        for small_comp in [1u8, 4u8] {
+            let imposs_comp =
+                make_block_hdr_stream(0xC0, &[small_comp, 0xE8, 0x07], &[0x21, 0x01, 0x00]);
+            let mut r = XzReader::new(imposs_comp.as_slice()).with_max_output_bytes(500);
+            assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+            assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
+        }
+        let min_valid_comp = make_block_hdr_stream(0xC0, &[5, 0xE8, 0x07], &[0x21, 0x01, 0x00]);
+        let mut r = XzReader::new(min_valid_comp.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Err(IoError::OutOfMemory));
+        assert_eq!(r.read(&mut []), Err(IoError::OutOfMemory));
+
+        // 6. Empty LZMA2 block with exp_comp = 1, exp_uncomp = 0 (just the 0x00 end-of-payload
+        //    marker) is still accepted as valid empty output.
+        let mut empty_blk = make_block_hdr_stream(0xC0, &[0x01, 0x00], &[0x21, 0x01, 0x00]);
+        let hdr_len = empty_blk.len() - 12;
+        empty_blk.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // 0x00 marker + 3B block padding
+        // Index: indicator=0, n_records=1, unpadded_size=(hdr_len + 1), uncomp_size=0, 0B pad, CRC32.
+        let unpadded = (hdr_len + 1) as u8;
+        let idx_body = [0x00, 0x01, unpadded, 0x00];
+        empty_blk.extend_from_slice(&idx_body);
+        empty_blk.extend_from_slice(&crc32_ieee(&idx_body).to_le_bytes());
+        // Stream footer: CRC32(bsize=1 [8B index], flags=[0,0]) + bsize + flags + "YZ".
+        let ftr_body = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+        empty_blk.extend_from_slice(&crc32_ieee(&ftr_body).to_le_bytes());
+        empty_blk.extend_from_slice(&ftr_body);
+        empty_blk.extend_from_slice(b"YZ");
+        let mut r = XzReader::new(empty_blk.as_slice()).with_max_output_bytes(500);
+        assert_eq!(r.read(&mut buf), Ok(0));
+    }
+
+    #[test]
+    fn xz_check_block_chunk_limits_rejects_before_end_marker() {
+        let make_stream = |flags: u8, sizes: &[u8], chunk: &[u8]| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.extend_from_slice(&XZ_MAGIC);
+            s.extend_from_slice(&[0x00, 0x00]);
+            s.extend_from_slice(&crc32_ieee(&[0x00, 0x00]).to_le_bytes());
+            let mut body = alloc::vec![flags];
+            body.extend_from_slice(sizes);
+            body.extend_from_slice(&[0x21, 0x01, 0x00]); // LZMA2, 1-byte prop, 4 KiB dict
+            while (body.len() + 5) % 4 != 0 {
+                body.push(0x00);
+            }
+            let ind = ((body.len() + 5) / 4 - 1) as u8;
+            let mut bh = alloc::vec![ind];
+            bh.extend_from_slice(&body);
+            let crc = crc32_ieee(&bh).to_le_bytes();
+            bh.extend_from_slice(&crc);
+            s.extend_from_slice(&bh);
+            s.extend_from_slice(chunk); // intentionally omits 0x00 end-of-payload marker
+            s
+        };
+
+        let mut buf = [0u8; 64];
+        let cases: &[(u8, &[u8], &[u8])] = &[
+            // Uncompressed chunk: comp_add = 3 + 4 = 7, ulen = 4; exp_comp = 6 or 7 (must leave 1B for 0x00 end marker).
+            (0x40, &[6], &[0x01, 0x00, 0x03]),
+            (0x40, &[7], &[0x01, 0x00, 0x03]),
+            // Uncompressed chunk: comp_add = 7, ulen = 4; exp_uncomp = 3.
+            (0x80, &[3], &[0x01, 0x00, 0x03]),
+            // LZMA2 range-coded chunk (mode=3, props=0x5D): comp_add = 5 + 1 + 5 = 11, ulen = 4; exp_comp = 10 or 11.
+            (0x40, &[10], &[0xE0, 0x00, 0x03, 0x00, 0x04, 0x5D]),
+            (0x40, &[11], &[0xE0, 0x00, 0x03, 0x00, 0x04, 0x5D]),
+            // LZMA2 range-coded chunk: comp_add = 11, ulen = 4; exp_uncomp = 3.
+            (0x80, &[3], &[0xE0, 0x00, 0x03, 0x00, 0x04, 0x5D]),
+        ];
+        for &(flags, sizes, chunk) in cases {
+            let stream = make_stream(flags, sizes, chunk);
+            let mut r = XzReader::new(stream.as_slice());
+            assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+            assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        }
+    }
+
+    #[test]
+    fn xz_chunk_header_validated_before_budget_and_read() {
+        let make_stream = |chunks: &[u8]| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.extend_from_slice(&XZ_MAGIC);
+            s.extend_from_slice(&[0x00, 0x00]); // Check = None
+            s.extend_from_slice(&crc32_ieee(&[0x00, 0x00]).to_le_bytes());
+            let mut bh = [0x02, 0x00, 0x21, 0x01, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            let crc = crc32_ieee(&bh[..8]).to_le_bytes();
+            bh[8..12].copy_from_slice(&crc);
+            s.extend_from_slice(&bh);
+            s.extend_from_slice(chunks);
+            s
+        };
+
+        let mut buf = [0u8; 64];
+        // All corrupt chunk headers declare ulen = 100 (> max_output_bytes = 10) and must
+        // return Corrupt before check_budget or read_comp_buf (never OutOfMemory).
+        let corrupt_cases: &[(&str, &[u8])] = &[
+            // 1. Uncompressed chunk without prior dictionary reset (ctrl = 2, need & 1 != 0).
+            ("ctrl=2 without dict reset", &[0x02, 0x00, 99]),
+            // 2. LZMA chunk with invalid property byte (prop = 0xFF >= 225, and prop = 13 => lc+lp=5 > 4).
+            ("prop=0xFF", &[0xE0, 0x00, 99, 0x00, 0x04, 0xFF]),
+            ("prop lc+lp>4", &[0xE0, 0x00, 99, 0x00, 0x04, 13]),
+            // 3. LZMA chunks missing required resets (mode = 0/1/2 on fresh block).
+            ("mode=0 missing reset", &[0x80, 0x00, 99, 0x00, 0x04]),
+            ("mode=1 missing reset", &[0xA0, 0x00, 99, 0x00, 0x04]),
+            (
+                "mode=2 missing dict reset",
+                &[0xC0, 0x00, 99, 0x00, 0x04, 0x5D],
+            ),
+            // 4. LZMA chunk with clen < 5 (clen = 1 and clen = 4).
+            ("clen=1 < 5", &[0xE0, 0x00, 99, 0x00, 0x00, 0x5D]),
+            ("clen=4 < 5", &[0xE0, 0x00, 99, 0x00, 0x03, 0x5D]),
+        ];
+        for &(label, chunk) in corrupt_cases {
+            let stream = make_stream(chunk);
+            let mut r = XzReader::new(stream.as_slice()).with_max_output_bytes(10);
+            assert_eq!(r.read(&mut buf), Err(IoError::Corrupt), "{label}");
+            assert_eq!(r.st.comp_buf.capacity(), 0, "{label} allocated comp_buf");
+            assert_eq!(r.read(&mut []), Err(IoError::Corrupt), "{label} sticky");
+        }
+
+        // After an uncompressed dict-reset chunk (ctrl = 1, 2 bytes), mode = 0 still lacks
+        // props/probs reset and must return Corrupt before check_budget(100) under max_output_bytes(10).
+        let after_dict_reset =
+            make_stream(&[0x01, 0x00, 0x01, b'o', b'k', 0x80, 0x00, 99, 0x00, 0x04]);
+        let mut r = XzReader::new(after_dict_reset.as_slice()).with_max_output_bytes(10);
+        assert_eq!(r.read(&mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"ok");
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut []), Err(IoError::Corrupt));
+
+        // Sanity check: valid chunk headers exceeding max_output_bytes(10) still return OutOfMemory
+        // before attempting to read compressed payload bytes.
+        for &(label, chunk) in &[
+            ("valid ctrl=1 over budget", &[0x01, 0x00, 99][..]),
+            (
+                "valid mode=3 over budget",
+                &[0xE0, 0x00, 99, 0x00, 0x04, 0x5D][..],
+            ),
+        ] {
+            let stream = make_stream(chunk);
+            let mut r = XzReader::new(stream.as_slice()).with_max_output_bytes(10);
+            assert_eq!(r.read(&mut buf), Err(IoError::OutOfMemory), "{label}");
+            assert_eq!(r.st.comp_buf.capacity(), 0, "{label} allocated comp_buf");
+            assert_eq!(r.read(&mut []), Err(IoError::OutOfMemory), "{label} sticky");
+        }
+    }
+
+    #[test]
+    fn lzma_dict_get_after_wrap_boundary_distances() {
+        let mut dict = LzmaDict::default();
+        let cap = 4usize;
+        dict.reset(cap);
+        let mut out = Vec::new();
+
+        // Empty dictionary rejects dist == 0.
+        assert_eq!(dict.get(0), Err(IoError::Corrupt));
+
+        // Fill exactly to cap so `pos` wraps to 0 and `full` becomes true.
+        for &b in b"abcd" {
+            dict.push(b, &mut out).unwrap();
+        }
+        assert_eq!(dict.pos, 0);
+        assert!(dict.full);
+        assert_eq!(dict.get(0), Ok(b'd')); // pos == dist == 0
+        assert_eq!(dict.get(1), Ok(b'c'));
+        assert_eq!(dict.get(2), Ok(b'b'));
+        assert_eq!(dict.get((cap - 1) as u32), Ok(b'a')); // pos == 0, dist == cap - 1
+        assert_eq!(dict.get(cap as u32), Err(IoError::Corrupt)); // dist == cap
+
+        // Push two more bytes past wrap: buf = [e, f, c, d], pos = 2, full = true.
+        for &b in b"ef" {
+            dict.push(b, &mut out).unwrap();
+        }
+        assert_eq!(dict.pos, 2);
+        assert!(dict.full);
+        assert_eq!(dict.get(0), Ok(b'f'));
+        assert_eq!(dict.get(1), Ok(b'e'));
+        assert_eq!(dict.get(2), Ok(b'd')); // pos == dist == 2 (wrap boundary)
+        assert_eq!(dict.get((cap - 1) as u32), Ok(b'c')); // dist == cap - 1
+        assert_eq!(dict.get(cap as u32), Err(IoError::Corrupt)); // dist == cap
+        assert_eq!(dict.get(u32::MAX), Err(IoError::Corrupt));
     }
 
     #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
