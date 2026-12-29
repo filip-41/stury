@@ -1047,11 +1047,15 @@ mod tests {
         let set_prog = JqProgram::new(
             vec![
                 Instr::new(Op::LoadInput, 0),
+                Instr::new(Op::PushConst, 1),
                 Instr::new(Op::PushConst, 0),
-                Instr::new(Op::SetField, 0),
+                Instr::new(Op::SetPath, 0),
                 Instr::new(Op::Ret, 0),
             ],
-            vec![ScalarValue::Int64(7)],
+            vec![
+                ScalarValue::Int64(7),
+                ScalarValue::List(vec![ScalarValue::Utf8("a".into())]),
+            ],
             vec!["a".into()],
             EvalDialect::Jq2vl,
         );

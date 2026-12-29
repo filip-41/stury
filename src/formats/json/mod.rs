@@ -100,6 +100,8 @@ pub(crate) fn parse_with_gaps_detected<S: crate::model::DemandSink>(
 ) -> Result<u64, crate::model::ParseError> {
     parser::parse_with_gaps(input, lo, hi, gaps, sink, crate::kern::detect_tier(), opts)
 }
+#[cfg(feature = "schema-validate")]
+pub(crate) use parser::build_with_options_capped;
 pub use parser::{
     build, build_with_options, parse, parse_with_options, validate, validate_with_options,
 };

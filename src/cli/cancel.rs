@@ -39,6 +39,8 @@ impl CancelToken for CliCancelToken {
 }
 
 static CANCEL: CliCancelToken = CliCancelToken::new();
+#[cfg(test)]
+pub(crate) static TEST_CANCEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static REPL_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(unix, windows))]
 static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -339,6 +341,7 @@ mod tests {
 
     #[test]
     fn reset_does_not_clear_sigterm() {
+        let _lock = TEST_CANCEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Restore state cleanly after testing.
         CANCEL.reset();
         #[cfg(any(unix, windows))]

@@ -11,8 +11,7 @@ use alloc::vec::Vec;
 
 use crate::host::{CancelToken, Executor, InlineExecutor, ReadAt, SyncLock};
 use crate::model::columnar::builders::{
-    AdaptiveColStorage, F64_EXACT_INT_LIMIT, PackError, PackGrowth, StringViewPacker, mark_null,
-    mark_valid,
+    AdaptiveColStorage, PackError, PackGrowth, StringViewPacker, mark_null, mark_valid,
 };
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
@@ -32,19 +31,6 @@ const PACK_GROWTH: PackGrowth = PackGrowth::fixed(64 * 1024 * 1024);
 
 /// Materialized `(column_names, logical_schema, batches)` returned by [`read_sqlite_batches`].
 pub type SqliteTableBatches = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);
-
-/// Converts a single [`SqliteValue`] into a [`ScalarValue`].
-#[inline]
-#[must_use]
-pub(crate) fn sqlite_value_to_scalar(v: SqliteValue) -> ScalarValue {
-    match v {
-        SqliteValue::Null => ScalarValue::Null,
-        SqliteValue::Integer(i) => ScalarValue::Int64(i),
-        SqliteValue::Float(f) => ScalarValue::Float64(f),
-        SqliteValue::Text(s) => ScalarValue::Utf8(s),
-        SqliteValue::Blob(b) => ScalarValue::Binary(b),
-    }
-}
 
 /// Maps a column's declared SQLite affinity to a default [`LogicalType`] when no non-null values
 /// have been observed (e.g. metadata display or empty tables).
@@ -83,47 +69,6 @@ pub fn sqlite_column_stream_type(col: &SqliteColumnInfo, table_is_strict: bool) 
         };
     }
     LogicalType::Variant
-}
-
-/// Widens `cur` to losslessly hold `val`, tracking whether any `i64` exceeds `2^53`.
-///
-/// Incompatible mixes (such as `Integer` + `Text` or `Float` + `|i64| > 2^53`) widen directly to
-/// [`LogicalType::Variant`] instead of silently coercing values to `0` or losing integer precision.
-#[must_use]
-pub fn widen_sqlite_type(
-    cur: &LogicalType,
-    val: &SqliteValue,
-    has_gt_2p53: &mut bool,
-) -> LogicalType {
-    use LogicalType as L;
-    match val {
-        SqliteValue::Null => cur.clone(),
-        SqliteValue::Integer(v) => {
-            if v.unsigned_abs() > F64_EXACT_INT_LIMIT {
-                *has_gt_2p53 = true;
-            }
-            match cur {
-                L::Null => L::Int64,
-                L::Int64 => L::Int64,
-                L::Float64 if !*has_gt_2p53 => L::Float64,
-                _ => L::Variant,
-            }
-        }
-        SqliteValue::Float(_) => match cur {
-            L::Null => L::Float64,
-            L::Float64 => L::Float64,
-            L::Int64 if !*has_gt_2p53 => L::Float64,
-            _ => L::Variant,
-        },
-        SqliteValue::Text(_) => match cur {
-            L::Null | L::Utf8 => L::Utf8,
-            _ => L::Variant,
-        },
-        SqliteValue::Blob(_) => match cur {
-            L::Null | L::Binary => L::Binary,
-            _ => L::Variant,
-        },
-    }
 }
 
 #[inline]
@@ -726,116 +671,6 @@ impl SqliteBatchBuilder {
             outlier_rows: None,
         })
     }
-}
-
-/// Validates and converts one [`SqliteValue`] to match a fixed target [`LogicalType`] (used for
-/// `STRICT` non-`ANY` columns and rowid aliases), rejecting incompatible corrupt drift.
-fn validate_and_convert_fixed(
-    val: SqliteValue,
-    target: &LogicalType,
-    col_idx: usize,
-) -> Result<ScalarValue, SqliteError> {
-    use LogicalType as L;
-    match (target, val) {
-        (_, SqliteValue::Null) => Ok(ScalarValue::Null),
-        (L::Variant, v) => Ok(sqlite_value_to_scalar(v)),
-        (L::Int64, SqliteValue::Integer(i)) => Ok(ScalarValue::Int64(i)),
-        (L::Float64, SqliteValue::Float(f)) => Ok(ScalarValue::Float64(f)),
-        (L::Float64, SqliteValue::Integer(i)) => Ok(ScalarValue::Float64(i as f64)),
-        (L::Utf8, SqliteValue::Text(s)) => Ok(ScalarValue::Utf8(s)),
-        (L::Binary, SqliteValue::Blob(b)) => Ok(ScalarValue::Binary(b)),
-        (ty, other) => {
-            let got = match other {
-                SqliteValue::Null => "NULL",
-                SqliteValue::Integer(_) => "INTEGER",
-                SqliteValue::Float(_) => "REAL",
-                SqliteValue::Text(_) => "TEXT",
-                SqliteValue::Blob(_) => "BLOB",
-            };
-            Err(SqliteError::Corrupt(format!(
-                "SQLite STRICT column {col_idx} expected {ty:?}, got {got}"
-            )))
-        }
-    }
-}
-
-/// Builds a typed [`OwnedBatch`] from buffered SQLite rows, consuming each row without cloning.
-///
-/// When `fixed_schema` is `Some(types)`, every value is checked against `types[ci]` (erroring on
-/// corrupt drift in `STRICT` columns and preserving arbitrary values in `Variant` columns).
-/// When `fixed_schema` is `None`, each column type is dynamically inferred for the batch.
-pub fn rows_to_owned_batch_with_schema(
-    num_cols: usize,
-    rows: Vec<Vec<SqliteValue>>,
-    batch_seq: u64,
-    fixed_schema: Option<&[LogicalType]>,
-) -> Result<OwnedBatch, SqliteError> {
-    let raw_len = rows.len();
-    let mut col_bufs: Vec<Vec<ScalarValue>> =
-        (0..num_cols).map(|_| Vec::with_capacity(raw_len)).collect();
-
-    let col_types = if let Some(target) = fixed_schema {
-        if target.len() != num_cols {
-            return Err(SqliteError::Corrupt(format!(
-                "SQLite batch column count mismatch: expected {}, got {num_cols}",
-                target.len()
-            )));
-        }
-        for row in rows {
-            let mut it = row.into_iter();
-            for (ci, ty) in target.iter().enumerate() {
-                let val = it.next().unwrap_or(SqliteValue::Null);
-                col_bufs[ci].push(validate_and_convert_fixed(val, ty, ci)?);
-            }
-        }
-        target.to_vec()
-    } else {
-        let mut types = vec![LogicalType::Null; num_cols];
-        let mut gt_2p53 = vec![false; num_cols];
-        for row in rows {
-            let mut it = row.into_iter();
-            for ci in 0..num_cols {
-                let val = it.next().unwrap_or(SqliteValue::Null);
-                types[ci] = widen_sqlite_type(&types[ci], &val, &mut gt_2p53[ci]);
-                col_bufs[ci].push(sqlite_value_to_scalar(val));
-            }
-        }
-        types
-    };
-
-    let mut columns = Vec::with_capacity(num_cols);
-    for (ci, ty) in col_types.into_iter().enumerate() {
-        let mut scalars = core::mem::take(&mut col_bufs[ci]);
-        if ty == LogicalType::Float64 {
-            for s in &mut scalars {
-                if let ScalarValue::Int64(v) = *s {
-                    *s = ScalarValue::Float64(v as f64);
-                }
-            }
-        }
-        let col = ColumnVector::try_from_scalars(ty, &scalars).ok_or(SqliteError::OutOfMemory)?;
-        columns.push(col);
-    }
-
-    Ok(VectorBatch {
-        columns,
-        sel: None,
-        raw_len,
-        batch_seq,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    })
-}
-
-/// Builds a typed [`OwnedBatch`] from buffered SQLite rows, dynamically widening any column with
-/// mixed runtime storage classes so zero values are silently coerced to `0` or dropped.
-pub fn rows_to_owned_batch(
-    num_cols: usize,
-    rows: Vec<Vec<SqliteValue>>,
-    batch_seq: u64,
-) -> Result<OwnedBatch, SqliteError> {
-    rows_to_owned_batch_with_schema(num_cols, rows, batch_seq, None)
 }
 
 /// Scans `table` from an already-opened [`SqliteReader`] with optional DDL column `projection`

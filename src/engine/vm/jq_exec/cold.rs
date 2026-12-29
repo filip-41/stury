@@ -1050,7 +1050,6 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 Ok((self.exec_control_cold_op(instr, opt)?, false))
             }
             Op::Slice => Ok((self.exec_slice(pc, opt, missing)?, false)),
-            Op::SetField => Ok((self.exec_set_field(instr.imm32, dcfg)?, false)),
             Op::PathEnd => Ok((self.exec_path_end()?, false)),
             Op::GetPath => Ok((self.exec_getpath()?, false)),
             Op::SetPath => self.exec_setpath(),

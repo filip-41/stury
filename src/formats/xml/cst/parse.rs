@@ -122,6 +122,7 @@ pub(crate) mod sealed {
 /// Sealed ZST policy specializing [`XmlParser`] for either direct `TreeTape` or lossless `CstTree`.
 pub(crate) trait XmlModePolicy: sealed::Sealed + Sized {
     const FAST_PATH: bool;
+    const DEPTH_ERR: CstLimitError = CstLimitError::NodeLimitExceeded;
     type Sink;
     type AttrExtra;
     type FrameExtra: Copy;
@@ -307,7 +308,13 @@ impl<P: XmlModePolicy> XmlParser<P> {
             if rem.starts_with(b"<!--") {
                 let (s, e) = (self.cx.pos, scan_comment_end(src, self.cx.pos)?);
                 self.cx.pos = e;
-                P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Comment(s, e))?;
+                P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Comment(s, e)).inspect_err(
+                    |err| {
+                        if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                            self.cx.pos = s;
+                        }
+                    },
+                )?;
             } else if rem.starts_with(b"<?") {
                 self.parse_pi(false)?;
             } else if rem.starts_with(b"<!") {
@@ -331,7 +338,7 @@ impl<P: XmlModePolicy> XmlParser<P> {
 
     fn parse_start_tag(&mut self) -> Result<(), EE> {
         if self.cx.frames.len() >= self.max_depth {
-            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+            return Err(EE::Limit(P::DEPTH_ERR));
         }
         let (lt, ns_s) = (self.cx.pos, self.cx.pos + 1);
         let (ns_e, tag_col, tag_asc) = scan_name_end(P::bytes(&self.sink), ns_s)?;
@@ -506,7 +513,11 @@ impl<P: XmlModePolicy> XmlParser<P> {
             } else {
                 ContEv::Text(start, end, asc, amp_cr, ws)
             };
-            return P::content(&mut self.sink, &mut self.cx, ev);
+            return P::content(&mut self.sink, &mut self.cx, ev).inspect_err(|err| {
+                if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                    self.cx.pos = start;
+                }
+            });
         }
         match src.get(self.cx.pos + 1).copied() {
             Some(b'/') => self.parse_close_tag(),
@@ -527,14 +538,26 @@ impl<P: XmlModePolicy> XmlParser<P> {
         let (s, src) = (self.cx.pos, P::bytes(&self.sink));
         if src[s..].starts_with(b"<!--") {
             let e = scan_comment_end(src, s)?;
-            self.cx.pos = e;
             P::content(&mut self.sink, &mut self.cx, ContEv::Break)?;
-            return P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Comment(s, e));
+            self.cx.pos = e;
+            return P::doc(&mut self.sink, &mut self.cx.pos, DocEv::Comment(s, e)).inspect_err(
+                |err| {
+                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                        self.cx.pos = s;
+                    }
+                },
+            );
         }
         if src[s..].starts_with(b"<![CDATA[") {
             let e = find_cdata_end(src, s + 9)?;
             self.cx.pos = e;
-            return P::content(&mut self.sink, &mut self.cx, ContEv::Cdata(s, e));
+            return P::content(&mut self.sink, &mut self.cx, ContEv::Cdata(s, e)).inspect_err(
+                |err| {
+                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                        self.cx.pos = s;
+                    }
+                },
+            );
         }
         Err(EE::SyntaxError)
     }
@@ -703,7 +726,13 @@ impl XmlModePolicy for CstPolicy {
             DocEv::Decl(lo, hi) => {
                 s.trail.clear();
                 scan_trailing::<Self>(s, pos)?;
-                return s.leaf(SK::XML_PI, TK::DIRECTIVE, (lo, hi), true);
+                return s
+                    .leaf(SK::XML_PI, TK::DIRECTIVE, (lo, hi), true)
+                    .inspect_err(|err| {
+                        if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                            *pos = lo;
+                        }
+                    });
             }
             DocEv::NoDecl => {}
             DocEv::End(p) => {
@@ -719,7 +748,13 @@ impl XmlModePolicy for CstPolicy {
                 if !pres {
                     scan_trailing::<Self>(s, pos)?;
                 }
-                return s.leaf(SK::XML_PI, TK::PI, (lo, hi), true);
+                return s
+                    .leaf(SK::XML_PI, TK::PI, (lo, hi), true)
+                    .inspect_err(|err| {
+                        if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                            *pos = lo;
+                        }
+                    });
             }
         }
         Ok(())
@@ -768,64 +803,73 @@ impl XmlModePolicy for CstPolicy {
         if !h.bit(TH_APRES) {
             scan_trailing::<Self>(s, &mut cx.pos)?;
         }
-        let is_empty = h.bit(TH_EMPTY);
-        let ef = if h.bit(TH_EPRES) {
-            NF::XML_SPACE_PRESERVE
-        } else {
-            0
-        };
-        let tk = if is_empty {
-            SK::XML_EMPTY_TAG
-        } else {
-            SK::XML_OPEN_TAG
-        };
-        s.b.start_node(SK::XML_ELEMENT, ef, 0)?;
-        s.b.start_node(tk, 0, 0)?;
-        s.tok_lead(TK::PUNCT, (h.lt, h.lt + 1))?;
-        s.tok(TK::IDENT, 0, h.name, &[], &[])?;
-        for &(nm, _, _, (ld, el, eq, et, raw, sq)) in &cx.attrs {
-            s.b.start_node(SK::XML_ATTR, 0, 0)?;
-            let a = &s.attr_tr;
-            s.b.push_token(
-                TK::IDENT,
-                0,
-                SpanRef::source(nm.0, nm.1 - nm.0)?,
-                &a[ld.0..ld.1],
-                &[],
-            )?;
+        let res = (|| -> Result<(), EE> {
+            let is_empty = h.bit(TH_EMPTY);
+            let ef = if h.bit(TH_EPRES) {
+                NF::XML_SPACE_PRESERVE
+            } else {
+                0
+            };
+            let tk = if is_empty {
+                SK::XML_EMPTY_TAG
+            } else {
+                SK::XML_OPEN_TAG
+            };
+            s.b.start_node(SK::XML_ELEMENT, ef, 0)?;
+            s.b.start_node(tk, 0, 0)?;
+            s.tok_lead(TK::PUNCT, (h.lt, h.lt + 1))?;
+            s.tok(TK::IDENT, 0, h.name, &[], &[])?;
+            for &(nm, _, _, (ld, el, eq, et, raw, sq)) in &cx.attrs {
+                s.b.start_node(SK::XML_ATTR, 0, 0)?;
+                let a = &s.attr_tr;
+                s.b.push_token(
+                    TK::IDENT,
+                    0,
+                    SpanRef::source(nm.0, nm.1 - nm.0)?,
+                    &a[ld.0..ld.1],
+                    &[],
+                )?;
+                s.b.push_token(
+                    TK::PUNCT,
+                    0,
+                    SpanRef::source(eq, 1)?,
+                    &a[el.0..el.1],
+                    &a[et.0..et.1],
+                )?;
+                let qf = if sq {
+                    TF::SINGLE_QUOTED
+                } else {
+                    TF::DOUBLE_QUOTED
+                };
+                s.tok(TK::STRING, qf, raw, &[], &[])?;
+                s.b.finish_node()?;
+            }
+            let cl = 1 + usize::from(is_empty);
             s.b.push_token(
                 TK::PUNCT,
                 0,
-                SpanRef::source(eq, 1)?,
-                &a[el.0..el.1],
-                &a[et.0..et.1],
+                SpanRef::source(h.close, cl)?,
+                &s.gt_lead,
+                &s.trail,
             )?;
-            let qf = if sq {
-                TF::SINGLE_QUOTED
+            s.gt_lead.clear();
+            s.trail.clear();
+            s.b.finish_node()?;
+            if is_empty {
+                s.b.finish_node()?;
+                if h.bit(TH_XMLNS | TH_COL) {
+                    cx.ns.pop();
+                }
             } else {
-                TF::DOUBLE_QUOTED
-            };
-            s.tok(TK::STRING, qf, raw, &[], &[])?;
-            s.b.finish_node()?;
-        }
-        let cl = 1 + usize::from(is_empty);
-        s.b.push_token(
-            TK::PUNCT,
-            0,
-            SpanRef::source(h.close, cl)?,
-            &s.gt_lead,
-            &s.trail,
-        )?;
-        s.gt_lead.clear();
-        s.trail.clear();
-        s.b.finish_node()?;
-        if is_empty {
-            s.b.finish_node()?;
-            if h.bit(TH_XMLNS | TH_COL) {
-                cx.ns.pop();
+                cx.frames.push((h.name, h.bit(TH_EPRES), false));
             }
-        } else {
-            cx.frames.push((h.name, h.bit(TH_EPRES), false));
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                cx.pos = h.lt;
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -874,17 +918,26 @@ impl XmlModePolicy for CstPolicy {
         if !cx.frames.last().is_some_and(|f| f.1) {
             scan_trailing::<Self>(s, &mut cx.pos)?;
         }
-        s.b.start_node(SK::XML_CLOSE_TAG, 0, 0)?;
-        s.tok_lead(TK::PUNCT, (open, open + 2))?;
-        s.tok(TK::IDENT, 0, nm, &[], &[])?;
-        let gl = if had_ws { s.gt_lead.as_slice() } else { &[] };
-        s.b.push_token(TK::PUNCT, 0, SpanRef::source(gt, 1)?, gl, &s.trail)?;
-        if had_ws {
-            s.gt_lead.clear();
+        let res = (|| -> Result<(), EE> {
+            s.b.start_node(SK::XML_CLOSE_TAG, 0, 0)?;
+            s.tok_lead(TK::PUNCT, (open, open + 2))?;
+            s.tok(TK::IDENT, 0, nm, &[], &[])?;
+            let gl = if had_ws { s.gt_lead.as_slice() } else { &[] };
+            s.b.push_token(TK::PUNCT, 0, SpanRef::source(gt, 1)?, gl, &s.trail)?;
+            if had_ws {
+                s.gt_lead.clear();
+            }
+            s.trail.clear();
+            s.b.finish_node()?;
+            s.b.finish_node()?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                cx.pos = open;
+            }
+            return Err(err);
         }
-        s.trail.clear();
-        s.b.finish_node()?;
-        s.b.finish_node()?;
         Ok(())
     }
 }

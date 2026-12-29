@@ -3976,9 +3976,8 @@ impl ExecState<'_> {
                         .get(&k)
                         .is_none_or(|prev| ord_row(prev) != ord_row(&r))
                     {
-                        let kb = core::mem::size_of::<Vec<OrdScalar>>().saturating_add(
-                            k.iter().map(|o| estimate_scalar_bytes(&o.0)).sum::<usize>(),
-                        );
+                        let kb = core::mem::size_of::<Vec<OrdScalar>>()
+                            .saturating_add(k.iter().map(|o| o.0.heap_size()).sum::<usize>());
                         if let Some(old) = state_map.insert(k, r.clone()) {
                             retained = retained
                                 .saturating_sub(estimate_row_bytes(&old))
@@ -4515,7 +4514,7 @@ impl ExecState<'_> {
                 if let Some(&pidx) = pivot_idx.get(&OrdScalar(r[g_len].clone())) {
                     for ai in 0..aggs.len() {
                         let val = r[g_len + 1 + ai].clone();
-                        let vbytes = estimate_scalar_bytes(&val);
+                        let vbytes = val.heap_size();
                         if vbytes > core::mem::size_of::<ScalarValue>() {
                             grouped_bytes = grouped_bytes.saturating_add(vbytes);
                             grouped_res.set_usage(grouped_bytes)?;
@@ -4534,23 +4533,9 @@ impl ExecState<'_> {
     }
 }
 
-fn estimate_scalar_bytes(v: &ScalarValue) -> usize {
-    core::mem::size_of::<ScalarValue>()
-        + match v {
-            ScalarValue::Utf8(s) => s.len(),
-            ScalarValue::Binary(b) => b.len(),
-            ScalarValue::List(xs) => xs.iter().map(estimate_scalar_bytes).sum(),
-            ScalarValue::Struct(fs) => fs
-                .iter()
-                .map(|(k, v)| k.len() + estimate_scalar_bytes(v))
-                .sum(),
-            _ => 0,
-        }
-}
-
 fn estimate_row_bytes(row: &[ScalarValue]) -> usize {
     core::mem::size_of::<Vec<ScalarValue>>()
-        .saturating_add(row.iter().map(estimate_scalar_bytes).sum::<usize>())
+        .saturating_add(row.iter().map(ScalarValue::heap_size).sum::<usize>())
 }
 
 #[inline]

@@ -129,12 +129,11 @@ pub(crate) enum RegularReadErr {
     TooLarge,
 }
 
-pub(crate) fn read_regular_file_capped(
-    path: &Path,
+pub(crate) fn read_open_file_capped_with_meta(
+    f: File,
+    meta: &fs::Metadata,
     max_bytes: u64,
 ) -> Result<Vec<u8>, RegularReadErr> {
-    let f = File::open(path).map_err(|e| RegularReadErr::Io("open", e))?;
-    let meta = f.metadata().map_err(|e| RegularReadErr::Io("stat", e))?;
     if !meta.is_file() {
         return Err(RegularReadErr::NotRegular);
     }
@@ -150,6 +149,15 @@ pub(crate) fn read_regular_file_capped(
     } else {
         Ok(buf)
     }
+}
+
+pub(crate) fn read_regular_file_capped(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, RegularReadErr> {
+    let f = File::open(path).map_err(|e| RegularReadErr::Io("open", e))?;
+    let meta = f.metadata().map_err(|e| RegularReadErr::Io("stat", e))?;
+    read_open_file_capped_with_meta(f, &meta, max_bytes)
 }
 
 pub(crate) struct ByteReadToStd<R>(pub(crate) R);

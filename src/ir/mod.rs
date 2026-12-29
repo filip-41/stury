@@ -91,8 +91,8 @@ pub(crate) use expr::{
 pub use plan::{
     AggOp, AggregateSpec, AsofCmp, AsofSpec, AsofTolerance, DynamicFilterPushdown, FrameBound,
     FrameExclude, FrameInterval, FrameKind, GenerateSeriesSpec, JoinKind, JoinSpec, NullTreatment,
-    PlanArena, PlanId, PlanNode, PlanOp, RangeJoinSpec, ScanSourceId, SetOpKind, SortKey,
-    WindowFrame, WindowOp, WindowSpec,
+    OrderKeyCategory, PlanArena, PlanId, PlanNode, PlanOp, RangeJoinSpec, ScanSourceId, SetOpKind,
+    SortKey, WindowFrame, WindowOp, WindowSpec, validate_order_key_types,
 };
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.

@@ -51,67 +51,9 @@ pub(crate) fn format_decimal128_str(value: i128, scale: i8) -> alloc::string::St
     out
 }
 
-/// Rescales `val * 10^(-src_scale)` to `dst_scale` (truncating toward zero when reducing scale),
-/// returning `None` on signed `i128` overflow.
-#[inline]
-#[must_use]
-pub(crate) fn rescale_decimal128_checked(val: i128, src_scale: i8, dst_scale: i8) -> Option<i128> {
-    let diff = i32::from(dst_scale) - i32::from(src_scale);
-    if diff == 0 || val == 0 {
-        Some(val)
-    } else if diff > 0 {
-        10i128
-            .checked_pow(diff as u32)
-            .and_then(|f| val.checked_mul(f))
-    } else {
-        Some(10i128.checked_pow((-diff) as u32).map_or(0, |f| val / f))
-    }
-}
-
-/// Converts a scaled 128-bit decimal (`unscaled * 10^-scale`) to `f64`.
-#[inline]
-#[must_use]
-pub(crate) fn decimal_to_f64(unscaled: i128, scale: i8) -> f64 {
-    decimal_to_f64_wide(unscaled, i32::from(scale))
-}
-
-/// Converts a scaled 128-bit decimal with arbitrary `i32` scale to `f64`, stepping in chunks
-/// of `<= 300` so `|scale| > 308` avoids premature `10^scale` overflow/underflow to `NaN`/`0.0`.
-#[inline]
-#[must_use]
-pub(crate) fn decimal_to_f64_wide(unscaled: i128, scale: i32) -> f64 {
-    if unscaled == 0 {
-        return 0.0;
-    }
-    if scale == 0 {
-        return unscaled as f64;
-    }
-    let (mut val, mut rem) = (unscaled as f64, scale.unsigned_abs());
-    while rem > 0 {
-        let mut exp = rem.min(300);
-        let (mut factor, mut base) = (1.0f64, 10.0f64);
-        while exp > 0 {
-            if (exp & 1) != 0 {
-                factor *= base;
-            }
-            base *= base;
-            exp >>= 1;
-        }
-        if scale > 0 {
-            val /= factor;
-            if val == 0.0 {
-                return 0.0;
-            }
-        } else {
-            val *= factor;
-            if !val.is_finite() {
-                return val;
-            }
-        }
-        rem -= rem.min(300);
-    }
-    val
-}
+#[cfg(test)]
+pub(crate) use crate::model::decimal::decimal_to_f64_wide;
+pub(crate) use crate::model::decimal::{decimal_to_f64, rescale_decimal128_checked};
 
 /// Maps an `f64` to an order-preserving `u64` key under `mode`:
 /// - `CmpMode::Sql3vl`: `-inf < finite < +inf < NaN` (matching DuckDB/PostgreSQL and `MIN`/`MAX`).

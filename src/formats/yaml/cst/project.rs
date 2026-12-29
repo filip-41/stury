@@ -540,6 +540,7 @@ enum ProjKind {
 
 #[cfg_attr(not(feature = "cst"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "cst"), allow(dead_code))]
 enum ProvCtx {
     Direct,
     Alias(u32, u32),
@@ -671,6 +672,7 @@ trait YamlBackend<'a>: Sized {
     type Tree: Copy;
     type ScalarMeta;
     const HAS_FACTS: bool = false;
+    const DEPTH_ERR: CstLimitError = CstLimitError::NodeLimitExceeded;
 
     fn tree(&self) -> Self::Tree;
     fn hash_seed(&self) -> u64;
@@ -779,7 +781,11 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
 
     #[inline(always)]
     fn enter_depth(&mut self) -> Result<(), EE> {
-        charge_budget(&mut self.depth, 1, self.limits.max_depth)
+        if self.depth >= self.limits.max_depth {
+            return Err(EE::Limit(B::DEPTH_ERR));
+        }
+        self.depth += 1;
+        Ok(())
     }
     #[inline(always)]
     fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), EE> {
@@ -2186,6 +2192,7 @@ struct TapePolicy<'a, 'f>(core::marker::PhantomData<(&'a [u8], &'f mut ())>);
 
 impl<'a: 'f, 'f> YamlModePolicy for TapePolicy<'a, 'f> {
     const COLLECT_TRIVIA: bool = false;
+    const DEPTH_ERR: CstLimitError = CstLimitError::DepthExceeded;
     type Sink = FastDocSink<'a, 'f>;
     type NodeRef = u32;
     super::parse::impl_fast_props_policy!();
@@ -2376,6 +2383,7 @@ impl<'a, 'd> FastBackend<'a, 'd> {
 impl<'a, 'd> YamlBackend<'a> for FastBackend<'a, 'd> {
     type Tree = &'d FastDoc<'a>;
     type ScalarMeta = ();
+    const DEPTH_ERR: CstLimitError = CstLimitError::DepthExceeded;
 
     #[inline(always)]
     fn tree(&self) -> Self::Tree {
@@ -3187,6 +3195,7 @@ struct DirectTapePolicy<'a, 'f>(core::marker::PhantomData<(&'a [u8], &'f mut ())
 
 impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
     const COLLECT_TRIVIA: bool = false;
+    const DEPTH_ERR: CstLimitError = CstLimitError::DepthExceeded;
     type Sink = DirectTapeSink<'a, 'f>;
     type NodeRef = ();
     super::parse::impl_fast_props_policy!();
@@ -3911,9 +3920,32 @@ mod zero_cst_tests {
         }
         let deep = b"a:\n  b:\n    c: 1\n";
         assert!(validate_yaml_with_depth(deep, 3).is_ok());
-        assert!(validate_yaml_with_depth(deep, 2).is_err());
+        assert_eq!(
+            validate_yaml_with_depth(deep, 2).unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
         assert!(parse_yaml_to_tape_with_depth(deep, 3, DuplicateKeyPolicy::Last).is_ok());
-        assert!(parse_yaml_to_tape_with_depth(deep, 2, DuplicateKeyPolicy::Last).is_err());
+        assert_eq!(
+            parse_yaml_to_tape_with_depth(deep, 2, DuplicateKeyPolicy::Last).unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
+        assert_eq!(
+            for_each_yaml_doc_tape::<EE>(deep, 2, DuplicateKeyPolicy::Last, |_| Ok(()))
+                .unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
+        // Alias expansion that exceeds max_depth in FastBackend also reports DepthExceeded.
+        let alias_deep = b"x: &x\n  b: 1\nc:\n  d: *x\n";
+        assert!(parse_yaml_to_tape_with_depth(alias_deep, 3, DuplicateKeyPolicy::Last).is_ok());
+        assert_eq!(
+            parse_yaml_to_tape_with_depth(alias_deep, 2, DuplicateKeyPolicy::Last).unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
+        assert_eq!(
+            for_each_yaml_doc_tape::<EE>(alias_deep, 2, DuplicateKeyPolicy::Last, |_| Ok(()))
+                .unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
     }
 
     #[test]

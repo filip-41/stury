@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteWrite, IoError};
-#[cfg(feature = "fmt-json")]
 use crate::model::DocElemRoots;
 #[cfg(any(
     feature = "fmt-json",
@@ -455,6 +454,59 @@ pub(crate) fn write_date32_bytes<S: AsciiSink>(days: i32, out: &mut S) {
 #[allow(dead_code)]
 pub(crate) fn format_date32(days: i32, out: &mut String) {
     write_date32_bytes(days, out);
+}
+
+/// Appends ISO-8601 `YYYY-MM-DD<sep>HH:MM:SS[.frac]` for UTC microseconds, stripping trailing zeros.
+pub(crate) fn format_timestamp_us_sep(us: i64, sep: u8, out: &mut String) {
+    let (days, rem_us) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
+    let (secs, sub_us) = (rem_us / 1_000_000, rem_us % 1_000_000);
+    let mut sb = StackFmtBuf::<48>::new();
+    let (y, mo, d) = civil_from_days_i64(days);
+    put_ymd_buf(y, mo, d, &mut sb);
+    let mut hms = [sep, 0, 0, b':', 0, 0, b':', 0, 0];
+    put_pair((secs / 3600) as usize, &mut hms, 1);
+    put_pair(((secs % 3600) / 60) as usize, &mut hms, 4);
+    put_pair((secs % 60) as usize, &mut hms, 7);
+    sb.ext(&hms);
+    if sub_us > 0 {
+        sb.push(b'.');
+        let mut d8 = [0u8; 8];
+        put_8digits_jeaiii(sub_us as u32, &mut d8, 0);
+        let mut end = 8usize;
+        while end > 3 && d8[end - 1] == b'0' {
+            end -= 1;
+        }
+        sb.ext(&d8[2..end]);
+    }
+    out.extend_ascii(sb.as_slice());
+}
+
+/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.sub_ns:09]` for nanosecond epoch timestamps (zero `Z`).
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+pub(crate) fn format_timestamp_ns_fixed(ns: i128, out: &mut String) {
+    let secs = ns.div_euclid(1_000_000_000);
+    let sub_ns = ns.rem_euclid(1_000_000_000) as u32;
+    let days_wide = secs.div_euclid(86_400);
+    let days = i64::try_from(days_wide).unwrap_or(if days_wide < 0 { i64::MIN } else { i64::MAX });
+    let sod = secs.rem_euclid(86_400) as u32;
+    let mut sb = StackFmtBuf::<48>::new();
+    let (y, mo, d) = civil_from_days_i64(days);
+    put_ymd_buf(y, mo, d, &mut sb);
+    let mut hms = [b'T', 0, 0, b':', 0, 0, b':', 0, 0];
+    put_pair((sod / 3600) as usize, &mut hms, 1);
+    put_pair(((sod % 3600) / 60) as usize, &mut hms, 4);
+    put_pair((sod % 60) as usize, &mut hms, 7);
+    sb.ext(&hms);
+    if sub_ns > 0 {
+        sb.push(b'.');
+        let hi = sub_ns / 100_000_000;
+        let mut d8 = [0u8; 8];
+        put_8digits_jeaiii(sub_ns - hi * 100_000_000, &mut d8, 0);
+        sb.push(b'0' + hi as u8);
+        sb.ext(&d8);
+    }
+    out.extend_ascii(sb.as_slice());
 }
 
 #[inline(never)]

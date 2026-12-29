@@ -40,7 +40,6 @@ mod vector;
 
 #[cfg(feature = "__columnar")]
 use alloc::boxed::Box;
-#[cfg(feature = "__columnar")]
 use alloc::sync::Arc;
 #[cfg(feature = "__columnar")]
 use alloc::vec::Vec;
@@ -133,6 +132,118 @@ pub trait BudgetAccount: Send + Sync {
 
     /// Releases `bytes` previously reserved for a [`TrackedBuf`].
     fn release(&self, bytes: usize);
+}
+
+/// RAII reservation guard charging temporary decode/scan buffers to an optional [`BudgetAccount`].
+pub struct BudgetLease {
+    acct: Option<Arc<dyn BudgetAccount>>,
+    bytes: usize,
+}
+
+impl BudgetLease {
+    /// Creates an empty lease attached to `acct` without reserving any bytes yet.
+    #[inline]
+    #[must_use]
+    pub fn new(acct: Option<&Arc<dyn BudgetAccount>>) -> Self {
+        Self {
+            acct: acct.map(Arc::clone),
+            bytes: 0,
+        }
+    }
+
+    /// Creates a lease and immediately reserves `bytes`, returning `None` if the budget rejects it.
+    #[inline]
+    pub fn try_acquire(acct: Option<&Arc<dyn BudgetAccount>>, bytes: usize) -> Option<Self> {
+        let mut lease = Self::new(acct);
+        lease.try_grow(bytes).then_some(lease)
+    }
+
+    /// Atomically reserves an additional `add` bytes, returning `false` if the budget rejects it.
+    #[inline]
+    #[must_use]
+    pub fn try_grow(&mut self, add: usize) -> bool {
+        if add == 0 {
+            return true;
+        }
+        if let Some(ref a) = self.acct {
+            if !a.try_reserve(add) {
+                return false;
+            }
+            self.bytes = self.bytes.saturating_add(add);
+        }
+        true
+    }
+
+    /// Ensures the tracked high-water mark `*hwm` is at least `need`, reserving only the delta.
+    #[inline]
+    #[must_use]
+    pub fn try_ensure_hwm(&mut self, hwm: &mut usize, need: usize) -> bool {
+        if need > *hwm {
+            if !self.try_grow(need - *hwm) {
+                return false;
+            }
+            *hwm = need;
+        }
+        true
+    }
+
+    /// Returns the number of bytes currently held by this lease.
+    #[inline]
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Adjusts this lease's reservation to match `actual`, releasing any excess immediately or
+    /// reserving the delta. Returns `false` (leaving the existing reservation intact) if growing
+    /// fails.
+    #[inline]
+    #[must_use]
+    pub fn try_reconcile(&mut self, actual: usize) -> bool {
+        let Some(ref a) = self.acct else {
+            self.bytes = actual;
+            return true;
+        };
+        if actual < self.bytes {
+            a.release(self.bytes - actual);
+            self.bytes = actual;
+            true
+        } else if actual > self.bytes {
+            let extra = actual - self.bytes;
+            if !a.try_reserve(extra) {
+                return false;
+            }
+            self.bytes = actual;
+            true
+        } else {
+            true
+        }
+    }
+
+    /// Transfers `data` and this lease's reservation into a [`BufferBacking`], building
+    /// [`TrackedBuf`] before disarming so any unwind releases the reservation exactly once.
+    #[cfg(feature = "__columnar")]
+    #[inline]
+    pub(crate) fn into_backing(mut self, data: Vec<u8>) -> BufferBacking<'static> {
+        let bytes = core::mem::take(&mut self.bytes);
+        if let Some(acct) = self.acct.take()
+            && bytes > 0
+        {
+            BufferBacking::from_tracked(Arc::new(TrackedBuf::with_budget(data, bytes, acct)))
+        } else {
+            BufferBacking::from_vec(data)
+        }
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        if let Some(ref a) = self.acct
+            && self.bytes > 0
+        {
+            a.release(self.bytes);
+        }
+    }
 }
 
 /// Policy governing how fixed-schema stream exporters (e.g. Arrow C-Data `ArrowArrayStream` and

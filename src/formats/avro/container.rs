@@ -44,51 +44,28 @@ pub struct AvroFileMeta {
 }
 
 /// RAII reservation helper charging temporary Avro buffers to an optional [`BudgetAccount`].
-pub(crate) struct BudgetLease {
-    acct: Option<Arc<dyn BudgetAccount>>,
-    bytes: usize,
-}
+pub(crate) struct BudgetLease(crate::model::columnar::BudgetLease);
 
 impl BudgetLease {
     #[inline]
     pub(crate) fn new(acct: Option<&Arc<dyn BudgetAccount>>) -> Self {
-        Self {
-            acct: acct.map(Arc::clone),
-            bytes: 0,
-        }
+        Self(crate::model::columnar::BudgetLease::new(acct))
     }
 
     #[inline]
     pub(crate) fn grow(&mut self, add: usize) -> Result<(), AvroError> {
-        if add == 0 {
-            return Ok(());
-        }
-        if let Some(ref a) = self.acct {
-            if !a.try_reserve(add) {
-                return Err(AvroError::OutOfMemory);
-            }
-            self.bytes = self.bytes.saturating_add(add);
-        }
-        Ok(())
+        self.0
+            .try_grow(add)
+            .then_some(())
+            .ok_or(AvroError::OutOfMemory)
     }
 
     #[inline]
     pub(crate) fn ensure_hwm(&mut self, hwm: &mut usize, need: usize) -> Result<(), AvroError> {
-        if need > *hwm {
-            self.grow(need - *hwm)?;
-            *hwm = need;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for BudgetLease {
-    fn drop(&mut self) {
-        if let Some(ref a) = self.acct
-            && self.bytes > 0
-        {
-            a.release(self.bytes);
-        }
+        self.0
+            .try_ensure_hwm(hwm, need)
+            .then_some(())
+            .ok_or(AvroError::OutOfMemory)
     }
 }
 

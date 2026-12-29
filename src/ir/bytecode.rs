@@ -270,10 +270,6 @@ pub enum JqExitCode {
     Ok = 0,
     /// `1`: `--exit-status` last output was `false` or `null`.
     FalseOrNull = 1,
-    /// `2`: CLI usage / system error.
-    Usage = 2,
-    /// `3`: compile / syntax / module error.
-    Compile = 3,
     /// `4`: `--exit-status` produced no output.
     NoOutput = 4,
     /// `5`: runtime evaluation error (or uncaught `error(...)` / `halt_error`).
@@ -302,7 +298,6 @@ pub enum Op {
     Add = 5,
     Gt = 6,
     Select = 7,
-    SetField = 8,
     Dup = 9,
     Jump = 10,
     Ret = 11,
@@ -333,7 +328,6 @@ pub enum Op {
     Slice = 36,
     JqIter = 37,
     FactStep = 38,
-    CheckPath = 39,
     SetPath = 40,
     DelPaths = 41,
     GetPath = 42,
@@ -658,7 +652,7 @@ pub struct JqProgram {
     pub code: Vec<Instr>,
     /// Constant pool indexed by [`Op::PushConst`].
     pub consts: Vec<ScalarValue>,
-    /// String constant pool indexed by [`Op::Field`], [`Op::SetField`], [`Op::PushBigInt`],
+    /// String constant pool indexed by [`Op::Field`], [`Op::PushBigInt`],
     /// [`Op::FactStep`], [`Op::Throw`], and [`Op::CallBuiltin`].
     pub key_consts: Vec<String>,
     /// Evaluation dialect governing arithmetic, truthiness, and comparisons.

@@ -34,8 +34,7 @@ pub use btree::{
 };
 pub use columnar::{
     SqliteBatchBuilder, SqliteTableBatches, affinity_default_type, read_sqlite_batches,
-    read_sqlite_batches_projected, rows_to_owned_batch, rows_to_owned_batch_with_schema,
-    sqlite_column_stream_type, table_stream_schema, widen_sqlite_type,
+    read_sqlite_batches_projected, sqlite_column_stream_type, table_stream_schema,
 };
 use header::SQLITE_HEADER_LEN;
 pub use header::{SQLITE_MAGIC, SqliteEncoding, SqliteHeader};

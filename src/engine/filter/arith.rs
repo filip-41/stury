@@ -284,7 +284,7 @@ impl BinCtx<'_, '_, '_> {
         }
         let mul = u32::try_from(shift)
             .ok()
-            .and_then(|e| 10i128.checked_pow(e));
+            .and_then(crate::model::decimal::pow10_i128);
         for (i, slot) in out.iter_mut().enumerate() {
             let active = !self.policy.is_error(i)
                 && if jq_add {

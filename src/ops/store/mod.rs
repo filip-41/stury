@@ -363,13 +363,16 @@ pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Opt
         if val == 0 {
             0
         } else {
-            val.checked_mul(10i128.checked_pow(u32::try_from(diff).ok()?)?)?
+            val.checked_mul(crate::model::decimal::pow10_i128(
+                u32::try_from(diff).ok()?,
+            )?)?
         }
     } else {
-        let f = 10i128.checked_pow(u32::try_from(-diff).ok()?)?;
+        let f = crate::model::decimal::pow10_i128(u32::try_from(-diff).ok()?)?;
         (val % f == 0).then_some(val / f)?
     };
-    (scaled.unsigned_abs() < 10u128.pow(u32::from(prec))).then_some(ScalarValue::Decimal128 {
+    let limit = crate::model::decimal::pow10_i128(u32::from(prec))? as u128;
+    (scaled.unsigned_abs() < limit).then_some(ScalarValue::Decimal128 {
         value: scaled,
         precision: prec,
         scale: dst_scale,

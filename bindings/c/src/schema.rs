@@ -6,14 +6,14 @@ use stury::FormatId;
 use stury::host::{CancelToken, InlineExecutor, NeverCancel};
 use stury::model::columnar::ScalarValue;
 use stury::ops::schema::{
-    CodegenOptions, CodegenTarget, CompatMode, CompatVerdict, EmptyResolver, InferOptions,
-    SchemaDialect, SchemaDoc, SchemaLoadOptions, SubsumptionOptions, SubsumptionVerdict,
-    ValidateOptions, ValidateScratch, analyze_impact, codegen_emit, infer_batches, infer_json,
-    infer_ndjson_two_pass, infer_tape, is_subschema, load_schema, validate_batch_named,
-    validate_json_bytes, validate_tape, validate_xml_bytes,
+    CodegenOptions, CodegenTarget, CompatMode, EmptyResolver, InferOptions, SchemaDialect,
+    SchemaDoc, SchemaLoadOptions, SubsumptionOptions, ValidateOptions, ValidateScratch,
+    analyze_impact, codegen_emit, infer_batches, infer_json, infer_ndjson_two_pass, infer_tape,
+    is_subschema, load_schema, validate_batch_named, validate_json_bytes, validate_tape,
+    validate_xml_bytes,
 };
 
-use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_json_out, write_out};
+use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_out};
 use crate::error::{
     FfiError, PoisonableHandle, STURY_ERR_CANCELLED, STURY_ERR_SCHEMA_INVALID, SturyErr,
 };
@@ -21,7 +21,7 @@ use crate::ops::{
     is_tabular_format, resolve_format, scalar_to_json_bytes, table_source_from_bytes,
     with_parsed_tape,
 };
-use crate::{ffi_free_fn, ffi_guard, impl_poisonable, sv_obj};
+use crate::{ffi_free_fn, ffi_guard, impl_poisonable};
 
 /// Schema dialect selector for [`stury_schema_compile`].
 pub type SturySchemaDialect = u32;
@@ -345,49 +345,19 @@ pub unsafe extern "C" fn stury_schema_diff(
                 "new_schema poisoned",
             ));
         }
-        let (compat, mstr) = match mode {
-            STURY_COMPAT_BACKWARD => (CompatMode::Backward, "backward"),
-            STURY_COMPAT_FORWARD => (CompatMode::Forward, "forward"),
-            STURY_COMPAT_FULL => (CompatMode::Full, "full"),
+        let compat = match mode {
+            STURY_COMPAT_BACKWARD => CompatMode::Backward,
+            STURY_COMPAT_FORWARD => CompatMode::Forward,
+            STURY_COMPAT_FULL => CompatMode::Full,
             o => return Err(FfiError::invalid_arg(format!("unknown compat mode {o}"))),
         };
         let sub = SubsumptionOptions::default();
         let rep = analyze_impact(&old_s.doc, &new_s.doc, compat, &sub);
-        let vs = |v: CompatVerdict| match v {
-            CompatVerdict::Compatible => "compatible",
-            CompatVerdict::ReviewRequired => "review_required",
-            CompatVerdict::Breaking => "breaking",
-        };
-        let findings: Vec<_> = rep
-            .findings
-            .iter()
-            .map(|f| {
-                let ScalarValue::Struct(mut fs) = sv_obj!(
-                    "pointer" => f.pointer.as_str(), "change_kind" => f.change_kind.as_str(),
-                    "classification" => vs(f.classification), "summary" => f.summary.as_str()
-                ) else {
-                    unreachable!()
-                };
-                if let SubsumptionVerdict::No(ce) = &f.verdict {
-                    for (k, v) in [
-                        ("witness", &ce.witness_json),
-                        ("violated_rule", &ce.violated_rule),
-                        ("failing_path", &ce.failing_path),
-                    ] {
-                        fs.push((k.into(), ScalarValue::Utf8(v.clone())));
-                    }
-                }
-                ScalarValue::Struct(fs)
-            })
-            .collect();
-        let obj = sv_obj!(
-            "mode" => mstr, "verdict" => vs(rep.verdict),
-            "backward" => is_subschema(&old_s.doc, &new_s.doc, &sub).is_yes(),
-            "forward" => is_subschema(&new_s.doc, &old_s.doc, &sub).is_yes(),
-            "requires_data_scan" => rep.migration.requires_data_scan, "findings" => findings
-        );
+        let bwd = is_subschema(&old_s.doc, &new_s.doc, &sub).is_yes();
+        let fwd = is_subschema(&new_s.doc, &old_s.doc, &sub).is_yes();
+        let bytes = rep.to_json_string(Some((bwd, fwd))).into_bytes();
         // SAFETY: `out_json` validated non-NULL above.
-        unsafe { write_json_out(out_json, &obj, "out_json") }
+        unsafe { write_out(out_json, SturyBytes::from_vec(bytes), "out_json") }
     })
 }
 

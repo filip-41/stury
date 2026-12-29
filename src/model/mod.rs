@@ -7,6 +7,7 @@ pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;
 pub mod datetime;
+pub mod decimal;
 pub mod diag;
 pub(crate) mod dtoa;
 #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]

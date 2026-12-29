@@ -94,7 +94,9 @@ impl XmlReadOptions {
 /// and optional [`TreeFacts`] without building a CST, enforcing [`MAX_XML_DEPTH`].
 ///
 /// Produces identical tape nodes, namespace scopes, semantic facts, and error verdicts as
-/// [`super::cst::parse_xml_cst`] followed by [`super::cst::project_xml_tape`].
+/// [`super::cst::parse_xml_cst`] followed by [`super::cst::project_xml_tape`], except that
+/// depth overflow returns [`CstLimitError::DepthExceeded`] (whereas `parse_xml_cst` keeps
+/// [`CstLimitError::NodeLimitExceeded`]).
 pub fn parse_xml_to_tape(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
     parse_xml_tape_with_options(src, &XmlReadOptions::default())
 }
@@ -153,13 +155,30 @@ pub(crate) fn parse_xml_to_tape_with_depth_offset(
     src: &[u8],
     max_depth: usize,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>), (EE, usize)> {
-    let mut sink = TapeSink::with_capacity(src, (src.len() >> 4).min(32_768));
+    parse_xml_to_tape_with_limits_offset(src, max_depth, None)
+}
+
+/// Parses UTF-8 XML 1.0 + Namespaces `src` directly into a [`TreeTape`] and optional
+/// [`TreeFacts`] without building a CST, enforcing both `max_depth` and an optional `max_nodes`
+/// cap during parsing, returning the failing byte offset alongside any error.
+pub(crate) fn parse_xml_to_tape_with_limits_offset(
+    src: &[u8],
+    max_depth: usize,
+    max_nodes: Option<usize>,
+) -> Result<(TreeTape<'_>, Option<TreeFacts>), (EE, usize)> {
+    let mut sink = match max_nodes {
+        Some(limit) => TapeSink::with_max_nodes(src, limit),
+        None => TapeSink::with_capacity(src, (src.len() >> 4).min(32_768)),
+    };
     let regs = sink.init_regs();
     let st = TapeState {
         src,
         sink,
         regs,
-        aux: TapeAux::default(),
+        aux: TapeAux {
+            max_nodes: max_nodes.map_or(u32::MAX, |n| n.min(u32::MAX as usize) as u32),
+            ..TapeAux::default()
+        },
     };
     let done = XmlParser::<TapePolicy<'_>>::new(st, max_depth, XmlEnc::Utf8 { has_bom: false }, 16)
         .parse_document_with_offset()?;
@@ -176,17 +195,34 @@ pub(crate) fn parse_xml_to_tape_with_depth_offset(
 struct TapePolicy<'a>(PhantomData<&'a [u8]>);
 impl sealed::Sealed for TapePolicy<'_> {}
 
-#[derive(Default)]
 struct TapeAux {
     nodes: u32,
+    max_nodes: u32,
     facts: TreeFacts,
     ns_stack: Vec<NsBinding>,
     scopes: Vec<(u32, u32, Vec<NsBinding>)>,
     text_span: Option<(usize, usize, bool, bool)>,
-    text_buf_on: bool,
+    text_buf_start: Option<usize>,
     cdata: Vec<FactSpan>,
     text_buf: Vec<u8>,
     comments: Vec<Span>,
+}
+
+impl Default for TapeAux {
+    fn default() -> Self {
+        Self {
+            nodes: 0,
+            max_nodes: u32::MAX,
+            facts: TreeFacts::default(),
+            ns_stack: Vec::new(),
+            scopes: Vec::new(),
+            text_span: None,
+            text_buf_start: None,
+            cdata: Vec::new(),
+            text_buf: Vec::new(),
+            comments: Vec::new(),
+        }
+    }
 }
 
 struct TapeState<'a> {
@@ -212,9 +248,10 @@ impl<'a> TapeState<'a> {
     #[inline(always)]
     fn next_idx(&mut self) -> Result<u32, EE> {
         let i = self.aux.nodes;
-        self.aux.nodes = i
-            .checked_add(1)
-            .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))?;
+        if i >= self.aux.max_nodes {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        self.aux.nodes = i + 1;
         Ok(i)
     }
     #[inline(always)]
@@ -286,7 +323,7 @@ impl<'a> TapeState<'a> {
         amp_cr: bool,
         ws: bool,
     ) -> Result<(), EE> {
-        if !(self.aux.text_span.is_some() || self.aux.text_buf_on || amp_cr) {
+        if !(self.aux.text_span.is_some() || self.aux.text_buf_start.is_some() || amp_cr) {
             if self.src.get(hi + 1) != Some(&b'!') {
                 let fl = fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY);
                 return self
@@ -295,13 +332,13 @@ impl<'a> TapeState<'a> {
             }
             self.aux.text_span = Some((lo, hi - lo, asc, ws));
         } else {
-            self.promote_text();
+            self.promote_text(lo);
             decode_xml_text_into(&self.src[lo..hi], &mut self.aux.text_buf)?;
         }
         Ok(())
     }
     #[inline(always)]
-    fn flush_text(&mut self) -> Result<(), EE> {
+    fn flush_text(&mut self, pos: &mut usize) -> Result<(), EE> {
         if let Some((o, l, asc, ws)) = self.aux.text_span.take() {
             return self
                 .emit(
@@ -311,16 +348,24 @@ impl<'a> TapeState<'a> {
                     NR::Value,
                     fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY),
                 )
-                .map(|_| ());
+                .map(|_| ())
+                .inspect_err(|err| {
+                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                        *pos = o;
+                    }
+                });
         }
-        if self.aux.text_buf_on {
-            return self.flush_buffered_text();
+        if let Some(o) = self.aux.text_buf_start.take() {
+            return self.flush_buffered_text().inspect_err(|err| {
+                if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                    *pos = o;
+                }
+            });
         }
         Ok(())
     }
     #[cold]
     fn flush_buffered_text(&mut self) -> Result<(), EE> {
-        self.aux.text_buf_on = false;
         let idx = self.next_idx()?;
         for span in self.aux.cdata.drain(..) {
             self.aux.facts.push(idx, FactKind::XmlCdata(span));
@@ -337,13 +382,16 @@ impl<'a> TapeState<'a> {
         self.chk(r)
     }
     #[cold]
-    fn promote_text(&mut self) {
-        if !self.aux.text_buf_on {
+    fn promote_text(&mut self, lo: usize) {
+        if self.aux.text_buf_start.is_none() {
             self.aux.text_buf.clear();
-            if let Some((o, l, _, _)) = self.aux.text_span.take() {
+            let start = if let Some((o, l, _, _)) = self.aux.text_span.take() {
                 self.aux.text_buf.extend_from_slice(&self.src[o..o + l]);
-            }
-            self.aux.text_buf_on = true;
+                o
+            } else {
+                lo
+            };
+            self.aux.text_buf_start = Some(start);
         }
     }
     #[cold]
@@ -388,6 +436,7 @@ impl<'a> TapeState<'a> {
 
 impl<'a> XmlModePolicy for TapePolicy<'a> {
     const FAST_PATH: bool = true;
+    const DEPTH_ERR: CstLimitError = CstLimitError::DepthExceeded;
     type Sink = TapeState<'a>;
     type AttrExtra = ();
     type FrameExtra = (u32, u32);
@@ -401,9 +450,17 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
         match ev {
             DocEv::Start(_) => Ok(()),
             DocEv::Decl(lo, _) => {
-                let _ = s.next_idx()?;
-                let r = s.sink.on_open(s.regs, lo as u64, NK::Document, NR::Value);
-                s.chk(r)?;
+                let res = (|| -> Result<(), EE> {
+                    let _ = s.next_idx()?;
+                    let r = s.sink.on_open(s.regs, lo as u64, NK::Document, NR::Value);
+                    s.chk(r)
+                })();
+                if let Err(err) = res {
+                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                        *pos = lo;
+                    }
+                    return Err(err);
+                }
                 scan_trailing::<Self>(s, pos)
             }
             DocEv::NoDecl => {
@@ -424,7 +481,12 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
                 s.chk(r)?;
                 for i in 0..s.aux.comments.len() {
                     let (cs, cl) = s.aux.comments[i];
-                    s.emit_comment(cs, cl)?;
+                    if let Err(e) = s.emit_comment(cs, cl) {
+                        if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                            *pos = cs - 4;
+                        }
+                        return Err(e);
+                    }
                 }
                 s.aux.comments.clear();
                 Ok(())
@@ -440,20 +502,29 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
             DocEv::Comment(lo, hi) => s.emit_comment(lo + 4, hi - lo - 7),
             DocEv::Pi(lo, te, hi, ds, asc, pres) => {
                 let (ts, dl) = (lo + 2, (hi - 2) - ds);
-                s.emit(
-                    ts as u64,
-                    te - ts,
-                    NK::String,
-                    NR::Key,
-                    fl_if(asc, TF::PURE_ASCII),
-                )?;
-                s.emit(
-                    ds as u64,
-                    dl,
-                    NK::Pi,
-                    NR::Value,
-                    fl_if(s.src[ds..ds + dl].is_ascii(), TF::PURE_ASCII),
-                )?;
+                let res = (|| -> Result<(), EE> {
+                    s.emit(
+                        ts as u64,
+                        te - ts,
+                        NK::String,
+                        NR::Key,
+                        fl_if(asc, TF::PURE_ASCII),
+                    )?;
+                    s.emit(
+                        ds as u64,
+                        dl,
+                        NK::Pi,
+                        NR::Value,
+                        fl_if(s.src[ds..ds + dl].is_ascii(), TF::PURE_ASCII),
+                    )?;
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                        *pos = lo;
+                    }
+                    return Err(err);
+                }
                 if !pres {
                     scan_trailing::<Self>(s, pos)?;
                 }
@@ -477,7 +548,12 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
             TrailEv::Finish(m) => {
                 for i in m..s.aux.comments.len() {
                     let (cs, cl) = s.aux.comments[i];
-                    s.emit_comment(cs, cl)?;
+                    if let Err(e) = s.emit_comment(cs, cl) {
+                        if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                            *pos = cs - 4;
+                        }
+                        return Err(e);
+                    }
                 }
                 s.aux.comments.truncate(m);
             }
@@ -493,24 +569,36 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
         name: Span,
         asc: bool,
     ) -> Result<bool, EE> {
-        cx.pos += 1;
+        let lt = name.0 - 1;
         let tb = &s.src[name.0..name.1];
-        let (h16, elem_idx) = (hash_name16(tb), s.next_idx()?);
-        let r = s.sink.on_open(
-            s.regs,
-            pack_element_lo(0, 0, node_ns::NONE, h16),
-            NK::Element,
-            NR::Value,
-        );
-        s.chk(r)?;
-        s.emit_meta(
-            name,
-            NK::String,
-            NR::Key,
-            fl_if(asc, TF::PURE_ASCII),
-            node_ns::NONE,
-            h16,
-        )?;
+        let elem_idx = match (|| -> Result<u32, EE> {
+            let (h16, elem_idx) = (hash_name16(tb), s.next_idx()?);
+            let r = s.sink.on_open(
+                s.regs,
+                pack_element_lo(0, 0, node_ns::NONE, h16),
+                NK::Element,
+                NR::Value,
+            );
+            s.chk(r)?;
+            s.emit_meta(
+                name,
+                NK::String,
+                NR::Key,
+                fl_if(asc, TF::PURE_ASCII),
+                node_ns::NONE,
+                h16,
+            )?;
+            Ok(elem_idx)
+        })() {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                    cx.pos = lt;
+                }
+                return Err(e);
+            }
+        };
+        cx.pos += 1;
         let pres = cx.frames.last().is_some_and(|f| f.1);
         if let Some(&b0) = s.src.get(cx.pos)
             && !matches!(b0, b'<' | b' ' | b'\t' | b'\r' | b'\n')
@@ -529,7 +617,12 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
                     NK::Text,
                     NR::Value,
                     fl_if(t_asc, TF::PURE_ASCII),
-                )?;
+                )
+                .inspect_err(|e| {
+                    if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                        cx.pos = ts;
+                    }
+                })?;
                 cx.pos = cgt + 1;
                 let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
                 s.chk(r)?;
@@ -542,7 +635,11 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
             cx.ns.enter_plain();
             cx.frames
                 .push((name, pres, (elem_idx, s.aux.ns_stack.len() as u32)));
-            s.push_text(ts, te, t_asc, amp_cr, false)?;
+            s.push_text(ts, te, t_asc, amp_cr, false).inspect_err(|e| {
+                if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                    cx.pos = ts;
+                }
+            })?;
             return Ok(true);
         }
         cx.ns.enter_plain();
@@ -554,60 +651,70 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
         Ok(true)
     }
     fn start_tag(s: &mut Self::Sink, cx: &mut ParseCtx<Self>, h: TagHead) -> Result<(), EE> {
-        let ns_lo = s.aux.ns_stack.len() as u32;
-        let (has_ns, has_col) = (h.bit(TH_XMLNS), h.bit(TH_COL));
-        let (cnt, ens, eh16) = if !has_ns && !has_col {
-            let id = if cx.ns.is_empty() {
-                node_ns::NONE
+        let res = (|| -> Result<(), EE> {
+            let ns_lo = s.aux.ns_stack.len() as u32;
+            let (has_ns, has_col) = (h.bit(TH_XMLNS), h.bit(TH_COL));
+            let (cnt, ens, eh16) = if !has_ns && !has_col {
+                let id = if cx.ns.is_empty() {
+                    node_ns::NONE
+                } else {
+                    intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_default())
+                };
+                (cx.attrs.len(), id, hash_name16(&s.src[h.name.0..h.name.1]))
             } else {
-                intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_default())
+                s.collect_ns(&cx.ns, h.name, &cx.attrs, &cx.attr_buf)
             };
-            (cx.attrs.len(), id, hash_name16(&s.src[h.name.0..h.name.1]))
-        } else {
-            s.collect_ns(&cx.ns, h.name, &cx.attrs, &cx.attr_buf)
-        };
-        let lo = pack_element_lo(
-            cnt.min(u16::MAX as usize) as u16,
-            (s.aux.ns_stack.len() - ns_lo as usize).min(u16::MAX as usize) as u16,
-            ens,
-            eh16,
-        );
-        let elem_idx = s.next_idx()?;
-        let r = s.sink.on_open(s.regs, lo, NK::Element, NR::Value);
-        s.chk(r)?;
-        s.emit_meta(
-            h.name,
-            NK::String,
-            NR::Key,
-            fl_if(h.bit(TH_ASC), TF::PURE_ASCII),
-            ens,
-            eh16,
-        )?;
-        for a in &cx.attrs {
-            let an = &s.src[a.0.0..a.0.1];
-            if has_ns && an.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(an).is_some() {
-                continue;
-            }
-            let (ans, ah) = if !has_col || (a.2 & F_N_COL) == 0 {
-                (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
-            } else {
-                let (pfx, local) = NamespaceTable::split_qname(an);
-                (
-                    intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_prefix(pfx)),
-                    hash_name16(local),
-                )
-            };
-            s.emit_attr(&cx.attr_buf, a, ans, ah)?;
-        }
-        if h.bit(TH_EMPTY) {
-            let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+            let lo = pack_element_lo(
+                cnt.min(u16::MAX as usize) as u16,
+                (s.aux.ns_stack.len() - ns_lo as usize).min(u16::MAX as usize) as u16,
+                ens,
+                eh16,
+            );
+            let elem_idx = s.next_idx()?;
+            let r = s.sink.on_open(s.regs, lo, NK::Element, NR::Value);
             s.chk(r)?;
-            if has_ns || has_col {
-                cx.ns.pop();
+            s.emit_meta(
+                h.name,
+                NK::String,
+                NR::Key,
+                fl_if(h.bit(TH_ASC), TF::PURE_ASCII),
+                ens,
+                eh16,
+            )?;
+            for a in &cx.attrs {
+                let an = &s.src[a.0.0..a.0.1];
+                if has_ns && an.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(an).is_some()
+                {
+                    continue;
+                }
+                let (ans, ah) = if !has_col || (a.2 & F_N_COL) == 0 {
+                    (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
+                } else {
+                    let (pfx, local) = NamespaceTable::split_qname(an);
+                    (
+                        intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_prefix(pfx)),
+                        hash_name16(local),
+                    )
+                };
+                s.emit_attr(&cx.attr_buf, a, ans, ah)?;
             }
-            s.close_scope(elem_idx, ns_lo);
-        } else {
-            cx.frames.push((h.name, h.bit(TH_EPRES), (elem_idx, ns_lo)));
+            if h.bit(TH_EMPTY) {
+                let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+                s.chk(r)?;
+                if has_ns || has_col {
+                    cx.ns.pop();
+                }
+                s.close_scope(elem_idx, ns_lo);
+            } else {
+                cx.frames.push((h.name, h.bit(TH_EPRES), (elem_idx, ns_lo)));
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
+                cx.pos = h.lt;
+            }
+            return Err(err);
         }
         if !h.bit(TH_APRES) {
             scan_trailing::<Self>(s, &mut cx.pos)?;
@@ -616,20 +723,20 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
     }
     #[inline(always)]
     fn in_cd(s: &Self::Sink, _: &ParseCtx<Self>) -> bool {
-        s.aux.text_span.is_some() || s.aux.text_buf_on
+        s.aux.text_span.is_some() || s.aux.text_buf_start.is_some()
     }
     #[inline(always)]
-    fn content(s: &mut Self::Sink, _: &mut ParseCtx<Self>, ev: ContEv) -> Result<(), EE> {
+    fn content(s: &mut Self::Sink, cx: &mut ParseCtx<Self>, ev: ContEv) -> Result<(), EE> {
         match ev {
             ContEv::Ws(_) => Ok(()),
             ContEv::Text(lo, hi, asc, amp_cr, ws) => s.push_text(lo, hi, asc, amp_cr, ws),
-            ContEv::Break => s.flush_text(),
+            ContEv::Break => s.flush_text(&mut cx.pos),
             ContEv::Cdata(lo, hi) => {
                 let inner = lo + 9;
                 s.aux
                     .cdata
                     .push(FactSpan::source(inner as u64, (hi - 3 - inner) as u32));
-                s.promote_text();
+                s.promote_text(lo);
                 decode_xml_cdata_into(&s.src[inner..hi - 3], &mut s.aux.text_buf);
                 Ok(())
             }
@@ -667,6 +774,7 @@ fn validate_xml_refs(mut raw: &[u8]) -> Result<(), EE> {
 
 impl<'a> XmlModePolicy for ValidatePolicy<'a> {
     const FAST_PATH: bool = true;
+    const DEPTH_ERR: CstLimitError = CstLimitError::DepthExceeded;
     type Sink = &'a [u8];
     type AttrExtra = ();
     type FrameExtra = ();
@@ -1509,5 +1617,129 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn xml_node_limit_exceeded_offsets() {
+        let cases: &[(&str, &[u8], usize, usize)] = &[
+            ("xml-decl", br#"<?xml version="1.0"?><a/>"#, 0, 0),
+            (
+                "xml-decl-bom",
+                b"\xEF\xBB\xBF<?xml version=\"1.0\"?><a/>",
+                0,
+                3,
+            ),
+            (
+                "prolog-comment-1-nodecl",
+                b"  <!-- p1 --> <!-- p2 --><a/>",
+                1,
+                2,
+            ),
+            (
+                "prolog-comment-2-nodecl",
+                b"  <!-- p1 --> <!-- p2 --><a/>",
+                2,
+                14,
+            ),
+            (
+                "prolog-comment-misc",
+                b"<?xml version=\"1.0\"?>\n<!-- p -->\n<a/>",
+                1,
+                22,
+            ),
+            ("epilog-comment-misc", b"<a/>\n<!-- epi -->", 3, 5),
+            ("pi-target", b"<a/>\n<?pi data?>", 3, 5),
+            ("pi-data", b"<a/>\n<?pi data?>", 4, 5),
+            (
+                "trailing-comment-after-decl",
+                b"<?xml version=\"1.0\"?> <!-- t -->\n<a/>",
+                1,
+                22,
+            ),
+            (
+                "trailing-comment-after-pi",
+                b"<a/>\n<?pi?> <!-- t -->\n",
+                5,
+                12,
+            ),
+            (
+                "trailing-comment-after-start-tag",
+                br#"<a x="1"/> <!-- t -->"#,
+                5,
+                11,
+            ),
+            (
+                "trailing-comment-after-close-tag",
+                b"<a></a> <!-- t -->\n",
+                3,
+                8,
+            ),
+            ("start-tag-attr", br#"<a x="1"/>"#, 3, 0),
+            ("fast-start-leaf-text", b"<a>hello</a>", 3, 3),
+            ("fast-start-nonleaf-text", b"<a>hello<b/></a>", 3, 3),
+            ("cont-ev-text", br#"<a x="1">hello</a>"#, 5, 9),
+            ("flush-text-span", b"<a>hello<!-- c --></a>", 3, 3),
+            ("flush-text-buf-entity", b"<a>hi&amp;there</a>", 3, 3),
+            ("flush-text-buf-cdata", b"<a><![CDATA[cd]]></a>", 3, 3),
+        ];
+
+        for &(name, xml, max_nodes, expected_offset) in cases {
+            let err = parse_xml_to_tape_with_limits_offset(xml, MAX_XML_DEPTH, Some(max_nodes))
+                .expect_err(name);
+            assert_eq!(
+                err,
+                (EE::Limit(CstLimitError::NodeLimitExceeded), expected_offset),
+                "case {name} (max_nodes={max_nodes}, xml={:?})",
+                core::str::from_utf8(xml)
+            );
+        }
+    }
+
+    #[test]
+    fn xml_tape_aux_max_nodes_boundaries() {
+        let xml = b"<a/>";
+        assert_eq!(TapeAux::default().max_nodes, u32::MAX);
+        assert_eq!(
+            parse_xml_to_tape_with_limits_offset(xml, MAX_XML_DEPTH, Some(0)).unwrap_err(),
+            (EE::Limit(CstLimitError::NodeLimitExceeded), 0)
+        );
+        assert!(
+            parse_xml_to_tape_with_limits_offset(xml, MAX_XML_DEPTH, Some(u32::MAX as usize))
+                .is_ok()
+        );
+        assert!(parse_xml_to_tape_with_limits_offset(xml, MAX_XML_DEPTH, None).is_ok());
+
+        let make_state = |max_nodes: Option<usize>, nodes: u32| {
+            let mut sink = TapeSink::with_capacity(xml, 4);
+            let regs = sink.init_regs();
+            TapeState {
+                src: xml,
+                sink,
+                regs,
+                aux: TapeAux {
+                    nodes,
+                    max_nodes: max_nodes.map_or(u32::MAX, |n| n.min(u32::MAX as usize) as u32),
+                    ..TapeAux::default()
+                },
+            }
+        };
+
+        let mut st_zero = make_state(Some(0), 0);
+        assert_eq!(
+            st_zero.next_idx(),
+            Err(EE::Limit(CstLimitError::NodeLimitExceeded))
+        );
+        assert_eq!(st_zero.aux.nodes, 0);
+
+        for cap in [Some(u32::MAX as usize), Some(usize::MAX), None] {
+            let mut st = make_state(cap, u32::MAX - 1);
+            assert_eq!(st.next_idx(), Ok(u32::MAX - 1));
+            assert_eq!(st.aux.nodes, u32::MAX);
+            assert_eq!(
+                st.next_idx(),
+                Err(EE::Limit(CstLimitError::NodeLimitExceeded))
+            );
+            assert_eq!(st.aux.nodes, u32::MAX);
+        }
     }
 }

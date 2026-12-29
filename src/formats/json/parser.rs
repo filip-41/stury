@@ -2619,15 +2619,13 @@ pub fn validate(src: &[u8]) -> Result<(), ParseError> {
     validate_with_tier(src, detect_tier(), ParseOptions::default())
 }
 
-/// Parses strict RFC 8259 JSON into a [`TreeTape`] using an explicit [`IsaTier`] and [`ParseOptions`].
-#[doc(hidden)]
 #[inline]
-pub fn build_with_tier(
-    src: &[u8],
+fn build_with_sink<'src>(
+    src: &'src [u8],
     tier: IsaTier,
     opts: ParseOptions,
-) -> Result<TreeTape<'_>, ParseError> {
-    let mut sink = TapeSink::new(src);
+    mut sink: TapeSink<'src>,
+) -> Result<TreeTape<'src>, ParseError> {
     match parse_with_tier(src, &mut sink, tier, opts) {
         Ok(root_close) => sink.finish(root_close),
         Err(e) if e.kind == ParseErrorKind::SinkAborted => match sink.failure_kind() {
@@ -2636,6 +2634,33 @@ pub fn build_with_tier(
         },
         Err(e) => Err(e),
     }
+}
+
+/// Parses strict RFC 8259 JSON into a [`TreeTape`] using an explicit [`IsaTier`] and [`ParseOptions`].
+#[doc(hidden)]
+#[inline]
+pub fn build_with_tier(
+    src: &[u8],
+    tier: IsaTier,
+    opts: ParseOptions,
+) -> Result<TreeTape<'_>, ParseError> {
+    build_with_sink(src, tier, opts, TapeSink::new(src))
+}
+
+/// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`], aborting with
+/// [`ParseErrorKind::NodeLimitExceeded`] during parse if `max_nodes` is exceeded.
+#[cfg(feature = "schema-validate")]
+#[inline]
+pub(crate) fn build_with_options_capped(
+    src: &[u8],
+    opts: ParseOptions,
+    max_nodes: Option<usize>,
+) -> Result<TreeTape<'_>, ParseError> {
+    let sink = match max_nodes {
+        Some(limit) => TapeSink::with_max_nodes(src, limit),
+        None => TapeSink::new(src),
+    };
+    build_with_sink(src, detect_tier(), opts, sink)
 }
 
 /// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`] using custom [`ParseOptions`].

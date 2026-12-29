@@ -45,7 +45,10 @@ pub use codegen::{
     CodegenVariant, PythonStyle, emit as codegen_emit, lower as codegen_lower,
 };
 #[cfg(feature = "fmt-xml")]
-pub use dtd::{extract_internal_dtd_subset, parse_dtd, validate_xml_internal_dtd};
+pub use dtd::{
+    extract_internal_dtd_subset, parse_dtd, validate_xml_internal_dtd,
+    validate_xml_internal_dtd_with_options, validate_xml_internal_dtd_with_options_and_cancel,
+};
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
 pub use impact::{
     CompatMode, CompatVerdict, ImpactFinding, ImpactReport, MigrationPhase, MigrationPlan,
@@ -90,7 +93,7 @@ pub use validate::{
     validate_json_bytes, validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
 };
 #[cfg(feature = "__columnar")]
-pub use validate::{validate_batch, validate_batch_named};
+pub use validate::{validate_batch, validate_batch_named, validate_batch_named_with_cancel};
 #[cfg(feature = "fmt-xml")]
 pub use validate::{validate_xml_bytes, validate_xml_bytes_with_cancel};
 /// Source schema language / specification dialect.

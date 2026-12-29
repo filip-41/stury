@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -15,96 +14,15 @@ use core::cmp::Ordering;
 use crate::host::is_windows_reserved_name;
 use crate::ir::BinaryOp;
 use crate::lang::sql::SqlError;
-use crate::lang::sql::glob_extract::{RawPartExpr, RawPartUnaryOp, extract_raw_glob_targets};
+use crate::lang::sql::glob_extract::extract_raw_glob_targets;
+pub use crate::lang::sql::glob_extract::{RawPartExpr as PartExpr, RawPartUnaryOp as PartUnaryOp};
 use crate::model::columnar::{LogicalType, ScalarValue, VariantRef};
-use crate::model::datetime::{civil_from_days_i64, parse_iso_date32};
+use crate::model::datetime::parse_iso_date32;
 
 /// Sentinel directory value representing SQL `NULL` in Hive partitioning.
 pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 /// Maximum filesystem byte length permitted for a single encoded Hive partition directory segment.
 pub const MAX_HIVE_SEGMENT_BYTES: usize = 255;
-
-/// Unary operator inside a pre-bind partition-pruning expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartUnaryOp {
-    /// Arithmetic negation (`-x`).
-    Neg,
-    /// Logical negation (`NOT x`).
-    Not,
-    /// `x IS NULL`.
-    IsNull,
-    /// `x IS NOT NULL`.
-    IsNotNull,
-}
-
-/// Pure `no_std + alloc` subset of SQL expressions evaluated by the strict 3VL Hive partition
-/// pruner before opening any data file.
-#[derive(Debug, Clone)]
-pub enum PartExpr {
-    /// Column reference `(optional_qualifier, column_name)`.
-    Col {
-        /// Optional table qualifier/alias from `alias.col`.
-        table: Option<String>,
-        /// Unqualified column name.
-        name: String,
-    },
-    /// Constant SQL literal.
-    Lit(ScalarValue),
-    /// Unary operation (`-`, `NOT`, `IS NULL`, `IS NOT NULL`).
-    Unary {
-        /// Operator kind.
-        op: PartUnaryOp,
-        /// Operand expression.
-        expr: Box<PartExpr>,
-    },
-    /// Binary comparison or logical connective (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`).
-    Binary {
-        /// Operator kind.
-        op: BinaryOp,
-        /// Left operand.
-        left: Box<PartExpr>,
-        /// Right operand.
-        right: Box<PartExpr>,
-    },
-    /// Null-safe equality (`IS [NOT] DISTINCT FROM`).
-    IsDistinctFrom {
-        /// Left operand.
-        left: Box<PartExpr>,
-        /// Right operand.
-        right: Box<PartExpr>,
-        /// `true` for `IS NOT DISTINCT FROM`, `false` for `IS DISTINCT FROM`.
-        negated: bool,
-    },
-    /// Range check (`expr [NOT] BETWEEN lo AND hi`).
-    Between {
-        /// Tested expression.
-        expr: Box<PartExpr>,
-        /// Inclusive lower bound.
-        lo: Box<PartExpr>,
-        /// Inclusive upper bound.
-        hi: Box<PartExpr>,
-        /// `true` for `NOT BETWEEN`.
-        negated: bool,
-    },
-    /// Membership test (`expr [NOT] IN (list...)`).
-    InList {
-        /// Tested expression.
-        expr: Box<PartExpr>,
-        /// Candidate expressions.
-        list: Vec<PartExpr>,
-        /// `true` for `NOT IN`.
-        negated: bool,
-    },
-    /// Explicit cast (`CAST(expr AS ty)` or typed literal like `DATE '2024-01-01'`).
-    Cast {
-        /// Inner expression.
-        expr: Box<PartExpr>,
-        /// Target logical type.
-        ty: LogicalType,
-    },
-    /// Any expression outside the pure partition-pruning subset (never pruned).
-    Unknown,
-}
 
 /// String-literal SQL `FROM '<pattern>'` target extracted before binding.
 #[derive(Debug, Clone)]
@@ -119,61 +37,6 @@ pub struct GlobTarget {
     pub single_table_prunable: bool,
 }
 
-fn convert_part_expr(raw: RawPartExpr) -> PartExpr {
-    match raw {
-        RawPartExpr::Col { table, name } => PartExpr::Col { table, name },
-        RawPartExpr::Lit(v) => PartExpr::Lit(v),
-        RawPartExpr::Unary { op, expr } => PartExpr::Unary {
-            op: match op {
-                RawPartUnaryOp::Neg => PartUnaryOp::Neg,
-                RawPartUnaryOp::Not => PartUnaryOp::Not,
-                RawPartUnaryOp::IsNull => PartUnaryOp::IsNull,
-                RawPartUnaryOp::IsNotNull => PartUnaryOp::IsNotNull,
-            },
-            expr: Box::new(convert_part_expr(*expr)),
-        },
-        RawPartExpr::Binary { op, left, right } => PartExpr::Binary {
-            op,
-            left: Box::new(convert_part_expr(*left)),
-            right: Box::new(convert_part_expr(*right)),
-        },
-        RawPartExpr::IsDistinctFrom {
-            left,
-            right,
-            negated,
-        } => PartExpr::IsDistinctFrom {
-            left: Box::new(convert_part_expr(*left)),
-            right: Box::new(convert_part_expr(*right)),
-            negated,
-        },
-        RawPartExpr::Between {
-            expr,
-            lo,
-            hi,
-            negated,
-        } => PartExpr::Between {
-            expr: Box::new(convert_part_expr(*expr)),
-            lo: Box::new(convert_part_expr(*lo)),
-            hi: Box::new(convert_part_expr(*hi)),
-            negated,
-        },
-        RawPartExpr::InList {
-            expr,
-            list,
-            negated,
-        } => PartExpr::InList {
-            expr: Box::new(convert_part_expr(*expr)),
-            list: list.into_iter().map(convert_part_expr).collect(),
-            negated,
-        },
-        RawPartExpr::Cast { expr, ty } => PartExpr::Cast {
-            expr: Box::new(convert_part_expr(*expr)),
-            ty,
-        },
-        RawPartExpr::Unknown => PartExpr::Unknown,
-    }
-}
-
 /// Parses `sql` and returns all string-literal `FROM '<pattern>'` targets paired with any
 /// top-level single-table `WHERE` conjuncts eligible for Hive partition pruning.
 pub fn extract_glob_targets(sql: &str) -> Result<Vec<GlobTarget>, SqlError> {
@@ -183,11 +46,7 @@ pub fn extract_glob_targets(sql: &str) -> Result<Vec<GlobTarget>, SqlError> {
         .map(|t| GlobTarget {
             pattern: t.pattern,
             alias: t.alias,
-            where_conjuncts: t
-                .where_conjuncts
-                .into_iter()
-                .map(convert_part_expr)
-                .collect(),
+            where_conjuncts: t.where_conjuncts,
             single_table_prunable: t.single_table_prunable,
         })
         .collect())
@@ -1098,68 +957,23 @@ pub fn should_keep_partition(
 // Filesystem-safe Hive partition key/value encoding
 // ---------------------------------------------------------------------------
 
-fn format_ymd(y: i64, m: u32, d: u32) -> String {
-    if y < 0 {
-        format!("-{:04}-{m:02}-{d:02}", y.unsigned_abs())
-    } else {
-        format!("{y:04}-{m:02}-{d:02}")
-    }
-}
-
 fn format_date32(days: i32) -> String {
-    let (y, m, d) = civil_from_days_i64(i64::from(days));
-    format_ymd(y, m, d)
+    let mut out = String::with_capacity(11);
+    crate::model::write::format_date32(days, &mut out);
+    out
 }
 
 fn format_decimal_i128(val: i128, scale: i8) -> String {
-    if scale <= 0 {
-        if val == 0 {
-            return String::from("0");
-        }
-        let mut s = format!("{val}");
-        for _ in 0..scale.unsigned_abs() {
-            s.push('0');
-        }
-        return s;
-    }
-    let sc = scale as usize;
-    let neg = val < 0;
-    let digits = format!("{}", val.unsigned_abs());
-    let mut out = String::with_capacity(digits.len() + sc + 2);
-    if neg {
-        out.push('-');
-    }
-    if digits.len() <= sc {
-        out.push_str("0.");
-        for _ in 0..(sc - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else {
-        let split = digits.len() - sc;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
-    }
+    let mut out = String::new();
+    crate::model::write::format_decimal128(val, scale, &mut out);
     out
 }
 
 fn format_timestamp64(ticks: i64, unit: crate::model::columnar::TimeUnit) -> String {
     let ns = crate::model::columnar::timestamp_to_nanos(ticks, unit);
-    let secs = ns.div_euclid(1_000_000_000) as i64;
-    let sub_ns = ns.rem_euclid(1_000_000_000) as u32;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days_i64(days);
-    let ymd = format_ymd(y, m, d);
-    let hh = rem / 3600;
-    let mm = (rem % 3600) / 60;
-    let ss = rem % 60;
-    if sub_ns == 0 {
-        format!("{ymd}T{hh:02}:{mm:02}:{ss:02}")
-    } else {
-        format!("{ymd}T{hh:02}:{mm:02}:{ss:02}.{sub_ns:09}")
-    }
+    let mut out = String::with_capacity(30);
+    crate::model::write::format_timestamp_ns_fixed(ns, &mut out);
+    out
 }
 
 fn encode_plain_encoded(plain: &str) -> String {

@@ -42,50 +42,22 @@ const MAX_LIST_ELEMS: usize = 67_108_864;
 const MAX_DICT_LEN: usize = 16_777_216;
 
 /// RAII reservation helper charging temporary stripe buffers to an optional [`BudgetAccount`].
-struct BudgetLease {
-    acct: Option<Arc<dyn BudgetAccount>>,
-    bytes: usize,
-}
+struct BudgetLease(crate::model::columnar::BudgetLease);
 
 impl BudgetLease {
+    #[inline]
     fn acquire(acct: Option<&Arc<dyn BudgetAccount>>, bytes: usize) -> Result<Self, OrcError> {
-        let Some(a) = acct else {
-            return Ok(Self {
-                acct: None,
-                bytes: 0,
-            });
-        };
-        if bytes > 0 && !a.try_reserve(bytes) {
-            return Err(OrcError::OutOfMemory);
-        }
-        Ok(Self {
-            acct: Some(Arc::clone(a)),
-            bytes,
-        })
+        crate::model::columnar::BudgetLease::try_acquire(acct, bytes)
+            .map(Self)
+            .ok_or(OrcError::OutOfMemory)
     }
 
+    #[inline]
     fn grow(&mut self, add: usize) -> Result<(), OrcError> {
-        if add == 0 {
-            return Ok(());
-        }
-        let Some(ref a) = self.acct else {
-            return Ok(());
-        };
-        if !a.try_reserve(add) {
-            return Err(OrcError::OutOfMemory);
-        }
-        self.bytes = self.bytes.saturating_add(add);
-        Ok(())
-    }
-}
-
-impl Drop for BudgetLease {
-    fn drop(&mut self) {
-        if let Some(ref a) = self.acct
-            && self.bytes > 0
-        {
-            a.release(self.bytes);
-        }
+        self.0
+            .try_grow(add)
+            .then_some(())
+            .ok_or(OrcError::OutOfMemory)
     }
 }
 

@@ -411,43 +411,19 @@ fn ddl_parser_handles_quotes_comments_rowid_alias_and_without_rowid() {
 }
 
 #[test]
-fn mixed_affinity_widens_without_silent_zero_coercion() {
-    let rows = vec![
-        vec![SqliteValue::Integer(42), SqliteValue::Integer(1)],
-        vec![SqliteValue::Text("oops".into()), SqliteValue::Float(2.5)],
-        vec![SqliteValue::Float(3.5), SqliteValue::Null],
-        vec![SqliteValue::Blob(vec![0xDE, 0xAD]), SqliteValue::Integer(3)],
-    ];
-    let batch = rows_to_owned_batch(2, rows, 0).unwrap();
-    assert_eq!(batch.columns[0].logical_type, LogicalType::Variant);
-    assert_eq!(batch.columns[1].logical_type, LogicalType::Float64);
-
-    // Ensure > 2^53 integer + float widens to Variant (no lossy float truncation).
-    let big = (1i64 << 53) + 1;
-    let rows2 = vec![
-        vec![SqliteValue::Integer(big)],
-        vec![SqliteValue::Float(1.5)],
-    ];
-    let batch2 = rows_to_owned_batch(1, rows2, 0).unwrap();
-    assert_eq!(batch2.columns[0].logical_type, LogicalType::Variant);
-    assert_eq!(
-        batch2.columns[0].slice_row_typed_scalar(0),
-        ScalarValue::Int64(big)
-    );
-
-    // STRICT non-ANY column rejects incompatible runtime drift instead of coercing to 0.
-    let bad_strict = rows_to_owned_batch_with_schema(
-        1,
-        vec![vec![SqliteValue::Text("not_an_int".into())]],
-        0,
-        Some(&[LogicalType::Int64]),
-    );
-    assert!(bad_strict.is_err());
-
+fn mixed_affinity_merges_without_silent_zero_coercion() {
     // Cross-batch merge of Int64 and Float64 widens conservatively to Variant (never lossy float).
     assert_eq!(
         columnar::merge_sqlite_logical_type(&LogicalType::Int64, &LogicalType::Float64),
         LogicalType::Variant
+    );
+    assert_eq!(
+        columnar::merge_sqlite_logical_type(&LogicalType::Int64, &LogicalType::Utf8),
+        LogicalType::Variant
+    );
+    assert_eq!(
+        columnar::merge_sqlite_logical_type(&LogicalType::Null, &LogicalType::Float64),
+        LogicalType::Float64
     );
 }
 

@@ -263,6 +263,67 @@ pub enum AsofCmp {
     Lt,
 }
 
+/// Coarse ordering category shared by `ASOF` and range join binding and execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderKeyCategory {
+    /// Exact/floating numeric types (`Int32`, `Int64`, `UInt64`, `Float64`, `Decimal`).
+    Numeric,
+    /// Calendar dates and timestamps (`Date32`, `Timestamp64`).
+    Temporal,
+    /// UTF-8 lexicographic strings.
+    Utf8,
+}
+
+impl OrderKeyCategory {
+    /// Classifies a logical type for `ASOF`/range ordering (`None` for dynamic `Variant`/`Null`).
+    pub fn from_logical_type(ty: &LogicalType) -> Result<Option<Self>, &'static str> {
+        match ty.unwrap_dict() {
+            LogicalType::Int32
+            | LogicalType::Int64
+            | LogicalType::UInt64
+            | LogicalType::Float64
+            | LogicalType::Decimal { .. } => Ok(Some(Self::Numeric)),
+            LogicalType::Date32 | LogicalType::Timestamp64 { .. } => Ok(Some(Self::Temporal)),
+            LogicalType::Utf8 => Ok(Some(Self::Utf8)),
+            LogicalType::Variant | LogicalType::Null => Ok(None),
+            _ => Err("ASOF/range join key type is not orderable"),
+        }
+    }
+}
+
+/// Validates static logical types of ordering columns for `ASOF` and range joins.
+///
+/// Returns `(static_category, static_tz_id)`. `Variant` and `Null` defer resolution to runtime.
+pub fn validate_order_key_types(
+    tys: &[&LogicalType],
+) -> Result<(Option<OrderKeyCategory>, Option<u16>), &'static str> {
+    let mut cat: Option<OrderKeyCategory> = None;
+    let mut tz: Option<u16> = None;
+    for ty in tys {
+        let u = ty.unwrap_dict();
+        let cur = OrderKeyCategory::from_logical_type(u)?;
+        if let LogicalType::Timestamp64 { tz_id, .. } = u {
+            if let Some(prev_tz) = tz
+                && prev_tz != *tz_id
+            {
+                return Err("ASOF/range join timestamp timezone mismatch");
+            }
+            tz = Some(*tz_id);
+        }
+        if let Some(c) = cur {
+            if let Some(prev) = cat
+                && prev != c
+            {
+                return Err(
+                    "ASOF/range join ordering columns must share a compatible type category",
+                );
+            }
+            cat = Some(c);
+        }
+    }
+    Ok((cat, tz))
+}
+
 /// Optional maximum non-negative distance tolerance for `ASOF JOIN`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AsofTolerance {
@@ -272,6 +333,61 @@ pub enum AsofTolerance {
     Float(f64),
     /// Non-negative calendar or fixed-duration interval offset.
     Interval(FrameInterval),
+}
+
+impl AsofTolerance {
+    /// Converts a constant scalar literal into a validated [`AsofTolerance`].
+    pub fn from_scalar(sv: &ScalarValue) -> Result<Option<Self>, &'static str> {
+        match *sv {
+            ScalarValue::Int32(v) => {
+                if v < 0 {
+                    return Err("ASOF tolerance must be non-negative");
+                }
+                Ok(Some(Self::Int(i128::from(v))))
+            }
+            ScalarValue::Int64(v) => {
+                if v < 0 {
+                    return Err("ASOF tolerance must be non-negative");
+                }
+                Ok(Some(Self::Int(i128::from(v))))
+            }
+            ScalarValue::UInt64(v) => Ok(Some(Self::Int(i128::from(v)))),
+            ScalarValue::Float64(f) => {
+                if f.is_nan() || f.is_infinite() || f < 0.0 {
+                    return Err("ASOF tolerance must be finite and non-negative");
+                }
+                Ok(Some(Self::Float(if f == 0.0 { 0.0 } else { f })))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Validates that this tolerance is finite and non-negative.
+    pub fn validate(self) -> Result<(), &'static str> {
+        match self {
+            Self::Int(v) if v < 0 => Err("ASOF tolerance must be non-negative"),
+            Self::Float(v) if v.is_nan() || v.is_infinite() || v < 0.0 => {
+                Err("ASOF tolerance must be finite and non-negative")
+            }
+            Self::Interval(iv) if iv.months < 0 || iv.days < 0 || iv.nanos < 0 => {
+                Err("ASOF tolerance interval must be non-negative")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Validates compatibility between this tolerance and a resolved [`OrderKeyCategory`].
+    pub fn validate_for_category(self, cat: Option<OrderKeyCategory>) -> Result<(), &'static str> {
+        match (self, cat) {
+            (Self::Interval(_), Some(c)) if c != OrderKeyCategory::Temporal => {
+                Err("ASOF interval tolerance requires Date32 or Timestamp64 columns")
+            }
+            (Self::Int(_) | Self::Float(_), Some(OrderKeyCategory::Utf8)) => {
+                Err("ASOF numeric tolerance is not supported on Utf8 columns")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Specification for an `ASOF [INNER | LEFT] JOIN` inequality condition.

@@ -5,8 +5,8 @@ use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{
     AsofCmp, AsofSpec, AsofTolerance, BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode,
-    FrameInterval, GenerateSeriesSpec, JoinKind, JoinSpec, PlanId, PlanOp, RangeJoinSpec,
-    ScanSourceId, unify_logical_types as unify_types,
+    FrameInterval, GenerateSeriesSpec, JoinKind, JoinSpec, OrderKeyCategory, PlanId, PlanOp,
+    RangeJoinSpec, ScanSourceId, unify_logical_types as unify_types, validate_order_key_types,
 };
 use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
@@ -987,24 +987,11 @@ impl<'a> Binder<'a> {
 
         // Validate order-key category, timezone, and tolerance compatibility at bind time.
         let (l_ty, r_ty) = (&l_scope.cols[asof_l].ty, &r_scope.cols[asof_r].ty);
-        let static_cat = validate_asof_order_types(l_ty, r_ty, offset)?;
-        match (tolerance, static_cat) {
-            (Some(AsofTolerance::Interval(_)), Some(cat)) if cat != OrderKeyCategory::Temporal => {
-                return Err(sem(
-                    offset,
-                    "ASOF interval tolerance requires Date32 or Timestamp64 columns",
-                ));
-            }
-            (
-                Some(AsofTolerance::Int(_) | AsofTolerance::Float(_)),
-                Some(OrderKeyCategory::Utf8),
-            ) => {
-                return Err(sem(
-                    offset,
-                    "ASOF numeric tolerance is not supported on Utf8 columns",
-                ));
-            }
-            _ => {}
+        let (static_cat, _) =
+            validate_order_key_types(&[l_ty, r_ty]).map_err(|m| sem(offset, m))?;
+        if let Some(tol) = tolerance {
+            tol.validate_for_category(static_cat)
+                .map_err(|m| sem(offset, m))?;
         }
 
         // Single-side right ON predicates filter right candidates BEFORE choosing closest match.
@@ -1080,36 +1067,18 @@ fn expr_sides(arena: &ExprArena, root: ExprId, l_len: usize) -> (bool, bool, boo
 
 fn parse_asof_tolerance_expr(expr: &SqlExpr) -> Result<AsofTolerance, SqlError> {
     match &expr.kind {
-        ExprKind::Lit(ScalarValue::Int32(v)) => {
-            if *v < 0 {
-                return Err(sem(expr.offset, "ASOF tolerance must be non-negative"));
-            }
-            Ok(AsofTolerance::Int(i128::from(*v)))
-        }
-        ExprKind::Lit(ScalarValue::Int64(v)) => {
-            if *v < 0 {
-                return Err(sem(expr.offset, "ASOF tolerance must be non-negative"));
-            }
-            Ok(AsofTolerance::Int(i128::from(*v)))
-        }
-        ExprKind::Lit(ScalarValue::UInt64(v)) => Ok(AsofTolerance::Int(i128::from(*v))),
-        ExprKind::Lit(ScalarValue::Float64(f)) => {
-            if f.is_nan() || f.is_infinite() || *f < 0.0 {
-                return Err(sem(
+        ExprKind::Lit(sv) => AsofTolerance::from_scalar(sv)
+            .map_err(|m| sem(expr.offset, m))?
+            .ok_or_else(|| {
+                sem(
                     expr.offset,
-                    "ASOF tolerance must be finite and non-negative",
-                ));
-            }
-            Ok(AsofTolerance::Float(if *f == 0.0 { 0.0 } else { *f }))
-        }
+                    "ASOF tolerance must be a non-negative numeric or INTERVAL literal",
+                )
+            }),
         ExprKind::Interval(iv) => {
-            if iv.months < 0 || iv.days < 0 || iv.nanos < 0 {
-                return Err(sem(
-                    expr.offset,
-                    "ASOF tolerance interval must be non-negative",
-                ));
-            }
-            Ok(AsofTolerance::Interval(*iv))
+            let tol = AsofTolerance::Interval(*iv);
+            tol.validate().map_err(|m| sem(expr.offset, m))?;
+            Ok(tol)
         }
         ExprKind::Unary(crate::ir::UnaryOp::Neg, _) => {
             Err(sem(expr.offset, "ASOF tolerance must be non-negative"))
@@ -1128,36 +1097,14 @@ fn arena_lit_to_asof_tolerance(
 ) -> Result<Option<AsofTolerance>, SqlError> {
     match arena.node(id) {
         Some(ExprNode::Lit(li)) => match arena.lit(li) {
-            Some(ScalarValue::Int32(v)) => {
-                if *v < 0 {
-                    return Err(sem(offset, "ASOF tolerance must be non-negative"));
-                }
-                Ok(Some(AsofTolerance::Int(i128::from(*v))))
-            }
-            Some(ScalarValue::Int64(v)) => {
-                if *v < 0 {
-                    return Err(sem(offset, "ASOF tolerance must be non-negative"));
-                }
-                Ok(Some(AsofTolerance::Int(i128::from(*v))))
-            }
-            Some(ScalarValue::UInt64(v)) => Ok(Some(AsofTolerance::Int(i128::from(*v)))),
-            Some(ScalarValue::Float64(f)) => {
-                if f.is_nan() || f.is_infinite() || *f < 0.0 {
-                    return Err(sem(
-                        offset,
-                        "ASOF tolerance must be finite and non-negative",
-                    ));
-                }
-                Ok(Some(AsofTolerance::Float(if *f == 0.0 { 0.0 } else { *f })))
-            }
-            _ => Ok(None),
+            Some(sv) => AsofTolerance::from_scalar(sv).map_err(|m| sem(offset, m)),
+            None => Ok(None),
         },
         Some(ExprNode::Interval(idx)) => match arena.interval(idx) {
             Some(iv) => {
-                if iv.months < 0 || iv.days < 0 || iv.nanos < 0 {
-                    return Err(sem(offset, "ASOF tolerance interval must be non-negative"));
-                }
-                Ok(Some(AsofTolerance::Interval(iv)))
+                let tol = AsofTolerance::Interval(iv);
+                tol.validate().map_err(|m| sem(offset, m))?;
+                Ok(Some(tol))
             }
             None => Ok(None),
         },
@@ -1165,77 +1112,11 @@ fn arena_lit_to_asof_tolerance(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OrderKeyCategory {
-    Numeric,
-    Temporal,
-    Utf8,
-}
-
-fn static_order_category(ty: &LogicalType) -> Result<Option<OrderKeyCategory>, &'static str> {
-    match ty.unwrap_dict() {
-        LogicalType::Int32
-        | LogicalType::Int64
-        | LogicalType::UInt64
-        | LogicalType::Float64
-        | LogicalType::Decimal { .. } => Ok(Some(OrderKeyCategory::Numeric)),
-        LogicalType::Date32 | LogicalType::Timestamp64 { .. } => {
-            Ok(Some(OrderKeyCategory::Temporal))
-        }
-        LogicalType::Utf8 => Ok(Some(OrderKeyCategory::Utf8)),
-        LogicalType::Variant | LogicalType::Null => Ok(None),
-        _ => Err("ASOF/range join key type is not orderable"),
-    }
-}
-
-fn validate_asof_order_types(
-    l_ty: &LogicalType,
-    r_ty: &LogicalType,
-    offset: usize,
-) -> Result<Option<OrderKeyCategory>, SqlError> {
-    let lc = static_order_category(l_ty).map_err(|m| sem(offset, m))?;
-    let rc = static_order_category(r_ty).map_err(|m| sem(offset, m))?;
-    if let (Some(a), Some(b)) = (lc, rc)
-        && a != b
-    {
-        return Err(sem(
-            offset,
-            "ASOF JOIN ordering columns must share a compatible type category",
-        ));
-    }
-    if let (LogicalType::Timestamp64 { tz_id: lt, .. }, LogicalType::Timestamp64 { tz_id: rt, .. }) =
-        (l_ty.unwrap_dict(), r_ty.unwrap_dict())
-        && lt != rt
-    {
-        return Err(sem(offset, "ASOF JOIN timestamp timezone mismatch"));
-    }
-    Ok(lc.or(rc))
-}
-
 fn range_types_compatible(tys: &[&LogicalType]) -> bool {
-    let mut cat: Option<OrderKeyCategory> = None;
-    let mut tz: Option<u16> = None;
-    for ty in tys {
-        let u = ty.unwrap_dict();
-        let Ok(Some(c)) = static_order_category(u) else {
-            return false;
-        };
-        if let Some(prev) = cat
-            && prev != c
-        {
-            return false;
-        }
-        cat = Some(c);
-        if let LogicalType::Timestamp64 { tz_id, .. } = u {
-            if let Some(prev_tz) = tz
-                && prev_tz != *tz_id
-            {
-                return false;
-            }
-            tz = Some(*tz_id);
-        }
-    }
-    true
+    matches!(validate_order_key_types(tys), Ok((Some(_), _)))
+        && tys
+            .iter()
+            .all(|ty| matches!(OrderKeyCategory::from_logical_type(ty), Ok(Some(_))))
 }
 
 fn detect_between_range_spec(

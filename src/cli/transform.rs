@@ -1,4 +1,4 @@
-//! High-value 0.5.1 CLI parity helpers:
+//! CLI duplicate-key policy, RFC 6901 redaction, and RFC 7396 merge-patch helpers.
 //! - Duplicate-key policy enforcement (`--dups default|last|first|all|refuse`)
 //! - RFC 6901 JSON Pointer redaction (`--redact /PTR`)
 //! - RFC 7396 JSON Merge Patch generation & lossless CST conversion (`--emit-merge-patch`, `--merge-patch`)
@@ -86,22 +86,27 @@ pub(crate) fn check_tape_dups(tape: &TreeTape<'_>, dups: CliDupsPolicy, nm: &str
     Ok(())
 }
 
-fn dedup_entries<K: AsRef<str> + PartialEq, V>(
+fn dedup_entries<K: AsRef<str> + Eq + std::hash::Hash + Clone, V>(
     entries: Vec<(K, V)>,
     dups: CliDupsPolicy,
     nm: &str,
     mut rec: impl FnMut(V) -> Result<V, E>,
 ) -> Result<Vec<(K, V)>, E> {
+    let mut index: std::collections::HashMap<K, usize> =
+        std::collections::HashMap::with_capacity(entries.len());
     let mut out: Vec<(K, V)> = Vec::with_capacity(entries.len());
     for (k, v) in entries {
         let v = rec(v)?;
-        match (out.iter().position(|(ek, _)| *ek == k), dups) {
+        match (index.get(&k).copied(), dups) {
             (Some(_), CliDupsPolicy::Refuse) => {
                 return Err(E::rt_at(nm, format!("duplicate key '{}'", k.as_ref())));
             }
             (Some(_), CliDupsPolicy::First) => {}
             (Some(pos), CliDupsPolicy::Last) => out[pos].1 = v,
-            (None, _) => out.push((k, v)),
+            (None, _) => {
+                index.insert(k.clone(), out.len());
+                out.push((k, v));
+            }
             (Some(_), CliDupsPolicy::Default | CliDupsPolicy::All) => unreachable!(),
         }
     }
@@ -387,89 +392,331 @@ pub(crate) fn redact_json_record(raw: &[u8], redact_ptrs: &[Vec<String>]) -> Str
 // RFC 7396 JSON Merge Patch (`--emit-merge-patch` & `--merge-patch`)
 // ============================================================================
 
+/// Builds an RFC 7396 merge patch transforming `old` into `new` in O(n) time without recursion.
 pub(crate) fn diff_to_merge_patch(old: &DV, new: &DV) -> DV {
-    let (DV::Object(o_es), DV::Object(n_es)) = (old, new) else {
-        return new.clone();
-    };
-    let mut patch: Vec<_> = o_es
-        .iter()
-        .filter(|(k, _)| !n_es.iter().any(|(nk, _)| nk == k))
-        .map(|(k, _)| (k.clone(), DV::Null))
-        .collect();
-    for (k, nv) in n_es {
-        match o_es.iter().find(|(ok, _)| ok == k) {
-            Some((_, ov)) if ov != nv => patch.push((k.clone(), diff_to_merge_patch(ov, nv))),
-            Some(_) => {}
-            None => patch.push((k.clone(), nv.clone())),
+    enum Frame<'a> {
+        Enter(&'a DV, &'a DV),
+        Build {
+            out: Vec<Option<(String, DV)>>,
+            pending: Vec<(usize, &'a DV, &'a DV)>,
+        },
+        Attach {
+            idx: usize,
+        },
+    }
+    let mut stack = vec![Frame::Enter(old, new)];
+    let mut result: Option<DV> = None;
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(o, n) => {
+                let (DV::Object(o_es), DV::Object(n_es)) = (o, n) else {
+                    result = Some(n.clone());
+                    continue;
+                };
+                let n_keys: HashSet<&str> = n_es.iter().map(|(k, _)| k.as_str()).collect();
+                let mut o_map: std::collections::HashMap<&str, &DV> =
+                    std::collections::HashMap::with_capacity(o_es.len());
+                for (k, v) in o_es {
+                    o_map.entry(k.as_str()).or_insert(v);
+                }
+                let mut deleted_seen: HashSet<&str> = HashSet::new();
+                let mut out: Vec<Option<(String, DV)>> = o_es
+                    .iter()
+                    .filter(|(k, _)| {
+                        !n_keys.contains(k.as_str()) && deleted_seen.insert(k.as_str())
+                    })
+                    .map(|(k, _)| Some((k.clone(), DV::Null)))
+                    .collect();
+                let mut pending = Vec::new();
+                for (k, nv) in n_es {
+                    match o_map.get(k.as_str()).copied() {
+                        Some(ov) => {
+                            if matches!((ov, nv), (DV::Object(_), DV::Object(_))) {
+                                // Descend unconditionally to avoid O(D^2) equality checks on deep objects.
+                                let idx = out.len();
+                                out.push(Some((k.clone(), DV::Null)));
+                                pending.push((idx, ov, nv));
+                            } else if ov != nv {
+                                // `DV::eq` delegates to iterative `semantically_eq_iter`.
+                                out.push(Some((k.clone(), nv.clone())));
+                            }
+                        }
+                        None => out.push(Some((k.clone(), nv.clone()))),
+                    }
+                }
+                pending.reverse();
+                stack.push(Frame::Build { out, pending });
+            }
+            Frame::Attach { idx } => {
+                let child = result.take().unwrap_or(DV::Null);
+                if let Some(Frame::Build { out, .. }) = stack.last_mut() {
+                    if matches!(&child, DV::Object(es) if es.is_empty()) {
+                        out[idx] = None;
+                    } else if let Some((_, slot)) = out[idx].as_mut() {
+                        *slot = child;
+                    }
+                } else {
+                    result = Some(child);
+                }
+            }
+            Frame::Build { out, mut pending } => {
+                if let Some((idx, ov, nv)) = pending.pop() {
+                    stack.push(Frame::Build { out, pending });
+                    stack.push(Frame::Attach { idx });
+                    stack.push(Frame::Enter(ov, nv));
+                } else {
+                    result = Some(DV::Object(out.into_iter().flatten().collect()));
+                }
+            }
         }
     }
-    DV::Object(patch)
+    result.unwrap_or_else(|| new.clone())
 }
 
-pub(crate) fn apply_merge_patch_value(mut target: DV, patch: &DV) -> DV {
-    let DV::Object(p_es) = patch else {
-        return patch.clone();
-    };
-    let mut es = match &mut target {
-        DV::Object(es) => std::mem::take(es),
-        _ => Vec::new(),
-    };
-    for (k, pv) in p_es {
-        if *pv == DV::Null {
-            es.retain(|(ek, _)| ek != k);
-        } else if let Some(pos) = es.iter().position(|(ek, _)| ek == k) {
-            let prev = core::mem::replace(&mut es[pos].1, DV::Null);
-            es[pos].1 = apply_merge_patch_value(prev, pv);
-        } else {
-            es.push((
-                k.clone(),
-                apply_merge_patch_value(DV::Object(Vec::new()), pv),
-            ));
+/// Applies an RFC 7396 merge patch to `target` in O(n) time without recursion.
+pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
+    enum KeySlots {
+        One(usize),
+        Many(Vec<usize>),
+    }
+    impl KeySlots {
+        fn first(&self) -> usize {
+            match self {
+                Self::One(i) => *i,
+                Self::Many(vs) => *vs.first().unwrap_or(&0),
+            }
+        }
+        fn push(&mut self, idx: usize) {
+            match self {
+                Self::One(first) => {
+                    *self = Self::Many(vec![*first, idx]);
+                }
+                Self::Many(vs) => vs.push(idx),
+            }
+        }
+        fn mark_removed(&self, removed: &mut [bool]) {
+            match self {
+                Self::One(i) => removed[*i] = true,
+                Self::Many(vs) => {
+                    for &i in vs {
+                        removed[i] = true;
+                    }
+                }
+            }
         }
     }
-    DV::Object(es)
+    enum Frame<'a> {
+        Enter(DV, &'a DV),
+        Build {
+            out: Vec<(String, DV)>,
+            index: std::collections::HashMap<String, KeySlots>,
+            removed: Vec<bool>,
+            iter: std::slice::Iter<'a, (String, DV)>,
+        },
+        Attach {
+            key: String,
+        },
+    }
+    let mut stack = vec![Frame::Enter(target, patch)];
+    let mut result: Option<DV> = None;
+
+    'outer: while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(mut tgt, p) => {
+                let DV::Object(p_es) = p else {
+                    result = Some(p.clone());
+                    continue;
+                };
+                let es = match &mut tgt {
+                    DV::Object(es) => std::mem::take(es),
+                    _ => Vec::new(),
+                };
+                let mut index: std::collections::HashMap<String, KeySlots> =
+                    std::collections::HashMap::with_capacity(es.len());
+                for (i, (k, _)) in es.iter().enumerate() {
+                    match index.get_mut(k) {
+                        Some(slots) => slots.push(i),
+                        None => {
+                            index.insert(k.clone(), KeySlots::One(i));
+                        }
+                    }
+                }
+                let removed = vec![false; es.len()];
+                stack.push(Frame::Build {
+                    out: es,
+                    index,
+                    removed,
+                    iter: p_es.iter(),
+                });
+            }
+            Frame::Attach { key } => {
+                let child = result.take().unwrap_or(DV::Null);
+                if let Some(Frame::Build {
+                    out,
+                    index,
+                    removed,
+                    ..
+                }) = stack.last_mut()
+                {
+                    if let Some(slots) = index.get(&key) {
+                        out[slots.first()].1 = child;
+                    } else {
+                        index.insert(key.clone(), KeySlots::One(out.len()));
+                        out.push((key, child));
+                        removed.push(false);
+                    }
+                } else {
+                    result = Some(child);
+                }
+            }
+            Frame::Build {
+                mut out,
+                mut index,
+                mut removed,
+                mut iter,
+            } => {
+                while let Some((k, pv)) = iter.next() {
+                    if *pv == DV::Null {
+                        if let Some(slots) = index.remove(k) {
+                            slots.mark_removed(&mut removed);
+                        }
+                    } else if let Some(slots) = index.get(k) {
+                        let pos = slots.first();
+                        if matches!(pv, DV::Object(_)) {
+                            let prev = core::mem::replace(&mut out[pos].1, DV::Null);
+                            stack.push(Frame::Build {
+                                out,
+                                index,
+                                removed,
+                                iter,
+                            });
+                            stack.push(Frame::Attach { key: k.clone() });
+                            stack.push(Frame::Enter(prev, pv));
+                            continue 'outer;
+                        }
+                        out[pos].1 = pv.clone();
+                    } else if matches!(pv, DV::Object(_)) {
+                        stack.push(Frame::Build {
+                            out,
+                            index,
+                            removed,
+                            iter,
+                        });
+                        stack.push(Frame::Attach { key: k.clone() });
+                        stack.push(Frame::Enter(DV::Object(Vec::new()), pv));
+                        continue 'outer;
+                    } else {
+                        index.insert(k.clone(), KeySlots::One(out.len()));
+                        out.push((k.clone(), pv.clone()));
+                        removed.push(false);
+                    }
+                }
+                let filtered = out
+                    .into_iter()
+                    .zip(removed)
+                    .filter_map(|(entry, is_rm)| (!is_rm).then_some(entry))
+                    .collect();
+                result = Some(DV::Object(filtered));
+            }
+        }
+    }
+    result.unwrap_or_else(|| patch.clone())
 }
 
 fn collect_merge_patch_ops(prefix: &str, cur: &DV, patch: &DV, ops: &mut Vec<DiffOp>) {
-    let (DV::Object(c_es), DV::Object(p_es)) = (cur, patch) else {
-        let value = apply_merge_patch_value(cur.clone(), patch);
-        if value != *cur {
-            ops.push(DiffOp::Replace {
-                path: prefix.to_owned(),
-                old_value: None,
-                value,
-            });
-        }
-        return;
-    };
-    for (k, pv) in p_es {
-        let seg = if k.contains(['~', '/']) {
-            k.replace('~', "~0").replace('/', "~1")
-        } else {
-            k.clone()
-        };
-        let path = format!("{prefix}/{seg}");
-        let child = c_es.iter().find_map(|(ck, v)| (ck == k).then_some(v));
-        if *pv == DV::Null {
-            if child.is_some() {
-                ops.push(DiffOp::Remove { path });
+    struct Frame<'a> {
+        prev_len: usize,
+        c_map: std::collections::HashMap<&'a str, &'a DV>,
+        iter: std::slice::Iter<'a, (String, DV)>,
+    }
+    fn enter_frame<'a>(
+        buf: &str,
+        prev_len: usize,
+        c: &'a DV,
+        p: &'a DV,
+        ops: &mut Vec<DiffOp>,
+    ) -> Option<Frame<'a>> {
+        let (DV::Object(c_es), DV::Object(p_es)) = (c, p) else {
+            let value = apply_merge_patch_value(c.clone(), p);
+            if value != *c {
+                ops.push(DiffOp::Replace {
+                    path: buf.to_owned(),
+                    old_value: None,
+                    value,
+                });
             }
+            return None;
+        };
+        let mut c_map = std::collections::HashMap::with_capacity(c_es.len());
+        for (ck, v) in c_es {
+            c_map.entry(ck.as_str()).or_insert(v);
+        }
+        Some(Frame {
+            prev_len,
+            c_map,
+            iter: p_es.iter(),
+        })
+    }
+    let mut buf = prefix.to_owned();
+    let mut stack = Vec::new();
+    if let Some(root) = enter_frame(&buf, buf.len(), cur, patch, ops) {
+        stack.push(root);
+    }
+    while let Some(mut frame) = stack.pop() {
+        let Some((k, pv)) = frame.iter.next() else {
+            buf.truncate(frame.prev_len);
+            continue;
+        };
+        let seg_start = buf.len();
+        buf.push('/');
+        if k.contains(['~', '/']) {
+            for ch in k.chars() {
+                match ch {
+                    '~' => buf.push_str("~0"),
+                    '/' => buf.push_str("~1"),
+                    _ => buf.push(ch),
+                }
+            }
+        } else {
+            buf.push_str(k);
+        }
+        let child = frame.c_map.get(k.as_str()).copied();
+        let next = if *pv == DV::Null {
+            if child.is_some() {
+                ops.push(DiffOp::Remove { path: buf.clone() });
+            }
+            buf.truncate(seg_start);
+            None
         } else if matches!(pv, DV::Object(_))
             && let Some(cc @ DV::Object(_)) = child
         {
-            collect_merge_patch_ops(&path, cc, pv, ops);
+            let child_frame = enter_frame(&buf, seg_start, cc, pv, ops);
+            if child_frame.is_none() {
+                buf.truncate(seg_start);
+            }
+            child_frame
         } else {
             let base = child.cloned().unwrap_or_else(|| DV::Object(Vec::new()));
             let value = apply_merge_patch_value(base, pv);
             match child {
                 Some(cc) if *cc == value => {}
                 Some(_) => ops.push(DiffOp::Replace {
-                    path,
+                    path: buf.clone(),
                     old_value: None,
                     value,
                 }),
-                None => ops.push(DiffOp::Add { path, value }),
+                None => ops.push(DiffOp::Add {
+                    path: buf.clone(),
+                    value,
+                }),
             }
+            buf.truncate(seg_start);
+            None
+        };
+        stack.push(frame);
+        if let Some(child_frame) = next {
+            stack.push(child_frame);
         }
     }
 }
@@ -530,6 +777,144 @@ mod tests {
     }
 
     #[test]
+    fn merge_patch_handles_deep_nesting_and_large_objects() {
+        // 1. Deeply nested objects and arrays (depth 5,000) must not stack-overflow.
+        const DEPTH: usize = 5_000;
+        let mut old_obj = DV::Int(0);
+        let mut new_obj = DV::Int(1);
+        let mut old_arr = DV::Int(0);
+        let mut new_arr = DV::Int(1);
+        for _ in 0..DEPTH {
+            old_obj = DV::Object(vec![("n".into(), old_obj)]);
+            new_obj = DV::Object(vec![("n".into(), new_obj)]);
+            old_arr = DV::Array(vec![old_arr]);
+            new_arr = DV::Array(vec![new_arr]);
+        }
+        assert_ne!(old_obj, new_obj);
+        assert_ne!(old_arr, new_arr);
+        assert_eq!(old_arr, old_arr);
+
+        let patch_obj = diff_to_merge_patch(&old_obj, &new_obj);
+        let mut cur = &patch_obj;
+        for _ in 0..DEPTH {
+            match cur {
+                DV::Object(es) => {
+                    assert_eq!(es.len(), 1);
+                    cur = &es[0].1;
+                }
+                other => panic!("expected nested object, got {other:?}"),
+            }
+        }
+        assert_eq!(cur, &DV::Int(1));
+
+        let applied = apply_merge_patch_value(old_obj.clone(), &patch_obj);
+        assert_eq!(applied, new_obj);
+        let ops = merge_patch_to_diff_ops(&old_obj, &patch_obj);
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(&ops[0], DiffOp::Replace { value, .. } if *value == DV::Int(1)));
+
+        let patch_arr = diff_to_merge_patch(&old_arr, &new_arr);
+        assert_eq!(patch_arr, new_arr);
+
+        // 2. Large flat object (4,000 keys) runs linearly and preserves exact semantics.
+        let n = 4_000usize;
+        let old_big = DV::Object(
+            (0..n)
+                .map(|i| (format!("k{i}"), DV::Int(i as i64)))
+                .collect(),
+        );
+        let mut new_entries: Vec<(String, DV)> = (0..n)
+            .filter(|i| *i % 4 != 0)
+            .map(|i| {
+                let v = if i % 5 == 0 {
+                    DV::Int((i as i64) + 100_000)
+                } else {
+                    DV::Int(i as i64)
+                };
+                (format!("k{i}"), v)
+            })
+            .collect();
+        new_entries.push(("added".into(), DV::Bool(true)));
+        let new_big = DV::Object(new_entries);
+        let patch_big = diff_to_merge_patch(&old_big, &new_big);
+        let applied_big = apply_merge_patch_value(old_big, &patch_big);
+        let DV::Object(ref ae) = applied_big else {
+            panic!("expected object");
+        };
+        let DV::Object(ref ne) = new_big else {
+            panic!("expected object");
+        };
+        let amap: std::collections::BTreeMap<_, _> =
+            ae.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let nmap: std::collections::BTreeMap<_, _> =
+            ne.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        assert_eq!(amap, nmap);
+    }
+
+    #[test]
+    fn merge_patch_duplicate_keys_and_first_occurrence() {
+        let tgt = DV::Object(vec![
+            ("a".into(), DV::Int(1)),
+            ("b".into(), DV::Int(9)),
+            ("a".into(), DV::Int(2)),
+        ]);
+        let del = DV::Object(vec![("a".into(), DV::Null)]);
+        let patched = apply_merge_patch_value(tgt.clone(), &del);
+        assert_eq!(patched, DV::Object(vec![("b".into(), DV::Int(9))]));
+
+        let same_first = DV::Object(vec![("a".into(), DV::Int(1))]);
+        let diff_patch = diff_to_merge_patch(&tgt, &same_first);
+        assert_eq!(
+            diff_patch,
+            DV::Object(vec![("b".into(), DV::Null)]),
+            "expected first-occurrence match for duplicate key 'a'"
+        );
+
+        let op_patch = DV::Object(vec![("a".into(), DV::Int(1))]);
+        let ops = merge_patch_to_diff_ops(&tgt, &op_patch);
+        assert!(
+            ops.is_empty(),
+            "expected first-occurrence match in collect_merge_patch_ops, got {ops:?}"
+        );
+
+        let dup_nested = DV::Object(vec![
+            ("a".into(), DV::Object(vec![("x".into(), DV::Int(1))])),
+            ("a".into(), DV::Int(2)),
+        ]);
+        let nested_patch = DV::Object(vec![(
+            "a".into(),
+            DV::Object(vec![("y".into(), DV::Int(2))]),
+        )]);
+        assert_eq!(
+            apply_merge_patch_value(dup_nested, &nested_patch),
+            DV::Object(vec![
+                (
+                    "a".into(),
+                    DV::Object(vec![("x".into(), DV::Int(1)), ("y".into(), DV::Int(2))]),
+                ),
+                ("a".into(), DV::Int(2)),
+            ])
+        );
+    }
+
+    #[test]
+    fn collect_merge_patch_ops_emits_true_dfs_order() {
+        let cur = parse_j(r#"{"a":{"x":0},"b":0}"#);
+        let patch = parse_j(r#"{"a":{"x":1},"b":2}"#);
+        let ops = merge_patch_to_diff_ops(&cur, &patch);
+        let paths: Vec<&str> = ops
+            .iter()
+            .map(|op| match op {
+                DiffOp::Add { path, .. }
+                | DiffOp::Remove { path }
+                | DiffOp::Replace { path, .. } => path.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(paths, vec!["/a/x", "/b"]);
+    }
+
+    #[test]
     fn rfc7396_merge_patch_generate_and_apply_round_trip() {
         let old = parse_j(r#"{"a":"b","c":{"d":"e","f":"g"},"keep":1}"#);
         let new = parse_j(r#"{"a":"z","c":{"d":"e"},"keep":1,"add":{"x":2}}"#);
@@ -564,7 +949,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "stury-parity-{}-{}-{}",
+            "stury-merge-patch-{}-{}-{}",
             std::process::id(),
             tag,
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -860,5 +1245,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_to_merge_patch_deduplicates_deleted_duplicate_keys() {
+        let old = DV::Object(vec![
+            ("a".into(), DV::Int(1)),
+            ("a".into(), DV::Int(2)),
+            ("b".into(), DV::Int(3)),
+            ("a".into(), DV::Int(4)),
+            ("keep".into(), DV::Int(5)),
+        ]);
+        let new = DV::Object(vec![("keep".into(), DV::Int(5))]);
+        let patch = diff_to_merge_patch(&old, &new);
+        assert_eq!(
+            patch,
+            DV::Object(vec![("a".into(), DV::Null), ("b".into(), DV::Null)])
+        );
     }
 }

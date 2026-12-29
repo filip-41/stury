@@ -1,10 +1,8 @@
-//! Path tracking, `getpath`/`setpath`/`delpaths`, slice, `SetField`, and in-place lens update
+//! Path tracking, `getpath`/`setpath`/`delpaths`, slice, and in-place lens update
 //! (`Op::ModifyLens`) helpers for [`JqVm`].
 
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
-
-use crate::ir::{DialectConfig, ErrorMode};
 
 use super::super::exec::{
     STACK_EMPTY, lookup_field_bytes, mix_prov_bytes, mix_prov_i64, promote_tree_object_shallow,
@@ -709,24 +707,6 @@ impl JqVm<'_, '_, '_, '_, '_> {
         self.push_val_prov(v, child_prov)?;
         Ok(None)
     }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn exec_set_field(
-        &mut self,
-        imm32: u32,
-        dcfg: DialectConfig,
-    ) -> Result<Option<(usize, bool)>, JqEvalError> {
-        let (nv, raw) = self.pop2();
-        let omit = dcfg.err_mode == ErrorMode::ErrorOnAbsent && nv.tag() == VT::Absent;
-        let kb = self.key_str(imm32).as_bytes();
-        let v = match eval_set_field(raw, kb, nv, omit, self.store) {
-            Ok(v) => v,
-            Err(m) => return Ok(Some((self.throw_msg(m)?, false))),
-        };
-        self.push_val(v)?;
-        Ok(None)
-    }
 }
 
 #[inline]
@@ -769,38 +749,4 @@ pub(super) fn step_prov(base: u32, tgt: VH, key: VH, store: &mut VmStore<'_>) ->
         return Some(mix_prov_i64(base, idx));
     }
     None
-}
-
-fn eval_set_field(
-    raw: VH,
-    kb: &[u8],
-    nv: VH,
-    omit: bool,
-    store: &mut VmStore<'_>,
-) -> Result<VH, String> {
-    let obj = unbox_primitive(raw, store);
-    let slot = match obj.tag() {
-        VT::ArenaObj => obj.arena_slot().unwrap(),
-        VT::VariantRef => promote_variant_object(obj, store)
-            .ok_or_else(|| String::from("cannot set field on non-object"))?,
-        VT::TreeNode => {
-            let (tid, nidx) = obj.as_tree_node().unwrap();
-            promote_tree_object_shallow(store, tid, nidx)
-                .ok_or_else(|| String::from("cannot set field on non-object"))?
-        }
-        VT::Null | VT::Absent => {
-            return Ok(if omit {
-                store.alloc_object(Vec::new())
-            } else {
-                let k = store.alloc_owned_str(kb);
-                store.alloc_object(vec![(k, nv)])
-            });
-        }
-        _ => return Err(String::from("cannot set field on non-object")),
-    };
-    Ok(if omit {
-        store.remove_object_field_bytes(slot, kb)
-    } else {
-        store.set_object_field_bytes(slot, kb, nv)
-    })
 }

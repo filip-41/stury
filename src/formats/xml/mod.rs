@@ -16,6 +16,8 @@ use crate::model::diag::EditError;
 
 #[cfg(feature = "cst")]
 pub use cst::{parse_xml_cst, project_xml_tape};
+#[cfg(feature = "schema-validate")]
+pub(crate) use tape::parse_xml_to_tape_with_limits_offset;
 pub use tape::{
     XmlMixedMode, XmlReadOptions, parse_xml_tape_with_options, parse_xml_to_tape,
     parse_xml_to_tape_with_depth, validate_xml, validate_xml_with_depth,

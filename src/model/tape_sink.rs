@@ -38,6 +38,7 @@ pub(crate) struct TapeSink<'src> {
     base: *mut Node,
     out_end: *mut Node,
     len: usize,
+    max_nodes: usize,
     depth: usize,
     failure: TapeFailure,
     tape: TreeTape<'src>,
@@ -62,6 +63,27 @@ impl<'src> TapeSink<'src> {
 
     #[inline]
     #[must_use]
+    pub(crate) fn with_max_nodes(src: &'src [u8], max_nodes: usize) -> Self {
+        let limit = max_nodes.min(MAX_TAPE_NODES);
+        let upper = limit.min(4 << 20);
+        let cap = (src.len() >> 4).clamp(16.min(upper), upper);
+        let mut tape = TreeTape::new(src);
+        let _ = tape.nodes.try_reserve(cap);
+        Self {
+            base: core::ptr::null_mut(),
+            out_end: core::ptr::null_mut(),
+            len: 0,
+            max_nodes: limit,
+            depth: 0,
+            failure: TapeFailure::None,
+            tape,
+            frames: [const { MaybeUninit::uninit() }; INLINE_DEPTH],
+            frames_overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn with_capacity(src: &'src [u8], cap: usize) -> Self {
         let cap = cap.clamp(16, MAX_TAPE_NODES.min(4 << 20));
         let mut tape = TreeTape::new(src);
@@ -70,6 +92,7 @@ impl<'src> TapeSink<'src> {
             base: core::ptr::null_mut(),
             out_end: core::ptr::null_mut(),
             len: 0,
+            max_nodes: MAX_TAPE_NODES,
             depth: 0,
             failure: TapeFailure::None,
             tape,
@@ -127,7 +150,7 @@ impl<'src> TapeSink<'src> {
     fn grow_cold_for(&mut self, out: *mut Node, need: usize, byte_off: u64) -> *mut Node {
         // SAFETY: `self.base..out` was initialized since last grow/init and `tape.nodes` has not been touched.
         let len = unsafe { out.offset_from(self.base) as usize };
-        if len >= MAX_TAPE_NODES || need > MAX_TAPE_NODES - len {
+        if len >= self.max_nodes || need > self.max_nodes - len {
             self.failure = TapeFailure::NodeLimit;
             self.out_end = out;
             return out;
@@ -143,7 +166,7 @@ impl<'src> TapeSink<'src> {
             // `[1.25x, 4x]` so uniform dense trees (e.g. `nested.json`) grow once without
             // doubling past final size.
             let est = ((len as u128) * (src_len as u128) / (off as u128)) * 9 / 8;
-            let est = est.min(MAX_TAPE_NODES as u128) as usize;
+            let est = est.min(self.max_nodes as u128) as usize;
             est.clamp(len.saturating_add(len >> 2), len.saturating_mul(4))
         } else {
             len.saturating_mul(2)
@@ -152,7 +175,7 @@ impl<'src> TapeSink<'src> {
             .saturating_sub(len)
             .max(16)
             .max(need)
-            .min(MAX_TAPE_NODES - len);
+            .min(self.max_nodes - len);
         if self.tape.nodes.try_reserve_exact(want).is_err()
             && (want <= need || self.tape.nodes.try_reserve(need).is_err())
         {
@@ -164,7 +187,7 @@ impl<'src> TapeSink<'src> {
             self.out_end = cur;
             return cur;
         }
-        let new_cap = self.tape.nodes.capacity().min(MAX_TAPE_NODES);
+        let new_cap = self.tape.nodes.capacity().min(self.max_nodes);
         let new_base = self.tape.nodes.as_mut_ptr();
         self.base = new_base;
         // SAFETY: `len <= new_cap <= tape.nodes.capacity()`.
@@ -344,7 +367,7 @@ impl DemandSink for TapeSink<'_> {
 
     #[inline(always)]
     fn init_regs(&mut self) -> TapeRegs {
-        let cap = self.tape.nodes.capacity().min(MAX_TAPE_NODES);
+        let cap = self.tape.nodes.capacity().min(self.max_nodes);
         let base = self.tape.nodes.as_mut_ptr();
         self.base = base;
         // SAFETY: `cap <= tape.nodes.capacity()`.
@@ -523,10 +546,18 @@ impl DemandSink for TapeSink<'_> {
         let mut out = regs.out;
         // SAFETY: `out <= self.out_end` in one allocation.
         if unsafe { self.out_end.offset_from(out) as usize } < count {
+            // SAFETY: `self.base <= out` in one allocation.
+            let len = unsafe { out.offset_from(self.base) as usize };
+            if self.max_nodes.saturating_sub(len) < count {
+                // Fall back to scalar so `NodeLimit` reports at the exact node without
+                // leaving `self.failure` stuck before the scalar calls run.
+                return default_open_array_run(self, regs, start_off, count);
+            }
             out = self.grow_cold_for(out, count, start_off);
             // SAFETY: `out <= self.out_end` after `grow_cold_for`.
             if unsafe { self.out_end.offset_from(out) as usize } < count {
-                // Fall back to scalar so `NodeLimit`/`OutOfMemory` reports at the exact node.
+                // Fall back to scalar so `OutOfMemory` reports at the exact node.
+                self.failure = TapeFailure::None;
                 return default_open_array_run(
                     self,
                     TapeRegs { out, top: regs.top },
@@ -746,12 +777,17 @@ impl DemandSink for TapeSink<'_> {
         unsafe {
             if (self.out_end.offset_from(out) as usize) < 64 {
                 let len = out.offset_from(self.base) as usize;
-                if MAX_TAPE_NODES - len < 64 {
+                if self.max_nodes.saturating_sub(len) < 64 {
                     return None;
                 }
                 out = self.grow_cold_for(out, 64, q.offset_from(base) as u64);
                 if (self.out_end.offset_from(out) as usize) < 64 {
-                    return None;
+                    // `max_nodes` was pre-checked above, so this can only be `OutOfMemory`; keep
+                    // `self.failure` and return the refreshed `out` pointer rather than `None`
+                    // (which would leave the caller with a stale `regs.out` after `grow_cold_for`
+                    // retagged `tape.nodes`).
+                    debug_assert!(self.failure == TapeFailure::OutOfMemory);
+                    return Some((TapeRegs { out, top: regs.top }, SinkAction::Abort));
                 }
             }
             let base_nodes = self.base;
@@ -1151,5 +1187,193 @@ mod tests {
         let tape2 = sink2.finish(1).expect("tape finish close_inline_run");
         assert_eq!(tape2.container_len(0), Some(1));
         assert_eq!(tape2.container_len(2), Some(COUNT as u32));
+    }
+
+    #[test]
+    fn open_array_run_respects_max_nodes_via_scalar_fallback() {
+        let src = b"[[[[[]]]]]";
+        let mut sink = TapeSink::with_max_nodes(src, 3);
+        let regs = sink.init_regs();
+        let (r, act, opened) = sink.open_array_run(regs, 0, 5);
+        assert_eq!(act, SinkAction::Abort);
+        assert_eq!(opened, 4);
+        sink.finish_regs(r);
+        let err = sink.finish(src.len() as u64).unwrap_err();
+        assert_eq!(err.kind, ParseErrorKind::NodeLimitExceeded);
+    }
+
+    #[test]
+    fn emit_number_block_unchecked_respects_max_nodes_mid_stream() {
+        use alloc::format;
+        use alloc::string::String;
+
+        // Build a flat JSON array of 100 numbers: `[0,1,2,...,99]`.
+        let mut json = String::from("[");
+        for i in 0..100 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{i}"));
+        }
+        json.push(']');
+        let src = json.as_bytes();
+        assert!(src.len() > 192);
+
+        // Drive `emit_number_block_unchecked` across 64-byte blocks with scalar fallback on `None`.
+        let run = |max_nodes: usize| {
+            let mut sink = TapeSink::with_max_nodes(src, max_nodes);
+            let mut regs = sink.init_regs();
+            let (r, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+            assert_eq!(act, SinkAction::Continue);
+            regs = r;
+
+            let base = src.as_ptr();
+            let mut off = 1usize;
+            let mut num_start = 1usize;
+            let mut fast_blocks = 0usize;
+            let mut fallback_blocks = 0usize;
+            let mut emitted_nodes = 1usize; // root Array open
+            let mut aborted_at_node = None;
+
+            while off + 64 < src.len() {
+                let mut comma_mask = 0u64;
+                for i in 0..64 {
+                    if src[off + i] == b',' {
+                        comma_mask |= 1u64 << i;
+                    }
+                }
+                assert_ne!(comma_mask, 0);
+                let top = 63 - comma_mask.leading_zeros() as usize;
+                let block_nums = comma_mask.count_ones() as usize;
+
+                // SAFETY: `base` points to `src`, `off + 64 <= src.len() - 1`, `num_start <= off`,
+                // every byte in `src[off..off + 64]` is an ASCII digit or `,`, and `depth == 1`.
+                let fast = unsafe {
+                    sink.emit_number_block_unchecked(
+                        regs,
+                        base,
+                        base.add(off),
+                        base.add(num_start),
+                        false,
+                        comma_mask,
+                        0,
+                        comma_mask,
+                        0,
+                        0,
+                        0,
+                    )
+                };
+                if let Some((r2, act)) = fast {
+                    assert_eq!(act, SinkAction::Continue);
+                    regs = r2;
+                    fast_blocks += 1;
+                    emitted_nodes += block_nums;
+                } else {
+                    // Fallback must leave `failure_kind()` clean so scalar calls report exact node.
+                    assert_eq!(sink.failure_kind(), None);
+                    fallback_blocks += 1;
+                    let mut m = comma_mask;
+                    let mut cur_start = num_start;
+                    while m != 0 {
+                        let bit_idx = m.trailing_zeros() as usize;
+                        let end = off + bit_idx;
+                        let (r2, act) = sink.on_scalar(
+                            regs,
+                            cur_start as u64,
+                            (end - cur_start) as u32,
+                            NodeKind::Number,
+                            NodeRole::Value,
+                            node_flags::INT_FAST,
+                        );
+                        regs = r2;
+                        if act == SinkAction::Abort {
+                            aborted_at_node = Some(emitted_nodes + 1);
+                            break;
+                        }
+                        assert_eq!(act, SinkAction::Continue);
+                        emitted_nodes += 1;
+                        cur_start = end + 1;
+                        m &= m - 1;
+                    }
+                    if aborted_at_node.is_some() {
+                        break;
+                    }
+                }
+                num_start = off + top + 1;
+                off += 64;
+            }
+
+            if aborted_at_node.is_none() {
+                let mut cur_start = num_start;
+                for (pos, &b) in src.iter().enumerate().skip(off) {
+                    if b == b',' || b == b']' {
+                        let (r2, act) = sink.on_scalar(
+                            regs,
+                            cur_start as u64,
+                            (pos - cur_start) as u32,
+                            NodeKind::Number,
+                            NodeRole::Value,
+                            node_flags::INT_FAST,
+                        );
+                        regs = r2;
+                        if act == SinkAction::Abort {
+                            aborted_at_node = Some(emitted_nodes + 1);
+                            break;
+                        }
+                        assert_eq!(act, SinkAction::Continue);
+                        emitted_nodes += 1;
+                        cur_start = pos + 1;
+                    }
+                }
+                if aborted_at_node.is_none() {
+                    let (r2, act) = sink.on_close(regs, (src.len() - 1) as u64, NodeKind::Array);
+                    assert_eq!(act, SinkAction::Continue);
+                    regs = r2;
+                }
+            }
+
+            sink.finish_regs(regs);
+            let res = sink.finish(src.len() as u64);
+            (
+                fast_blocks,
+                fallback_blocks,
+                emitted_nodes,
+                aborted_at_node,
+                res,
+            )
+        };
+
+        // 1. With max_nodes = 80: block 1 uses `emit_number_block_unchecked`, subsequent blocks
+        //    fall back cleanly to scalar and abort at the exact 81st node with NodeLimitExceeded.
+        let (fast, fallback, emitted, aborted_at, res) = run(80);
+        assert_eq!(
+            fast, 1,
+            "block 1 should run through emit_number_block_unchecked"
+        );
+        assert!(
+            fallback >= 1,
+            "later blocks should fall back cleanly to scalar"
+        );
+        assert_eq!(emitted, 80);
+        assert_eq!(aborted_at, Some(81));
+        assert_eq!(res.unwrap_err().kind, ParseErrorKind::NodeLimitExceeded);
+
+        // 2. With max_nodes = 101 (exact fit: 1 array + 100 numbers): fast-path + fallback
+        //    handoff preserves every number in order.
+        let (fast_ok, fallback_ok, emitted_ok, aborted_ok, res_ok) = run(101);
+        assert!(fast_ok >= 1);
+        assert!(fallback_ok >= 1);
+        assert_eq!(emitted_ok, 101);
+        assert_eq!(aborted_ok, None);
+        let tape = res_ok.expect("exact max_nodes=101 should succeed");
+        assert_eq!(tape.nodes().len(), 101);
+        assert_eq!(tape.container_len(0), Some(100));
+        for i in 0..100 {
+            let expected = format!("{i}");
+            assert_eq!(
+                tape.raw_bytes(tape.nodes()[i + 1]),
+                Some(expected.as_bytes())
+            );
+        }
     }
 }

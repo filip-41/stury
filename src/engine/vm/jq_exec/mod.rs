@@ -784,7 +784,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         continue;
                     }
                 }
-                Op::CheckPath => {}
                 Op::PathBegin => {
                     if instr.flags == 0
                         || self.s.st.path_mark_top != STACK_EMPTY
@@ -936,7 +935,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 | Op::Halt
                 | Op::Slice
                 | Op::FactStep
-                | Op::SetField
                 | Op::PathEnd
                 | Op::GetPath
                 | Op::SetPath

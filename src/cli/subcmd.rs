@@ -39,14 +39,14 @@ use super::out::{
     make_cli_tree_writer, make_cli_tree_writer_with_ro, resolve_diff_color, resolve_stdout_color,
     table_style,
 };
-use super::parity::{
-    REDACTED, any_pointer_matches, apply_dups_to_diff_value, compile_redact_pointers,
-    diff_to_merge_patch, parse_docs_with_dups, redact_scalar,
-};
 use super::quarantine::{QuarantineGuard, screen_ndjson_bytes};
 use super::render::write_scalars_as_table;
 use super::report_ci::CiFinding;
 use super::table::write_scalars_as_display_table_styled;
+use super::transform::{
+    REDACTED, any_pointer_matches, apply_dups_to_diff_value, compile_redact_pointers,
+    diff_to_merge_patch, parse_docs_with_dups, redact_scalar,
+};
 use super::xinclude::maybe_expand_xinclude;
 
 struct SharedWrite<W>(Arc<Mutex<W>>);

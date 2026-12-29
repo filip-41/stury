@@ -16,7 +16,7 @@ use stury::ops::anonymize::{
     AnonMode, AnonRule, AnonymizeError, AnonymizeOptions, AnonymizeReport, Anonymizer,
     derive_seed_key, format_rule_path, parse_key_spec, parse_rules_toml, rules_from_schema,
 };
-use stury::ops::schema::{EmptyResolver, SchemaLoadOptions, parse_json_schema};
+use stury::ops::schema::{EmptyResolver, SchemaLoadOptions};
 
 use super::RunExit;
 use super::args::{CliDupsPolicy, CliOptions, OutputFormat};
@@ -308,8 +308,13 @@ fn load_rules(
     // Next: --schema <file> (if schema-validate compiled).
     if let Some(ref sp) = o.schema_path {
         let bytes = read_file_bounded(sp, o.max_memory)?;
-        let doc = parse_json_schema(&bytes, &SchemaLoadOptions::default(), &EmptyResolver)
-            .map_err(|e| CliError::usage(format!("stury: --schema '{sp}' failed to parse: {e}")))?;
+        let doc = super::schema::load_schema_bytes(
+            &bytes,
+            stury::ops::schema::SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .map_err(|e| CliError::usage(format!("stury: --schema '{sp}' failed to parse: {e}")))?;
         rules.extend(rules_from_schema(&doc));
     }
     // Lowest precedence (strictly opt-in): --detect.

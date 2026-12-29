@@ -303,6 +303,77 @@ pub enum ScalarValue {
 }
 
 impl ScalarValue {
+    /// Estimates `(heap_bytes, node_count)` iteratively using a fixed 16-slot stack worklist
+    /// (spilling to a `Vec` only beyond 16 queued descendants), avoiding recursion stack overflow.
+    #[must_use]
+    pub fn heap_size_and_nodes(&self) -> (usize, usize) {
+        let mut heap = Vec::new();
+        self.heap_size_and_nodes_with_scratch(&mut heap)
+    }
+
+    /// Like [`Self::heap_size_and_nodes`], reusing the caller-supplied spill buffer across calls
+    /// to avoid repeated allocations on wide rows.
+    #[must_use]
+    pub fn heap_size_and_nodes_with_scratch<'a>(
+        &'a self,
+        heap: &mut Vec<&'a ScalarValue>,
+    ) -> (usize, usize) {
+        heap.clear();
+        let mut inline: [Option<&ScalarValue>; 16] = [None; 16];
+        let mut inline_len = 1usize;
+        inline[0] = Some(self);
+        let entry_sz = core::mem::size_of::<(Box<str>, ScalarValue)>();
+        let val_sz = core::mem::size_of::<ScalarValue>();
+        let mut bytes = val_sz;
+        let mut nodes = 0usize;
+
+        while let Some(v) = heap.pop().or_else(|| {
+            if inline_len > 0 {
+                inline_len -= 1;
+                inline[inline_len].take()
+            } else {
+                None
+            }
+        }) {
+            nodes = nodes.saturating_add(1);
+            match v {
+                Self::Utf8(s) => bytes = bytes.saturating_add(s.len()),
+                Self::Binary(b) | Self::Variant(b) => bytes = bytes.saturating_add(b.len()),
+                Self::List(items) => {
+                    bytes = bytes.saturating_add(items.len().saturating_mul(val_sz));
+                    for item in items {
+                        if inline_len < inline.len() {
+                            inline[inline_len] = Some(item);
+                            inline_len += 1;
+                        } else {
+                            heap.push(item);
+                        }
+                    }
+                }
+                Self::Struct(fields) => {
+                    for (k, fv) in fields {
+                        bytes = bytes.saturating_add(k.len().saturating_add(entry_sz));
+                        if inline_len < inline.len() {
+                            inline[inline_len] = Some(fv);
+                            inline_len += 1;
+                        } else {
+                            heap.push(fv);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (bytes, nodes)
+    }
+
+    /// Estimates the total byte footprint of this [`ScalarValue`] iteratively (never recurses).
+    #[inline]
+    #[must_use]
+    pub fn heap_size(&self) -> usize {
+        self.heap_size_and_nodes().0
+    }
+
     /// Constructs a self-contained [`ScalarValue::Variant`] carrying Parquet VARIANT v1
     /// `metadata` and `value` bytes in length-prefixed framing (`[meta_len: u32 LE][meta][val]`).
     #[must_use]

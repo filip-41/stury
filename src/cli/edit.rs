@@ -26,9 +26,7 @@ use stury::ops::edit::{
 };
 use stury::ops::query::QueryEngine;
 use stury::ops::schema::{
-    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
-    load_json_schema, load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes,
-    validate_tape,
+    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch, validate_tape,
 };
 
 use super::RunExit;
@@ -46,8 +44,8 @@ use super::io::{
     refuse_compressed_in_place,
 };
 use super::out::{OutWriter, check_binary_stdout_tty, compact_json_scalar, resolve_diff_color};
-use super::parity::{merge_patch_to_diff_ops, validate_dups_bytes};
 use super::report_ci::CiFinding;
+use super::transform::{merge_patch_to_diff_ops, validate_dups_bytes};
 
 enum EditOp {
     Set(Vec<Step>, ValueSpec),
@@ -584,7 +582,9 @@ pub(crate) struct EditVerifyConfig<'a> {
     pub(crate) schema: Option<(&'a SchemaDoc, &'a str)>,
     pub(crate) query: Option<(&'a CompiledQuery, &'a str, &'a CliOptions)>,
     pub(crate) max_depth: Option<usize>,
+    pub(crate) max_nodes: Option<usize>,
     pub(crate) max_errors: Option<usize>,
+    pub(crate) assert_format: Option<bool>,
     pub(crate) diff_on_fail: bool,
     pub(crate) color_diff: bool,
 }
@@ -598,7 +598,7 @@ pub(crate) struct AtomicFileResult {
     pub(crate) diff: String,
 }
 
-/// Loads and compiles a JSON Schema, SQL DDL, or XSD schema once for batch verification.
+/// Loads and compiles a JSON Schema, SQL DDL, XSD, or DTD schema once for batch verification.
 pub(crate) fn compile_verify_schema_bytes(
     bytes: &[u8],
     label: &str,
@@ -608,41 +608,17 @@ pub(crate) fn compile_verify_schema_bytes(
     let mut lo = SchemaLoadOptions::default();
     lo.max_depth = opts.max_depth.unwrap_or(lo.max_depth);
     lo.max_nodes = opts.max_nodes.unwrap_or(lo.max_nodes);
-    let dtag = match dialect.unwrap_or_else(|| {
-        let lower = label.to_ascii_lowercase();
-        if lower.ends_with(".xsd") {
-            "xsd"
-        } else if lower.ends_with(".sql") || lower.ends_with(".ddl") {
-            "sql-ddl"
-        } else {
-            "json-schema"
-        }
-    }) {
-        s if s.eq_ignore_ascii_case("xsd") => 2u8,
-        s if s.eq_ignore_ascii_case("sql-ddl")
-            || s.eq_ignore_ascii_case("sql")
-            || s.eq_ignore_ascii_case("ddl") =>
-        {
-            1u8
-        }
-        s if s.eq_ignore_ascii_case("json-schema") || s.eq_ignore_ascii_case("json") => 0u8,
-        other => {
-            return Err(E::usage(format!(
-                "stury: unknown verification schema dialect '{other}' (expected json-schema, sql-ddl, or xsd)"
-            )));
-        }
+    lo.assert_format = opts.schema_format_assert;
+    let resolved = match dialect {
+        Some(other) => super::schema::parse_schema_dialect_name(other).ok_or_else(|| {
+            E::usage(format!(
+                "stury: unknown verification schema dialect '{other}' (expected json-schema, sql-ddl, xsd, or dtd)"
+            ))
+        })?,
+        None => super::schema::detect_schema_dialect(label, bytes, opts.schema_draft, opts.schema_dtd),
     };
-    let doc = match dtag {
-        0 => load_json_schema(bytes, &lo, &EmptyResolver),
-        1 => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| E::rt_at(label, "verification DDL schema is not valid UTF-8"))?;
-            parse_ddl_schema_with_options(text, &lo)
-        }
-        _ => load_xsd_schema(bytes, &lo, &EmptyResolver),
-    }
-    .map_err(|e| E::rt_at(label, format!("verification schema error: {e}")))?;
-    Ok(doc)
+    super::schema::load_schema_bytes(bytes, resolved, &lo, &EmptyResolver)
+        .map_err(|e| E::rt_at(label, format!("verification schema error: {e}")))
 }
 
 /// Compiles a verification query expression once using `lang` (default: `jq`).
@@ -717,7 +693,9 @@ pub(crate) fn verify_staged_edit(
     if let Some((doc, schema_label)) = cfg.schema {
         let mut vo = ValidateOptions::default();
         vo.max_depth = cfg.max_depth.unwrap_or(vo.max_depth);
+        vo.max_nodes = cfg.max_nodes;
         vo.max_errors = cfg.max_errors.unwrap_or(vo.max_errors);
+        vo.assert_format = cfg.assert_format;
         let mut sc = ValidateScratch::new();
         let format_err =
             |doc_idx: Option<usize>, rep: &stury::ops::schema::ValidationReport| -> String {
@@ -737,14 +715,28 @@ pub(crate) fn verify_staged_edit(
                     .unwrap_or_default();
                 format!("schema verification failed ({schema_label}){doc_s}{where_s}: {first}")
             };
-        if edit.format == F::Json {
-            let rep = validate_json_bytes(doc, &edit.new_bytes, &vo, &mut sc);
+        if matches!(edit.format, F::Json | F::Xml) {
+            let ro = stury::formats::dispatch::ReadOptions {
+                max_depth: cfg.max_depth,
+                max_nodes: cfg.max_nodes,
+                ..Default::default()
+            };
+            let rep = super::schema::validate_doc_bytes(
+                doc,
+                edit.format,
+                &edit.new_bytes,
+                &vo,
+                &ro,
+                &mut sc,
+                None,
+            );
             if !rep.valid {
                 return Err(format_err(None, &rep));
             }
         } else {
             let ro = stury::formats::dispatch::ReadOptions {
                 max_depth: cfg.max_depth,
+                max_nodes: cfg.max_nodes,
                 ..Default::default()
             };
             let is_multi = edit.format.caps().flags.contains(C::MULTI_DOC);
@@ -974,7 +966,9 @@ pub(crate) fn run_cst_edit_loop(
         schema: compiled_schema.as_ref().map(|(d, l)| (d, *l)),
         query: compiled_query.as_ref().map(|(c, q)| (c, *q, o)),
         max_depth: o.max_depth,
+        max_nodes: o.max_nodes,
         max_errors: o.max_errors,
+        assert_format: o.schema_format_assert,
         diff_on_fail: o.diff_preview,
         color_diff: diff_color,
     };
@@ -2015,11 +2009,7 @@ mod tests {
         .unwrap();
         let vcfg = EditVerifyConfig {
             schema: Some((&doc, "item.schema.json")),
-            query: None,
-            max_depth: None,
-            max_errors: None,
-            diff_on_fail: false,
-            color_diff: false,
+            ..Default::default()
         };
         let multi_err = verify_staged_edit(&staged[0], &vcfg).unwrap_err();
         assert!(multi_err.contains("doc #2"), "{multi_err}");
@@ -2038,17 +2028,37 @@ mod tests {
         };
         let deep_cfg = EditVerifyConfig {
             schema: Some((&doc, "item.schema.json")),
-            query: None,
             max_depth: Some(2),
             max_errors: Some(1),
-            diff_on_fail: false,
-            color_diff: false,
+            ..Default::default()
         };
         let deep_err = verify_staged_edit(&deep_staged, &deep_cfg).unwrap_err();
         assert!(
             deep_err.contains("schema verification failed"),
             "{deep_err}"
         );
+
+        // XML DTD verification strips `<!DOCTYPE ...>` consistently with `schema.rs` / `serve.rs` / `lsp.rs`.
+        let dtd = br#"<!ELEMENT note (to,body)><!ELEMENT to (#PCDATA)><!ELEMENT body (#PCDATA)>"#;
+        let dtd_doc =
+            compile_verify_schema_bytes(dtd, "note.dtd", Some("dtd"), &CliOptions::default())
+                .unwrap();
+        let xml_bytes = br#"<!DOCTYPE note [<!ELEMENT note (to,body)>]><note><to>Ada</to><body>Hi</body></note>"#;
+        let xml_staged = StagedEdit {
+            label: "note.xml".into(),
+            target_path: String::new(),
+            format: F::Xml,
+            orig_bytes: xml_bytes.to_vec(),
+            new_bytes: xml_bytes.to_vec(),
+            dirty: true,
+            diff_old: None,
+            diff_new: None,
+        };
+        let xml_cfg = EditVerifyConfig {
+            schema: Some((&dtd_doc, "note.dtd")),
+            ..Default::default()
+        };
+        assert!(verify_staged_edit(&xml_staged, &xml_cfg).is_ok());
 
         // Partial rename failure rolls back already-committed target via rollback_one_file.
         let a = dir.join("r1.json");

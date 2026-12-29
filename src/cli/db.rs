@@ -493,21 +493,7 @@ fn prepare_existing_import(
 }
 
 fn estimate_row_bytes(row: &[ScalarValue]) -> usize {
-    fn scalar_bytes(v: &ScalarValue) -> usize {
-        match v {
-            ScalarValue::Utf8(s) => 16 + s.len(),
-            ScalarValue::Binary(b) | ScalarValue::Variant(b) => 16 + b.len(),
-            ScalarValue::List(xs) => 16 + xs.iter().map(scalar_bytes).sum::<usize>(),
-            ScalarValue::Struct(fs) => {
-                16 + fs
-                    .iter()
-                    .map(|(k, v)| k.len() + scalar_bytes(v))
-                    .sum::<usize>()
-            }
-            _ => 16,
-        }
-    }
-    32 + row.iter().map(scalar_bytes).sum::<usize>()
+    32 + row.iter().map(ScalarValue::heap_size).sum::<usize>()
 }
 
 fn run_db_import(o: &CliOptions) -> Res {

@@ -7,13 +7,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use stury::formats::detect::sniff_bytes_with_eof;
-use stury::formats::dispatch::{validate_bytes, with_doc_tape};
+use stury::formats::dispatch::validate_bytes;
 use stury::formats::json as fjson;
 use stury::host::{CancelToken, InlineExecutor, MonotonicClock};
 use stury::model::columnar::ScalarValue as SV;
@@ -32,8 +32,7 @@ use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
     CompatMode, CompatVerdict, EmptyResolver, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
-    SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact, load_json_schema,
-    load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes, validate_tape,
+    SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact,
 };
 use stury::ops::store::{DbEngine, DbTableSource, SearchOptions, TableDef, attach_db_tables};
 use stury::{VERSION, kern};
@@ -53,10 +52,10 @@ use super::eval::{
     infer_schema_str, parse_json_tape, parse_query_lang, write_scalars_to_format,
 };
 use super::input::{
-    ReadLineOutcome, Res, StrErr, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb,
-    sf, ss, su,
+    ReadLineOutcome, Res, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb, sf, ss, su,
 };
 use super::io::{detect_format_from_path, has_sensitive_component, write_in_place_atomic};
+use super::jail::{JailError, JailPolicy, JailedWorkspace};
 use super::jsonrpc::{
     MAX_RPC_HEADERS as MAX_MCP_HEADERS, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
     RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR, RPC_REQUEST_TIMEOUT,
@@ -64,7 +63,7 @@ use super::jsonrpc::{
     read_rpc_message, rpc_err, rpc_ok, s_bool as rpc_s_bool, s_get, s_str,
 };
 use super::out::compact_json_scalar;
-use super::parity::merge_patch_to_diff_ops;
+use super::transform::merge_patch_to_diff_ops;
 
 const DEFAULT_MAX_CACHE_ENTRIES: usize = 128;
 const DEFAULT_MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -490,102 +489,37 @@ impl ServerState {
         )
     }
 
-    fn has_sensitive_component(path: &Path) -> bool {
-        has_sensitive_component(path)
+    fn workspace_jail(&self) -> JailedWorkspace {
+        JailedWorkspace::from_root(&self.workspace_root)
     }
 
-    fn lexical_jail_path(&self, raw: &str) -> Result<(PathBuf, PathBuf), OpError> {
-        if raw.is_empty() || raw.contains('\0') {
-            return Err(OpError::invalid("invalid empty or NUL file path"));
+    fn map_jail_err(e: JailError) -> OpError {
+        match e {
+            JailError::InvalidPath(m)
+            | JailError::EscapesRoot(m)
+            | JailError::SensitivePath(m)
+            | JailError::SymlinkViolation(m)
+            | JailError::NotRegular(m) => OpError::invalid(m),
+            JailError::NotFound(m) | JailError::TooLarge(m) | JailError::Io(m) => OpError::rt(m),
         }
-        let req = Path::new(raw);
-        if Self::has_sensitive_component(req) {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' references a blocked sensitive directory"
-            )));
-        }
-        let root =
-            fs::canonicalize(&self.workspace_root).unwrap_or_else(|_| self.workspace_root.clone());
-        let candidate = if req.is_absolute() {
-            req.to_path_buf()
-        } else {
-            root.join(req)
-        };
-        let mut norm = PathBuf::new();
-        for comp in candidate.components() {
-            match comp {
-                Component::Prefix(p) => norm.push(p.as_os_str()),
-                Component::RootDir => norm.push(comp.as_os_str()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !norm.pop() {
-                        return Err(OpError::invalid(format!(
-                            "path '{raw}' escapes workspace root '{}'",
-                            root.display()
-                        )));
-                    }
-                }
-                Component::Normal(s) => norm.push(s),
-            }
-        }
-        if !norm.starts_with(&root) {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' escapes workspace root '{}'",
-                root.display()
-            )));
-        }
-        Ok((root, candidate))
+    }
+
+    fn lexical_jail_path(&self, raw: &str) -> Result<PathBuf, OpError> {
+        self.workspace_jail()
+            .resolve_lexical(raw, JailPolicy::STRICT)
+            .map_err(Self::map_jail_err)
     }
 
     fn resolve_jailed_path(&self, raw: &str) -> Result<PathBuf, OpError> {
-        let (root, candidate) = self.lexical_jail_path(raw)?;
-        let canon = fs::canonicalize(&candidate)
-            .map_err(|e| OpError::rt(format!("cannot resolve path '{raw}': {e}")))?;
-        if !canon.starts_with(&root) {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' escapes workspace root '{}'",
-                root.display()
-            )));
-        }
-        if let Ok(rel) = canon.strip_prefix(&root)
-            && Self::has_sensitive_component(rel)
-        {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' resolves into a blocked sensitive directory"
-            )));
-        }
-        Ok(canon)
+        self.workspace_jail()
+            .resolve_existing(raw, JailPolicy::STRICT)
+            .map_err(Self::map_jail_err)
     }
 
     fn read_jailed_file(&self, raw: &str) -> Result<(PathBuf, Vec<u8>), OpError> {
-        let canon = self.resolve_jailed_path(raw)?;
-        let meta =
-            fs::metadata(&canon).map_err(|e| OpError::rt(format!("cannot stat '{raw}': {e}")))?;
-        if !meta.is_file() {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' is not a regular file"
-            )));
-        }
-        if meta.len() as usize > self.max_file_bytes {
-            return Err(OpError::rt(format!(
-                "file '{raw}' ({} bytes) exceeds max file size ({} bytes)",
-                meta.len(),
-                self.max_file_bytes
-            )));
-        }
-        let f =
-            fs::File::open(&canon).map_err(|e| OpError::rt(format!("cannot open '{raw}': {e}")))?;
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-        f.take((self.max_file_bytes as u64).saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|e| OpError::rt(format!("cannot read '{raw}': {e}")))?;
-        if buf.len() > self.max_file_bytes {
-            return Err(OpError::rt(format!(
-                "file '{raw}' exceeds max file size ({} bytes)",
-                self.max_file_bytes
-            )));
-        }
-        Ok((canon, buf))
+        self.workspace_jail()
+            .read_file_capped(raw, self.max_file_bytes as u64, JailPolicy::STRICT)
+            .map_err(Self::map_jail_err)
     }
 
     fn resolve_doc_input(
@@ -640,13 +574,26 @@ impl ServerState {
         }
     }
 
-    fn parse_dialect(p: &SV, allow_xsd: bool) -> Result<u8, OpError> {
+    fn parse_dialect(
+        p: &SV,
+        allow_xsd: bool,
+    ) -> Result<stury::ops::schema::SchemaDialect, OpError> {
+        use stury::ops::schema::SchemaDialect as SD;
         let raw = s_str(p, "dialect").unwrap_or("json-schema");
-        match raw.to_ascii_lowercase().as_str() {
-            "json-schema" | "json" => Ok(0),
-            "sql-ddl" | "sql" | "ddl" => Ok(1),
-            "xsd" if allow_xsd => Ok(2),
+        // DTD stays CLI-only for now; serve/MCP exposes JSON Schema, SQL DDL, and optional XSD.
+        match super::schema::parse_schema_dialect_name(raw) {
+            Some(d @ (SD::JsonDraft202012 | SD::SqlDdl)) => Ok(d),
+            Some(SD::Xsd10) if allow_xsd => Ok(SD::Xsd10),
             _ => Err(OpError::invalid(format!("unknown schema dialect '{raw}'"))),
+        }
+    }
+
+    const fn dialect_cache_tag(d: stury::ops::schema::SchemaDialect) -> u8 {
+        match d {
+            stury::ops::schema::SchemaDialect::SqlDdl => 1,
+            stury::ops::schema::SchemaDialect::Xsd10 => 2,
+            stury::ops::schema::SchemaDialect::XmlDtd => 3,
+            _ => 0,
         }
     }
 
@@ -684,7 +631,7 @@ impl ServerState {
             "merge" => self.op_merge(p),
             "inspect" => self.op_inspect(p),
             "outline" => self.op_outline(p),
-            "schema.check" => self.op_schema_check(p),
+            "schema.check" => self.op_schema_check(p, &tok),
             "schema.infer" => self.op_schema_infer(p),
             "schema.impact" => self.op_schema_impact(p),
             "db_status" | "db_query" | "db_get" | "db_put" | "db_delete" | "db_search"
@@ -778,13 +725,27 @@ impl ServerState {
     }
 
     fn op_validate(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        if tok.is_cancelled() {
+            return Err(if cancel::is_cancelled() {
+                OpError::rt("cancelled")
+            } else {
+                OpError::timeout()
+            });
+        }
         if s_get(p, "schema").is_some() || s_str(p, "schema_path").is_some() {
-            return self.op_schema_check(p);
+            return self.op_schema_check(p, tok);
         }
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", true, false)?;
         let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
         let mut fs = vec![sb("valid", true), ss("format", fmt.name())];
         if let Err(e) = validate_bytes(&raw, fmt, &ro, &InlineExecutor, tok) {
+            if cancel::is_source_cancelled(&e) || tok.is_cancelled() {
+                return Err(if cancel::is_cancelled() {
+                    OpError::rt("cancelled")
+                } else {
+                    OpError::timeout()
+                });
+            }
             fs[0] = sb("valid", false);
             fs.push(ss("error", e.to_string()));
         }
@@ -1106,17 +1067,21 @@ impl ServerState {
         }
 
         // Reuse cached ServerState schema loader when verifying against a schema.
-        let compiled_schema: Option<(Arc<SchemaDoc>, String)> = if verify_schema_path.is_some()
-            || s_get(p, "verify_schema").is_some()
-        {
-            let dtag = Self::parse_dialect(p, true)?;
-            let (doc, _) =
-                self.load_schema_from_param(p, "verify_schema", None, "verify_schema_path", dtag)?;
-            let label = verify_schema_path.unwrap_or("verify_schema").to_owned();
-            Some((doc, label))
-        } else {
-            None
-        };
+        let compiled_schema: Option<(Arc<SchemaDoc>, String)> =
+            if verify_schema_path.is_some() || s_get(p, "verify_schema").is_some() {
+                let dialect = Self::parse_dialect(p, true)?;
+                let (doc, _) = self.load_schema_from_param(
+                    p,
+                    "verify_schema",
+                    None,
+                    "verify_schema_path",
+                    dialect,
+                )?;
+                let label = verify_schema_path.unwrap_or("verify_schema").to_owned();
+                Some((doc, label))
+            } else {
+                None
+            };
 
         let compiled_query = if let Some(expr) = verify_query_expr {
             let lang = match verify_lang_str {
@@ -1154,7 +1119,7 @@ impl ServerState {
                 }
             };
             if in_place && !effective_dry_run {
-                let (_, cand) = self.lexical_jail_path(req_path)?;
+                let cand = self.lexical_jail_path(req_path)?;
                 if let Ok(meta) = fs::symlink_metadata(&cand)
                     && meta.file_type().is_symlink()
                 {
@@ -1247,7 +1212,9 @@ impl ServerState {
                 .as_ref()
                 .map(|(c, q)| (c, q.as_str(), &self.opts)),
             max_depth: self.opts.max_depth,
+            max_nodes: self.opts.max_nodes,
             max_errors: self.opts.max_errors,
+            assert_format: self.opts.schema_format_assert,
             diff_on_fail: true,
             color_diff: false,
         };
@@ -1546,7 +1513,7 @@ impl ServerState {
         val_k: &str,
         alt_k: Option<&str>,
         path_k: &str,
-        dtag: u8,
+        dialect: stury::ops::schema::SchemaDialect,
     ) -> Result<(Arc<SchemaDoc>, bool), OpError> {
         let (sstr, from_inline) = if let Some(ps) = s_str(p, path_k) {
             let (_, bytes) = self.read_jailed_file(ps)?;
@@ -1564,19 +1531,17 @@ impl ServerState {
                 })?;
             (str_or_json(sv), true)
         };
-        let key = CacheKey::Schema(dtag, sstr.clone());
+        let key = CacheKey::Schema(Self::dialect_cache_tag(dialect), sstr.clone());
         if let Some(CacheVal::Schema(s)) = self.cache.get(&key) {
             return Ok((Arc::clone(s), true));
         }
         let mut lo = SchemaLoadOptions::default();
         lo.max_depth = self.opts.max_depth.unwrap_or(lo.max_depth);
         lo.max_nodes = self.opts.max_nodes.unwrap_or(lo.max_nodes);
-        let loaded = match dtag {
-            0 => load_json_schema(sstr.as_bytes(), &lo, &EmptyResolver),
-            1 => parse_ddl_schema_with_options(&sstr, &lo),
-            _ => load_xsd_schema(sstr.as_bytes(), &lo, &EmptyResolver),
-        }
-        .map_err(|e| {
+        lo.assert_format = self.opts.schema_format_assert;
+        let loaded =
+            super::schema::load_schema_bytes(sstr.as_bytes(), dialect, &lo, &EmptyResolver)
+                .map_err(|e| {
             let trimmed = sstr.trim();
             let looks_like_path = from_inline
                 && !trimmed.contains('\n')
@@ -1606,12 +1571,22 @@ impl ServerState {
         Ok((arc, false))
     }
 
-    fn op_schema_check(&mut self, p: &SV) -> Result<SV, OpError> {
-        let dtag = Self::parse_dialect(p, true)?;
-        let (doc, cached) = self.load_schema_from_param(p, "schema", None, "schema_path", dtag)?;
+    fn op_schema_check(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        if tok.is_cancelled() {
+            return Err(if cancel::is_cancelled() {
+                OpError::rt("cancelled")
+            } else {
+                OpError::timeout()
+            });
+        }
+        let dialect = Self::parse_dialect(p, true)?;
+        let (doc, cached) =
+            self.load_schema_from_param(p, "schema", None, "schema_path", dialect)?;
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
         let mut vo = ValidateOptions::default();
+        vo.assert_format = self.opts.schema_format_assert;
         vo.max_depth = self.opts.max_depth.unwrap_or(vo.max_depth);
+        vo.max_nodes = self.opts.max_nodes;
         vo.max_steps = self
             .opts
             .max_steps
@@ -1619,19 +1594,15 @@ impl ServerState {
             .unwrap_or(vo.max_steps);
         vo.max_errors = self.opts.max_errors.unwrap_or(vo.max_errors);
         let mut sc = ValidateScratch::new();
-        let rep =
-            if fmt == F::Json && self.opts.max_depth.is_none() && self.opts.max_nodes.is_none() {
-                validate_json_bytes(&doc, &raw, &vo, &mut sc)
+        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
+        let rep = super::schema::validate_doc_bytes(&doc, fmt, &raw, &vo, &ro, &mut sc, Some(tok));
+        if rep.cancelled {
+            return Err(if cancel::is_cancelled() {
+                OpError::rt("cancelled")
             } else {
-                let mut r = None;
-                let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
-                with_doc_tape::<(), StrErr>(&raw, fmt, &ro, |t, _| {
-                    r = Some(validate_tape(&doc, t, &vo, &mut sc));
-                    Ok(())
-                })
-                .map_err(|e| OpError::rt(e.0))?;
-                r.ok_or_else(|| OpError::rt("empty document"))?
-            };
+                OpError::timeout()
+            });
+        }
         let findings = &rep.result.findings;
         let errs: Vec<SV> = rep
             .details
@@ -1659,7 +1630,7 @@ impl ServerState {
 
     fn op_schema_infer(&self, p: &SV) -> Result<SV, OpError> {
         let tgt = match Self::parse_dialect(p, false)? {
-            0 => CodegenTarget::JsonSchema202012,
+            stury::ops::schema::SchemaDialect::JsonDraft202012 => CodegenTarget::JsonSchema202012,
             _ => CodegenTarget::SqlDdl,
         };
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
@@ -1672,7 +1643,7 @@ impl ServerState {
     }
 
     fn op_schema_impact(&mut self, p: &SV) -> Result<SV, OpError> {
-        let dtag = Self::parse_dialect(p, true)?;
+        let dialect = Self::parse_dialect(p, true)?;
         let (mode, mode_s) = match s_str(p, "mode").unwrap_or("backward") {
             "backward" => (CompatMode::Backward, "backward"),
             "forward" => (CompatMode::Forward, "forward"),
@@ -1684,13 +1655,14 @@ impl ServerState {
             }
         };
         let (old_doc, _) =
-            self.load_schema_from_param(p, "old_schema", Some("old"), "old_path", dtag)?;
+            self.load_schema_from_param(p, "old_schema", Some("old"), "old_path", dialect)?;
         let (new_doc, _) =
-            self.load_schema_from_param(p, "new_schema", Some("new"), "new_path", dtag)?;
+            self.load_schema_from_param(p, "new_schema", Some("new"), "new_path", dialect)?;
         let rep = analyze_impact(&old_doc, &new_doc, mode, &SubsumptionOptions::default());
         let vstr = |v: CompatVerdict| match v {
             CompatVerdict::Compatible => "compatible",
             CompatVerdict::Breaking => "breaking",
+            // Keep hyphenated wire string for MCP compatibility.
             CompatVerdict::ReviewRequired => "review-required",
         };
         let findings: Vec<SV> = rep
@@ -1751,27 +1723,6 @@ fn dispatch_db_op(
     }
 }
 
-fn estimate_scalar_bytes(v: &SV) -> usize {
-    match v {
-        SV::Utf8(s) => s.len() + 2,
-        SV::Binary(b) => b.len() * 2 + 2,
-        SV::List(xs) => {
-            xs.iter()
-                .map(|x| estimate_scalar_bytes(x) + 1)
-                .sum::<usize>()
-                + 2
-        }
-        SV::Struct(fs) => {
-            fs.iter()
-                .map(|(k, x)| k.len() + estimate_scalar_bytes(x) + 4)
-                .sum::<usize>()
-                + 2
-        }
-        SV::Variant(b) => b.len() + 4,
-        _ => 16,
-    }
-}
-
 fn op_db_query(
     db: &Arc<DbEngine>,
     max_response_bytes: usize,
@@ -1807,20 +1758,31 @@ fn op_db_query(
         .iter()
         .map(|c| SV::Utf8(c.clone()))
         .collect();
-    let mut est_bytes = cols.iter().map(estimate_scalar_bytes).sum::<usize>();
+    let mut est_bytes = cols.iter().map(SV::heap_size).sum::<usize>();
     let mut rows = Vec::new();
     for r in res.rows() {
         if tok.is_cancelled() {
             return Err(OpError::timeout());
         }
+        // Conservative pre-serialization heuristic: `SV::heap_size` already counts binary bytes
+        // once; add top-level `SV::Binary` lengths again for JSON encoding overhead without
+        // walking nested structures twice.
+        let mut bin_extra = 0usize;
         let row_obj = s_obj(
             res.column_names
                 .iter()
                 .zip(r)
-                .map(|(c, v)| sf(c, v))
+                .map(|(c, v)| {
+                    if let SV::Binary(b) = &v {
+                        bin_extra = bin_extra.saturating_add(b.len());
+                    }
+                    sf(c, v)
+                })
                 .collect(),
         );
-        est_bytes = est_bytes.saturating_add(estimate_scalar_bytes(&row_obj));
+        est_bytes = est_bytes
+            .saturating_add(row_obj.heap_size())
+            .saturating_add(bin_extra);
         if est_bytes > max_response_bytes {
             return Err(OpError::rt(format!(
                 "db_query result exceeds max response size ({max_response_bytes} bytes)"
@@ -2461,7 +2423,7 @@ fn collect_workspace_resources(root: &Path, dir: &Path, depth: usize, out: &mut 
         let Some(name_s) = name.to_str() else {
             continue;
         };
-        if ServerState::has_sensitive_component(Path::new(name_s)) {
+        if has_sensitive_component(Path::new(name_s)) {
             continue;
         }
         let path = entry.path();
@@ -3338,6 +3300,121 @@ mod tests {
         let soon = Instant::now() + Duration::from_millis(50);
         let eff = effective_io_timeout(Some(Duration::from_secs(30)), Some(soon)).unwrap();
         assert!(eff <= Duration::from_millis(60), "{eff:?}");
+
+        // op_schema_check wires CancelToken into validate_doc_bytes and surfaces timeout.
+        let mut st = ServerState::new(&opts);
+        let params = obj([
+            ss(
+                "schema",
+                r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
+            ),
+            ss("data", r#"{"a":1}"#),
+        ]);
+        let expired = DeadlineToken(Some(Instant::now()));
+        let err = st
+            .op_schema_check(&params, &expired)
+            .expect_err("expired deadline must cancel op_schema_check");
+        assert_eq!(err.0, "REQUEST_TIMEOUT");
+        assert_eq!(err.1, RPC_REQUEST_TIMEOUT);
+        let err_val = st
+            .op_validate(&params, &expired)
+            .expect_err("expired deadline must cancel schema op_validate");
+        assert_eq!(err_val.0, "REQUEST_TIMEOUT");
+        assert_eq!(err_val.1, RPC_REQUEST_TIMEOUT);
+
+        // op_schema_check aborts upfront before reading files or compiling uncached schemas.
+        let missing_schema_params = obj([
+            ss("schema_path", "nonexistent-schema.json"),
+            ss("data", r#"{"a":1}"#),
+        ]);
+        let err_upfront = st
+            .op_schema_check(&missing_schema_params, &expired)
+            .expect_err("expired deadline must abort op_schema_check before loading schema_path");
+        assert_eq!(err_upfront.0, "REQUEST_TIMEOUT");
+        assert_eq!(err_upfront.1, RPC_REQUEST_TIMEOUT);
+
+        // Non-schema op_validate must surface timeout rather than Ok({"valid": false, ...}),
+        // both when expired upfront and when cancelled inside validate_bytes.
+        let plain_params = obj([ss("data", r#"{"a":1}"#), ss("format", "json")]);
+        let err_plain = st
+            .op_validate(&plain_params, &expired)
+            .expect_err("expired deadline must cancel non-schema op_validate");
+        assert_eq!(err_plain.0, "REQUEST_TIMEOUT");
+        assert_eq!(err_plain.1, RPC_REQUEST_TIMEOUT);
+
+        struct CancelOnSecond(std::sync::atomic::AtomicUsize);
+        impl CancelToken for CancelOnSecond {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1
+            }
+        }
+        let mid_tok = CancelOnSecond(std::sync::atomic::AtomicUsize::new(0));
+        let err_mid = st
+            .op_validate(&plain_params, &mid_tok)
+            .expect_err("cancellation inside validate_bytes must return timeout error");
+        assert_eq!(err_mid.0, "REQUEST_TIMEOUT");
+        assert_eq!(err_mid.1, RPC_REQUEST_TIMEOUT);
+
+        // Global process cancellation surfaces OpError::rt("cancelled") (distinct from
+        // REQUEST_TIMEOUT) in both op_validate and op_schema_check (upfront and mid-operation).
+        {
+            struct GlobalCancelGuard;
+            impl Drop for GlobalCancelGuard {
+                fn drop(&mut self) {
+                    cancel::token().reset();
+                }
+            }
+            struct TripGlobalOnSecond(std::sync::atomic::AtomicUsize);
+            impl CancelToken for TripGlobalOnSecond {
+                fn is_cancelled(&self) -> bool {
+                    if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1 {
+                        cancel::token().cancel();
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+
+            let _lock = cancel::TEST_CANCEL_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _guard = GlobalCancelGuard;
+            let no_deadline = DeadlineToken(None);
+
+            cancel::token().cancel();
+            let err_val_cancel = st
+                .op_validate(&plain_params, &no_deadline)
+                .expect_err("global cancel must abort op_validate");
+            assert_eq!(err_val_cancel.0, "RUNTIME_ERROR");
+            assert_eq!(err_val_cancel.1, RPC_INTERNAL_ERROR);
+            assert_eq!(err_val_cancel.2, "cancelled");
+
+            let err_sc_cancel = st
+                .op_schema_check(&params, &no_deadline)
+                .expect_err("global cancel must abort op_schema_check");
+            assert_eq!(err_sc_cancel.0, "RUNTIME_ERROR");
+            assert_eq!(err_sc_cancel.1, RPC_INTERNAL_ERROR);
+            assert_eq!(err_sc_cancel.2, "cancelled");
+            cancel::token().reset();
+
+            let mid_val = TripGlobalOnSecond(std::sync::atomic::AtomicUsize::new(0));
+            let err_val_mid = st
+                .op_validate(&plain_params, &mid_val)
+                .expect_err("mid-op global cancel must abort op_validate");
+            assert_eq!(err_val_mid.0, "RUNTIME_ERROR");
+            assert_eq!(err_val_mid.1, RPC_INTERNAL_ERROR);
+            assert_eq!(err_val_mid.2, "cancelled");
+            cancel::token().reset();
+
+            let mid_sc = TripGlobalOnSecond(std::sync::atomic::AtomicUsize::new(0));
+            let err_sc_mid = st
+                .op_schema_check(&params, &mid_sc)
+                .expect_err("mid-op global cancel must abort op_schema_check");
+            assert_eq!(err_sc_mid.0, "RUNTIME_ERROR");
+            assert_eq!(err_sc_mid.1, RPC_INTERNAL_ERROR);
+            assert_eq!(err_sc_mid.2, "cancelled");
+        }
     }
 
     #[test]

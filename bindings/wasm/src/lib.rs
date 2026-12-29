@@ -500,31 +500,6 @@ fn load_schema_doc(schema: &[u8], dialect: &str) -> Result<(SchemaDoc, bool), Js
     }
 }
 
-fn validation_report_json(rep: &stury::ops::schema::ValidationReport) -> String {
-    let mut out = String::from("{\"valid\":");
-    out.push_str(if rep.valid { "true" } else { "false" });
-    out.push_str(",\"truncated\":");
-    out.push_str(if rep.truncated { "true" } else { "false" });
-    out.push_str(",\"errors\":[");
-    for (i, d) in rep.details.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let msg = rep
-            .result
-            .findings
-            .get(i)
-            .map_or(d.rule_id, |f| f.message.as_str());
-        out.push_str("{\"pointer\":");
-        push_escaped_str(&mut out, &d.instance_path);
-        out.push_str(",\"message\":");
-        push_escaped_str(&mut out, msg);
-        out.push('}');
-    }
-    out.push_str("]}");
-    out
-}
-
 #[wasm_bindgen]
 impl CompiledSchema {
     /// Compiles a schema document (`json`, `ddl`, `xsd`, or `dtd`).
@@ -563,7 +538,7 @@ impl CompiledSchema {
             .map_err(|e| map_stury_err(&e))?;
             validate_json_bytes(&self.doc, &json_bytes, &opts, &mut scratch)
         };
-        Ok(validation_report_json(&rep))
+        Ok(rep.to_json_string())
     }
 }
 
@@ -918,27 +893,7 @@ pub fn schema_diff_json(
         }
     };
     let rep = analyze_impact(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
-    let mut out = String::from("{\"mode\":");
-    push_escaped_str(&mut out, &format!("{:?}", rep.mode));
-    out.push_str(",\"verdict\":");
-    push_escaped_str(&mut out, &format!("{:?}", rep.verdict));
-    out.push_str(",\"findings\":[");
-    for (i, f) in rep.findings.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"pointer\":");
-        push_escaped_str(&mut out, &f.pointer);
-        out.push_str(",\"change_kind\":");
-        push_escaped_str(&mut out, &f.change_kind);
-        out.push_str(",\"classification\":");
-        push_escaped_str(&mut out, &format!("{:?}", f.classification));
-        out.push_str(",\"summary\":");
-        push_escaped_str(&mut out, &f.summary);
-        out.push('}');
-    }
-    out.push_str("]}");
-    Ok(out)
+    Ok(rep.to_json_string(None))
 }
 
 #[cfg(test)]
@@ -991,6 +946,20 @@ mod tests {
         assert!(load_schema_doc(b"\xEF\xBB\xBF{\"type\":\"object\"}", "json").is_ok());
         assert!(load_schema_doc(b"\xEF\xBB\xBFCREATE TABLE t (a INT);", "auto").is_ok());
         assert!(load_schema_doc(b"\xEF\xBB\xBFCREATE TABLE t (a INT);", "ddl").is_ok());
+    }
+
+    #[test]
+    fn schema_diff_json_emits_canonical_snake_case_and_witness() {
+        let old_s = br#"{"type":"object","properties":{"id":{"type":"integer"}}}"#;
+        let new_s = br#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}"#;
+        let json = super::schema_diff_json(old_s, new_s, "backward", "json", 1024 * 1024).unwrap();
+        assert!(json.contains(r#""mode":"backward""#), "{json}");
+        assert!(json.contains(r#""verdict":"breaking""#), "{json}");
+        assert!(json.contains(r#""requires_data_scan":"#), "{json}");
+        assert!(json.contains(r#""classification":"breaking""#), "{json}");
+        assert!(json.contains(r#""witness":"#), "{json}");
+        assert!(json.contains(r#""violated_rule":"#), "{json}");
+        assert!(json.contains(r#""failing_path":"#), "{json}");
     }
 
     #[test]

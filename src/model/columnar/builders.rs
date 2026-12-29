@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 
 use super::variant::{VariantColumn, VariantMeta, variant_enc};
 use super::{
-    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    ScalarValue, StringView, TrackedBuf, ValidityBitmap,
+    BudgetAccount, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
+    StringView, ValidityBitmap,
 };
 
 /// Exact IEEE-754 `f64` integer magnitude limit (`2^53`).
@@ -136,85 +136,6 @@ pub(crate) fn prepare_pack_buf_with_limit(
     Ok((next_bidx as u32, next_off as u32))
 }
 
-/// RAII guard for a byte reservation against a [`BudgetAccount`].
-///
-/// Releases remaining reserved bytes on drop (including early returns and panics) unless
-/// ownership is transferred out via [`Self::disarm`].
-#[allow(dead_code)]
-struct BudgetGuard<'a> {
-    acct: Option<&'a Arc<dyn BudgetAccount>>,
-    bytes: usize,
-}
-
-#[allow(dead_code)]
-impl<'a> BudgetGuard<'a> {
-    #[inline]
-    fn reserve(acct: Option<&'a Arc<dyn BudgetAccount>>, bytes: usize) -> Option<Self> {
-        if let Some(a) = acct
-            && bytes > 0
-            && !a.try_reserve(bytes)
-        {
-            return None;
-        }
-        Some(Self { acct, bytes })
-    }
-
-    #[inline]
-    fn reconcile(&mut self, actual: usize) -> bool {
-        let Some(a) = self.acct else {
-            self.bytes = actual;
-            return true;
-        };
-        if actual < self.bytes {
-            a.release(self.bytes - actual);
-            self.bytes = actual;
-            true
-        } else if actual > self.bytes {
-            let extra = actual - self.bytes;
-            if !a.try_reserve(extra) {
-                return false;
-            }
-            self.bytes = actual;
-            true
-        } else {
-            true
-        }
-    }
-
-    #[inline]
-    fn disarm(mut self) {
-        self.bytes = 0;
-        self.acct = None;
-    }
-
-    /// Transfers `data` and this guard's reservation into a [`BufferBacking`], building
-    /// [`TrackedBuf`] before disarming so any unwind releases the reservation exactly once.
-    #[inline]
-    fn into_backing(self, data: Vec<u8>) -> BufferBacking<'static> {
-        if let Some(acct) = self.acct
-            && self.bytes > 0
-        {
-            let tracked = TrackedBuf::with_budget(data, self.bytes, Arc::clone(acct));
-            self.disarm();
-            BufferBacking::from_tracked(Arc::new(tracked))
-        } else {
-            self.disarm();
-            BufferBacking::from_vec(data)
-        }
-    }
-}
-
-impl Drop for BudgetGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.bytes > 0
-            && let Some(a) = self.acct
-        {
-            a.release(self.bytes);
-        }
-    }
-}
-
 /// Flushes a non-empty `buf` into `buffers` with optional budget tracking.
 ///
 /// Marked `#[inline(never)]` (without `#[cold]`) to keep hot append wrappers compact without
@@ -230,9 +151,9 @@ fn flush_pack_buf_inner(
         return Ok(());
     }
     let len = buf.len();
-    let guard = BudgetGuard::reserve(budget, len).ok_or(PackError::OutOfMemory)?;
+    let lease = super::BudgetLease::try_acquire(budget, len).ok_or(PackError::OutOfMemory)?;
     let flushed = core::mem::take(buf);
-    let _ = buffers.push(guard.into_backing(flushed));
+    let _ = buffers.push(lease.into_backing(flushed));
     Ok(())
 }
 
@@ -322,19 +243,20 @@ impl StringViewPacker {
                 .checked_add(usize::from(!self.pack.is_empty()))
                 .filter(|&i| i <= i32::MAX as usize)
                 .ok_or(PackError::LimitExceeded)? as u32;
-            let mut guard = BudgetGuard::reserve(budget, needed).ok_or(PackError::OutOfMemory)?;
+            let mut lease =
+                super::BudgetLease::try_acquire(budget, needed).ok_or(PackError::OutOfMemory)?;
             let mut owned = Vec::new();
             owned
                 .try_reserve_exact(needed)
                 .map_err(|_| PackError::OutOfMemory)?;
             encode(&mut owned);
-            if !guard.reconcile(owned.len()) {
+            if !lease.try_reconcile(owned.len()) {
                 return Err(PackError::OutOfMemory);
             }
             let sv =
                 StringView::try_new_outline(&owned, next_idx, 0).ok_or(PackError::LimitExceeded)?;
             flush_pack_buf_inner(&mut self.pack, &mut self.buffers, budget)?;
-            let bk = guard.into_backing(owned);
+            let bk = lease.into_backing(owned);
             let idx = self.buffers.push(bk);
             debug_assert_eq!(idx, next_idx);
             self.views.push(sv);
@@ -1126,23 +1048,24 @@ mod tests {
         let budget: Arc<dyn BudgetAccount> = budget_impl.clone();
 
         {
-            let mut guard = BudgetGuard::reserve(Some(&budget), 40).unwrap();
+            let mut lease =
+                crate::model::columnar::BudgetLease::try_acquire(Some(&budget), 40).unwrap();
             assert_eq!(budget_impl.used(), 40);
 
             // Shrink: releases excess immediately.
-            assert!(guard.reconcile(16));
-            assert_eq!(guard.bytes, 16);
+            assert!(lease.try_reconcile(16));
+            assert_eq!(lease.bytes(), 16);
             assert_eq!(budget_impl.used(), 16);
 
             // Grow accepted within cap.
-            assert!(guard.reconcile(48));
-            assert_eq!(guard.bytes, 48);
+            assert!(lease.try_reconcile(48));
+            assert_eq!(lease.bytes(), 48);
             assert_eq!(budget_impl.used(), 48);
 
             // Grow denied beyond cap leaves prior reservation intact.
-            assert!(!guard.reconcile(80));
+            assert!(!lease.try_reconcile(80));
             assert!(budget_impl.was_denied());
-            assert_eq!(guard.bytes, 48);
+            assert_eq!(lease.bytes(), 48);
             assert_eq!(budget_impl.used(), 48);
         }
         // Drop releases the remaining 48 bytes.

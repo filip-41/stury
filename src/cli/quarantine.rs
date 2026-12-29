@@ -15,7 +15,9 @@ use super::cancel;
 use super::diag::CliError as E;
 use super::input::{sf, ss, su};
 use super::out::compact_json_scalar;
-use super::parity::{REDACTED, any_pointer_matches, compile_redact_pointers, redact_json_record};
+use super::transform::{
+    REDACTED, any_pointer_matches, compile_redact_pointers, redact_json_record,
+};
 
 const MAX_QUARANTINE_TEXT_BYTES: usize = 64 * 1024;
 /// Minimum rows observed before mid-stream ratio trip (EOF always checks exact ratio).

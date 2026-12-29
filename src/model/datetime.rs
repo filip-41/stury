@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use alloc::format;
 use alloc::string::String;
 
 /// Number of microseconds in one 24-hour UTC day.
@@ -285,31 +284,18 @@ pub fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
 /// Formats Unix epoch days (`Date32`) as ISO-8601 `YYYY-MM-DD` (or `-YYYY-MM-DD`).
 #[must_use]
 pub fn format_date32_iso(days: i32) -> String {
-    let (y, m, d) = civil_from_days_i64(i64::from(days));
-    if y < 0 {
-        format!("-{:04}-{m:02}-{d:02}", y.unsigned_abs())
-    } else {
-        format!("{y:04}-{m:02}-{d:02}")
-    }
+    let mut out = String::with_capacity(11);
+    crate::model::write::format_date32(days, &mut out);
+    out
 }
 
 /// Formats UTC microseconds since `1970-01-01T00:00:00Z` as `YYYY-MM-DDTHH:MM:SS[.frac]`,
 /// stripping trailing fractional zeros.
 #[must_use]
 pub fn format_timestamp_us_iso(us: i64) -> String {
-    let (days, rem_us) = (us.div_euclid(MICROS_PER_DAY), us.rem_euclid(MICROS_PER_DAY));
-    let (secs, sub_us) = (rem_us / 1_000_000, rem_us % 1_000_000);
-    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    let date = format_date32_iso(days as i32);
-    if sub_us == 0 {
-        format!("{date}T{hh:02}:{mm:02}:{ss:02}")
-    } else {
-        let frac = format!("{sub_us:06}");
-        format!(
-            "{date}T{hh:02}:{mm:02}:{ss:02}.{}",
-            frac.trim_end_matches('0')
-        )
-    }
+    let mut out = String::with_capacity(27);
+    crate::model::write::format_timestamp_us_sep(us, b'T', &mut out);
+    out
 }
 
 /// Validates an XML Schema 1.0 `gYear` lexical token (no year `0000`, optional leading `-`, no

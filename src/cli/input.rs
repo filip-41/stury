@@ -38,15 +38,15 @@ use super::io::{
     read_retry, read_text_file, write_in_place_atomic,
 };
 use super::out::OutWriter;
-use super::parity::{
-    apply_dups_to_scalar, check_dsv_duplicate_headers, check_tape_dups, parse_docs_with_dups,
-    validate_dups_bytes,
-};
 use super::quarantine::{
     DsvScreenOpts, QuarantineGuard, is_circuit_breaker_error, screen_dsv_bytes,
     screen_ndjson_bytes, screen_ndjson_line,
 };
 use super::report_ci::CiFinding;
+use super::transform::{
+    apply_dups_to_scalar, check_dsv_duplicate_headers, check_tape_dups, parse_docs_with_dups,
+    validate_dups_bytes,
+};
 use super::xinclude::maybe_expand_xinclude;
 
 pub(crate) type Res = Result<RunExit, E>;
@@ -952,7 +952,7 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> Result<ReadOptions, E> {
         csv_comment: o.comment,
         toml_spec: o.toml_spec,
         yaml_schema: o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8),
-        duplicates: Some(super::parity::yaml_dup_u8(o.dups)),
+        duplicates: Some(super::transform::yaml_dup_u8(o.dups)),
         logfmt_mode: o.logfmt_mode,
         md_view: None,
         proto,
@@ -1020,37 +1020,6 @@ fn mem_limit_err(used: usize, limit: usize) -> E {
     .with_hint("pass --max-memory <bytes> to raise the cap")
 }
 
-fn estimate_scalar_bytes<'a>(root: &'a ScalarValue, stack: &mut Vec<&'a ScalarValue>) -> usize {
-    let mut total = core::mem::size_of::<ScalarValue>();
-    stack.clear();
-    stack.push(root);
-    while let Some(v) = stack.pop() {
-        match v {
-            ScalarValue::Utf8(s) => total = total.saturating_add(s.len()),
-            ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
-                total = total.saturating_add(b.len())
-            }
-            ScalarValue::List(items) => {
-                total = total.saturating_add(
-                    items
-                        .len()
-                        .saturating_mul(core::mem::size_of::<ScalarValue>()),
-                );
-                stack.extend(items.iter());
-            }
-            ScalarValue::Struct(fields) => {
-                let entry_sz = core::mem::size_of::<(Box<str>, ScalarValue)>();
-                for (k, fv) in fields {
-                    total = total.saturating_add(k.len().saturating_add(entry_sz));
-                    stack.push(fv);
-                }
-            }
-            _ => {}
-        }
-    }
-    total
-}
-
 fn push_bounded_scalar(
     out: &mut Vec<ScalarValue>,
     used: &mut usize,
@@ -1058,8 +1027,7 @@ fn push_bounded_scalar(
     sv: ScalarValue,
 ) -> Result<(), E> {
     if let Some(limit) = cap {
-        let mut stack = Vec::new();
-        *used = used.saturating_add(estimate_scalar_bytes(&sv, &mut stack));
+        *used = used.saturating_add(sv.heap_size());
         if *used > limit {
             return Err(mem_limit_err(*used, limit));
         }
@@ -1070,9 +1038,9 @@ fn push_bounded_scalar(
 
 fn check_pushed_range(rows: &[ScalarValue], used: &mut usize, cap: Option<usize>) -> Result<(), E> {
     let Some(limit) = cap else { return Ok(()) };
-    let mut stack = Vec::new();
+    let mut scratch = Vec::new();
     for sv in rows {
-        *used = used.saturating_add(estimate_scalar_bytes(sv, &mut stack));
+        *used = used.saturating_add(sv.heap_size_and_nodes_with_scratch(&mut scratch).0);
         if *used > limit {
             return Err(mem_limit_err(*used, limit));
         }
@@ -1639,7 +1607,7 @@ pub(crate) fn table_source_from_input_ex(
             stury::ops::query::StyTableSource::from_read_at(ra(src)?).map_err(rt)?,
         )),
         F::Logfmt => {
-            let duplicates = match super::parity::yaml_dup_u8(o.dups) {
+            let duplicates = match super::transform::yaml_dup_u8(o.dups) {
                 1 => stury::model::format::Duplicates::First,
                 2 => stury::model::format::Duplicates::Refuse,
                 3 => stury::model::format::Duplicates::All,

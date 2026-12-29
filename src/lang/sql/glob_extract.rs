@@ -12,50 +12,85 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 use super::ast::*;
 use super::{MAX_SQL_DEPTH, SqlError, lex, parse};
 
+/// Unary operator inside a pre-bind partition-pruning expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RawPartUnaryOp {
+pub enum RawPartUnaryOp {
+    /// Arithmetic negation (`-x`).
     Neg,
+    /// Logical negation (`NOT x`).
     Not,
+    /// `x IS NULL`.
     IsNull,
+    /// `x IS NOT NULL`.
     IsNotNull,
 }
 
+/// Pure `no_std + alloc` subset of SQL expressions evaluated by the strict 3VL Hive partition
+/// pruner before opening any data file.
 #[derive(Debug, Clone)]
-pub(crate) enum RawPartExpr {
+pub enum RawPartExpr {
+    /// Column reference `(optional_qualifier, column_name)`.
     Col {
+        /// Optional table qualifier/alias from `alias.col`.
         table: Option<String>,
+        /// Unqualified column name.
         name: String,
     },
+    /// Constant SQL literal.
     Lit(ScalarValue),
+    /// Unary operation (`-`, `NOT`, `IS NULL`, `IS NOT NULL`).
     Unary {
+        /// Operator kind.
         op: RawPartUnaryOp,
+        /// Operand expression.
         expr: Box<RawPartExpr>,
     },
+    /// Binary comparison or logical connective (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`).
     Binary {
+        /// Operator kind.
         op: BinaryOp,
+        /// Left operand.
         left: Box<RawPartExpr>,
+        /// Right operand.
         right: Box<RawPartExpr>,
     },
+    /// Null-safe equality (`IS [NOT] DISTINCT FROM`).
     IsDistinctFrom {
+        /// Left operand.
         left: Box<RawPartExpr>,
+        /// Right operand.
         right: Box<RawPartExpr>,
+        /// `true` for `IS NOT DISTINCT FROM`, `false` for `IS DISTINCT FROM`.
         negated: bool,
     },
+    /// Range check (`expr [NOT] BETWEEN lo AND hi`).
     Between {
+        /// Tested expression.
         expr: Box<RawPartExpr>,
+        /// Inclusive lower bound.
         lo: Box<RawPartExpr>,
+        /// Inclusive upper bound.
         hi: Box<RawPartExpr>,
+        /// `true` for `NOT BETWEEN`.
         negated: bool,
     },
+    /// Membership test (`expr [NOT] IN (list...)`).
     InList {
+        /// Tested expression.
         expr: Box<RawPartExpr>,
+        /// Candidate expressions.
         list: Vec<RawPartExpr>,
+        /// `true` for `NOT IN`.
         negated: bool,
     },
+    /// Explicit cast (`CAST(expr AS ty)` or typed literal like `DATE '2024-01-01'`).
     Cast {
+        /// Inner expression.
         expr: Box<RawPartExpr>,
+        /// Target logical type.
         ty: LogicalType,
     },
+    /// Any expression outside the pure partition-pruning subset (never pruned).
     Unknown,
 }
 

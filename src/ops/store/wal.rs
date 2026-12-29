@@ -243,19 +243,6 @@ impl BlockLogWriter {
         Ok(end)
     }
 
-    /// Appends one WAL commit batch and optionally syncs.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn append_batch(
-        &mut self,
-        batch: &WalCommitBatch,
-        compress_lz4: bool,
-        sync: bool,
-    ) -> Result<u64, DbError> {
-        let mut buf = Vec::new();
-        batch.encode(&mut buf)?;
-        self.append_encoded_batch(&buf, batch.has_vlog_ptrs(), compress_lz4, sync)
-    }
-
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<(), DbError> {
         self.file.sync_data().map_err(DbError::from)
@@ -705,88 +692,6 @@ impl WalBatchEncoder {
 }
 
 impl WalCommitBatch {
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    #[must_use]
-    fn has_vlog_ptrs(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| matches!(op, WalOp::PutVLogPtr(..)))
-    }
-
-    /// Serializes this batch using the 32-byte `WBTX` header + uniform per-op envelope.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), DbError> {
-        let op_count =
-            u32::try_from(self.ops.len()).map_err(|_| DbError::InvalidArgument("WAL op_count"))?;
-        let mut est = 32usize;
-        for op in &self.ops {
-            let add = match op {
-                WalOp::PutInline(_, uk, rb) => 11 + uk.len() + rb.len(),
-                WalOp::PutVLogPtr(_, uk, _) => 11 + uk.len() + VLOG_PTR_LEN,
-                WalOp::DeleteKey(_, uk) => 11 + uk.len(),
-                _ => 64,
-            };
-            est = est.saturating_add(add);
-        }
-        try_reserve_checked(out, est)?;
-        out.extend_from_slice(&WAL_BATCH_MAGIC);
-        push_le!(
-            out,
-            0u16,
-            0u16,
-            self.tx_id,
-            self.commit_seq,
-            op_count,
-            self.prev_commit_seq_low32
-        );
-        let mut ddl = Vec::new();
-        let mut emit_ddl = |out: &mut Vec<u8>,
-                            sub: u8,
-                            tid: TableId,
-                            f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), DbError>|
-         -> Result<(), DbError> {
-            ddl.clear();
-            ddl.push(sub);
-            f(&mut ddl)?;
-            write_wal_op_envelope(out, WAL_OP_DDL, tid, &[], &ddl)
-        };
-        for op in &self.ops {
-            match op {
-                WalOp::PutInline(tid, uk, rb) => {
-                    write_wal_op_envelope(out, WAL_OP_PUT_INLINE, *tid, uk, rb)?
-                }
-                WalOp::PutVLogPtr(tid, uk, p) => {
-                    write_wal_op_envelope(out, WAL_OP_PUT_VLOG_PTR, *tid, uk, &p.encode())?
-                }
-                WalOp::DeleteKey(tid, uk) => {
-                    write_wal_op_envelope(out, WAL_OP_DELETE_KEY, *tid, uk, &[])?
-                }
-                WalOp::CreateTable(def) => {
-                    emit_ddl(out, WAL_DDL_CREATE_TABLE, def.table_id, &mut |b| {
-                        encode_table_def(def, b)
-                    })?
-                }
-                WalOp::DropTable(tid) => emit_ddl(out, WAL_DDL_DROP_TABLE, *tid, &mut |b| {
-                    push_le!(b, *tid);
-                    Ok(())
-                })?,
-                WalOp::CreateIndex(def) => {
-                    emit_ddl(out, WAL_DDL_CREATE_INDEX, def.table_id, &mut |b| {
-                        encode_index_def(def, b)
-                    })?
-                }
-                WalOp::DropIndex { table_id, index_id } => {
-                    emit_ddl(out, WAL_DDL_DROP_INDEX, *table_id, &mut |b| {
-                        push_le!(b, *index_id);
-                        Ok(())
-                    })?
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Decodes a `WBTX` commit batch, safely skipping reserved future ops (`op_tag & 0x80 != 0`).
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, DbError> {
         let mut c = LeCursor::new(bytes, DbError::CorruptWalInterior);
@@ -1085,8 +990,32 @@ mod tests {
                 WalOp::DropTable(1),
             ],
         };
-        let mut enc = Vec::new();
-        batch.encode(&mut enc).unwrap();
+        fn encode_via_streaming(batch: &WalCommitBatch) -> (Vec<u8>, bool) {
+            let mut enc = WalBatchEncoder::new(
+                batch.tx_id,
+                batch.commit_seq,
+                batch.prev_commit_seq_low32,
+                256,
+            )
+            .unwrap();
+            for op in &batch.ops {
+                match op {
+                    WalOp::PutInline(tid, uk, rb) => enc.put_inline(*tid, uk, rb).unwrap(),
+                    WalOp::PutVLogPtr(tid, uk, p) => enc.put_vlog_ptr(*tid, uk, *p).unwrap(),
+                    WalOp::DeleteKey(tid, uk) => enc.delete_key(*tid, uk).unwrap(),
+                    WalOp::CreateTable(def) => enc.create_table(def).unwrap(),
+                    WalOp::DropTable(tid) => enc.drop_table(*tid).unwrap(),
+                    WalOp::CreateIndex(def) => enc.create_index(def).unwrap(),
+                    WalOp::DropIndex { table_id, index_id } => {
+                        enc.drop_index(*table_id, *index_id).unwrap()
+                    }
+                }
+            }
+            enc.finish()
+        }
+
+        let (enc_init, has_vlog) = encode_via_streaming(&batch);
+        let mut enc = enc_init.clone();
         assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
 
         let orig_count = u32::from_le_bytes(enc[24..28].as_chunks::<4>().0[0]);
@@ -1094,8 +1023,7 @@ mod tests {
         write_wal_op_envelope(&mut enc, 0x81, 99, b"fpk", b"future-payload").unwrap();
         assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
 
-        let mut bad_op = Vec::new();
-        batch.encode(&mut bad_op).unwrap();
+        let mut bad_op = enc_init.clone();
         let orig = u32::from_le_bytes(bad_op[24..28].as_chunks::<4>().0[0]);
         bad_op[24..28].copy_from_slice(&(orig + 1).to_le_bytes());
         write_wal_op_envelope(&mut bad_op, 0x7F, 1, b"", b"").unwrap();
@@ -1113,8 +1041,10 @@ mod tests {
         assert_eq!(s_empty.valid_len, 0);
         assert!(!s_empty.had_torn_tail);
 
-        ww.append_batch(&batch, true, false).unwrap();
-        ww.append_batch(&batch, true, true).unwrap();
+        ww.append_encoded_batch(&enc_init, has_vlog, true, false)
+            .unwrap();
+        ww.append_encoded_batch(&enc_init, has_vlog, true, true)
+            .unwrap();
         let ro = vfs.open_read_only(&wname).unwrap();
         let scanned = scan_block_log(ro.as_ref(), 3, false).unwrap();
         assert_eq!(scanned.records.len(), 2);
@@ -1154,8 +1084,23 @@ mod tests {
                 },
             ],
         };
-        let mut enc = Vec::new();
-        batch.encode(&mut enc).unwrap();
+        let mut wbe = WalBatchEncoder::new(
+            batch.tx_id,
+            batch.commit_seq,
+            batch.prev_commit_seq_low32,
+            256,
+        )
+        .unwrap();
+        for op in &batch.ops {
+            match op {
+                WalOp::CreateIndex(def) => wbe.create_index(def).unwrap(),
+                WalOp::DropIndex { table_id, index_id } => {
+                    wbe.drop_index(*table_id, *index_id).unwrap()
+                }
+                _ => unreachable!(),
+            }
+        }
+        let (enc, _) = wbe.finish();
         assert_eq!(WalCommitBatch::decode(&enc).unwrap(), batch);
     }
 }

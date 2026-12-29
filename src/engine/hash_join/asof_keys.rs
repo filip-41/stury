@@ -556,12 +556,7 @@ fn pow10_i128(exp: u32) -> Option<i128> {
 // Key categories, validation, and atomic `(PhysicalKeyDomain, ScaledTolerance)`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OrderKeyCategory {
-    Numeric,
-    Temporal,
-    Utf8,
-}
+pub(crate) use crate::ir::OrderKeyCategory;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PhysicalKeyDomain {
@@ -610,86 +605,24 @@ pub(crate) enum ScaledTolerance {
 }
 
 pub(crate) fn validate_asof_tolerance(tol: Option<AsofTolerance>) -> Result<(), EngineError> {
-    match tol {
-        None => Ok(()),
-        Some(AsofTolerance::Int(v)) if v < 0 => Err(EngineError::InvalidPlan(
-            "ASOF tolerance must be non-negative",
-        )),
-        Some(AsofTolerance::Float(v)) if v.is_nan() || v.is_infinite() || v < 0.0 => Err(
-            EngineError::InvalidPlan("ASOF tolerance must be finite and non-negative"),
-        ),
-        Some(AsofTolerance::Interval(iv)) if iv.months < 0 || iv.days < 0 || iv.nanos < 0 => Err(
-            EngineError::InvalidPlan("ASOF tolerance interval must be non-negative"),
-        ),
-        _ => Ok(()),
-    }
+    tol.map_or(Ok(()), |t| t.validate().map_err(EngineError::InvalidPlan))
 }
 
 pub(crate) fn validate_asof_tolerance_category(
     tol: Option<AsofTolerance>,
     cat: Option<OrderKeyCategory>,
 ) -> Result<(), EngineError> {
-    match (tol, cat) {
-        (Some(AsofTolerance::Interval(_)), Some(c)) if c != OrderKeyCategory::Temporal => {
-            Err(EngineError::InvalidPlan(
-                "ASOF interval tolerance requires Date32 or Timestamp64 columns",
-            ))
-        }
-        (Some(AsofTolerance::Int(_) | AsofTolerance::Float(_)), Some(OrderKeyCategory::Utf8)) => {
-            Err(EngineError::InvalidPlan(
-                "ASOF numeric tolerance is not supported on Utf8 columns",
-            ))
-        }
-        _ => Ok(()),
-    }
+    tol.map_or(Ok(()), |t| {
+        t.validate_for_category(cat)
+            .map_err(EngineError::InvalidPlan)
+    })
 }
 
 /// Validates static logical types of ordering columns for `ASOF` and range joins.
 pub(crate) fn validate_order_key_types(
     tys: &[&LogicalType],
 ) -> Result<(Option<OrderKeyCategory>, Option<u16>), EngineError> {
-    let mut cat: Option<OrderKeyCategory> = None;
-    let mut tz: Option<u16> = None;
-    for ty in tys {
-        let u = unwrap_dict_type(ty);
-        let c = match u {
-            LogicalType::Int32
-            | LogicalType::Int64
-            | LogicalType::UInt64
-            | LogicalType::Float64
-            | LogicalType::Decimal { .. } => Some(OrderKeyCategory::Numeric),
-            LogicalType::Date32 => Some(OrderKeyCategory::Temporal),
-            LogicalType::Timestamp64 { tz_id, .. } => {
-                if let Some(prev_tz) = tz
-                    && prev_tz != tz_id
-                {
-                    return Err(EngineError::InvalidPlan(
-                        "ASOF/range join timestamp timezone mismatch",
-                    ));
-                }
-                tz = Some(tz_id);
-                Some(OrderKeyCategory::Temporal)
-            }
-            LogicalType::Utf8 => Some(OrderKeyCategory::Utf8),
-            LogicalType::Variant | LogicalType::Null => None,
-            _ => {
-                return Err(EngineError::InvalidPlan(
-                    "ASOF/range join key type is not orderable",
-                ));
-            }
-        };
-        if let Some(cur) = c {
-            if let Some(prev) = cat
-                && prev != cur
-            {
-                return Err(EngineError::InvalidPlan(
-                    "ASOF/range join ordering columns must share a compatible type category",
-                ));
-            }
-            cat = Some(cur);
-        }
-    }
-    Ok((cat, tz))
+    crate::ir::validate_order_key_types(tys).map_err(EngineError::InvalidPlan)
 }
 
 #[inline]

@@ -44,11 +44,11 @@ use super::io::{
     map_stream_err, open_input_cli, resolve_library_paths,
 };
 use super::out::{OutWriter, build_write_options, is_table_output, make_cli_tree_writer};
-use super::parity::{
-    apply_dups_to_scalar, check_tape_dups, parse_docs_with_dups, to_yaml_dup_policy,
-};
 use super::quarantine::{QuarantineGuard, screen_ndjson_line};
 use super::render::HandleFormatter;
+use super::transform::{
+    apply_dups_to_scalar, check_tape_dups, parse_docs_with_dups, to_yaml_dup_policy,
+};
 use super::xinclude::maybe_expand_xinclude;
 
 // ============================================================================

@@ -81,24 +81,11 @@ pub(crate) fn parse_query_lang(s: &str) -> Option<QueryLang> {
     }
 }
 
-/// Returns `(estimated_heap_bytes, node_count)` for budget enforcement.
+/// Returns `(estimated_heap_bytes, node_count)` for budget enforcement via
+/// [`ScalarValue::heap_size_and_nodes`] (counts the `Struct` container itself plus each value).
+#[inline]
 pub(crate) fn scalar_stats(v: &ScalarValue) -> (usize, usize) {
-    match v {
-        ScalarValue::Utf8(s) => (24 + s.len(), 1),
-        ScalarValue::Binary(b) => (24 + b.len(), 1),
-        ScalarValue::List(xs) => xs.iter().fold((24, 1), |(b, n), x| {
-            let (xb, xn) = scalar_stats(x);
-            (b.saturating_add(xb), n.saturating_add(xn))
-        }),
-        ScalarValue::Struct(fs) => fs.iter().fold((24, 1), |(b, n), (k, v)| {
-            let (vb, vn) = scalar_stats(v);
-            (
-                b.saturating_add(16 + k.len()).saturating_add(vb),
-                n.saturating_add(1).saturating_add(vn),
-            )
-        }),
-        _ => (16, 1),
-    }
+    v.heap_size_and_nodes()
 }
 
 pub(crate) fn write_scalars_to_format(

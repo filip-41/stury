@@ -146,13 +146,17 @@ export interface MergeResult {
 export interface SchemaDiffFinding {
   pointer: string;
   change_kind: string;
-  classification: string;
+  classification: "compatible" | "review_required" | "breaking";
   summary: string;
+  witness?: string;
+  violated_rule?: string;
+  failing_path?: string;
 }
 
 export interface SchemaDiffReport {
-  mode: string;
-  verdict: string;
+  mode: "backward" | "forward" | "full";
+  verdict: "compatible" | "review_required" | "breaking";
+  requires_data_scan: boolean;
   findings: SchemaDiffFinding[];
 }
 

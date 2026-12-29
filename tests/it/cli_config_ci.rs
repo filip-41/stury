@@ -722,7 +722,7 @@ fn xml_xinclude_normal_text_fallback_and_security_guards() {
     );
     assert_ne!(code_of(&out), 0);
     assert!(
-        stderr_str(&out).contains("traversal"),
+        stderr_str(&out).contains("escapes workspace root"),
         "{}",
         stderr_str(&out)
     );

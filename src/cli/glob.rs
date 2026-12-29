@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stury::model::format::FormatId as F;
@@ -22,6 +22,9 @@ use super::input::load_table;
 use super::io::{
     detect_format_from_path, has_sensitive_component, has_uri_scheme, is_sensitive_dir_component,
     strip_win_verbatim_path,
+};
+use super::jail::{
+    JailError, JailPolicy, JailedWorkspace, has_win_verbatim_or_device_prefix, normalize_lexical,
 };
 
 /// Maximum number of local files matched by a single SQL glob pattern.
@@ -61,7 +64,15 @@ fn validate_offline_pattern(pat: &str) -> Result<(), E> {
             "stury: SQL file pattern contains NUL byte (rejected)",
         ));
     }
-    if pat.starts_with("\\\\") || pat.starts_with("//") {
+    if has_win_verbatim_or_device_prefix(pat) {
+        return Err(E::usage(format!(
+            "stury: verbatim/device SQL file path '{pat}' is not supported offline"
+        )));
+    }
+    if matches!(
+        pat.as_bytes().get(..2),
+        Some(b"\\\\" | b"//" | b"\\/" | b"/\\")
+    ) {
         return Err(E::usage(format!(
             "stury: remote/UNC SQL file path '{pat}' is not supported offline"
         )));
@@ -90,82 +101,19 @@ fn is_supported_glob_format(fmt: F) -> bool {
     )
 }
 
-/// Normalizes a candidate path lexically without hitting the filesystem (no symlink resolution).
-fn lexical_join_and_clean(root: &Path, raw: &Path) -> Result<PathBuf, E> {
-    let joined = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        root.join(raw)
-    };
-    let mut norm = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::Prefix(p) => norm.push(p.as_os_str()),
-            Component::RootDir => norm.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !norm.pop() {
-                    return Err(E::usage(format!(
-                        "stury: SQL file path '{}' escapes root '{}'",
-                        raw.display(),
-                        root.display()
-                    )));
-                }
-            }
-            Component::Normal(s) => norm.push(s),
+fn map_jail_err(e: JailError) -> E {
+    match e {
+        JailError::NotFound(m) | JailError::Io(m) | JailError::TooLarge(m) => {
+            E::runtime(format!("stury: {m}"))
         }
+        other => E::usage(format!("stury: SQL file {other}")),
     }
-    Ok(norm)
-}
-
-/// Checks `symlink_metadata` on every path component strictly beneath `canon_root` before
-/// allowing any `canonicalize` or filesystem open/read.
-fn check_jailed_no_symlink(canon_root: &Path, cand: &Path, raw_label: &str) -> Result<(), E> {
-    let rel = cand.strip_prefix(canon_root).map_err(|_| {
-        E::usage(format!(
-            "stury: SQL file path '{raw_label}' escapes workspace root '{}'",
-            canon_root.display()
-        ))
-    })?;
-    let mut cur = canon_root.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        let meta = match fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => {
-                return Err(E::rt_at(raw_label, format!("cannot inspect path: {e}")));
-            }
-        };
-        if meta.file_type().is_symlink() {
-            match fs::canonicalize(&cur) {
-                Ok(target) => {
-                    let target = strip_win_verbatim_path(&target);
-                    if !target.starts_with(canon_root) {
-                        return Err(E::usage(format!(
-                            "stury: SQL file path '{raw_label}' escapes workspace root via symlink"
-                        )));
-                    }
-                }
-                Err(_) => {
-                    return Err(E::usage(format!(
-                        "stury: SQL file path '{raw_label}' contains dangling symlink under workspace root"
-                    )));
-                }
-            }
-            // Refuse intra-jail symlinks as well so symlink loops and TOCTOU swaps cannot occur.
-            return Err(E::usage(format!(
-                "stury: SQL file path '{raw_label}' refuses symlink inside jailed workspace"
-            )));
-        }
-    }
-    Ok(())
 }
 
 struct WalkCtx<'a> {
     base_prefix_display: String,
     full_pattern: &'a str,
-    canon_jail: Option<&'a Path>,
+    jail: Option<&'a JailedWorkspace>,
     active_dirs: BTreeSet<DirId>,
     active_canon: BTreeSet<PathBuf>,
     matched: Vec<String>,
@@ -189,21 +137,6 @@ fn check_jailed_sensitive_pattern(
     {
         return Err(E::usage(format!(
             "stury: SQL file path '{pattern}' references a blocked sensitive directory"
-        )));
-    }
-    Ok(())
-}
-
-fn check_jailed_sensitive_rel(jail: &Path, path: &Path, label: &str) -> Result<(), E> {
-    let rel = path.strip_prefix(jail).map_err(|_| {
-        E::usage(format!(
-            "stury: SQL file path '{label}' escapes workspace root '{}'",
-            jail.display()
-        ))
-    })?;
-    if has_sensitive_component(rel) {
-        return Err(E::usage(format!(
-            "stury: SQL file path '{label}' resolves into a blocked sensitive directory"
         )));
     }
     Ok(())
@@ -233,7 +166,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(E::rt_at(ctx.full_pattern, e)),
     };
-    if sym_meta.file_type().is_symlink() && ctx.canon_jail.is_some() {
+    if sym_meta.file_type().is_symlink() && ctx.jail.is_some() {
         return Err(E::usage(format!(
             "stury: SQL glob '{}' refuses symlink inside jailed workspace",
             ctx.full_pattern
@@ -250,8 +183,9 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
     let canon = fs::canonicalize(dir)
         .map(|p| strip_win_verbatim_path(&p))
         .map_err(|e| E::rt_at(ctx.full_pattern, e))?;
-    if let Some(jail) = ctx.canon_jail {
-        check_jailed_sensitive_rel(jail, &canon, ctx.full_pattern)?;
+    if let Some(jail) = ctx.jail {
+        jail.check_sensitive_rel(&canon, ctx.full_pattern)
+            .map_err(map_jail_err)?;
     }
     let did = dir_id_from_meta(&real_meta, &canon);
     #[cfg(unix)]
@@ -298,7 +232,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
                     Ok(m) => m.is_dir(),
                     Err(_) => {
                         // Dangling symlink: refuse inside jail only if matched or descended into.
-                        if ctx.canon_jail.is_some()
+                        if ctx.jail.is_some()
                             && (match_glob(ctx.full_pattern, &disp)
                                 || should_descend(ctx.full_pattern, &disp))
                         {
@@ -315,7 +249,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
             };
             if is_dir {
                 if should_descend(ctx.full_pattern, &disp) {
-                    if ctx.canon_jail.is_some() {
+                    if ctx.jail.is_some() {
                         if is_sensitive_dir_component(&fname) {
                             return Err(E::usage(format!(
                                 "stury: SQL glob '{}' references a blocked sensitive directory",
@@ -332,7 +266,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
                     walk_dir(ctx, &path, &child_rel, depth + 1)?;
                 }
             } else if match_glob(ctx.full_pattern, &disp) {
-                if ctx.canon_jail.is_some() {
+                if ctx.jail.is_some() {
                     if is_sensitive_dir_component(&fname) {
                         return Err(E::usage(format!(
                             "stury: SQL glob '{}' references a blocked sensitive directory",
@@ -354,11 +288,12 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
                 if !fmeta.is_file() {
                     continue;
                 }
-                if let Some(jail) = ctx.canon_jail {
+                if let Some(jail) = ctx.jail {
                     let fcanon = fs::canonicalize(&path)
                         .map(|p| strip_win_verbatim_path(&p))
                         .map_err(|e| E::rt_at(ctx.full_pattern, e))?;
-                    check_jailed_sensitive_rel(jail, &fcanon, ctx.full_pattern)?;
+                    jail.check_sensitive_rel(&fcanon, ctx.full_pattern)
+                        .map_err(map_jail_err)?;
                 }
                 if ctx.matched.len() >= MAX_GLOB_FILES {
                     return Err(E::runtime(format!(
@@ -409,45 +344,28 @@ fn expand_local_glob_inner(
     raw_jail: Option<&Path>,
     canon_jail: Option<&Path>,
 ) -> Result<Vec<String>, E> {
-    let base_for_lexical = |p: &Path, canon: &Path| -> Result<PathBuf, E> {
-        let norm = lexical_join_and_clean(canon, p)?;
-        if norm.starts_with(canon) {
-            return Ok(norm);
-        }
-        if let Some(raw) = raw_jail
-            && let Ok(rel) = norm.strip_prefix(raw)
-        {
-            return Ok(canon.join(rel));
-        }
-        Err(E::usage(format!(
-            "stury: SQL file path '{}' escapes workspace root '{}'",
-            p.display(),
-            canon.display()
-        )))
-    };
+    let jail_ws = canon_jail.map(|c| {
+        JailedWorkspace::from_canon_and_raw(c.to_path_buf(), raw_jail.map(Path::to_path_buf))
+    });
 
     if let Some(jail) = canon_jail {
         check_jailed_sensitive_pattern(pattern, raw_jail, jail)?;
     }
 
     if !has_glob_meta(pattern) {
-        let p = Path::new(pattern);
-        if let Some(jail) = canon_jail {
-            let cand = base_for_lexical(p, jail)?;
-            check_jailed_sensitive_rel(jail, &cand, pattern)?;
-            check_jailed_no_symlink(jail, &cand, pattern)?;
-            let meta = fs::metadata(&cand).map_err(|e| E::rt_at(pattern, e))?;
+        if let Some(ref ws) = jail_ws {
+            let canon = ws
+                .resolve_existing(pattern, JailPolicy::STRICT)
+                .map_err(map_jail_err)?;
+            let meta = fs::metadata(&canon).map_err(|e| E::rt_at(pattern, e))?;
             if !meta.is_file() {
                 return Err(E::usage(format!(
                     "stury: SQL file path '{pattern}' is not a regular file"
                 )));
             }
-            let canon = fs::canonicalize(&cand)
-                .map(|c| strip_win_verbatim_path(&c))
-                .map_err(|e| E::rt_at(pattern, e))?;
-            check_jailed_sensitive_rel(jail, &canon, pattern)?;
             return Ok(vec![canon.to_string_lossy().replace('\\', "/")]);
         }
+        let p = Path::new(pattern);
         let meta = fs::metadata(p).map_err(|e| E::rt_at(pattern, e))?;
         if !meta.is_file() {
             return Err(E::usage(format!(
@@ -463,10 +381,12 @@ fn expand_local_glob_inner(
             "stury: SQL file path '{pattern}' references a blocked sensitive directory"
         )));
     }
-    let base_path = if let Some(jail) = canon_jail {
-        let cand = base_for_lexical(Path::new(&base_str), jail)?;
-        check_jailed_sensitive_rel(jail, &cand, pattern)?;
-        check_jailed_no_symlink(jail, &cand, pattern)?;
+    let base_path = if let Some(ref ws) = jail_ws {
+        let cand = ws
+            .resolve_lexical(&base_str, JailPolicy::STRICT)
+            .map_err(map_jail_err)?;
+        ws.check_components_no_escape(&cand, pattern, JailPolicy::STRICT)
+            .map_err(map_jail_err)?;
         cand
     } else {
         PathBuf::from(&base_str)
@@ -492,7 +412,7 @@ fn expand_local_glob_inner(
     let mut ctx = WalkCtx {
         base_prefix_display,
         full_pattern: &full_pat_norm,
-        canon_jail,
+        jail: jail_ws.as_ref(),
         active_dirs: BTreeSet::new(),
         active_canon: BTreeSet::new(),
         matched: Vec::new(),
@@ -511,7 +431,7 @@ fn expand_local_glob_with_canon(
         Some(jr) => {
             let cwd =
                 std::env::current_dir().map_err(|e| E::rt_at(&jr.display().to_string(), e))?;
-            let clean_raw = lexical_join_and_clean(&cwd, jr)?;
+            let clean_raw = normalize_lexical(&cwd, jr);
             let canon = fs::canonicalize(jr)
                 .map(|p| strip_win_verbatim_path(&p))
                 .map_err(|e| E::rt_at(&jr.display().to_string(), e))?;
@@ -739,6 +659,8 @@ mod tests {
         assert!(validate_offline_pattern("https://example.com/a.csv").is_err());
         assert!(validate_offline_pattern("\\\\server\\share\\a.parquet").is_err());
         assert!(validate_offline_pattern("//server/share/a.parquet").is_err());
+        assert!(validate_offline_pattern("\\/server/share/a.parquet").is_err());
+        assert!(validate_offline_pattern("/\\server\\share\\a.parquet").is_err());
         assert!(validate_offline_pattern("logs/*.parquet").is_ok());
     }
 

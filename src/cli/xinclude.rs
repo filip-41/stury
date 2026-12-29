@@ -14,10 +14,8 @@ use stury::model::format::FormatId;
 
 use super::args::CliOptions;
 use super::diag::CliError as E;
-use super::io::{
-    RegularReadErr, has_uri_scheme, lexical_clean, read_regular_file_capped,
-    strip_win_verbatim_path,
-};
+use super::io::{has_uri_scheme, strip_win_verbatim_path};
+use super::jail::{JailError, JailPolicy, JailedWorkspace};
 
 const XINCLUDE_NS: &str = "http://www.w3.org/2001/XInclude";
 const DEFAULT_MAX_DEPTH: usize = 32;
@@ -33,7 +31,7 @@ enum LoadStatus {
 }
 
 struct XIncludeCtx {
-    canon_root: PathBuf,
+    jail: JailedWorkspace,
     max_bytes: usize,
     includes_seen: usize,
     total_bytes: usize,
@@ -122,7 +120,7 @@ pub(crate) fn maybe_expand_xinclude(
         .max_memory
         .map_or(DEFAULT_MAX_BYTES, |m| DEFAULT_MAX_BYTES.min(m));
     let mut ctx = XIncludeCtx {
-        canon_root,
+        jail: JailedWorkspace::from_canon_and_raw(canon_root, None),
         max_bytes,
         includes_seen: 0,
         total_bytes: 0,
@@ -176,33 +174,6 @@ fn percent_decode(href: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn check_no_escaping_symlink(canon_root: &Path, cand: &Path, href: &str) -> Result<(), String> {
-    let Ok(rel) = cand.strip_prefix(canon_root) else {
-        return Err(format!("path traversal outside base directory: '{href}'"));
-    };
-    let mut cur = canon_root.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        let Ok(lm) = fs::symlink_metadata(&cur) else {
-            break;
-        };
-        if lm.file_type().is_symlink() {
-            match fs::canonicalize(&cur) {
-                Ok(rc) if !strip_win_verbatim_path(&rc).starts_with(canon_root) => {
-                    return Err(format!("symlink target escapes base directory: '{href}'"));
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    return Err(format!(
-                        "dangling symlink escapes or cannot be resolved in base directory: '{href}'"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn load_contained_file(
     ctx: &mut XIncludeCtx,
     base_uri: &Path,
@@ -219,54 +190,41 @@ fn load_contained_file(
     if decoded != href && has_forbidden_scheme_or_nul(&decoded) {
         return Err((LS::Forbidden, format!("forbidden href '{href}'")));
     }
-    let p_href = Path::new(&decoded);
-    let cand = if p_href.is_absolute() || decoded.starts_with(['/', '\\']) {
-        lexical_clean(p_href)
+    let dir = if base_uri.is_dir() {
+        base_uri
     } else {
-        let dir = if base_uri.is_dir() {
-            base_uri
-        } else {
-            base_uri.parent().unwrap_or(&ctx.canon_root)
-        };
-        lexical_clean(&dir.join(p_href))
+        base_uri.parent().unwrap_or(ctx.jail.canon_root())
     };
-    if !cand.starts_with(&ctx.canon_root) {
-        return Err((
-            LS::Forbidden,
-            format!("path traversal outside base directory: '{href}'"),
-        ));
-    }
-    check_no_escaping_symlink(&ctx.canon_root, &cand, href).map_err(|m| (LS::Forbidden, m))?;
-    let canon = match fs::canonicalize(&cand) {
-        Ok(c) => strip_win_verbatim_path(&c),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err((LS::NotFound, format!("included file not found: '{href}'")));
-        }
-        Err(e) => return Err((LS::IoError, format!("cannot resolve '{href}': {e}"))),
-    };
-    if !canon.starts_with(&ctx.canon_root) {
-        return Err((
-            LS::Forbidden,
-            format!("symlink target escapes base directory: '{href}'"),
-        ));
-    }
+    let canon = ctx
+        .jail
+        .resolve_existing_from(dir, &decoded, JailPolicy::XINCLUDE)
+        .map_err(|e| match e {
+            JailError::NotFound(_) => (LS::NotFound, format!("included file not found: '{href}'")),
+            JailError::Io(m) => (LS::IoError, m),
+            JailError::InvalidPath(m)
+            | JailError::EscapesRoot(m)
+            | JailError::SensitivePath(m)
+            | JailError::SymlinkViolation(m)
+            | JailError::NotRegular(m)
+            | JailError::TooLarge(m) => (LS::Forbidden, format!("forbidden: {m}")),
+        })?;
     if ctx.active_stack.contains(&canon) {
         return Err((
             LS::Forbidden,
             format!("circular xinclude cycle detected for '{href}'"),
         ));
     }
-    let buf =
-        read_regular_file_capped(&canon, ctx.remaining_bytes() as u64).map_err(|e| match e {
-            RegularReadErr::Io(op, e) => (LS::IoError, format!("cannot {op} '{href}': {e}")),
-            RegularReadErr::NotRegular => (
-                LS::Forbidden,
-                format!("include target is not a regular file: '{href}'"),
-            ),
-            RegularReadErr::TooLarge => (
+    let buf = ctx
+        .jail
+        .read_resolved_capped(&canon, href, ctx.remaining_bytes() as u64)
+        .map_err(|e| match e {
+            JailError::TooLarge(_) => (
                 LS::LimitExceeded,
                 "expansion or memory limit exceeded".into(),
             ),
+            JailError::NotFound(_) => (LS::NotFound, format!("included file not found: '{href}'")),
+            JailError::Io(m) => (LS::IoError, m),
+            _ => (LS::Forbidden, format!("forbidden: {e}")),
         })?;
     ctx.live_read_bytes = ctx.live_read_bytes.saturating_add(buf.len());
     Ok((buf, canon))
@@ -683,4 +641,31 @@ fn expand_doc(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backslash_absolute_href_is_forbidden_and_does_not_trigger_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "stury_xi_bs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = br#"<root xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="\etc\passwd"><xi:fallback>fb</xi:fallback></xi:include></root>"#;
+        let o = CliOptions {
+            xinclude: true,
+            xinclude_base: Some(dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = maybe_expand_xinclude(src.to_vec(), None, FormatId::Xml, &o).unwrap_err();
+        assert!(err.message.contains("forbidden"), "got: {}", err.message);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

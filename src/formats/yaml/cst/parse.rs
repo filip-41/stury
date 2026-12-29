@@ -91,6 +91,7 @@ pub(super) use impl_fast_props_policy;
 /// ZST mode policy specializing [`YamlParser`] across lossless CST, zero-CST tape, and validation.
 pub(super) trait YamlModePolicy: Sized {
     const COLLECT_TRIVIA: bool;
+    const DEPTH_ERR: CstLimitError = CstLimitError::NodeLimitExceeded;
     type Sink;
     type NodeRef: Copy;
     type Props;
@@ -878,6 +879,7 @@ struct ValidatePolicy<'a>(core::marker::PhantomData<&'a [u8]>);
 
 impl<'a> YamlModePolicy for ValidatePolicy<'a> {
     const COLLECT_TRIVIA: bool = false;
+    const DEPTH_ERR: CstLimitError = CstLimitError::DepthExceeded;
     type Sink = ValidateState<'a>;
     type NodeRef = ();
     impl_fast_props_policy!();
@@ -1097,9 +1099,9 @@ impl YamlState {
     }
 
     #[inline(always)]
-    fn enter_depth(&mut self) -> Result<(), EE> {
+    fn enter_depth(&mut self, err: CstLimitError) -> Result<(), EE> {
         if self.depth >= self.max_depth {
-            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+            return Err(EE::Limit(err));
         }
         self.depth += 1;
         Ok(())
@@ -2222,7 +2224,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
     ) -> Result<Option<P::Props>, EE> {
         match self.peek() {
             Some(b @ (b'{' | b'[')) => {
-                self.st.enter_depth()?;
+                self.st.enter_depth(P::DEPTH_ERR)?;
                 if !in_flow {
                     self.st.flow_min_indent = min_indent;
                 }
@@ -2333,7 +2335,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                         {
                             return Err(EE::SyntaxError);
                         }
-                        self.st.enter_depth()?;
+                        self.st.enter_depth(P::DEPTH_ERR)?;
                         let (kind, off) = if is_seq {
                             let o = if parent_indent >= 0 {
                                 (la.col as isize - parent_indent).max(0) as u16
@@ -2451,7 +2453,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                                     self.st.at_line_start = false;
                                     self.st.last_token_end = dash_end;
                                     self.st.has_pending = false;
-                                    self.st.enter_depth()?;
+                                    self.st.enter_depth(P::DEPTH_ERR)?;
                                     let nid = P::start_container(
                                         &mut self.sink,
                                         SK::MAPPING,
@@ -2704,7 +2706,7 @@ impl<P: YamlModePolicy> YamlParser<P> {
                                     P::src(&self.sink),
                                     self.st.pos,
                                 ) {
-                                    self.st.enter_depth()?;
+                                    self.st.enter_depth(P::DEPTH_ERR)?;
                                     let mn = P::start_container(
                                         &mut self.sink,
                                         SK::MAPPING,

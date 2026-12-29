@@ -1322,48 +1322,7 @@ impl<'src> ColumnVector<'src> {
             }
         }
 
-        fn rescale_i128(v: i128, src_scale: i8, dst_scale: i8) -> i128 {
-            let diff = i32::from(dst_scale) - i32::from(src_scale);
-            let sat = if v < 0 { i128::MIN } else { i128::MAX };
-            if diff == 0 || v == 0 {
-                v
-            } else if diff > 0 {
-                10i128
-                    .checked_pow(diff as u32)
-                    .and_then(|f| v.checked_mul(f))
-                    .unwrap_or(sat)
-            } else {
-                10i128.checked_pow((-diff) as u32).map_or(0, |f| v / f)
-            }
-        }
-
-        fn decimal_to_f64_lossy(v: i128, scale: i8) -> f64 {
-            if v == 0 {
-                return 0.0;
-            }
-            if scale == 0 {
-                return v as f64;
-            }
-            let (mut val, mut rem) = (v as f64, scale.unsigned_abs());
-            while rem > 0 {
-                let mut exp = rem.min(127);
-                let (mut factor, mut base) = (1.0f64, 10.0f64);
-                while exp > 0 {
-                    if (exp & 1) != 0 {
-                        factor *= base;
-                    }
-                    base *= base;
-                    exp >>= 1;
-                }
-                if scale > 0 {
-                    val /= factor;
-                } else {
-                    val *= factor;
-                }
-                rem -= rem.min(127);
-            }
-            val
-        }
+        use crate::model::decimal::{decimal_to_f64, rescale_decimal128_sat};
 
         let target_ty = match target_ty {
             T::Dict { value_type, .. } => *value_type,
@@ -1445,7 +1404,7 @@ impl<'src> ColumnVector<'src> {
                     S::Int64(x) => x as f64,
                     S::Int32(x) => f64::from(x),
                     S::UInt64(x) => x as f64,
-                    S::Decimal128 { value, scale, .. } => decimal_to_f64_lossy(value, scale),
+                    S::Decimal128 { value, scale, .. } => decimal_to_f64(value, scale),
                     _ => 0.0,
                 }),
             ),
@@ -1461,7 +1420,7 @@ impl<'src> ColumnVector<'src> {
                         S::UInt64(x) => (i128::from(x), 0),
                         _ => return 0,
                     };
-                    rescale_i128(v, ss, scale)
+                    rescale_decimal128_sat(v, ss, scale)
                 };
                 let d = match precision {
                     0..=9 => flat!(FlatI32, |s| {

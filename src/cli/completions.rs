@@ -148,412 +148,13 @@ impl VK {
 
 type FlagSpec = (&'static str, Option<char>, VK, &'static str);
 
-macro_rules! flag {
-    ($l:literal, $d:literal) => {
-        ($l, None, VK::None, $d)
-    };
-    ($l:literal, $s:literal, $d:literal) => {
-        ($l, Some($s), VK::None, $d)
-    };
-    ($l:literal, $v:ident, $d:literal) => {
-        ($l, None, VK::$v, $d)
-    };
-    ($l:literal, $s:literal, $v:ident, $d:literal) => {
-        ($l, Some($s), VK::$v, $d)
+macro_rules! build_completion_flags {
+    ($(($l:literal, $s:expr, $v:ident, $d:literal)),* $(,)?) => {
+        &[$(($l, $s, VK::$v, $d)),*]
     };
 }
 
-const FLAGS: &[FlagSpec] = &[
-    flag!("help", 'h', "Show help"),
-    flag!("version", 'V', "Print version and ISA tier"),
-    flag!("jq", "Evaluate query as jq 1.8.2 (default)"),
-    flag!("sq", "Evaluate query as Stury Query"),
-    flag!("sql", "Evaluate query as stateless SQL"),
-    flag!("jsonpath", "Evaluate query as RFC 9535 JSONPath"),
-    flag!("xpath", "Evaluate query as W3C XPath 1.0"),
-    flag!("css", "Evaluate query as CSS selector"),
-    flag!("peg", "Evaluate query as PEG grammar"),
-    flag!("sq-shadowing-keywords", Any, "Keyword shadowing policy"),
-    flag!("xpath-ns", Any, "Bind XML namespace PREFIX=URI"),
-    flag!("from", FromFmt, "Force input format"),
-    flag!("to", ToFmt, "Set output format"),
-    flag!("table", "Render aligned terminal table"),
-    flag!("max-width", Any, "Cap line width for table/markdown output"),
-    flag!("dups", Dups, "Duplicate object key policy"),
-    flag!("each", "Evaluate query independently per input file"),
-    flag!(
-        "no-filename",
-        "Omit filename prefixes from output/diagnostics"
-    ),
-    flag!("redact", Any, "Redact RFC 6901 JSON Pointer fields"),
-    flag!("root", Any, "Wrap XML output in root element"),
-    flag!("out-delimiter", Any, "CSV/TSV output field delimiter byte"),
-    flag!("out-no-header", "Omit header row on CSV/TSV/table output"),
-    flag!("crlf", "Emit CRLF line endings on CSV/TSV output"),
-    flag!("allow-files", "Allow external local file $ref resolution"),
-    flag!("no-file-refs", "Forbid external local file $ref resolution"),
-    flag!("format-assert", "Enable JSON Schema format assertions"),
-    flag!("no-format", "Disable JSON Schema format assertions"),
-    flag!("emit-merge-patch", "Emit RFC 7396 JSON Merge Patch"),
-    flag!("merge-patch", File, "Apply RFC 7396 JSON Merge Patch file"),
-    flag!("output", 'o', File, "Write output to file"),
-    flag!("force", "Allow writing binary formats to a TTY"),
-    flag!("in-place", 'i', "Atomically update files in place"),
-    flag!("check", "Exit 1 if any file would change"),
-    flag!("diff", "Preview unified diff without writing"),
-    flag!("compact-output", 'c', "Compact single-line output"),
-    flag!(
-        "raw-output",
-        'r',
-        "Emit raw unquoted strings (-r is --recursive on fmt/edit)"
-    ),
-    flag!("join-output", 'j', "Raw output without trailing newline"),
-    flag!("raw-output0", "Raw output terminated by NUL byte"),
-    flag!("sort-keys", 'S', "Sort object keys"),
-    flag!("ascii-output", 'a', "Escape non-ASCII characters"),
-    flag!("color-output", 'C', "Force colored output"),
-    flag!("monochrome-output", 'M', "Disable colored output"),
-    flag!("color", Color, "Color mode (auto, always, never)"),
-    flag!("indent", Any, "Indent width (-1..7)"),
-    flag!("tab", "Indent with tabs"),
-    flag!("unbuffered", "Flush output after each value"),
-    flag!("null-input", 'n', "Use null as single input"),
-    flag!("raw-input", 'R', "Read lines as raw strings"),
-    flag!("slurp", 's', "Read all inputs into an array"),
-    flag!("exit-status", 'e', "Set exit status from output truthiness"),
-    flag!("from-file", 'f', File, "Read filter from file"),
-    flag!("library-path", 'L', Dir, "Module search directory"),
-    flag!("arg", Any, "Bind string variable"),
-    flag!("argjson", Any, "Bind JSON variable"),
-    flag!("rawfile", Any, "Bind file contents as raw string"),
-    flag!("slurpfile", Any, "Bind file JSON values as array"),
-    flag!("args", "Remaining args as positional strings"),
-    flag!("jsonargs", "Remaining args as positional JSON"),
-    flag!("with", Any, "Register auxiliary table or source"),
-    flag!("with-filename", "Include _filename provenance column"),
-    flag!("null-missing-columns", "Treat missing SQL columns as NULL"),
-    flag!(
-        "partition-by",
-        Any,
-        "Write Hive-partitioned Parquet/Arrow output to -o <dir>"
-    ),
-    flag!("seq", "Use RFC 7464 JSON text sequences"),
-    flag!("stream", "Streaming jq parse mode"),
-    flag!("stream-errors", "Emit jq stream parse errors as values"),
-    flag!("binary-format", Any, "Binary scalar encoding (base64, hex)"),
-    flag!("show-tags", "Emit CBOR/YAML/MsgPack tags as wrappers"),
-    flag!("sheet", Any, "Select XLSX/ODS worksheet"),
-    flag!("eval-formulas", "Re-evaluate spreadsheet formulas"),
-    flag!("expand-env", "Expand $VAR references in Dotenv"),
-    flag!("delimiter", Any, "CSV/TSV field delimiter byte"),
-    flag!("header", "Force CSV/TSV header row on"),
-    flag!("no-header", "Force CSV/TSV header row off"),
-    flag!("quote", Any, "CSV/TSV quote byte"),
-    flag!("all-strings", "Read all CSV/TSV columns as strings"),
-    flag!("comment", Any, "CSV/TSV comment prefix byte"),
-    flag!("ragged", "Allow ragged CSV/TSV rows"),
-    flag!("repl", "Start interactive cancellable REPL"),
-    flag!("follow", 'F', "Follow growing NDJSON/JSON-seq/line files"),
-    flag!("follow-poll-ms", Any, "Poll interval in ms for --follow"),
-    flag!("from-start", "Read followed files from byte 0"),
-    flag!(
-        "follow-max-events",
-        Any,
-        "Stop --follow/--every after N emitted events/windows"
-    ),
-    flag!(
-        "every",
-        Any,
-        "Aggregate into tumbling windows of duration DUR"
-    ),
-    flag!(
-        "window",
-        Any,
-        "Sliding window span (integer multiple of --every, max 360 panes)"
-    ),
-    flag!("emit-empty", "Emit empty windows on idle ticks"),
-    flag!(
-        "no-window-meta",
-        "Suppress _window_start, _window_end, _window_count metadata"
-    ),
-    flag!("stdio", "Serve JSON-RPC/NDJSON over stdin/stdout"),
-    flag!("socket", File, "Unix domain socket path for serve"),
-    flag!("db", Dir, "Keep a warm .dbsty/ database open in serve"),
-    flag!(
-        "http",
-        Any,
-        "Loopback-only Streamable HTTP bind address for mcp"
-    ),
-    flag!("max-cache", Any, "Max cached queries/schemas in serve"),
-    flag!("max-request-bytes", Any, "Max request size in bytes"),
-    flag!(
-        "conn-timeout",
-        Any,
-        "Serve connection lifetime timeout (secs)"
-    ),
-    flag!(
-        "idle-timeout",
-        Any,
-        "Serve idle timeout in secs (0 disables)"
-    ),
-    flag!("request-timeout", Any, "Serve per-request timeout (secs)"),
-    flag!("max-conns", Any, "Serve maximum concurrent connections"),
-    flag!("mcp", "Run Model Context Protocol stdio server"),
-    flag!("canonical-jcs", "Validate or emit RFC 8785 Canonical JSON"),
-    flag!("encoding", Encoding, "Explicit input text encoding"),
-    flag!("encoding-lossy", "Replace invalid bytes with U+FFFD"),
-    flag!("decompress", "Decompress gzip/zstd/lz4/bzip2/xz input"),
-    flag!("compress", Compress, "Output compression codec"),
-    flag!("compress-level", Any, "Output compression level"),
-    flag!("html", "Enable streaming HTML5 rewriter"),
-    flag!("remove", Any, "Remove matching HTML element"),
-    flag!("remove-keep", Any, "Strip matching HTML tags, keep content"),
-    flag!("set-attr", Any, "Set attribute on matching HTML elements"),
-    flag!(
-        "remove-attr",
-        Any,
-        "Remove attribute on matching HTML elements"
-    ),
-    flag!("set-text", Any, "Set escaped inner text on HTML elements"),
-    flag!("replace", Any, "Replace matching HTML element"),
-    flag!("before", Any, "Insert before matching HTML element"),
-    flag!("after", Any, "Insert after matching HTML element"),
-    flag!("prepend", Any, "Prepend inside matching HTML element"),
-    flag!("append", Any, "Append inside matching HTML element"),
-    flag!("rename", Any, "Rename matching HTML element"),
-    flag!("schema-draft", SchemaDraft, "JSON Schema draft override"),
-    flag!("dtd", "Validate XML against DTD"),
-    flag!("xml-arrays", Any, "Force XML element tags as arrays"),
-    flag!("xml-mixed", XmlMixed, "XML mixed content mode"),
-    flag!("with-attrs", "Materialize XML attributes as @name keys"),
-    flag!("yaml-schema", YamlSchema, "YAML schema dialect"),
-    flag!("out-yaml-schema", YamlSchema, "Output YAML schema dialect"),
-    flag!("proto", File, ".proto schema file for protobuf wire"),
-    flag!("proto-message", Any, "Root message name in --proto schema"),
-    flag!("all-sheets", "Read all XLSX/ODS worksheets"),
-    flag!("header-row", Any, "Zero-based spreadsheet header row"),
-    flag!("values-only", "Strip formulas, read cached sheet values"),
-    flag!("fill-merged", "Fill merged cell regions in sheets"),
-    flag!("skip-hidden-sheets", "Skip hidden worksheets"),
-    flag!("skip-hidden-rows", "Skip hidden worksheet rows"),
-    flag!("skip-hidden-cols", "Skip hidden worksheet columns"),
-    flag!("out-sheet", Any, "Output worksheet name override"),
-    flag!("xlsx-auto-width", "Auto-size XLSX column widths"),
-    flag!("xlsx-autofilter", "Emit XLSX autoFilter range"),
-    flag!("xlsx-freeze-header", "Freeze XLSX header row"),
-    flag!("xlsx-shared-strings", "Emit XLSX sharedStrings.xml"),
-    flag!("ignore-path", Any, "Ignore path/pointer during diff"),
-    flag!("diff3", "Emit git diff3 base section in merge conflicts"),
-    flag!("base-label", Any, "Conflict marker label for base"),
-    flag!("ours-label", Any, "Conflict marker label for ours"),
-    flag!("theirs-label", Any, "Conflict marker label for theirs"),
-    flag!("marker-size", Any, "Conflict marker repeat width (1..=64)"),
-    flag!("ours", "Auto-resolve merge conflicts favoring ours"),
-    flag!("theirs", "Auto-resolve merge conflicts favoring theirs"),
-    flag!("git", "Git merge driver mode (write OURS in place)"),
-    flag!("install-git", "Register stury as a git merge driver"),
-    flag!("uninstall-git", "Remove stury git merge driver"),
-    flag!("global", "Target global git config/attributes"),
-    flag!("repo-attributes", "Target tracked .gitattributes"),
-    flag!("dry-run", "Print planned changes without writing"),
-    flag!("enable-xml", "Opt in to *.xml merge driver"),
-    flag!("enable-lua", "Opt in to *.lua merge driver"),
-    flag!("formats", Any, "Comma-separated CST format list"),
-    flag!("driver-name", Any, "Custom git merge driver name"),
-    flag!("stury-bin", File, "Explicit stury executable path"),
-    flag!("no-formatting", "Disable LSP documentFormattingProvider"),
-    flag!(
-        "max-doc-bytes",
-        Any,
-        "Maximum open LSP document size in bytes"
-    ),
-    flag!("max-docs", Any, "Maximum simultaneously open LSP documents"),
-    flag!(
-        "key-env",
-        Any,
-        "Environment variable containing anonymization key"
-    ),
-    flag!(
-        "key-file",
-        File,
-        "File containing anonymization key (<= 4 KiB)"
-    ),
-    flag!(
-        "secret-key",
-        Any,
-        "Inline anonymization key (warns about shell exposure)"
-    ),
-    flag!(
-        "seed",
-        Any,
-        "Deterministic PRNG seed for synth or seeded-test anonymize"
-    ),
-    flag!("salt-key", Any, "Rotate HMAC scope tag"),
-    flag!("rule", Any, "Inline anonymization rule PATH=CLASS"),
-    flag!("rules", File, "TOML file containing anonymization rules"),
-    flag!("per-field", "Scope HMAC tags per field path"),
-    flag!(
-        "preserve-prefix",
-        Any,
-        "Preserve top N IPv4 CIDR prefix bits"
-    ),
-    flag!(
-        "full-ip-space",
-        "Map IPv4 across full space instead of TEST-NET"
-    ),
-    flag!(
-        "phone-full-hash",
-        "Hash full phone digits instead of NA 555-01xx"
-    ),
-    flag!(
-        "per-entity-shift",
-        Any,
-        "Derive per-entity date shift from field"
-    ),
-    flag!("detect", "Opt-in heuristic PII field detection"),
-    flag!("detect-only", "Emit heuristic PII detection counts only"),
-    flag!("emit-map", "Refused (reversible mapping vault unsupported)"),
-    flag!(
-        "report-file",
-        File,
-        "Write JSON audit report to PATH or '-'"
-    ),
-    flag!(
-        "sample",
-        File,
-        "Sample input file for synth profile inference"
-    ),
-    flag!("sketch", File, "STSP sketch profile input for synth"),
-    flag!(
-        "emit-sketch",
-        File,
-        "Write privacy-aware STSP sketch profile"
-    ),
-    flag!(
-        "include-kll",
-        "Include raw numeric KLL samples in emitted sketch"
-    ),
-    flag!(
-        "include-categories",
-        "Include raw string categories in emitted sketch"
-    ),
-    flag!("rows", Any, "Number of synthetic rows to generate"),
-    flag!("max-rows", Any, "Maximum allowed synthetic rows"),
-    flag!(
-        "max-output-bytes",
-        Any,
-        "Maximum allowed synthetic output bytes"
-    ),
-    flag!("max-array-len", Any, "Maximum generated array length"),
-    flag!(
-        "max-map-entries",
-        Any,
-        "Maximum generated object member count"
-    ),
-    flag!(
-        "max-string-len",
-        Any,
-        "Maximum generated string length in bytes"
-    ),
-    flag!(
-        "max-pattern-steps",
-        Any,
-        "Maximum regex pattern expansion steps"
-    ),
-    flag!(
-        "max-ref-expansions",
-        Any,
-        "Maximum $ref expansions per synthetic row"
-    ),
-    flag!(
-        "fallback-pattern",
-        Any,
-        "Safe ASCII fallback for unsupported regex patterns"
-    ),
-    flag!("schema", File, "Schema file for check"),
-    flag!("dialect", Any, "Schema dialect (json-schema, sql-ddl, xsd)"),
-    flag!("two-pass", "Run two-pass schema inference"),
-    flag!("out", File, "Output file for schema subcommands"),
-    flag!("mode", Any, "Schema compatibility/migration mode"),
-    flag!("format", Any, "Schema output format (json/text)"),
-    flag!("target", Any, "Schema codegen target language"),
-    flag!("name", Any, "Root type/table name for schema"),
-    flag!("serde", "Emit serde derives in Rust codegen"),
-    flag!("no-serde", "Omit serde derives in Rust codegen"),
-    flag!("python-style", Any, "Python codegen style"),
-    flag!("report", Report, "CI report format"),
-    flag!("ci-format", Report, "CI report format alias"),
-    flag!("baseline", File, "Baseline file for drift suppression"),
-    flag!("update-baseline", File, "Write findings to baseline file"),
-    flag!("write-baseline", File, "Alias for --update-baseline"),
-    flag!("baseline-root", Dir, "Root dir for baseline relative paths"),
-    flag!("no-baseline", "Ignore configured baseline file"),
-    flag!("max-errors", Any, "Maximum findings per file"),
-    flag!("config", File, "Explicit stury.toml path"),
-    flag!("no-config", "Disable stury.toml discovery"),
-    flag!("explain-config", "Print resolved stury.toml config"),
-    flag!("glob", 'g', Any, "Filter walked files by glob"),
-    flag!("include", Any, "Include glob pattern for walk"),
-    flag!("exclude", Any, "Exclude glob pattern for walk"),
-    flag!("no-ignore", "Do not honor .gitignore"),
-    flag!("hidden", "Include hidden dotfiles"),
-    flag!("recursive", "Allow recursive in-place rewrites"),
-    flag!("files-from", File, "Read input file paths from file"),
-    flag!("facts-policy", Facts, "Cross-format facts policy"),
-    flag!("strategy", Strategy, "3-way merge conflict strategy"),
-    flag!("emit-patch", "Emit RFC 6902 JSON Patch"),
-    flag!("stat", "Show diff summary counts"),
-    flag!("no-moves", "Disable move detection in diff"),
-    flag!("create", "Create missing keys/paths during edit"),
-    flag!("upsert", "Upsert keys/paths during edit"),
-    flag!("verify", "Run post-commit CST verifier"),
-    flag!("atomic", "Stage and verify all files before atomic commit"),
-    flag!(
-        "verify-schema",
-        File,
-        "Verify staged edits against schema file"
-    ),
-    flag!(
-        "verify-query",
-        Any,
-        "Verify staged edits with query expression"
-    ),
-    flag!("verify-lang", Any, "Language for --verify-query"),
-    flag!("edit-anchors", "Allow unsharing YAML anchors"),
-    flag!("key", Any, "Primary key column(s)"),
-    flag!("budget", Any, "Output byte budget (outline)"),
-    flag!("budget-bytes", Any, "Byte budget (outline / db compact)"),
-    flag!("budget-tokens", Any, "Approximate token budget (outline)"),
-    flag!("json", "Emit JSON output (outline)"),
-    flag!(
-        "path-style",
-        Any,
-        "Path notation: jq, sq, json-pointer (outline)"
-    ),
-    flag!("limit", Any, "Maximum search hits (db search)"),
-    flag!(
-        "require-all",
-        "Require all query terms to match (db search)"
-    ),
-    flag!("cols", Any, "Indexed column(s) (db index create)"),
-    flag!("unique", "Create unique index"),
-    flag!("secondary", "Create secondary index"),
-    flag!("search", "Create full-text search index"),
-    flag!("weights", Any, "Per-column BM25F weights"),
-    flag!("explain", "Print query execution plan"),
-    flag!("explain-analyze", "Print execution plan with timings"),
-    flag!("threads", Any, "Worker thread count"),
-    flag!("max-depth", Any, "Maximum nesting depth"),
-    flag!("max-steps", Any, "Maximum query evaluation steps"),
-    flag!("max-nodes", Any, "Maximum tape nodes"),
-    flag!("max-memory", Any, "Memory budget in bytes"),
-    flag!("quarantine", File, "Write bad rows to NDJSON file"),
-    flag!("skip-bad", "Skip malformed rows"),
-    flag!("max-bad-rows", Any, "Circuit-breaker max bad rows"),
-    flag!("max-bad-ratio", Any, "Circuit-breaker max bad row ratio"),
-    flag!("xinclude", "Expand sandboxed XML XInclude 1.0"),
-    flag!("xinclude-base", Dir, "Base directory sandbox for XInclude"),
-];
+const FLAGS: &[FlagSpec] = super::args::for_each_cli_flag!(build_completion_flags);
 
 fn all_flag_words() -> String {
     let mut out = String::with_capacity(2048);
@@ -1220,12 +821,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completions_cover_all_known_flags() {
-        for &flag in super::super::args::KNOWN_FLAGS {
-            assert!(
-                FLAGS.iter().any(|&(name, _, _, _)| name == flag),
-                "completions::FLAGS missing known flag --{flag}"
-            );
+    fn completions_and_known_flags_exact_parity() {
+        assert_eq!(FLAGS.len(), super::super::args::KNOWN_FLAGS.len());
+        for (&flag, &(name, _, _, _)) in super::super::args::KNOWN_FLAGS.iter().zip(FLAGS.iter()) {
+            assert_eq!(name, flag);
+        }
+        assert!(super::super::args::KNOWN_FLAGS.contains(&"db"));
+        for sh in [
+            Shell::Bash,
+            Shell::Zsh,
+            Shell::Fish,
+            Shell::Pwsh,
+            Shell::Elvish,
+        ] {
+            let script = generate_script(sh);
+            for &(name, short, _, _) in FLAGS {
+                assert!(
+                    script.contains(name),
+                    "completion script for {sh:?} missing long flag '{name}'"
+                );
+                if let Some(c) = short {
+                    let sflag = match sh {
+                        Shell::Fish => format!("-s {c}"),
+                        _ => format!("-{c}"),
+                    };
+                    assert!(
+                        script.contains(&sflag),
+                        "completion script for {sh:?} missing short flag '{sflag}'"
+                    );
+                }
+            }
         }
     }
 }

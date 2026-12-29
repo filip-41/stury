@@ -118,6 +118,9 @@ mod join_conformance;
 mod jq_conformance;
 
 #[cfg(feature = "std")]
+mod scan_util;
+
+#[cfg(feature = "std")]
 mod layers;
 
 #[cfg(all(feature = "std", feature = "fmt-logfmt"))]
@@ -220,6 +223,9 @@ mod sty_conformance;
 
 #[cfg(all(feature = "std", feature = "fmt-markdown"))]
 mod markdown_conformance;
+
+#[cfg(feature = "std")]
+mod canonical_primitives;
 
 #[cfg(all(
     feature = "std",

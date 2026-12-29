@@ -26,10 +26,10 @@ use super::out::{
     OutWriter, build_write_options, compact_json_scalar, is_batch_only, is_table_output,
     make_cli_batch_writer, make_cli_tree_writer, resolve_stdout_color, table_style,
 };
-use super::parity::{compile_redact_pointers, redact_scalar};
 use super::table::{
     TableRenderer, TableStyle, project_scalar_rows, write_scalars_as_display_table_styled,
 };
+use super::transform::{compile_redact_pointers, redact_scalar};
 
 #[inline]
 fn is_truthy(v: &ScalarValue) -> bool {

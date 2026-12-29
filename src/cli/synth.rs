@@ -14,9 +14,7 @@ use std::sync::Mutex;
 use stury::host::{ByteWrite, Executor, ThreadPoolExecutor};
 use stury::model::format::FormatId;
 use stury::model::write::{WriteError, WriteOptions, write_tape_json_at};
-use stury::ops::schema::{
-    EmptyResolver, InferOptions, SchemaInferrer, SchemaLoadOptions, parse_json_schema,
-};
+use stury::ops::schema::{EmptyResolver, InferOptions, SchemaInferrer, SchemaLoadOptions};
 use stury::ops::synth::{
     PreparedSynthSource, SYNTH_MORSEL_ROWS, SynthError, SynthLimits, SynthOptions, SynthProfile,
     SynthSource, generate_row_json_prepared,
@@ -148,8 +146,13 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
     let profile;
     let source = if let Some(ref sp) = o.schema_path {
         let bytes = read_file_bounded(sp, o.max_memory)?;
-        schema_doc = parse_json_schema(&bytes, &SchemaLoadOptions::default(), &EmptyResolver)
-            .map_err(|e| CliError::usage(format!("stury: --schema '{sp}' failed to parse: {e}")))?;
+        schema_doc = super::schema::load_schema_bytes(
+            &bytes,
+            stury::ops::schema::SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .map_err(|e| CliError::usage(format!("stury: --schema '{sp}' failed to parse: {e}")))?;
         SynthSource::Schema(&schema_doc)
     } else if let Some(ref skp) = o.synth_sketch {
         let bytes = read_file_bounded(skp, o.max_memory)?;

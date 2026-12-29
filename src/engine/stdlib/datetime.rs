@@ -167,19 +167,10 @@ fn write_year4(out: &mut String, y: i64) {
     }
 }
 
+#[inline]
 pub(super) fn format_iso_timestamp_us(us: i64) -> String {
-    let (days, h, m, s, micro) = split_us(us);
     let mut out = String::with_capacity(27);
-    crate::model::write::format_date32(days, &mut out);
-    let _ = write!(out, " {h:02}:{m:02}:{s:02}");
-    if micro != 0 {
-        let (mut frac, mut w) = (micro, 6usize);
-        while frac % 10 == 0 && w > 1 {
-            frac /= 10;
-            w -= 1;
-        }
-        let _ = write!(out, ".{frac:0w$}");
-    }
+    crate::model::write::format_timestamp_us_sep(us, b' ', &mut out);
     out
 }
 

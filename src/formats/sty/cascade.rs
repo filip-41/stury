@@ -95,27 +95,12 @@ pub(crate) fn encode_shred_path(segments: &[&str]) -> String {
         .fold(String::new(), |acc, &s| append_shred_segment(&acc, s))
 }
 
-struct BudgetGuard<'a>(Option<&'a Arc<dyn BudgetAccount>>, usize);
-
-impl<'a> BudgetGuard<'a> {
-    fn reserve(b: Option<&'a Arc<dyn BudgetAccount>>, n: usize) -> Result<Self, StyError> {
-        if n > 0
-            && let Some(acc) = b
-            && !acc.try_reserve(n)
-        {
-            return Err(StyError::OutOfMemory);
-        }
-        Ok(Self(b, if b.is_some() { n } else { 0 }))
-    }
-}
-impl Drop for BudgetGuard<'_> {
-    fn drop(&mut self) {
-        if self.1 > 0
-            && let Some(acc) = self.0
-        {
-            acc.release(self.1);
-        }
-    }
+#[inline]
+fn reserve_budget(
+    b: Option<&Arc<dyn BudgetAccount>>,
+    n: usize,
+) -> Result<crate::model::columnar::BudgetLease, StyError> {
+    crate::model::columnar::BudgetLease::try_acquire(b, n).ok_or(StyError::OutOfMemory)
 }
 
 fn encode_bitmap_words(bm: &ValidityBitmap, out: &mut Vec<u8>) -> Result<u32, StyError> {
@@ -1906,7 +1891,7 @@ pub(crate) fn decode_dict_page(
         return Err(StyError::CorruptFormat("invalid dict cardinality"));
     }
     let expected = wire_len_to_usize(u64::from(hdr.logical_stage_len))?;
-    let _g = BudgetGuard::reserve(
+    let _g = reserve_budget(
         budget,
         if hdr.stage1_codec == BlockCodec::None {
             0
@@ -2062,7 +2047,7 @@ fn decode_data_page_depth(
     if s1_b > 0 {
         ctx.charge(s1_b)?;
     }
-    let _g = BudgetGuard::reserve(ctx.budget, s1_b)?;
+    let _g = reserve_budget(ctx.budget, s1_b)?;
     let (logical, pos, rows) = decode_frame_bitmaps(
         hdr,
         payload,

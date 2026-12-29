@@ -717,7 +717,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("no-filename") => o.no_filename = true,
             Long("redact") => {
                 let raw = next_val(&mut p, "--redact")?;
-                let _ = crate::cli::parity::parse_redact_pointer(&raw)?;
+                let _ = crate::cli::transform::parse_redact_pointer(&raw)?;
                 o.redact.push(raw);
             }
             Long("root") => {

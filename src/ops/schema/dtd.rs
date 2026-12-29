@@ -7,6 +7,8 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::{format, string::String, vec::Vec};
 
+use crate::host::CancelToken;
+
 use super::ir::{
     ArraySpec, NodeKind, SchemaDoc, SchemaLiteral as Lit, SchemaNode, SchemaNodeId as Nid,
     SchemaType as Ty, StrSpec, StringFormat as Fmt, SymbolId, WhiteSpaceMode as Ws, XsdAttrUse,
@@ -14,10 +16,10 @@ use super::ir::{
     XsdSimpleSpec, XsdSimpleVariety as Var, XsdWildcard, XsdWildcardNs, to_u32,
 };
 use super::parse_xsd::{Particle, ParticleKind as Pk, compile_particle_automaton};
-use super::validate::{xml_name_ch, xml_name_start};
+use super::validate::{cancelled_report, xml_name_ch, xml_name_start};
 use super::{
-    SchemaDialect as Dia, SchemaError as Err, SchemaLoadOptions, ValidateOptions, ValidateScratch,
-    ValidationReport, validate_xml_bytes,
+    ExecTier, SchemaDialect as Dia, SchemaError as Err, SchemaLoadOptions, ValidateOptions,
+    ValidateScratch, ValidationReport, validate_xml_bytes_with_cancel,
 };
 
 type Res<T> = Result<T, Err>;
@@ -121,6 +123,9 @@ pub fn extract_internal_dtd_subset(xml: &[u8]) -> Option<&[u8]> {
     let (s, e) = find_doctype_span(xml)?.3?;
     Some(&xml[s..e])
 }
+/// Replaces any `<!DOCTYPE ...>` declaration bytes with spaces (preserving `\n` and byte offsets)
+/// so XML parsers without DTD support can validate the document body against a compiled DTD schema.
+#[must_use]
 pub(crate) fn strip_doctype_preserving_offsets(xml: &[u8]) -> Option<Vec<u8>> {
     let (s, e, _, _, _) = find_doctype_span(xml)?;
     let mut out = xml.to_vec();
@@ -626,20 +631,55 @@ pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
 }
 
 /// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
-/// validates the XML document against it.
+/// validates the XML document against it with default options.
 pub fn validate_xml_internal_dtd(xml: &[u8]) -> Res<ValidationReport> {
+    validate_xml_internal_dtd_with_options(
+        xml,
+        &SchemaLoadOptions::default(),
+        &ValidateOptions::default(),
+    )
+}
+
+/// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
+/// validates the XML document against it using the supplied load and validation limits.
+pub fn validate_xml_internal_dtd_with_options(
+    xml: &[u8],
+    load_opts: &SchemaLoadOptions,
+    validate_opts: &ValidateOptions,
+) -> Res<ValidationReport> {
+    validate_xml_internal_dtd_with_options_and_cancel(xml, load_opts, validate_opts, None)
+}
+
+/// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
+/// validates the XML document against it using the supplied load limits, validation limits, and
+/// cooperative cancellation token.
+pub fn validate_xml_internal_dtd_with_options_and_cancel(
+    xml: &[u8],
+    load_opts: &SchemaLoadOptions,
+    validate_opts: &ValidateOptions,
+    cancel: Option<&dyn CancelToken>,
+) -> Res<ValidationReport> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Ok(cancelled_report(ExecTier::Tier2TapeVec));
+    }
     let Some((s, e, _, _, _)) = find_doctype_span(xml) else {
         return Err(Err::invalid("DOCTYPE", "no <!DOCTYPE> found"));
     };
-    let doc = parse_dtd(&xml[s..e], &SchemaLoadOptions::default())?;
-    let (opts, mut sc) = (ValidateOptions::default(), ValidateScratch::new());
-    Ok(validate_xml_bytes(&doc, xml, &opts, &mut sc))
+    let doc = parse_dtd(&xml[s..e], load_opts)?;
+    let mut sc = ValidateScratch::new();
+    Ok(validate_xml_bytes_with_cancel(
+        &doc,
+        xml,
+        validate_opts,
+        &mut sc,
+        cancel,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::schema::{EmptyResolver, load_schema};
+    use crate::ops::schema::{EmptyResolver, load_schema, validate_xml_bytes};
 
     fn validate_with(dtd: &[u8], xml: &[u8]) -> ValidationReport {
         let doc = parse_dtd(dtd, &SchemaLoadOptions::default()).expect("DTD should parse");
@@ -757,6 +797,17 @@ mod tests {
 
         let rep = validate_xml_internal_dtd(xml_ok).expect("internal DTD should compile");
         assert!(rep.valid, "expected valid XML, got {:?}", rep.details);
+
+        let tight = ValidateOptions::default().with_max_nodes(Some(2));
+        let rep_lim =
+            validate_xml_internal_dtd_with_options(xml_ok, &SchemaLoadOptions::default(), &tight)
+                .expect("internal DTD should enforce max_nodes");
+        assert!(!rep_lim.valid, "expected max_nodes failure on internal DTD");
+        assert!(rep_lim.truncated, "expected truncated=true on internal DTD");
+        assert_eq!(
+            rep_lim.details.first().map(|d| d.rule_id),
+            Some("max-nodes")
+        );
 
         let xml_bad = br#"<!DOCTYPE note [
             <!ELEMENT note (to, body)>
@@ -884,5 +935,62 @@ mod tests {
             .valid
         );
         assert!(!validate_with(dtd, br#"<node name="root"><other/></node>"#).valid);
+    }
+
+    #[test]
+    fn internal_dtd_respects_cancel_token() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAfter {
+            left: AtomicUsize,
+        }
+        impl CancelToken for CancelAfter {
+            fn is_cancelled(&self) -> bool {
+                self.left
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_err()
+            }
+        }
+
+        let xml = br#"<!DOCTYPE root [
+            <!ELEMENT root (item+)>
+            <!ELEMENT item (#PCDATA)>
+        ]><root><item>a</item><item>b</item><item>c</item></root>"#;
+
+        // Pre-cancelled token returns a cancelled report immediately (even before DOCTYPE scan).
+        let pre = CancelAfter {
+            left: AtomicUsize::new(0),
+        };
+        let rep_pre = validate_xml_internal_dtd_with_options_and_cancel(
+            b"<not-a-doctype/>",
+            &SchemaLoadOptions::default(),
+            &ValidateOptions::default(),
+            Some(&pre),
+        )
+        .expect("pre-cancelled should return Ok(cancelled report)");
+        assert!(!rep_pre.valid && rep_pre.truncated && rep_pre.cancelled);
+
+        // Delayed cancellation trips inside XML validation after DTD compilation succeeds.
+        let mid = CancelAfter {
+            left: AtomicUsize::new(2),
+        };
+        let rep_mid = validate_xml_internal_dtd_with_options_and_cancel(
+            xml,
+            &SchemaLoadOptions::default(),
+            &ValidateOptions::default(),
+            Some(&mid),
+        )
+        .expect("mid-validation cancel should return Ok(cancelled report)");
+        assert!(!rep_mid.valid && rep_mid.truncated && rep_mid.cancelled);
+
+        // Passing `None` validates normally.
+        let rep_ok = validate_xml_internal_dtd_with_options_and_cancel(
+            xml,
+            &SchemaLoadOptions::default(),
+            &ValidateOptions::default(),
+            None,
+        )
+        .expect("uncancelled internal DTD should succeed");
+        assert!(rep_ok.valid && !rep_ok.cancelled && !rep_ok.truncated);
     }
 }

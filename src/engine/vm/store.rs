@@ -1608,11 +1608,6 @@ impl<'src> VmStore<'src> {
         })
     }
 
-    pub(crate) fn set_object_field_bytes(&mut self, obj_slot: u32, kb: &[u8], val: VH) -> VH {
-        let key = self.alloc_owned_str(kb);
-        self.set_object_field(obj_slot, key, val)
-    }
-
     fn mutate_object(
         &mut self,
         obj_slot: u32,

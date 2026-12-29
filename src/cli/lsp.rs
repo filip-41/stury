@@ -15,18 +15,14 @@ use std::time::{Duration, Instant};
 
 use stury::formats::dispatch::{ReadOptions, format_cst_bytes, validate_bytes, with_doc_tape};
 use stury::formats::json as fjson;
-use stury::host::{CancelToken, InlineExecutor};
+use stury::host::InlineExecutor;
 use stury::model::columnar::ScalarValue as SV;
-use stury::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 use stury::model::format::FormatId as F;
 use stury::model::write::{WriteOptions, write_json_escaped_str, write_tape_json_at};
 use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape, node_flags};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
 use stury::ops::schema::{
-    EmptyResolver, ExecTier, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
-    ValidationDetail, ValidationReport, ValidationStats, load_dtd_schema, load_json_schema,
-    load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes_with_cancel,
-    validate_tape_with_cancel, validate_xml_bytes_with_cancel,
+    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
 };
 
 use super::RunExit;
@@ -368,11 +364,12 @@ impl LspState {
         } else if let Some(ref schema) = self.schema {
             let mut opts = ValidateOptions::default();
             opts.max_errors = MAX_DIAGS;
-            let rep = run_schema_validation(
+            let rep = super::schema::validate_doc_bytes(
                 schema,
                 fmt,
                 text.as_bytes(),
                 &opts,
+                &ReadOptions::default(),
                 &mut self.schema_scratch,
                 Some(cancel_tok),
             );
@@ -954,96 +951,21 @@ impl LspState {
     }
 }
 
-fn run_schema_validation(
-    schema: &SchemaDoc,
-    fmt: F,
-    bytes: &[u8],
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
-    cancel: Option<&dyn CancelToken>,
-) -> ValidationReport {
-    match fmt {
-        F::Json => validate_json_bytes_with_cancel(schema, bytes, opts, scratch, cancel),
-        #[cfg(feature = "fmt-xml")]
-        F::Xml => validate_xml_bytes_with_cancel(schema, bytes, opts, scratch, cancel),
-        _ => {
-            let cancelled_rep = || ValidationReport {
-                valid: false,
-                result: SqCheckResult::default(),
-                details: Vec::new(),
-                max_tier_used: ExecTier::Tier2TapeVec,
-                truncated: true,
-                cancelled: true,
-                stats: ValidationStats::default(),
-            };
-            if cancel.is_some_and(CancelToken::is_cancelled) {
-                return cancelled_rep();
-            }
-            let ro = ReadOptions::default();
-            match with_doc_tape::<_, SourceError>(bytes, fmt, &ro, |tape, _| {
-                Ok(validate_tape_with_cancel(
-                    schema, tape, opts, scratch, cancel,
-                ))
-            }) {
-                Ok(rep) => rep,
-                Err(e) => {
-                    if cancel.is_some_and(CancelToken::is_cancelled) {
-                        return cancelled_rep();
-                    }
-                    let mut result = SqCheckResult::default();
-                    result.push(SqFinding {
-                        severity: SqSeverity::Error,
-                        message: format!("{} syntax error: {}", fmt.name(), e.message),
-                        loc: e
-                            .offset
-                            .and_then(|o| usize::try_from(o).ok())
-                            .map(|offset| SqLoc {
-                                offset,
-                                length: 1,
-                                line: None,
-                                column: None,
-                                format: Some(fmt.name().to_owned()),
-                                file: None,
-                            }),
-                    });
-                    ValidationReport {
-                        valid: false,
-                        result,
-                        details: vec![ValidationDetail {
-                            rule_id: "syntax",
-                            instance_path: String::new(),
-                            schema_path: "#".into(),
-                        }],
-                        max_tier_used: ExecTier::Tier2TapeVec,
-                        truncated: false,
-                        cancelled: false,
-                        stats: ValidationStats::default(),
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn load_offline_schema(o: &CliOptions, path: &str) -> Result<SchemaDoc, E> {
     let raw = read_file_bounded(path, o.max_memory)?;
-    let opts = SchemaLoadOptions {
+    let mut opts = SchemaLoadOptions {
         assert_format: o.schema_format_assert,
         ..SchemaLoadOptions::default()
     };
-    let lower = path.to_ascii_lowercase();
-    let me = |e: stury::ops::schema::SchemaError| E::usage(format!("stury: {path}: {e}"));
-    if lower.ends_with(".dtd") {
-        load_dtd_schema(&raw, &opts).map_err(me)
-    } else if lower.ends_with(".xsd") {
-        load_xsd_schema(&raw, &opts, &EmptyResolver).map_err(me)
-    } else if lower.ends_with(".sql") || lower.ends_with(".ddl") {
-        let s = core::str::from_utf8(&raw)
-            .map_err(|_| E::usage(format!("stury: {path}: non-UTF-8 DDL")))?;
-        parse_ddl_schema_with_options(s, &opts).map_err(me)
-    } else {
-        load_json_schema(&raw, &opts, &EmptyResolver).map_err(me)
+    if let Some(d) = o.max_depth {
+        opts.max_depth = d;
     }
+    if let Some(n) = o.max_nodes {
+        opts.max_nodes = n;
+    }
+    let dialect = super::schema::detect_schema_dialect(path, &raw, o.schema_draft, o.schema_dtd);
+    super::schema::load_schema_bytes(&raw, dialect, &opts, &EmptyResolver)
+        .map_err(|e| E::usage(format!("stury: {path}: {e}")))
 }
 
 pub(crate) fn run_lsp(o: &CliOptions) -> Res {
@@ -1693,19 +1615,21 @@ mod tests {
 
     #[test]
     fn non_json_schema_validation_does_not_fallback_to_json() {
-        let doc = load_json_schema(
+        let doc = super::super::schema::load_schema_bytes(
             br#"{"type":"object"}"#,
+            stury::ops::schema::SchemaDialect::JsonDraft202012,
             &SchemaLoadOptions::default(),
             &EmptyResolver,
         )
         .unwrap();
         let opts = ValidateOptions::default();
         let mut sc = ValidateScratch::new();
-        let rep = run_schema_validation(
+        let rep = super::super::schema::validate_doc_bytes(
             &doc,
             F::Toml,
             br#"not = valid = toml"#,
             &opts,
+            &ReadOptions::default(),
             &mut sc,
             None,
         );

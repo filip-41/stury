@@ -32,6 +32,19 @@ pub enum CompatMode {
     Full,
 }
 
+impl CompatMode {
+    /// Returns the canonical lowercase identifier for this compatibility mode.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backward => "backward",
+            Self::Forward => "forward",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// High-level compatibility classification for a schema change or overall evolution.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum CompatVerdict {
@@ -41,6 +54,19 @@ pub enum CompatVerdict {
     ReviewRequired,
     /// Change is proven breaking with a VM-verified counterexample.
     Breaking,
+}
+
+impl CompatVerdict {
+    /// Returns the canonical snake_case identifier for this verdict.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compatible => "compatible",
+            Self::ReviewRequired => "review_required",
+            Self::Breaking => "breaking",
+        }
+    }
 }
 
 /// Per-container or per-field finding produced by schema evolution impact analysis.
@@ -93,6 +119,57 @@ pub struct ImpactReport {
     pub findings: Vec<ImpactFinding>,
     /// Synthesized online-safe DDL and/or 3-phase migration plan.
     pub migration: MigrationPlan,
+}
+
+impl ImpactReport {
+    /// Serializes this impact report to canonical snake_case JSON (including counterexample
+    /// witness fields when present). Optionally includes top-level `backward`/`forward` booleans.
+    #[must_use]
+    pub fn to_json_string(&self, directional: Option<(bool, bool)>) -> String {
+        use crate::model::write::write_json_escaped_str_sink;
+        let mut out = String::from("{\"mode\":\"");
+        out.push_str(self.mode.as_str());
+        out.push_str("\",\"verdict\":\"");
+        out.push_str(self.verdict.as_str());
+        out.push('"');
+        if let Some((backward, forward)) = directional {
+            out.push_str(",\"backward\":");
+            out.push_str(if backward { "true" } else { "false" });
+            out.push_str(",\"forward\":");
+            out.push_str(if forward { "true" } else { "false" });
+        }
+        out.push_str(",\"requires_data_scan\":");
+        out.push_str(if self.migration.requires_data_scan {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"findings\":[");
+        for (i, f) in self.findings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"pointer\":");
+            write_json_escaped_str_sink(f.pointer.as_bytes(), false, &mut out);
+            out.push_str(",\"change_kind\":");
+            write_json_escaped_str_sink(f.change_kind.as_bytes(), false, &mut out);
+            out.push_str(",\"classification\":\"");
+            out.push_str(f.classification.as_str());
+            out.push_str("\",\"summary\":");
+            write_json_escaped_str_sink(f.summary.as_bytes(), false, &mut out);
+            if let SubsumptionVerdict::No(ce) = &f.verdict {
+                out.push_str(",\"witness\":");
+                write_json_escaped_str_sink(ce.witness_json.as_bytes(), false, &mut out);
+                out.push_str(",\"violated_rule\":");
+                write_json_escaped_str_sink(ce.violated_rule.as_bytes(), false, &mut out);
+                out.push_str(",\"failing_path\":");
+                write_json_escaped_str_sink(ce.failing_path.as_bytes(), false, &mut out);
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
 }
 
 /// Evaluates compatibility impact and generates a migration plan between two compiled [`SchemaDoc`]s.

@@ -11,7 +11,7 @@ use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap,
 };
 
-use super::super::eval_ops::{decimal_to_f64, extract_col_f64, extract_col_i128};
+use super::super::eval_ops::{extract_col_f64, extract_col_i128};
 use super::super::sort::{
     cmp_col_non_null_with_mode, col_row_is_null, copy_non_null_row, flush_col_arena,
     push_default_slot, push_scalar_into_col_data_checked, record_null_absent,
@@ -21,22 +21,9 @@ use super::frame::excluded_subranges;
 use super::segtree::{I192, MinMaxRowMonoid, SegmentTree, SumF64Monoid, WindowMonoid};
 use super::sum_output_type;
 
-fn scale_f64_pow10(v: f64, exp: i8) -> f64 {
-    if v == 0.0 || exp == 0 || !v.is_finite() {
-        return v;
-    }
-    let (mut step, mut factor, mut base) = (exp.unsigned_abs(), 1.0f64, 10.0f64);
-    while step > 0 {
-        if (step & 1) != 0 {
-            factor *= base;
-        }
-        step >>= 1;
-        if step > 0 {
-            base *= base;
-        }
-    }
-    if exp > 0 { v * factor } else { v / factor }
-}
+use crate::model::decimal::{
+    decimal_to_f64, pow10_i128, rescale_decimal128_round_half_away, scale_f64_pow10,
+};
 
 fn rescale_decimal_checked(
     val: i128,
@@ -44,29 +31,10 @@ fn rescale_decimal_checked(
     dst_precision: u8,
     dst_scale: i8,
 ) -> Result<i128, EngineError> {
-    let diff = i32::from(dst_scale) - i32::from(src_scale);
-    let scaled = if diff == 0 {
-        val
-    } else if diff > 0 {
-        val.checked_mul(
-            10i128
-                .checked_pow(diff as u32)
-                .ok_or(EngineError::Overflow)?,
-        )
-        .ok_or(EngineError::Overflow)?
-    } else if let Some(factor) = 10i128.checked_pow((-diff) as u32) {
-        let (q, r) = (val / factor, val % factor);
-        if r.unsigned_abs().saturating_mul(2) >= factor as u128 {
-            q.checked_add(if val >= 0 { 1 } else { -1 })
-                .ok_or(EngineError::Overflow)?
-        } else {
-            q
-        }
-    } else {
-        0
-    };
+    let scaled = rescale_decimal128_round_half_away(val, src_scale, dst_scale)
+        .ok_or(EngineError::Overflow)?;
     if dst_precision <= 38
-        && let Some(limit) = 10i128.checked_pow(u32::from(dst_precision))
+        && let Some(limit) = pow10_i128(u32::from(dst_precision))
         && scaled.unsigned_abs() >= limit as u128
     {
         return Err(EngineError::Overflow);
@@ -139,7 +107,7 @@ pub(super) fn coerce_lag_lead_default(
                     value, scale: s, ..
                 } => (value, s),
                 ScalarValue::Float64(f) => {
-                    let s = scale_f64_pow10(f, scale);
+                    let s = scale_f64_pow10(f, i32::from(scale));
                     let r = if s >= 0.0 { s + 0.5 } else { s - 0.5 };
                     if !s.is_finite() || r <= (i128::MIN as f64) || r >= (i128::MAX as f64) {
                         return Err(EngineError::Overflow);
