@@ -170,7 +170,9 @@ pub(crate) fn decompress_orc_stream(
 ) -> Result<Vec<u8>, OrcError> {
     let mut out = Vec::new();
     let mut tmp = Vec::new();
-    decompress_orc_stream_into(src, codec, block_size, max_out, &mut out, &mut tmp, |_| Ok(()))?;
+    decompress_orc_stream_into(src, codec, block_size, max_out, &mut out, &mut tmp, |_| {
+        Ok(())
+    })?;
     Ok(out)
 }
 

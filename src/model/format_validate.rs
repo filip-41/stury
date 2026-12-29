@@ -213,6 +213,53 @@ pub fn valid_uri_tpl(s: &str) -> bool {
     !in_expr
 }
 
+/// Canonical list of standard JSON Schema format names accepted by [`valid_format_name`].
+pub const KNOWN_FORMAT_NAMES: &[&str] = &[
+    "hostname",
+    "idn-hostname",
+    "ipv4",
+    "ipv6",
+    "date",
+    "time",
+    "date-time",
+    "duration",
+    "email",
+    "idn-email",
+    "uuid",
+    "uri",
+    "uri-reference",
+    "iri",
+    "iri-reference",
+    "uri-template",
+    "json-pointer",
+];
+
+/// Returns `true` if `format` is a recognized JSON Schema format name in [`KNOWN_FORMAT_NAMES`].
+#[inline]
+#[must_use]
+pub fn is_known_format_name(format: &str) -> bool {
+    matches!(
+        format,
+        "hostname"
+            | "idn-hostname"
+            | "ipv4"
+            | "ipv6"
+            | "date"
+            | "time"
+            | "date-time"
+            | "duration"
+            | "email"
+            | "idn-email"
+            | "uuid"
+            | "uri"
+            | "uri-reference"
+            | "iri"
+            | "iri-reference"
+            | "uri-template"
+            | "json-pointer"
+    )
+}
+
 /// Validates `val` against a standard JSON Schema format name (RFC / ISO-8601 / RFC 6901).
 #[must_use]
 pub fn valid_format_name(val: &str, format: &str) -> bool {
@@ -399,5 +446,9 @@ mod tests {
         assert_eq!(percent_decode("a%2Fb%7E0"), "a/b~0");
         assert!(valid_format_name("https://stury.dev/docs", "uri"));
         assert!(!valid_format_name("bad", "unknown-fmt"));
+        for &name in KNOWN_FORMAT_NAMES {
+            assert!(is_known_format_name(name), "missing {name}");
+        }
+        assert!(!is_known_format_name("not-a-format"));
     }
 }

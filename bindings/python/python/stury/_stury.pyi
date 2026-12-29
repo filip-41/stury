@@ -4,18 +4,72 @@ from __future__ import annotations
 
 from os import PathLike
 from types import TracebackType
-from typing import Any, Iterator, Literal, Optional, Sequence, Union, overload
+from typing import (
+    Any,
+    Callable,
+    Iterator,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    TypedDict,
+    Union,
+    overload,
+)
 
 BytesLike = Union[bytes, bytearray, memoryview, str]
 PathArg = Union[str, PathLike[str]]
+ArrowSource = Union[Table, RecordBatch, RecordBatchStream, object]
+SqlSource = Union[BytesLike, ArrowSource, dict[str, Union[BytesLike, ArrowSource]]]
+
+class ReadOptionsDict(TypedDict, total=False):
+    proto_schema: str
+    proto_message: str
+    table: Union[str, int]
+    sheet: Union[str, int]
+    delimiter: str
+    has_header: bool
+    duplicates: Literal["last", "first", "refuse", "all"]
+
+class DeclarativeHtmlRule(TypedDict, total=False):
+    set_tag: str
+    tag_name: str
+    set_attrs: dict[str, str]
+    remove_attrs: list[str]
+    remove: bool
+    remove_and_keep_content: bool
+    before: Union[str, dict[str, Any]]
+    after: Union[str, dict[str, Any]]
+    prepend: Union[str, dict[str, Any]]
+    append: Union[str, dict[str, Any]]
+    set_inner_content: Union[str, dict[str, Any]]
+    replace: Union[str, dict[str, Any]]
+
+HtmlHandler = Union[Callable[[HtmlElement], Any], DeclarativeHtmlRule]
+
+FORMATS: tuple[str, ...]
 
 class SturyError(Exception): ...
 class SturySyntaxError(SturyError): ...
 class SturyQueryError(SturyError): ...
 class SturySchemaError(SturyError): ...
-class SturyBusyError(SturyError): ...
-class SturyConflictError(SturyError): ...
 class SturyIoError(SturyError): ...
+class SturyUnsupportedError(SturyError): ...
+class SturyInvalidOptionError(SturyError): ...
+class SturyTypeError(SturyError): ...
+class SturyLimitError(SturyError): ...
+class SturyCancelledError(SturyError): ...
+class SturyDiffError(SturyError): ...
+class SturyEditError(SturyError): ...
+class SturyStorageError(SturyError): ...
+class SturyBusyError(SturyStorageError): ...
+class SturyConflictError(SturyStorageError): ...
+
+class ThreadPool:
+    def __init__(self, max_workers: Optional[int] = None) -> None: ...
+    @property
+    def max_workers(self) -> int: ...
+    def __repr__(self) -> str: ...
 
 class SniffResult:
     @property
@@ -26,9 +80,103 @@ class SniffResult:
     def encoding(self) -> str: ...
     @property
     def confidence(self) -> str: ...
-    def to_dict(self) -> dict[str, Optional[str]]: ...
+    @property
+    def score(self) -> int: ...
+    def to_dict(self) -> dict[str, Any]: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
+
+class FormatCaps:
+    @property
+    def format(self) -> str: ...
+    @property
+    def flags(self) -> int: ...
+    @property
+    def stream_read(self) -> bool: ...
+    @property
+    def random_access_parallel(self) -> bool: ...
+    @property
+    def tabular_native(self) -> bool: ...
+    @property
+    def multi_doc(self) -> bool: ...
+    @property
+    def markup_tree(self) -> bool: ...
+    @property
+    def has_cst(self) -> bool: ...
+    @property
+    def read_tree(self) -> bool: ...
+    @property
+    def read_table(self) -> bool: ...
+    @property
+    def write_tree(self) -> bool: ...
+    @property
+    def write_batch(self) -> bool: ...
+    @property
+    def comments(self) -> bool: ...
+    @property
+    def non_string_keys(self) -> bool: ...
+    @property
+    def non_finite_floats(self) -> bool: ...
+    @property
+    def native_bytes(self) -> bool: ...
+    @property
+    def native_temporal(self) -> bool: ...
+    def __repr__(self) -> str: ...
+
+class MergeResult:
+    @property
+    def clean(self) -> bool: ...
+    @property
+    def output(self) -> bytes: ...
+    @property
+    def conflicts(self) -> list[dict[str, str]]: ...
+    def __bool__(self) -> bool: ...
+    def __repr__(self) -> str: ...
+
+class PartialJsonParser:
+    def __init__(self, max_bytes: int = 0) -> None: ...
+    def feed(self, chunk: BytesLike) -> None: ...
+    def finish(self) -> None: ...
+    def snapshot(self) -> Any: ...
+    def snapshot_bytes(self) -> bytes: ...
+    @property
+    def consumed_bytes(self) -> int: ...
+    @property
+    def is_complete(self) -> bool: ...
+
+class HtmlElement:
+    @property
+    def tag_name(self) -> str: ...
+    def set_tag_name(self, name: str) -> None: ...
+    @property
+    def is_void(self) -> bool: ...
+    @property
+    def is_self_closing(self) -> bool: ...
+    @property
+    def attributes(self) -> list[tuple[str, str]]: ...
+    def get_attribute(self, name: str) -> Optional[str]: ...
+    def has_attribute(self, name: str) -> bool: ...
+    def set_attribute(self, name: str, value: str) -> None: ...
+    def remove_attribute(self, name: str) -> None: ...
+    def before(self, content: str, *, html: bool = False) -> None: ...
+    def after(self, content: str, *, html: bool = False) -> None: ...
+    def prepend(self, content: str, *, html: bool = False) -> None: ...
+    def append(self, content: str, *, html: bool = False) -> None: ...
+    def set_inner_content(self, content: str, *, html: bool = False) -> None: ...
+    def replace(self, content: str, *, html: bool = False) -> None: ...
+    def remove(self) -> None: ...
+    def remove_and_keep_content(self) -> None: ...
+
+class HtmlRewriter:
+    def __init__(
+        self,
+        *,
+        max_depth: Optional[int] = None,
+        max_buffer_bytes: Optional[int] = None,
+    ) -> None: ...
+    def on_element(self, selector: str, handler: HtmlHandler) -> None: ...
+    def write(self, chunk: BytesLike) -> None: ...
+    def finish(self) -> bytes: ...
 
 class RecordBatch:
     @property
@@ -259,6 +407,7 @@ class Database:
     def status(self) -> dict[str, Any]: ...
     def compact(self, *, budget_bytes: Optional[int] = None) -> dict[str, int]: ...
     def verify(self) -> dict[str, Any]: ...
+    def refresh(self) -> bool: ...
     def create_index(
         self,
         table: str,
@@ -297,8 +446,15 @@ class Database:
     ) -> bool: ...
 
 def version() -> str: ...
+def format_caps(format: str) -> FormatCaps: ...
 def sniff(data: BytesLike) -> SniffResult: ...
-def validate(data: BytesLike, format: Optional[str] = None) -> None: ...
+def validate(
+    data: BytesLike,
+    format: Optional[str] = None,
+    *,
+    options: Optional[ReadOptionsDict] = None,
+    executor: Optional[ThreadPool] = None,
+) -> None: ...
 def convert(
     data: BytesLike,
     to: str,
@@ -309,6 +465,20 @@ def convert(
     ascii: bool = False,
     tab: bool = False,
     refuse_facts: bool = False,
+    options: Optional[ReadOptionsDict] = None,
+    executor: Optional[ThreadPool] = None,
+) -> bytes: ...
+def format(
+    data: BytesLike,
+    format: Optional[str] = None,
+    *,
+    compact: bool = False,
+    sort_keys: bool = False,
+    ascii: bool = False,
+    tab: bool = False,
+    refuse_facts: bool = False,
+    options: Optional[ReadOptionsDict] = None,
+    executor: Optional[ThreadPool] = None,
 ) -> bytes: ...
 @overload
 def diff(
@@ -318,6 +488,7 @@ def diff(
     emit_patch: Literal[False] = False,
     *,
     new_format: Optional[str] = None,
+    ignore_paths: Optional[Sequence[str]] = None,
 ) -> list[dict[str, Any]]: ...
 @overload
 def diff(
@@ -327,6 +498,7 @@ def diff(
     emit_patch: Literal[True],
     *,
     new_format: Optional[str] = None,
+    ignore_paths: Optional[Sequence[str]] = None,
 ) -> str: ...
 @overload
 def diff(
@@ -336,6 +508,7 @@ def diff(
     *,
     emit_patch: Literal[True],
     new_format: Optional[str] = None,
+    ignore_paths: Optional[Sequence[str]] = None,
 ) -> str: ...
 @overload
 def diff(
@@ -345,7 +518,51 @@ def diff(
     emit_patch: bool = False,
     *,
     new_format: Optional[str] = None,
+    ignore_paths: Optional[Sequence[str]] = None,
 ) -> Union[list[dict[str, Any]], str]: ...
+def patch(
+    data: BytesLike,
+    ops: Union[BytesLike, Sequence[dict[str, Any]]],
+    format: Optional[str] = None,
+    *,
+    max_nodes: Optional[int] = None,
+    max_depth: Optional[int] = None,
+    verify: bool = False,
+) -> bytes: ...
+def merge(
+    base: BytesLike,
+    ours: BytesLike,
+    theirs: BytesLike,
+    format: Optional[str] = None,
+    *,
+    strategy: Literal["fail", "ours", "theirs", "markers"] = "fail",
+    favor: Optional[Literal["ours", "theirs"]] = None,
+    diff3: bool = False,
+    base_label: Optional[str] = None,
+    ours_label: Optional[str] = None,
+    theirs_label: Optional[str] = None,
+    raise_on_conflict: bool = False,
+) -> MergeResult: ...
+def outline(
+    data: Union[BytesLike, ArrowSource],
+    format: Optional[str] = None,
+    *,
+    budget_bytes: int = 4096,
+    path_style: Literal["jq", "sq", "json-pointer"] = "jq",
+    max_sample_rows: int = 2048,
+    as_json: bool = False,
+    options: Optional[ReadOptionsDict] = None,
+) -> str: ...
+def inspect(data: BytesLike, format: Optional[str] = None) -> dict[str, Any]: ...
+def compress(data: BytesLike, codec: str = "zstd", *, level: int = 0) -> bytes: ...
+def decompress(data: BytesLike, codec: str = "auto", *, max_bytes: int = 0) -> bytes: ...
+def rewrite_html(
+    data: BytesLike,
+    handlers: Union[Mapping[str, HtmlHandler], Sequence[tuple[str, HtmlHandler]]],
+    *,
+    max_depth: Optional[int] = None,
+    max_buffer_bytes: Optional[int] = None,
+) -> bytes: ...
 @overload
 def query(
     data: BytesLike,
@@ -387,11 +604,64 @@ def query(
     as_json: bool = False,
 ) -> Union[list[Any], bytes, RecordBatchStream]: ...
 def query_arrow(
-    data: BytesLike,
+    data: Union[BytesLike, ArrowSource],
     expr: str,
     lang: str = "sql",
     format: Optional[str] = None,
+    *,
+    params: Optional[dict[str, Any]] = None,
+    options: Optional[ReadOptionsDict] = None,
 ) -> RecordBatchStream: ...
+def sql(
+    source: SqlSource,
+    query: str,
+    *,
+    params: Optional[dict[str, Any]] = None,
+    format: Optional[str] = None,
+    options: Optional[ReadOptionsDict] = None,
+) -> RecordBatchStream: ...
+@overload
+def write(
+    source: Union[BytesLike, ArrowSource],
+    to: str,
+    *,
+    path: None = None,
+    compact: bool = False,
+    sort_keys: bool = False,
+    ascii: bool = False,
+    tab: bool = False,
+    refuse_facts: bool = False,
+    format: Optional[str] = None,
+    options: Optional[ReadOptionsDict] = None,
+) -> bytes: ...
+@overload
+def write(
+    source: Union[BytesLike, ArrowSource],
+    to: str,
+    *,
+    path: PathArg,
+    compact: bool = False,
+    sort_keys: bool = False,
+    ascii: bool = False,
+    tab: bool = False,
+    refuse_facts: bool = False,
+    format: Optional[str] = None,
+    options: Optional[ReadOptionsDict] = None,
+) -> None: ...
+@overload
+def write(
+    source: Union[BytesLike, ArrowSource],
+    to: str,
+    *,
+    path: Optional[PathArg] = None,
+    compact: bool = False,
+    sort_keys: bool = False,
+    ascii: bool = False,
+    tab: bool = False,
+    refuse_facts: bool = False,
+    format: Optional[str] = None,
+    options: Optional[ReadOptionsDict] = None,
+) -> Optional[bytes]: ...
 def from_arrow(obj: object) -> Table: ...
 def open_edit(data: BytesLike, format: Optional[str] = None) -> EditSession: ...
 def patch_workbook(
@@ -402,4 +672,82 @@ def patch_workbook(
 ) -> bytes: ...
 def compile_schema(src: BytesLike, format: Optional[str] = None) -> Schema: ...
 def infer_schema(data: BytesLike, format: Optional[str] = None) -> str: ...
-def open_db(path: PathArg, *, create: bool = True, read_only: bool = False) -> Database: ...
+def open_db(
+    path: PathArg,
+    *,
+    create: bool = True,
+    read_only: bool = False,
+    busy_timeout_ms: int = 0,
+) -> Database: ...
+
+# Compiled `stury.Model` & `stury.TypeAdapter` internal runtime
+class _CompiledModel:
+    def json_schema(self) -> str: ...
+
+class _ModelBase:
+    def __new__(cls, is_frozen: bool = False, *args: Any, **kwargs: Any) -> _ModelBase: ...
+    def _stury_get_slot(self, idx: int) -> Any: ...
+    def _stury_set_slot(self, idx: int, val: Any, field_frozen: bool) -> None: ...
+    def _stury_fields_set_indices(self) -> list[int]: ...
+    def _stury_get_extra(self) -> Optional[dict[str, Any]]: ...
+    def _stury_set_extra_item(self, key: str, val: Any) -> None: ...
+    def _stury_is_frozen(self) -> bool: ...
+    def _stury_compiled(self) -> Optional[_CompiledModel]: ...
+    def _stury_snapshot_slots(self) -> list[Any]: ...
+    def _stury_restore_state(
+        self,
+        slots: list[Any],
+        fields_set: list[int],
+        extra: Optional[dict[str, Any]],
+        compiled: Optional[_CompiledModel],
+    ) -> None: ...
+
+def _compile_model(spec_obj: Any) -> _CompiledModel: ...
+def _validate_python(
+    compiled: _CompiledModel,
+    obj: Any,
+    *,
+    strict: Optional[bool] = None,
+) -> Any: ...
+def _validate_json(compiled: _CompiledModel, data: BytesLike) -> Any: ...
+def _check_read_options(options: Optional[ReadOptionsDict] = None) -> None: ...
+def _validate_bytes(
+    compiled: _CompiledModel,
+    data: BytesLike,
+    format: Optional[str] = None,
+    *,
+    options: Optional[ReadOptionsDict] = None,
+) -> Any: ...
+def _validate_many(
+    compiled: _CompiledModel,
+    source: Any,
+    format: Optional[str] = None,
+    *,
+    options: Optional[ReadOptionsDict] = None,
+) -> list[Any]: ...
+def _dump_model_py(
+    model: Any,
+    *,
+    by_alias: bool = False,
+    exclude_unset: bool = False,
+    exclude_none: bool = False,
+    exclude_defaults: bool = False,
+    json_mode: bool = False,
+    skip_wrap: bool = False,
+    allow_inf_nan: bool = True,
+    include: Optional[Any] = None,
+    exclude: Optional[Any] = None,
+) -> Any: ...
+def _dump_model_bytes(
+    obj: Any,
+    format: str = "json",
+    *,
+    by_alias: bool = False,
+    exclude_unset: bool = False,
+    exclude_none: bool = False,
+    exclude_defaults: bool = False,
+    compact: bool = True,
+    allow_inf_nan: bool = True,
+    include: Optional[Any] = None,
+    exclude: Optional[Any] = None,
+) -> bytes: ...

@@ -106,7 +106,7 @@ with stury.open_db("metrics.dbsty", create=True) as db:
 ## Running tests
 
 ```sh
-pytest -v bindings/python/tests/test_stury.py
+pytest -v bindings/python/tests/
 ```
 
 ## License

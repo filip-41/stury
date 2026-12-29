@@ -206,7 +206,8 @@ fn looks_like_ipv6(s: &str) -> bool {
     if !s.contains(':') || s.contains(":::") || s.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;
     }
-    let valid_hex_group = |g: &str| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid_hex_group =
+        |g: &str| (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit());
     let (has_comp, left, right) = match s.split_once("::") {
         Some((l, r)) => {
             if r.contains("::") {

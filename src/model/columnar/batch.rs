@@ -232,6 +232,7 @@ impl<'src> VectorBatch<'src> {
 
     /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities
     /// and keeping shared dictionary value tables attached for cursor reuse.
+    #[allow(dead_code)]
     pub(crate) fn clear_for_reuse_keep_shared_dicts(&mut self) {
         for col in &mut self.columns {
             col.clear_for_reuse_keep_shared_dicts();
@@ -457,6 +458,100 @@ impl<'src> VectorBatch<'src> {
     }
 }
 
+/// Concatenates one or more [`OwnedBatch`]es with matching column counts into a single dense
+/// [`OwnedBatch`], compacting any selection vectors, re-basing [`StringView`] buffer indices,
+/// merging validity/absent bitmaps and outlier metadata, and widening compatible dynamic columns
+/// via `append_or_promote` (allowing `Int64 -> Float64` only when no `|v| > 2^53`).
+pub fn concat_batches(
+    names: &[alloc::string::String],
+    schema: &[LogicalType],
+    batches: &[OwnedBatch],
+) -> Result<OwnedBatch, alloc::string::String> {
+    if names.len() != schema.len() {
+        return Err(alloc::format!(
+            "column names len ({}) != schema len ({})",
+            names.len(),
+            schema.len()
+        ));
+    }
+    if batches.is_empty() {
+        return Ok(VectorBatch::new_with_schema(schema, 0));
+    }
+    let ncols = schema.len();
+    for (bi, b) in batches.iter().enumerate() {
+        if b.columns.len() != ncols {
+            return Err(alloc::format!(
+                "batch {bi} column count ({}) != schema len ({ncols})",
+                b.columns.len()
+            ));
+        }
+    }
+
+    let mut iter = batches.iter().filter(|b| !b.is_empty());
+    let Some(first) = iter.next() else {
+        return Ok(VectorBatch::new_with_schema(schema, 0));
+    };
+
+    let mut out = first.clone();
+    if out.sel.is_some() {
+        out.compact();
+    }
+
+    for next in iter {
+        let mut nb = next.clone();
+        if nb.sel.is_some() {
+            nb.compact();
+        }
+        let base_row = out.raw_len;
+        for ci in 0..ncols {
+            super::append_or_promote(
+                &mut out.columns[ci],
+                &nb.columns[ci],
+                super::NumericDriftMode::Sql3vl,
+                None,
+            );
+        }
+        if let Some(bm) = nb.outlier_mask {
+            let dst_bm = out
+                .outlier_mask
+                .get_or_insert_with(|| ValidityBitmap::all_null(base_row));
+            while dst_bm.len() < base_row {
+                dst_bm.push(false);
+            }
+            for r in 0..nb.raw_len {
+                dst_bm.push(r < bm.len() && bm.is_valid(r));
+            }
+        } else if let Some(dst_bm) = &mut out.outlier_mask {
+            while dst_bm.len() < base_row {
+                dst_bm.push(false);
+            }
+            for _ in 0..nb.raw_len {
+                dst_bm.push(false);
+            }
+        }
+        if let Some(nr) = nb.outlier_rows {
+            let dst = out.outlier_rows.get_or_insert_with(OutlierRows::default);
+            for (row, sv) in nr.entries {
+                let raw = sv.as_bytes(nr.buffers.as_slice());
+                let shifted = base_row + row as usize;
+                let row_u32 = u32::try_from(shifted).map_err(|_| {
+                    alloc::string::String::from("concatenated batch row index exceeds u32::MAX")
+                })?;
+                let new_sv = StringView::try_new_inline(raw).unwrap_or_else(|| {
+                    let bidx = dst.buffers.push(BufferBacking::from_vec(raw.to_vec()));
+                    StringView::new_outline(raw, bidx, 0)
+                });
+                dst.push_row(row_u32, new_sv);
+            }
+        }
+        out.raw_len = out.raw_len.checked_add(nb.raw_len).ok_or_else(|| {
+            alloc::string::String::from("concatenated batch row count overflows usize")
+        })?;
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +745,84 @@ mod tests {
         batch.compact();
         assert!(!batch.has_outliers());
         batch.ensure_no_outliers().unwrap();
+    }
+
+    #[test]
+    fn concat_batches_preserves_all_rows_past_2048_and_rebases_views() {
+        let names = alloc::vec![
+            alloc::string::String::from("id"),
+            alloc::string::String::from("text")
+        ];
+        let schema = alloc::vec![LogicalType::Int64, LogicalType::Utf8];
+        let sizes = [2048usize, 2048, 904];
+        let mut next_id = 0i64;
+        let mut batches = Vec::new();
+        for &n in &sizes {
+            let mut b = VectorBatch::new_with_schema(&schema, n);
+            let mut payload = Vec::new();
+            let mut offs = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = alloc::format!("row_{:06}_payload_exceeds_inline", next_id + i as i64);
+                offs.push((payload.len(), s.len()));
+                payload.extend_from_slice(s.as_bytes());
+            }
+            if let ColumnData::FlatI64(ids) = &mut b.columns[0].data {
+                for i in 0..n {
+                    ids.push(next_id + i as i64);
+                }
+            }
+            if let ColumnData::StringView { views, buffers } = &mut b.columns[1].data {
+                let bi = buffers.push(BufferBacking::from_vec(payload.clone()));
+                for (off, len) in offs {
+                    views.push(StringView::new_outline(
+                        &payload[off..off + len],
+                        bi,
+                        off as u32,
+                    ));
+                }
+            }
+            if next_id == 0 {
+                let mut bm = ValidityBitmap::all_valid(n);
+                bm.set_null(7);
+                b.columns[1].set_arrow_validity(Some(bm));
+            }
+            b.raw_len = n;
+            next_id += n as i64;
+            batches.push(b);
+        }
+        // Apply a selection vector on batch 2 to verify compaction during concat.
+        batches[2].apply_selection((0..904).filter(|i| i % 2 == 0).collect());
+        let expected_len = 2048 + 2048 + 452;
+
+        let combined = concat_batches(&names, &schema, &batches).unwrap();
+        assert_eq!(combined.len(), expected_len);
+        assert!(combined.sel.is_none());
+        assert_eq!(
+            combined.columns[0].slice_row_scalar(0),
+            ScalarValue::Int64(0)
+        );
+        assert_eq!(
+            combined.columns[0].slice_row_scalar(2047),
+            ScalarValue::Int64(2047)
+        );
+        assert_eq!(
+            combined.columns[0].slice_row_scalar(2048),
+            ScalarValue::Int64(2048)
+        );
+        assert_eq!(
+            combined.columns[0].slice_row_scalar(4096),
+            ScalarValue::Int64(4096)
+        );
+        assert_eq!(
+            combined.columns[0].slice_row_scalar(4097),
+            ScalarValue::Int64(4098)
+        );
+        assert_eq!(combined.columns[1].slice_row_scalar(7), ScalarValue::Null);
+        assert_eq!(
+            combined.columns[1].slice_row_scalar(4097),
+            ScalarValue::Utf8(alloc::string::String::from(
+                "row_004098_payload_exceeds_inline"
+            ))
+        );
     }
 }

@@ -30,7 +30,8 @@ use stury::{CapFlags, DiffOptions, FormatId};
 use crate::arrow::ArrowArrayStream;
 use crate::arrow::import::import_batch_with_tz;
 use crate::arrow::stream::{
-    stream_from_batches, stream_from_query_plan_with_cancel, stream_from_sink_producer_with_cancel,
+    stream_from_batches, stream_from_query_plan_with_cancel_with_tz,
+    stream_from_sink_producer_with_cancel_with_tz,
 };
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, req_str, write_json_out, write_out};
 use crate::doc::OwnedTape;
@@ -114,10 +115,13 @@ pub fn scalar_to_json_bytes(val: &ScalarValue) -> Result<Vec<u8>, FfiError> {
     Ok(out)
 }
 
-/// Builds a [`TableSource`] for any format supported by stury (tabular native or tree-backed).
-pub fn table_source_from_bytes(
+/// Builds a [`TableSource`] for any format supported by stury (tabular native or tree-backed),
+/// forwarding applicable [`ReadOptions`] (`delimiter`, `csv_header`, `sheet`/table selector,
+/// `eval_formulas`, and tree read options).
+pub fn table_source_from_bytes_with_options(
     bytes: &[u8],
     fmt: FormatId,
+    ro: &ReadOptions,
 ) -> Result<Arc<dyn TableSource>, FfiError> {
     let syn = |e: &dyn std::fmt::Display| FfiError::new(STURY_ERR_SYNTAX, e.to_string());
     match fmt {
@@ -125,6 +129,12 @@ pub fn table_source_from_bytes(
             let mut opts = stury::formats::csv::CsvOptions::default();
             if fmt == FormatId::Tsv {
                 opts.delimiter = Some(b'\t');
+            }
+            if let Some(d) = ro.delimiter {
+                opts.delimiter = Some(d);
+            }
+            if let Some(h) = ro.csv_header {
+                opts.has_header = Some(h);
             }
             let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
             Ok(Arc::new(
@@ -164,20 +174,57 @@ pub fn table_source_from_bytes(
             StyTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
         )),
         FormatId::Sqlite => Ok(Arc::new(
-            stury::ops::query::SqliteTableSource::from_bytes(bytes.to_vec())
-                .map_err(|e| syn(&e))?,
+            stury::ops::query::SqliteTableSource::from_bytes_with_table(
+                bytes.to_vec(),
+                ro.sheet.as_deref(),
+            )
+            .map_err(|e| syn(&e))?,
         )),
-        FormatId::Xlsx | FormatId::Ods => Ok(Arc::new(
-            SheetTableSource::from_bytes(bytes, Some(fmt), true).map_err(|e| syn(&e))?,
-        )),
-        other => {
-            let owned = OwnedTape::parse(bytes, other)?;
+        FormatId::Xlsx | FormatId::Ods => {
+            let mut sro = stury::formats::sheet::SheetReadOptions {
+                evaluate_formulas: ro.eval_formulas,
+                ..stury::formats::sheet::SheetReadOptions::default()
+            };
+            let reader = stury::formats::sheet::SheetReader::open(bytes).map_err(|e| syn(&e))?;
+            if (fmt == FormatId::Xlsx)
+                != (reader.format() == stury::formats::sheet::SheetFormat::Xlsx)
+            {
+                return Err(syn(&"spreadsheet container mismatch"));
+            }
+            if let Some(name) = ro.sheet.as_deref() {
+                let by_name = stury::formats::sheet::SheetSelector::Name(name.to_owned());
+                sro.sheet = if reader.resolve_sheet(&by_name).is_ok() {
+                    by_name
+                } else if let Ok(idx) = name.parse::<usize>() {
+                    stury::formats::sheet::SheetSelector::Index(idx)
+                } else {
+                    by_name
+                };
+            }
             Ok(Arc::new(
-                BatchTableSource::from_tree_tape(owned.tape())
-                    .map_err(|e| FfiError::query(e.to_string()))?,
+                SheetTableSource::from_bytes_with_options(bytes, sro).map_err(|e| syn(&e))?,
             ))
         }
+        other => dispatch::with_doc_tape::<Arc<dyn TableSource>, FfiError>(
+            bytes,
+            other,
+            ro,
+            |tape, _| {
+                Ok(Arc::new(
+                    BatchTableSource::from_tree_tape(tape)
+                        .map_err(|e| FfiError::query(e.to_string()))?,
+                ))
+            },
+        ),
     }
+}
+
+/// Builds a [`TableSource`] for any format supported by stury (tabular native or tree-backed).
+pub fn table_source_from_bytes(
+    bytes: &[u8],
+    fmt: FormatId,
+) -> Result<Arc<dyn TableSource>, FfiError> {
+    table_source_from_bytes_with_options(bytes, fmt, &ReadOptions::default())
 }
 
 /// Returns `true` for natively columnar/tabular formats.
@@ -487,7 +534,12 @@ pub fn query_stream_with_cancel(
                 .compile_sql(query_str)
                 .map_err(|e| FfiError::query(e.to_string()))?;
             let cancel = Arc::new(AtomicCancelToken::new());
-            let stream = stream_from_query_plan_with_cancel(eng, plan, Arc::clone(&cancel))?;
+            let stream = stream_from_query_plan_with_cancel_with_tz(
+                eng,
+                plan,
+                Arc::clone(&cancel),
+                TimezoneTable::new(),
+            )?;
             Ok((stream, Some(cancel)))
         }
         STURY_LANG_SQ => {
@@ -497,10 +549,11 @@ pub fn query_stream_with_cancel(
                 let eng = QueryEngine::new().with_primary(src);
                 let query_owned = query_str.to_owned();
                 let cancel = Arc::new(AtomicCancelToken::new());
-                let stream = stream_from_sink_producer_with_cancel(
+                let stream = stream_from_sink_producer_with_cancel_with_tz(
                     Vec::new(),
                     Vec::new(),
                     Arc::clone(&cancel),
+                    TimezoneTable::new(),
                     move |sink, tok| {
                         let opts = SqRunOptions {
                             cancel: Some(tok),
@@ -560,13 +613,15 @@ pub fn query_stream_with_cancel(
     }
 }
 
-/// Evaluates `sql`, `sq`, or `jq` over an in-memory batch table into an [`ArrowArrayStream`].
-pub fn query_table_batches_stream(
+/// Evaluates `sql`, `sq`, or `jq` over an in-memory batch table into an [`ArrowArrayStream`],
+/// preserving named timestamp timezones in `tz_table`.
+pub fn query_table_batches_stream_with_tz(
     names: &[String],
     schema: &[LogicalType],
     batches: &[OwnedBatch],
     expr: &str,
     lang: &str,
+    tz_table: TimezoneTable,
 ) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
     let cols: Vec<ColumnDef> = names
         .iter()
@@ -584,16 +639,22 @@ pub fn query_table_batches_stream(
                 .compile_sql(expr)
                 .map_err(|e| FfiError::query(e.to_string()))?;
             let cancel = Arc::new(AtomicCancelToken::new());
-            let stream = stream_from_query_plan_with_cancel(eng, plan, Arc::clone(&cancel))?;
+            let stream = stream_from_query_plan_with_cancel_with_tz(
+                eng,
+                plan,
+                Arc::clone(&cancel),
+                tz_table,
+            )?;
             Ok((stream, Some(cancel)))
         }
         "sq" => {
             let cancel = Arc::new(AtomicCancelToken::new());
             let q = expr.to_owned();
-            let stream = stream_from_sink_producer_with_cancel(
+            let stream = stream_from_sink_producer_with_cancel_with_tz(
                 Vec::new(),
                 Vec::new(),
                 Arc::clone(&cancel),
+                tz_table,
                 move |sink, tok| {
                     let opts = SqRunOptions {
                         cancel: Some(tok),
@@ -628,6 +689,17 @@ pub fn query_table_batches_stream(
             "table query supports `sql`, `sq`, or `jq`, got `{other}`"
         ))),
     }
+}
+
+/// Evaluates `sql`, `sq`, or `jq` over an in-memory batch table into an [`ArrowArrayStream`].
+pub fn query_table_batches_stream(
+    names: &[String],
+    schema: &[LogicalType],
+    batches: &[OwnedBatch],
+    expr: &str,
+    lang: &str,
+) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
+    query_table_batches_stream_with_tz(names, schema, batches, expr, lang, TimezoneTable::new())
 }
 
 /// Serializes `(names, schema, batches)` into any supported stury output format.

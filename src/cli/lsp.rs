@@ -23,10 +23,10 @@ use stury::model::write::{WriteOptions, write_json_escaped_str, write_tape_json_
 use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape, node_flags};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
 use stury::ops::schema::{
-    EmptyResolver, ExecTier, SchemaDoc, SchemaLoadOptions, ValidateOptions,
-    ValidateScratch, ValidationDetail, ValidationReport, ValidationStats, load_dtd_schema,
-    load_json_schema, load_xsd_schema, parse_ddl_schema_with_options,
-    validate_json_bytes_with_cancel, validate_tape_with_cancel, validate_xml_bytes_with_cancel,
+    EmptyResolver, ExecTier, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
+    ValidationDetail, ValidationReport, ValidationStats, load_dtd_schema, load_json_schema,
+    load_xsd_schema, parse_ddl_schema_with_options, validate_json_bytes_with_cancel,
+    validate_tape_with_cancel, validate_xml_bytes_with_cancel,
 };
 
 use super::RunExit;
@@ -237,7 +237,11 @@ impl LspState {
     }
 
     fn remove_cancelled_id(&mut self, id: &str) -> bool {
-        if let Some(pos) = self.cancelled_ids.iter().position(|existing| existing == id) {
+        if let Some(pos) = self
+            .cancelled_ids
+            .iter()
+            .position(|existing| existing == id)
+        {
             self.cancelled_ids.remove(pos);
             true
         } else {
@@ -837,7 +841,10 @@ impl LspState {
             collect_sibling_keys(tape, &mut seen);
             Ok(())
         });
-        let is_json_dialect = matches!(doc.format, F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464);
+        let is_json_dialect = matches!(
+            doc.format,
+            F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464
+        );
         for key in seen.into_iter().take(100) {
             let insert_text = if is_json_dialect {
                 let mut escaped = Vec::with_capacity(key.len() + 2);
@@ -987,16 +994,17 @@ fn run_schema_validation(
                     result.push(SqFinding {
                         severity: SqSeverity::Error,
                         message: format!("{} syntax error: {}", fmt.name(), e.message),
-                        loc: e.offset.and_then(|o| usize::try_from(o).ok()).map(|offset| {
-                            SqLoc {
+                        loc: e
+                            .offset
+                            .and_then(|o| usize::try_from(o).ok())
+                            .map(|offset| SqLoc {
                                 offset,
                                 length: 1,
                                 line: None,
                                 column: None,
                                 format: Some(fmt.name().to_owned()),
                                 file: None,
-                            }
-                        }),
+                            }),
                     });
                     ValidationReport {
                         valid: false,
@@ -1539,9 +1547,13 @@ mod tests {
         assert!(st.remove_cancelled_id(&format!("i:{}", MAX_CANCELLED_IDS + 4)));
 
         // Duplicate keys (including escaped equivalents) disable sortKeys rather than dropping entries.
-        let dup = fjson::build_with_options(br#"{"b":1,"a":2,"b":3}"#, fjson::ParseOptions::default()).unwrap();
+        let dup =
+            fjson::build_with_options(br#"{"b":1,"a":2,"b":3}"#, fjson::ParseOptions::default())
+                .unwrap();
         assert_eq!(sort_json_tape_if_unsorted(&dup), None);
-        let esc_dup = fjson::build_with_options(br#"{"\u0061":1,"a":2}"#, fjson::ParseOptions::default()).unwrap();
+        let esc_dup =
+            fjson::build_with_options(br#"{"\u0061":1,"a":2}"#, fjson::ParseOptions::default())
+                .unwrap();
         assert_eq!(sort_json_tape_if_unsorted(&esc_dup), None);
 
         // Preserves exact raw number text (e.g. 1e400 and > u64::MAX).
@@ -1556,15 +1568,24 @@ mod tests {
         );
 
         // Already-sorted pretty-printed JSON and arrays without objects do NOT trigger sortKeys.
-        let pretty_sorted = fjson::build_with_options(b"{\n  \"a\": 1,\n  \"b\": 2\n}", fjson::ParseOptions::default()).unwrap();
+        let pretty_sorted = fjson::build_with_options(
+            b"{\n  \"a\": 1,\n  \"b\": 2\n}",
+            fjson::ParseOptions::default(),
+        )
+        .unwrap();
         assert_eq!(sort_json_tape_if_unsorted(&pretty_sorted), None);
-        let plain_arr = fjson::build_with_options(b"[3, 1, 2]", fjson::ParseOptions::default()).unwrap();
+        let plain_arr =
+            fjson::build_with_options(b"[3, 1, 2]", fjson::ParseOptions::default()).unwrap();
         assert_eq!(sort_json_tape_if_unsorted(&plain_arr), None);
 
         // Post-shutdown notifications (other than exit) are ignored.
         st.shutdown_received = true;
         let mut sink = Vec::new();
-        st.handle_notification("$/cancelRequest", Some(&s_obj(vec![sf("id", SV::Int64(99999))])), &mut sink);
+        st.handle_notification(
+            "$/cancelRequest",
+            Some(&s_obj(vec![sf("id", SV::Int64(99999))])),
+            &mut sink,
+        );
         assert!(!st.remove_cancelled_id("i:99999"));
         st.handle_notification("exit", None, &mut sink);
         assert_eq!(st.exit_code, Some(EXIT_OK));
@@ -1572,7 +1593,9 @@ mod tests {
 
     #[test]
     fn find_node_at_offset_skips_inline_typed_arena_and_zero_len_nodes() {
-        let tape = fjson::build_with_options(br#"{"a":123,"b":"hi"}"#, fjson::ParseOptions::default()).unwrap();
+        let tape =
+            fjson::build_with_options(br#"{"a":123,"b":"hi"}"#, fjson::ParseOptions::default())
+                .unwrap();
         let res = find_node_at_offset(&tape, 6);
         assert!(res.is_some());
         // A YAML tape with arena-decoded strings must not misread arena offsets as source offsets.
@@ -1595,7 +1618,8 @@ mod tests {
             assert_eq!(cbor_hit, Some((0, ".".into(), "object", None)));
         }
         // Root JSON string opening quote (offset 0) and root CBOR null fall back to root node.
-        let root_str = fjson::build_with_options(br#""hi""#, fjson::ParseOptions::default()).unwrap();
+        let root_str =
+            fjson::build_with_options(br#""hi""#, fjson::ParseOptions::default()).unwrap();
         assert_eq!(
             find_node_at_offset(&root_str, 0),
             Some((0, ".".into(), "string", None))
@@ -1654,7 +1678,10 @@ mod tests {
                 sf("textDocument", s_obj(vec![ss("uri", uri)])),
                 sf(
                     "position",
-                    s_obj(vec![sf("line", SV::Int64(0)), sf("character", SV::Int64(0))]),
+                    s_obj(vec![
+                        sf("line", SV::Int64(0)),
+                        sf("character", SV::Int64(0)),
+                    ]),
                 ),
             ])
         };
@@ -1674,7 +1701,14 @@ mod tests {
         .unwrap();
         let opts = ValidateOptions::default();
         let mut sc = ValidateScratch::new();
-        let rep = run_schema_validation(&doc, F::Toml, br#"not = valid = toml"#, &opts, &mut sc, None);
+        let rep = run_schema_validation(
+            &doc,
+            F::Toml,
+            br#"not = valid = toml"#,
+            &opts,
+            &mut sc,
+            None,
+        );
         assert!(!rep.valid);
         assert_eq!(rep.details.first().map(|d| d.rule_id), Some("syntax"));
         assert!(rep.result.findings[0].message.contains("toml"));

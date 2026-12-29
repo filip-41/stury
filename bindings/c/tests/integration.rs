@@ -2945,3 +2945,110 @@ fn markdown_html_mode_css_and_inspect_and_logfmt_inspect() {
         );
     }
 }
+
+#[test]
+fn arrow_consuming_array_preserves_schema_and_named_timezone() {
+    use stury::model::columnar::{
+        ColumnData, ColumnVector, LogicalType, OwnedBatch, TimeUnit, TimezoneTable,
+    };
+    use stury_c::arrow::ArrowSchema;
+    use stury_c::arrow::export::export_batch_with_tz;
+    use stury_c::arrow::import::import_batch_consuming_array_with_tz;
+    use stury_c::arrow::stream::stream_from_batches_with_tz;
+
+    let mut tz = TimezoneTable::new();
+    let tz_id = tz.try_intern(Some("America/New_York")).unwrap();
+    let ts_ty = LogicalType::Timestamp64 {
+        unit: TimeUnit::Microsecond,
+        tz_id,
+    };
+    let col = ColumnVector::new(
+        ts_ty.clone(),
+        ColumnData::FlatI64(vec![1_700_000_000_000_000]),
+    );
+    let batch = OwnedBatch::dense(vec![col], 1, 0);
+    let names = vec![String::from("ts")];
+    let (mut sch, mut arr) = export_batch_with_tz(&names, batch, &tz).unwrap();
+
+    let mut dst_tz = TimezoneTable::new();
+    // SAFETY: `sch` and `arr` are live exported Arrow C Data structures.
+    let (got_names, got_batch) =
+        unsafe { import_batch_consuming_array_with_tz(&sch, &mut arr, &mut dst_tz, None) }.unwrap();
+    assert_eq!(got_names, names);
+    // Schema stays live for reuse across batches while array is marked released.
+    assert!(sch.release.is_some());
+    assert!(arr.release.is_none());
+    let LogicalType::Timestamp64 { tz_id: got_id, .. } = got_batch.columns[0].logical_type else {
+        panic!("expected Timestamp64");
+    };
+    assert_eq!(dst_tz.resolve(got_id), Some("America/New_York"));
+    sch.release_in_place();
+    assert!(sch.release.is_none());
+
+    // Verify stream_from_batches_with_tz preserves the named timezone on get_schema.
+    let mut stream =
+        stream_from_batches_with_tz(got_names, vec![ts_ty], vec![got_batch], tz).unwrap();
+    let mut out_schema: ArrowSchema = stream.get_schema_safe().unwrap();
+    // SAFETY: Exported child schema format string is NUL-terminated UTF-8.
+    let fmt = unsafe {
+        let child = *out_schema.children;
+        std::ffi::CStr::from_ptr((*child).format).to_str().unwrap()
+    };
+    assert_eq!(fmt, "tsu:America/New_York");
+    out_schema.release_in_place();
+    stream.release_in_place();
+}
+
+#[test]
+fn arrow_release_in_place_is_idempotent() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use stury::model::columnar::{
+        ColumnData, ColumnVector, LogicalType, OwnedBatch, TimezoneTable,
+    };
+    use stury_c::arrow::ArrowArray;
+    use stury_c::arrow::export::export_batch_with_tz;
+    use stury_c::arrow::stream::stream_from_batches_with_tz;
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SAW_RELEASE_NON_NULL: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn count_release(arr: *mut ArrowArray) {
+        // SAFETY: `release_in_place` passes a live mutable `ArrowArray` with `release` intact.
+        SAW_RELEASE_NON_NULL.store(unsafe { (*arr).release.is_some() }, Ordering::SeqCst);
+        CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    CALLS.store(0, Ordering::SeqCst);
+    SAW_RELEASE_NON_NULL.store(false, Ordering::SeqCst);
+    let mut arr = ArrowArray::empty();
+    arr.release = Some(count_release);
+    arr.release_in_place();
+    arr.release_in_place();
+    assert!(SAW_RELEASE_NON_NULL.load(Ordering::SeqCst));
+    assert!(arr.release.is_none());
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+    // Real exported ArrowSchema, ArrowArray, and ArrowArrayStream must clear `private_data` too
+    // (proving the producer release callback actually ran rather than short-circuiting).
+    let col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![42]));
+    let batch = OwnedBatch::dense(vec![col], 1, 0);
+    let names = vec![String::from("x")];
+    let (mut sch, mut exp_arr) =
+        export_batch_with_tz(&names, batch.clone(), &TimezoneTable::new()).unwrap();
+    assert!(!sch.private_data.is_null());
+    assert!(!exp_arr.private_data.is_null());
+    sch.release_in_place();
+    exp_arr.release_in_place();
+    assert!(sch.release.is_none() && sch.private_data.is_null());
+    assert!(exp_arr.release.is_none() && exp_arr.private_data.is_null());
+
+    let mut stream = stream_from_batches_with_tz(
+        names,
+        vec![LogicalType::Int64],
+        vec![batch],
+        TimezoneTable::new(),
+    )
+    .unwrap();
+    assert!(!stream.private_data.is_null());
+    stream.release_in_place();
+    assert!(stream.release.is_none() && stream.private_data.is_null());
+}

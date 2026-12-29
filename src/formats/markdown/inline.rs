@@ -335,7 +335,12 @@ fn push_text<'a>(tokens: &mut Vec<Tok<'a>>, s: &'a str, start: usize) {
     if s.is_empty() {
         return;
     }
-    push_tok(tokens, TokKind::Text(Cow::Borrowed(s)), start, start + s.len());
+    push_tok(
+        tokens,
+        TokKind::Text(Cow::Borrowed(s)),
+        start,
+        start + s.len(),
+    );
 }
 
 #[inline]

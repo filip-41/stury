@@ -609,20 +609,21 @@ fn without_rowid_two_level_partition_trailing_order_and_cap() {
     db[soff + 1] = 1;
     db[soff + 2..soff + 2 + srec.len()].copy_from_slice(&srec);
 
-    let write_interior_idx = |buf: &mut [u8], page_no: usize, left: u32, right: u32, k: u8, v: u8| {
-        let base = (page_no - 1) * ps;
-        buf[base] = btree::PAGE_INTERIOR_INDEX;
-        buf[base + 3..base + 5].copy_from_slice(&1u16.to_be_bytes());
-        let rec = [3u8, 1, 2, k, 0x01, v]; // v is 2-byte big-endian int
-        let cell_len = 4 + 1 + rec.len();
-        let off = ps - cell_len;
-        buf[base + 5..base + 7].copy_from_slice(&(off as u16).to_be_bytes());
-        buf[base + 8..base + 12].copy_from_slice(&right.to_be_bytes());
-        buf[base + 12..base + 14].copy_from_slice(&(off as u16).to_be_bytes());
-        buf[base + off..base + off + 4].copy_from_slice(&left.to_be_bytes());
-        buf[base + off + 4] = rec.len() as u8;
-        buf[base + off + 5..base + off + 5 + rec.len()].copy_from_slice(&rec);
-    };
+    let write_interior_idx =
+        |buf: &mut [u8], page_no: usize, left: u32, right: u32, k: u8, v: u8| {
+            let base = (page_no - 1) * ps;
+            buf[base] = btree::PAGE_INTERIOR_INDEX;
+            buf[base + 3..base + 5].copy_from_slice(&1u16.to_be_bytes());
+            let rec = [3u8, 1, 2, k, 0x01, v]; // v is 2-byte big-endian int
+            let cell_len = 4 + 1 + rec.len();
+            let off = ps - cell_len;
+            buf[base + 5..base + 7].copy_from_slice(&(off as u16).to_be_bytes());
+            buf[base + 8..base + 12].copy_from_slice(&right.to_be_bytes());
+            buf[base + 12..base + 14].copy_from_slice(&(off as u16).to_be_bytes());
+            buf[base + off..base + off + 4].copy_from_slice(&left.to_be_bytes());
+            buf[base + off + 4] = rec.len() as u8;
+            buf[base + off + 5..base + off + 5 + rec.len()].copy_from_slice(&rec);
+        };
     let write_leaf_idx = |buf: &mut [u8], page_no: usize, k: u8, v: u16| {
         let base = (page_no - 1) * ps;
         buf[base] = btree::PAGE_LEAF_INDEX;
@@ -786,7 +787,9 @@ fn base_sets_catch_back_edge_to_root_and_shared_trailing_overflow() {
         Some(alloc::sync::Arc::clone(&bo)),
     )
     .unwrap();
-    let err = cur.next_cell_ref().expect_err("shared trailing overflow must fail on first cell");
+    let err = cur
+        .next_cell_ref()
+        .expect_err("shared trailing overflow must fail on first cell");
     assert!(alloc::format!("{err}").contains("cycle"), "got: {err}");
 
     // Opening directly on root_page 2 with base_visited must reject immediately!
@@ -839,14 +842,31 @@ fn adaptive_col_preserves_int_float_variant_fidelity() {
     r_f25.extend_from_slice(&2.5f64.to_be_bytes());
     let r_tx = [2u8, 15, b'x']; // st=15 -> 1-byte text "x"
     for p in [&r_int1[..], &r_f25[..], &r_tx[..]] {
-        b1.push_cell(BtreeCellRef { rowid: None, payload: p }, &tbl, SqliteEncoding::Utf8, &proj)
-            .unwrap();
+        b1.push_cell(
+            BtreeCellRef {
+                rowid: None,
+                payload: p,
+            },
+            &tbl,
+            SqliteEncoding::Utf8,
+            &proj,
+        )
+        .unwrap();
     }
     let out1 = b1.finish(0).unwrap();
     assert_eq!(out1.columns[0].logical_type, LogicalType::Variant);
-    assert_eq!(out1.columns[0].slice_row_typed_scalar(0), ScalarValue::Int64(1));
-    assert_eq!(out1.columns[0].slice_row_typed_scalar(1), ScalarValue::Float64(2.5));
-    assert_eq!(out1.columns[0].slice_row_typed_scalar(2), ScalarValue::Utf8("x".into()));
+    assert_eq!(
+        out1.columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Int64(1)
+    );
+    assert_eq!(
+        out1.columns[0].slice_row_typed_scalar(1),
+        ScalarValue::Float64(2.5)
+    );
+    assert_eq!(
+        out1.columns[0].slice_row_typed_scalar(2),
+        ScalarValue::Utf8("x".into())
+    );
 
     // Case 2: [Float(2.5), Int(1), Int((1<<53)+1)]
     let big = (1i64 << 53) + 1;
@@ -854,14 +874,31 @@ fn adaptive_col_preserves_int_float_variant_fidelity() {
     let mut r_big = alloc::vec![2u8, 6]; // st=6 -> 8-byte int
     r_big.extend_from_slice(&big.to_be_bytes());
     for p in [&r_f25[..], &r_int1[..], &r_big[..]] {
-        b2.push_cell(BtreeCellRef { rowid: None, payload: p }, &tbl, SqliteEncoding::Utf8, &proj)
-            .unwrap();
+        b2.push_cell(
+            BtreeCellRef {
+                rowid: None,
+                payload: p,
+            },
+            &tbl,
+            SqliteEncoding::Utf8,
+            &proj,
+        )
+        .unwrap();
     }
     let out2 = b2.finish(0).unwrap();
     assert_eq!(out2.columns[0].logical_type, LogicalType::Variant);
-    assert_eq!(out2.columns[0].slice_row_typed_scalar(0), ScalarValue::Float64(2.5));
-    assert_eq!(out2.columns[0].slice_row_typed_scalar(1), ScalarValue::Int64(1));
-    assert_eq!(out2.columns[0].slice_row_typed_scalar(2), ScalarValue::Int64(big));
+    assert_eq!(
+        out2.columns[0].slice_row_typed_scalar(0),
+        ScalarValue::Float64(2.5)
+    );
+    assert_eq!(
+        out2.columns[0].slice_row_typed_scalar(1),
+        ScalarValue::Int64(1)
+    );
+    assert_eq!(
+        out2.columns[0].slice_row_typed_scalar(2),
+        ScalarValue::Int64(big)
+    );
 }
 
 #[test]
@@ -883,10 +920,26 @@ fn fixed_schema_builder_caps_wider_ddlless_rows() {
     let r1 = [4u8, 9, 1, 1, 20, 30];
     let mut fixed = SqliteBatchBuilder::new(&[LogicalType::Variant], 4, None);
     fixed
-        .push_cell(BtreeCellRef { rowid: None, payload: &r0 }, &tbl, SqliteEncoding::Utf8, &proj)
+        .push_cell(
+            BtreeCellRef {
+                rowid: None,
+                payload: &r0,
+            },
+            &tbl,
+            SqliteEncoding::Utf8,
+            &proj,
+        )
         .unwrap();
     fixed
-        .push_cell(BtreeCellRef { rowid: None, payload: &r1 }, &tbl, SqliteEncoding::Utf8, &proj)
+        .push_cell(
+            BtreeCellRef {
+                rowid: None,
+                payload: &r1,
+            },
+            &tbl,
+            SqliteEncoding::Utf8,
+            &proj,
+        )
         .unwrap();
     let batch = fixed.finish(0).unwrap();
     assert_eq!(batch.columns.len(), 1);
@@ -895,8 +948,8 @@ fn fixed_schema_builder_caps_wider_ddlless_rows() {
 
 #[test]
 fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use crate::host::{IoError, ReadAt};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct NonSliceReader {
         data: Vec<u8>,
@@ -971,7 +1024,11 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
         fail_next: AtomicBool::new(false),
     };
     let mut cur = OwnedBtreeCursor::open(&reader, hdr, 4, 2, false).unwrap();
-    assert_eq!(reader.reads.load(Ordering::Relaxed), 1, "slab refill reads tail once");
+    assert_eq!(
+        reader.reads.load(Ordering::Relaxed),
+        1,
+        "slab refill reads tail once"
+    );
     assert!(
         cur.retained_bytes() < 128 * 1024,
         "tiny file slab must not allocate 128 KiB, got {}",

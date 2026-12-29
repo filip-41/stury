@@ -29,7 +29,7 @@ use crate::formats::dispatch::{
 };
 #[cfg(feature = "__columnar")]
 use crate::formats::dispatch::{emit_batches_to, read_table_batches, write_batches_to_tree};
-use crate::host::{InlineExecutor, IoError, NeverCancel};
+use crate::host::{CancelToken, Executor, InlineExecutor, IoError, NeverCancel};
 #[cfg(feature = "query-core")]
 use crate::model::columnar::{coerce_scalar_to_type, widen_logical_type};
 use crate::model::facts::FactMask;
@@ -467,7 +467,19 @@ pub fn validate_with_options(
     format: FormatId,
     opts: &ReadOptions,
 ) -> Result<(), Error> {
-    validate_bytes(bytes, format, opts, &InlineExecutor, &NeverCancel).map_err(Error::from)
+    validate_with_exec_and_cancel(bytes, format, opts, &InlineExecutor, &NeverCancel)
+}
+
+/// Strictly validates `bytes` as `format` using explicit [`ReadOptions`], caller-owned [`Executor`],
+/// and cooperative [`CancelToken`].
+pub fn validate_with_exec_and_cancel(
+    bytes: &[u8],
+    format: FormatId,
+    opts: &ReadOptions,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<(), Error> {
+    validate_bytes(bytes, format, opts, exec, cancel).map_err(Error::from)
 }
 
 /// Strictly validates a [`ByteRead`] stream as `format` using default options, bounding buffered
@@ -508,6 +520,19 @@ pub fn format(bytes: &[u8], format: FormatId, opts: &WriteOptions) -> Result<Vec
     convert(bytes, format, format, opts)
 }
 
+/// Formats or pretty-prints `bytes` in `format` using caller-owned [`Executor`] and cooperative
+/// [`CancelToken`].
+pub fn format_with_exec_and_cancel(
+    bytes: &[u8],
+    format: FormatId,
+    opts: &WriteOptions,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<u8>, Error> {
+    let ro = default_convert_read_options(format, format, opts);
+    convert_with_exec_and_cancel(bytes, format, format, &ro, opts, exec, cancel)
+}
+
 /// Formats or pretty-prints a [`ByteRead`] stream in `format` according to `opts`, writing
 /// directly into `writer` while bounding buffered memory to `max_bytes`.
 pub fn format_stream<R: ByteRead, W: ByteWrite>(
@@ -541,6 +566,21 @@ pub fn convert_with_read_options(
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, Error> {
     convert_with_read_options_report(bytes, from, to, ro, opts).map(|(out, _)| out)
+}
+
+/// Converts `bytes` from `from` into `to` with explicit [`ReadOptions`], caller-owned [`Executor`],
+/// and cooperative [`CancelToken`].
+pub fn convert_with_exec_and_cancel(
+    bytes: &[u8],
+    from: FormatId,
+    to: FormatId,
+    ro: &ReadOptions,
+    opts: &WriteOptions,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<u8>, Error> {
+    convert_with_read_options_report_inner(bytes, from, to, ro, opts, exec, cancel)
+        .map(|(out, _)| out)
 }
 
 /// Converts a [`ByteRead`] stream from `from` into `to`, writing directly to `writer` while
@@ -652,6 +692,21 @@ pub fn convert_with_read_options_report(
     ro: &ReadOptions,
     opts: &WriteOptions,
 ) -> Result<(Vec<u8>, FactMask), Error> {
+    convert_with_read_options_report_inner(bytes, from, to, ro, opts, &InlineExecutor, &NeverCancel)
+}
+
+fn convert_with_read_options_report_inner(
+    bytes: &[u8],
+    from: FormatId,
+    to: FormatId,
+    ro: &ReadOptions,
+    opts: &WriteOptions,
+    #[cfg_attr(not(feature = "__columnar"), allow(unused_variables))] exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<(Vec<u8>, FactMask), Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::msg(ErrorKind::Cancelled, Some(from), "cancelled"));
+    }
     use CapFlags as C;
     let (fc, tc) = (from.caps(), to.caps());
     let (ff, tf) = (fc.flags, tc.flags);
@@ -673,6 +728,9 @@ pub fn convert_with_read_options_report(
         let wrap_json = to == FormatId::Json && ff.contains(C::MULTI_DOC);
         let (mut out, mut docs, mut doc_count) = (Vec::new(), Vec::new(), 0usize);
         for_each_doc_tape::<Error>(bytes, from, ro, |t, fa| {
+            if cancel.is_cancelled() {
+                return Err(Error::msg(ErrorKind::Cancelled, Some(from), "cancelled"));
+            }
             let eff_fa = ro.preserve_facts.then_some(fa).flatten();
             doc_count += 1;
             if !wrap_json && doc_count > 1 && !tf.contains(C::MULTI_DOC) {
@@ -705,7 +763,7 @@ pub fn convert_with_read_options_report(
 
     #[cfg(feature = "__columnar")]
     if ff.contains(C::READ_TABLE) && tf.contains(C::WRITE_BATCH) && to != FormatId::Json {
-        match read_table_batches(bytes, from, ro, &InlineExecutor, &NeverCancel) {
+        match read_table_batches(bytes, from, ro, exec, cancel) {
             Ok(t) => {
                 let mut out = Vec::new();
                 emit_batches_to(to, opts, &t.names, &t.schema, &t.batches, &mut out)
@@ -719,7 +777,7 @@ pub fn convert_with_read_options_report(
 
     #[cfg(feature = "__columnar")]
     if ff.contains(C::READ_TABLE) && tf.contains(C::WRITE_TREE) {
-        let tbl = read_table_batches(bytes, from, ro, &InlineExecutor, &NeverCancel)?;
+        let tbl = read_table_batches(bytes, from, ro, exec, cancel)?;
         let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
         let mut out = Vec::new();
         write_batches_to_tree(
@@ -741,6 +799,9 @@ pub fn convert_with_read_options_report(
         use crate::ops::query::{BatchTableSource, QueryError, TableSource};
         let mut sources = Vec::new();
         for_each_doc_tape::<Error>(bytes, from, ro, |tape, fa| {
+            if cancel.is_cancelled() {
+                return Err(Error::msg(ErrorKind::Cancelled, Some(from), "cancelled"));
+            }
             let dropped = crate::model::write::present_facts(tape, fa) - tc.native_facts;
             record_dropped_facts(to, opts.facts_policy, dropped, &mut dropped_total)?;
             sources.push(BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?);
@@ -756,7 +817,7 @@ pub fn convert_with_read_options_report(
                         .map(|c| (c.name, c.logical_type))
                         .unzip();
                     let bs = src
-                        .scan(None, &[], &InlineExecutor, &NeverCancel)
+                        .scan(None, &[], exec, cancel)
                         .map_err(QueryError::Engine)?;
                     (n, s, bs)
                 }
@@ -786,7 +847,7 @@ pub fn convert_with_read_options_report(
                     })
                     .collect();
                 let bs = src
-                    .scan(None, &[], &InlineExecutor, &NeverCancel)
+                    .scan(None, &[], exec, cancel)
                     .map_err(QueryError::Engine)?;
                 for b in &bs {
                     for r in 0..b.len() {
@@ -819,7 +880,7 @@ pub fn convert_with_read_options_report(
             );
             let unified = BatchTableSource::from_rows(ts, &aligned).map_err(QueryError::Engine)?;
             let bs = unified
-                .scan(None, &[], &InlineExecutor, &NeverCancel)
+                .scan(None, &[], exec, cancel)
                 .map_err(QueryError::Engine)?;
             (names, schema, bs)
         };

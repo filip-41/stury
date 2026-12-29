@@ -736,7 +736,12 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let entries = vec![
             measure_lib("stury-1t", Some(stury_ver), sq_len, cfg, || {
                 let (_names, _schema, batches) = sq_db
-                    .read_table_batches_projected(&sq_tbl, Some(&[3]), &InlineExecutor, &NeverCancel)
+                    .read_table_batches_projected(
+                        &sq_tbl,
+                        Some(&[3]),
+                        &InlineExecutor,
+                        &NeverCancel,
+                    )
                     .expect("stury sqlite 1t read");
                 let (rows, sum) = sum_i64_col(&batches, 0);
                 ProbeOutcome::checksum(rows ^ (sum as u64))

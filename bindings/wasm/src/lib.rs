@@ -947,10 +947,18 @@ mod tests {
 
     #[test]
     fn sniff_schema_dialect_strips_bom_and_comments() {
-        assert_eq!(sniff_schema_dialect(b"\xEF\xBB\xBF<!-- header -->\n<xs:schema/>"), "xsd");
-        assert_eq!(sniff_schema_dialect(b"<!-- doc -->\n<!ELEMENT root EMPTY>"), "dtd");
         assert_eq!(
-            sniff_schema_dialect(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!ELEMENT root EMPTY>"),
+            sniff_schema_dialect(b"\xEF\xBB\xBF<!-- header -->\n<xs:schema/>"),
+            "xsd"
+        );
+        assert_eq!(
+            sniff_schema_dialect(b"<!-- doc -->\n<!ELEMENT root EMPTY>"),
+            "dtd"
+        );
+        assert_eq!(
+            sniff_schema_dialect(
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!ELEMENT root EMPTY>"
+            ),
             "dtd"
         );
         assert_eq!(
@@ -970,7 +978,10 @@ mod tests {
             sniff_schema_dialect(b"-- header\r\nCREATE TABLE t (a INT);"),
             "ddl"
         );
-        assert_eq!(sniff_schema_dialect(b"\xEF\xBB\xBF{\"type\":\"object\"}"), "json");
+        assert_eq!(
+            sniff_schema_dialect(b"\xEF\xBB\xBF{\"type\":\"object\"}"),
+            "json"
+        );
         assert_eq!(sniff_schema_dialect(b"<!-- unterminated"), "xsd");
     }
 

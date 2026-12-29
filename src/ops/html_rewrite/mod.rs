@@ -94,7 +94,7 @@ impl From<IoError> for RewriterError {
 
 /// Element callback type invoked whenever a start tag matches a registered selector.
 pub type ElementHandler<'h> =
-    Box<dyn FnMut(&mut RewriterElement) -> Result<(), RewriterError> + 'h>;
+    Box<dyn FnMut(&mut RewriterElement) -> Result<(), RewriterError> + Send + 'h>;
 
 /// Configuration for [`HtmlRewriter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -583,7 +583,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
     /// `:enabled`, `:is()`, `:where()`, `:not()`, and comma-separated selector lists.
     pub fn on_element<F>(&mut self, selector: &str, handler: F) -> Result<&mut Self, RewriterError>
     where
-        F: FnMut(&mut RewriterElement) -> Result<(), RewriterError> + 'h,
+        F: FnMut(&mut RewriterElement) -> Result<(), RewriterError> + Send + 'h,
     {
         let compiled = compile_streaming_selector(selector)?;
         let tag_filter = compiled.tag_filter();

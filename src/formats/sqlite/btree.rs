@@ -711,9 +711,7 @@ fn read_page_storage<R: ReadAt + ?Sized>(
             .checked_add(ps)
             .ok_or_else(|| SqliteError::Corrupt("SQLite page offset overflow".into()))?;
         if end > all.len() {
-            return Err(SqliteError::Corrupt(
-                "unexpected end of SQLite file".into(),
-            ));
+            return Err(SqliteError::Corrupt("unexpected end of SQLite file".into()));
         }
         return Ok(PageStorage::Borrowed {
             offset: start,
@@ -1184,8 +1182,14 @@ impl<R: ReadAt> BtreeCore<R> {
                 "SQLite B-tree exceeds maximum depth ({MAX_BTREE_DEPTH})"
             )));
         }
-        if self.base_visited.as_ref().is_some_and(|b| b.contains(page_no))
-            || self.base_overflow.as_ref().is_some_and(|b| b.contains(page_no))
+        if self
+            .base_visited
+            .as_ref()
+            .is_some_and(|b| b.contains(page_no))
+            || self
+                .base_overflow
+                .as_ref()
+                .is_some_and(|b| b.contains(page_no))
             || !self.visited.insert(page_no)
             || self.seen_overflow.contains(page_no)
         {
@@ -1434,7 +1438,10 @@ impl<R: ReadAt> BtreeCore<R> {
         stack_b
             + pool_b
             + cell_pool_b
-            + self.read_ahead.as_ref().map_or(0, ReadAheadSlab::capacity_bytes)
+            + self
+                .read_ahead
+                .as_ref()
+                .map_or(0, ReadAheadSlab::capacity_bytes)
             + self.ovf_buf.capacity()
             + self.ovf_payload.capacity()
             + self.visited.capacity_bytes()

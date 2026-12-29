@@ -1336,51 +1336,50 @@ impl SqliteBatchBuilder {
         // Step 2: single-pass push directly from validated record fields up to `max_needed_slot`.
         if let Some(max_slot) = proj.max_needed_slot {
             let payload = cell.payload;
-            let visited =
-                walk_record_fields_until(payload, Some(max_slot), |slot, st, s, e| {
-                    if !proj.need_storage[slot] {
-                        return Ok(());
+            let visited = walk_record_fields_until(payload, Some(max_slot), |slot, st, s, e| {
+                if !proj.need_storage[slot] {
+                    return Ok(());
+                }
+                let data = &payload[s..e];
+                if !proj.has_dups {
+                    let out_pos = proj.single_out[slot] as usize;
+                    if out_pos < self.cols.len() {
+                        self.cols[out_pos].push_field(
+                            row_idx,
+                            out_pos,
+                            st,
+                            data,
+                            encoding,
+                            proj.is_real_out[out_pos],
+                            &mut self.utf16_scratch,
+                            budget,
+                        )?;
                     }
-                    let data = &payload[s..e];
-                    if !proj.has_dups {
-                        let out_pos = proj.single_out[slot] as usize;
-                        if out_pos < self.cols.len() {
-                            self.cols[out_pos].push_field(
-                                row_idx,
-                                out_pos,
-                                st,
-                                data,
-                                encoding,
-                                proj.is_real_out[out_pos],
-                                &mut self.utf16_scratch,
-                                budget,
-                            )?;
+                } else {
+                    let mut err: Option<SqliteError> = None;
+                    proj.for_each_out(slot, |out_pos| {
+                        if err.is_some() || out_pos >= self.cols.len() {
+                            return;
                         }
-                    } else {
-                        let mut err: Option<SqliteError> = None;
-                        proj.for_each_out(slot, |out_pos| {
-                            if err.is_some() || out_pos >= self.cols.len() {
-                                return;
-                            }
-                            if let Err(e) = self.cols[out_pos].push_field(
-                                row_idx,
-                                out_pos,
-                                st,
-                                data,
-                                encoding,
-                                proj.is_real_out[out_pos],
-                                &mut self.utf16_scratch,
-                                budget,
-                            ) {
-                                err = Some(e);
-                            }
-                        });
-                        if let Some(e) = err {
-                            return Err(e);
+                        if let Err(e) = self.cols[out_pos].push_field(
+                            row_idx,
+                            out_pos,
+                            st,
+                            data,
+                            encoding,
+                            proj.is_real_out[out_pos],
+                            &mut self.utf16_scratch,
+                            budget,
+                        ) {
+                            err = Some(e);
                         }
+                    });
+                    if let Some(e) = err {
+                        return Err(e);
                     }
-                    Ok(())
-                })?;
+                }
+                Ok(())
+            })?;
 
             // Step 3: short ALTER TABLE row fallback — borrow defaults without cloning.
             if visited <= max_slot {

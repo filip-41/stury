@@ -877,7 +877,10 @@ fn ddlless_sqlite_table_source_caps_wider_later_rows() {
     db[56..60].copy_from_slice(&1u32.to_be_bytes());
     db[100] = stury::formats::sqlite::btree::PAGE_LEAF_TABLE;
     // sqlite_schema row for table `nosql` with NULL sql and rootpage = 2.
-    let srec = [6u8, 23, 23, 23, 1, 0, b't', b'a', b'b', b'l', b'e', b'n', b'o', b's', b'q', b'l', b'n', b'o', b's', b'q', b'l', 2];
+    let srec = [
+        6u8, 23, 23, 23, 1, 0, b't', b'a', b'b', b'l', b'e', b'n', b'o', b's', b'q', b'l', b'n',
+        b'o', b's', b'q', b'l', 2,
+    ];
     let soff = ps - (2 + srec.len());
     db[103..105].copy_from_slice(&1u16.to_be_bytes());
     db[105..107].copy_from_slice(&(soff as u16).to_be_bytes());

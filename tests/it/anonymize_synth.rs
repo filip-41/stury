@@ -679,7 +679,10 @@ fn wave2_polish_regressions() {
     let csv_out = String::from_utf8(r_csv.stdout).unwrap();
     let first_line = csv_out.lines().next().unwrap();
     assert_eq!(first_line, "id,meta,tags", "{csv_out}");
-    assert!(csv_out.contains("\"{\"\"tag\"\":\"\"v1\"\"}\""), "{csv_out}");
+    assert!(
+        csv_out.contains("\"{\"\"tag\"\":\"\"v1\"\"}\""),
+        "{csv_out}"
+    );
 
     // 4. --emit-sketch combined with --schema or --sketch rejected with exit 2.
     let r_es1 = run_stury(&[
@@ -797,8 +800,18 @@ fn wave2_polish_regressions() {
     let toml_s = String::from_utf8(toml_out).unwrap();
     assert!(!toml_s.contains("2024-05-10T12:30:00Z"), "{toml_s}");
     assert!(toml_s.contains("anon_"), "{toml_s}");
-    assert!(toml_rep.fields.iter().any(|f| f.path == "d" && f.transformed == 1));
-    assert!(toml_rep.fields.iter().any(|f| f.path == "ts" && f.transformed == 1));
+    assert!(
+        toml_rep
+            .fields
+            .iter()
+            .any(|f| f.path == "d" && f.transformed == 1)
+    );
+    assert!(
+        toml_rep
+            .fields
+            .iter()
+            .any(|f| f.path == "ts" && f.transformed == 1)
+    );
 
     // 8. --dups refuse still validates duplicate keys inside Keep containers.
     let mut keep_anon = Anonymizer::new(
@@ -853,8 +866,14 @@ fn wave2_polish_regressions() {
     let (out_b, _) = ent_anon.anonymize_ndjson(rec_b, false).unwrap();
     assert_eq!(out_a, out_a_ptr);
     assert_ne!(
-        String::from_utf8_lossy(&out_a).split("\"dt\":\"").nth(1).unwrap(),
-        String::from_utf8_lossy(&out_b).split("\"dt\":\"").nth(1).unwrap()
+        String::from_utf8_lossy(&out_a)
+            .split("\"dt\":\"")
+            .nth(1)
+            .unwrap(),
+        String::from_utf8_lossy(&out_b)
+            .split("\"dt\":\"")
+            .nth(1)
+            .unwrap()
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1144,7 +1163,11 @@ fn neon_r2_regressions_dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_
     );
 
     let ini_dup = b"email = one@secret.example\nemail = two@secret.example\n";
-    assert!(dup_anon.anonymize_cst(ini_dup, FormatId::Ini, true).is_err());
+    assert!(
+        dup_anon
+            .anonymize_cst(ini_dup, FormatId::Ini, true)
+            .is_err()
+    );
     let (ini_out, _) = dup_anon
         .anonymize_cst(ini_dup, FormatId::Ini, false)
         .unwrap();
@@ -1276,7 +1299,9 @@ fn neon_r2_regressions_dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_
     assert!(AnonClass::parse("ipv4:24").is_err());
     assert!(parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nwidth = 10\n").is_err());
     assert!(parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\nrel = 0.1\n").is_err());
-    assert!(parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"redact\"\nmax_days = 7\n").is_err());
+    assert!(
+        parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"redact\"\nmax_days = 7\n").is_err()
+    );
     assert!(
         parse_rules_toml("[[rule]]\npath = \"a\"\nclass = \"email\"\npreserve_prefix = 16\n")
             .is_err()
@@ -1413,14 +1438,10 @@ fn neon_r3_regressions_lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_
         "[[rule]]\npath = \"tel\"\nclass = \"phone-full\"\nphone_full_hash = false\n",
     )
     .unwrap();
-    assert_eq!(
-        phone_rules[0].class,
-        AnonClass::Phone { full_hash: false }
-    );
-    let ip_rules = parse_rules_toml(
-        "[[rule]]\npath = \"ip\"\nclass = \"ipv4\"\nfull_ip_space = false\n",
-    )
-    .unwrap();
+    assert_eq!(phone_rules[0].class, AnonClass::Phone { full_hash: false });
+    let ip_rules =
+        parse_rules_toml("[[rule]]\npath = \"ip\"\nclass = \"ipv4\"\nfull_ip_space = false\n")
+            .unwrap();
     assert_eq!(
         ip_rules[0].class,
         AnonClass::Ipv4 {
@@ -1525,7 +1546,11 @@ fn neon_r3_regressions_lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_
         Err(AnonymizeError::DuplicateKey(String::from("/a.b")))
     );
     assert_eq!(
-        ptr_anon.anonymize_cst(br#"{"a.b":"x@y.com","a.b":"z@w.com"}"#, FormatId::Json, true),
+        ptr_anon.anonymize_cst(
+            br#"{"a.b":"x@y.com","a.b":"z@w.com"}"#,
+            FormatId::Json,
+            true
+        ),
         Err(AnonymizeError::DuplicateKey(String::from("/a.b")))
     );
 }

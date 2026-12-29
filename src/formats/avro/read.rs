@@ -281,9 +281,7 @@ impl BlockReaderState {
 
     fn finish_empty_active(&mut self, skip_trailing_check: bool) -> Result<(), AvroError> {
         if let Some(mut blk) = self.active.take() {
-            let expected_len = blk
-                .slice_range
-                .map_or(blk.data.len(), |(s, e)| e - s);
+            let expected_len = blk.slice_range.map_or(blk.data.len(), |(s, e)| e - s);
             if !skip_trailing_check {
                 ensure(
                     blk.pos_cursor == expected_len,

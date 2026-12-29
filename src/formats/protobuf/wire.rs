@@ -426,7 +426,10 @@ fn decode_raw_fields<'a>(
             _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
         };
         if arena.len() >= NONE as usize {
-            return Err(ProtobufError::LimitExceeded(abs_tag as u64, "arena overflow"));
+            return Err(ProtobufError::LimitExceeded(
+                abs_tag as u64,
+                "arena overflow",
+            ));
         }
         let idx = arena.len() as u32;
         arena.push(RawEntry {
@@ -1446,7 +1449,14 @@ fn emit_typed_msg(
             }
         } else if let Some(first_idx) = m.find_field_entry(arena, f_idx) {
             tb.key(&field.name);
-            emit_typed_val(&arena.fields[first_idx as usize].val, &field.ty, schema, opts, arena, tb);
+            emit_typed_val(
+                &arena.fields[first_idx as usize].val,
+                &field.ty,
+                schema,
+                opts,
+                arena,
+                tb,
+            );
         } else if opts.emit_defaults
             && let Some(dv) = field_default_val(field, schema)
         {

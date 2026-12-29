@@ -736,10 +736,9 @@ impl BytesColBuilder {
         }
         const PACK_LIMIT: usize = 1 << 20;
         if bytes.len() > PACK_LIMIT {
-            let next_idx = u32::try_from(
-                self.buffers.as_slice().len() + usize::from(!self.pack.is_empty()),
-            )
-            .map_err(|_| AvroError::OutOfMemory)?;
+            let next_idx =
+                u32::try_from(self.buffers.as_slice().len() + usize::from(!self.pack.is_empty()))
+                    .map_err(|_| AvroError::OutOfMemory)?;
             let sv =
                 StringView::try_new_outline(bytes, next_idx, 0).ok_or(AvroError::OutOfMemory)?;
             self.flush_pack()?;
@@ -764,9 +763,8 @@ impl BytesColBuilder {
             .map_err(|_| AvroError::OutOfMemory)?;
         self.pack.extend_from_slice(bytes);
         let buf_idx = self.buffers.as_slice().len() as u32;
-        self.views.push(
-            StringView::try_new_outline(bytes, buf_idx, off).ok_or(AvroError::OutOfMemory)?,
-        );
+        self.views
+            .push(StringView::try_new_outline(bytes, buf_idx, off).ok_or(AvroError::OutOfMemory)?);
         Ok(())
     }
 
@@ -1287,7 +1285,8 @@ impl ColBuilder {
                                         .ok_or(AvroError::OutOfMemory)?;
                                 col.buffers.push(backing);
                             }
-                            let off = u32::try_from(pack.len()).map_err(|_| AvroError::OutOfMemory)?;
+                            let off =
+                                u32::try_from(pack.len()).map_err(|_| AvroError::OutOfMemory)?;
                             pack.try_reserve(payload_scratch.len())
                                 .map_err(|_| AvroError::OutOfMemory)?;
                             pack.extend_from_slice(payload_scratch);

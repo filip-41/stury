@@ -5734,7 +5734,10 @@ mod tests {
             &mut sc,
             Some(&AlwaysCancel),
         );
-        assert!(rep1_t2.cancelled && rep1_t2.truncated && !rep1_t2.valid, "{rep1_t2:?}");
+        assert!(
+            rep1_t2.cancelled && rep1_t2.truncated && !rep1_t2.valid,
+            "{rep1_t2:?}"
+        );
 
         // Tier 2 Tape with `not`, `if/then/else`, `anyOf`, `oneOf`, `contains`.
         let t2_doc = load_json_schema(
@@ -5787,7 +5790,10 @@ mod tests {
                 &mut sc,
                 Some(&AlwaysCancel),
             );
-            assert!(xrep_bad.cancelled && xrep_bad.truncated && !xrep_bad.valid, "{xrep_bad:?}");
+            assert!(
+                xrep_bad.cancelled && xrep_bad.truncated && !xrep_bad.valid,
+                "{xrep_bad:?}"
+            );
         }
     }
 }

@@ -617,19 +617,20 @@ where
     })
 }
 
-/// Bridges a compiled [`QueryPlan`] with an external [`AtomicCancelToken`] into an
-/// [`ArrowArrayStream`].
-pub fn stream_from_query_plan_with_cancel(
+/// Bridges a compiled [`QueryPlan`] with an external [`AtomicCancelToken`] and [`TimezoneTable`]
+/// into an [`ArrowArrayStream`].
+pub fn stream_from_query_plan_with_cancel_with_tz(
     engine: QueryEngine,
     plan: QueryPlan,
     cancel: Arc<AtomicCancelToken>,
+    tz_table: TimezoneTable,
 ) -> Result<ArrowArrayStream, ArrowFfiError> {
     let (names, schema) = (plan.output_names.clone(), plan.output_schema.clone());
     spawn_stream(
         "stury-arrow-stream",
         names,
         schema,
-        TimezoneTable::new(),
+        tz_table,
         cancel,
         move |sink, tok| {
             engine
@@ -640,6 +641,16 @@ pub fn stream_from_query_plan_with_cancel(
     )
 }
 
+/// Bridges a compiled [`QueryPlan`] with an external [`AtomicCancelToken`] into an
+/// [`ArrowArrayStream`].
+pub fn stream_from_query_plan_with_cancel(
+    engine: QueryEngine,
+    plan: QueryPlan,
+    cancel: Arc<AtomicCancelToken>,
+) -> Result<ArrowArrayStream, ArrowFfiError> {
+    stream_from_query_plan_with_cancel_with_tz(engine, plan, cancel, TimezoneTable::new())
+}
+
 /// Bridges a compiled [`QueryPlan`] executing via `QueryEngine::execute_into_sink` into a
 /// backpressured, cancellable Apache Arrow [`ArrowArrayStream`].
 pub fn stream_from_query_plan(
@@ -647,6 +658,28 @@ pub fn stream_from_query_plan(
     plan: QueryPlan,
 ) -> Result<ArrowArrayStream, ArrowFfiError> {
     stream_from_query_plan_with_cancel(engine, plan, Arc::new(AtomicCancelToken::new()))
+}
+
+/// Bridges a producer closure with an external [`AtomicCancelToken`] and [`TimezoneTable`] into an
+/// [`ArrowArrayStream`].
+pub fn stream_from_sink_producer_with_cancel_with_tz<F>(
+    names: Vec<String>,
+    schema: Vec<LogicalType>,
+    cancel: Arc<AtomicCancelToken>,
+    tz_table: TimezoneTable,
+    producer_fn: F,
+) -> Result<ArrowArrayStream, ArrowFfiError>
+where
+    F: FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String> + Send + 'static,
+{
+    spawn_stream(
+        "stury-arrow-stream",
+        names,
+        schema,
+        tz_table,
+        cancel,
+        producer_fn,
+    )
 }
 
 /// Bridges a producer closure with an external [`AtomicCancelToken`] into an [`ArrowArrayStream`].
@@ -659,12 +692,11 @@ pub fn stream_from_sink_producer_with_cancel<F>(
 where
     F: FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String> + Send + 'static,
 {
-    spawn_stream(
-        "stury-arrow-stream",
+    stream_from_sink_producer_with_cancel_with_tz(
         names,
         schema,
-        TimezoneTable::new(),
         cancel,
+        TimezoneTable::new(),
         producer_fn,
     )
 }
@@ -687,17 +719,19 @@ where
     )
 }
 
-/// Creates an [`ArrowArrayStream`] yielding a pre-materialized list of [`OwnedBatch`]es.
-pub fn stream_from_batches(
+/// Creates an [`ArrowArrayStream`] yielding a pre-materialized list of [`OwnedBatch`]es while
+/// preserving named timestamp timezones in `tz_table`.
+pub fn stream_from_batches_with_tz(
     names: Vec<String>,
     schema: Vec<LogicalType>,
     batches: Vec<OwnedBatch>,
+    tz_table: TimezoneTable,
 ) -> Result<ArrowArrayStream, ArrowFfiError> {
     spawn_stream(
         "stury-arrow-batches",
         names,
         schema,
-        TimezoneTable::new(),
+        tz_table,
         Arc::new(AtomicCancelToken::new()),
         move |sink, cancel| {
             for batch in batches {
@@ -708,4 +742,13 @@ pub fn stream_from_batches(
             Ok(())
         },
     )
+}
+
+/// Creates an [`ArrowArrayStream`] yielding a pre-materialized list of [`OwnedBatch`]es.
+pub fn stream_from_batches(
+    names: Vec<String>,
+    schema: Vec<LogicalType>,
+    batches: Vec<OwnedBatch>,
+) -> Result<ArrowArrayStream, ArrowFfiError> {
+    stream_from_batches_with_tz(names, schema, batches, TimezoneTable::new())
 }

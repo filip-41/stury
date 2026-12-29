@@ -1097,10 +1097,8 @@ mod tests {
 
     #[test]
     fn binary_window_output_does_not_append_newline() {
-        let out_path = std::env::temp_dir().join(format!(
-            "stury-window-cbor-{}.cbor",
-            std::process::id()
-        ));
+        let out_path =
+            std::env::temp_dir().join(format!("stury-window-cbor-{}.cbor", std::process::id()));
         let o = CliOptions {
             to: Some(OutputFormat::Format(F::Cbor)),
             output_file: Some(out_path.to_str().unwrap().to_owned()),

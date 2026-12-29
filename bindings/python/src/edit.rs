@@ -41,9 +41,12 @@ pub fn open_edit(
     format: Option<&str>,
 ) -> PyResult<EditSession> {
     let (bytes, fmt_opt) = (extract_bytes(data)?, format.map(str::to_owned));
-    let session = py.detach(move || {
-        stury::edit(&bytes, resolve_format(&bytes, fmt_opt.as_deref())?).map_err(stury_err)
-    })?;
+    let session = py
+        .detach(move || {
+            let fmt = resolve_format(&bytes, fmt_opt.as_deref())?;
+            Ok::<_, PyErr>(stury::edit(&bytes, fmt))
+        })?
+        .map_err(|e| stury_err(py, e))?;
     Ok(EditSession {
         inner: Mutex::new(Some(session)),
     })
@@ -149,12 +152,14 @@ pymethods_with_ctx!(closeable EditSession {
         verify: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let target_format = target_format.map(parse_format).transpose()?;
-        let out = py.detach(move || {
-            self.with_session(|sess| {
-                let opts = EditOptions { reflow, edit_anchors, verify, target_format, ..EditOptions::default() };
-                Ok(sess.commit(opts).map_err(|e| stury_err(stury::Error::from(e)))?.bytes)
-            })
-        })?;
+        let out = py
+            .detach(move || {
+                self.with_session(|sess| {
+                    let opts = EditOptions { reflow, edit_anchors, verify, target_format, ..EditOptions::default() };
+                    Ok(sess.commit(opts).map(|r| r.bytes).map_err(stury::Error::from))
+                })
+            })?
+            .map_err(|e| stury_err(py, e))?;
         Ok(PyBytes::new(py, &out))
     }
 });

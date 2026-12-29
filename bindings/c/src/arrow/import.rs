@@ -5,9 +5,9 @@ use std::ptr;
 use std::sync::Arc;
 
 use stury::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, OwnedBatch,
-    ScalarValue, StringView, TimeUnit, TimezoneTable, VARIANT_EMPTY_METADATA, ValidityBitmap,
-    VariantColumn, VariantMeta,
+    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
+    LogicalType, OwnedBatch, ScalarValue, StringView, TimeUnit, TimezoneTable,
+    VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantMeta,
 };
 
 use super::{ArrowArray, ArrowFfiError, ArrowSchema};
@@ -91,6 +91,7 @@ unsafe fn wrap_arrow_buf(
     ptr: *const u8,
     len: usize,
     owner: Option<&Arc<OwnedArrowArray>>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<BufferBacking<'static>, ArrowFfiError> {
     if let Some(arr_owner) = owner {
         let foreign = Arc::new(ForeignArrowBuf {
@@ -98,7 +99,7 @@ unsafe fn wrap_arrow_buf(
             len,
             _owner: Arc::clone(arr_owner),
         });
-        BufferBacking::from_foreign(foreign, None)
+        BufferBacking::from_foreign(foreign, budget)
             .ok_or_else(|| ArrowFfiError::Runtime("foreign buffer budget denied".into()))
     } else {
         // SAFETY: Caller guarantees `ptr` is valid for `len <= isize::MAX` readable bytes.
@@ -435,7 +436,7 @@ unsafe fn import_var_bytes(
     validity: Option<ValidityBitmap>,
     large: bool,
     utf8: bool,
-    owner: Option<&Arc<OwnedArrowArray>>,
+    ctx: &ImportCtx<'_>,
 ) -> Result<ColumnVector<'static>, ArrowFfiError> {
     let lt = if utf8 {
         LogicalType::Utf8
@@ -479,7 +480,7 @@ unsafe fn import_var_bytes(
         // SAFETY: `base_off <= isize::MAX` and buffer covers `base_off..total_end`.
         let start_ptr = unsafe { data_ptr.cast::<u8>().add(base_off) };
         // SAFETY: `start_ptr` covers `span_len <= isize::MAX` readable bytes.
-        Some(unsafe { wrap_arrow_buf(start_ptr, span_len, owner)? })
+        Some(unsafe { wrap_arrow_buf(start_ptr, span_len, ctx.owner, ctx.budget)? })
     };
     let payload: &[u8] = backing_opt.as_ref().map_or(&[], BufferBacking::as_slice);
 
@@ -534,6 +535,7 @@ unsafe fn import_view_bytes(
     validity: Option<ValidityBitmap>,
     utf8: bool,
     owner: Option<&Arc<OwnedArrowArray>>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<ColumnVector<'static>, ArrowFfiError> {
     let lt = if utf8 {
         LogicalType::Utf8
@@ -570,7 +572,7 @@ unsafe fn import_view_bytes(
                 }
                 check_byte_len(sz_u, "variadic_buffer")?;
                 // SAFETY: Non-NULL variadic buffer holds `sz_u <= isize::MAX` readable bytes.
-                unsafe { wrap_arrow_buf(bptr.cast::<u8>(), sz_u, owner)? }
+                unsafe { wrap_arrow_buf(bptr.cast::<u8>(), sz_u, owner, budget)? }
             };
             let _ = buffers.push(backing);
         }
@@ -641,6 +643,7 @@ unsafe fn import_view_bytes(
 struct ImportCtx<'a> {
     tz_table: &'a mut TimezoneTable,
     owner: Option<&'a Arc<OwnedArrowArray>>,
+    budget: Option<&'a Arc<dyn BudgetAccount>>,
     depth: usize,
 }
 
@@ -649,6 +652,7 @@ impl ImportCtx<'_> {
         ImportCtx {
             tz_table: self.tz_table,
             owner: self.owner,
+            budget: self.budget,
             depth: self.depth + 1,
         }
     }
@@ -982,17 +986,21 @@ unsafe fn import_leaf_column(
         "g" => import_prim!(f64, LogicalType::Float64, FlatF64, "f64"),
         "tdD" => import_prim!(i32, LogicalType::Date32, FlatI32, "date32"),
         // SAFETY: Variable-length / view arrays validated inside helpers.
-        "u" => unsafe { import_var_bytes(array, len, offset, validity, false, true, ctx.owner) },
+        "u" => unsafe { import_var_bytes(array, len, offset, validity, false, true, ctx) },
         // SAFETY: Same as above.
-        "U" => unsafe { import_var_bytes(array, len, offset, validity, true, true, ctx.owner) },
+        "U" => unsafe { import_var_bytes(array, len, offset, validity, true, true, ctx) },
         // SAFETY: Same as above.
-        "z" => unsafe { import_var_bytes(array, len, offset, validity, false, false, ctx.owner) },
+        "z" => unsafe { import_var_bytes(array, len, offset, validity, false, false, ctx) },
         // SAFETY: Same as above.
-        "Z" => unsafe { import_var_bytes(array, len, offset, validity, true, false, ctx.owner) },
+        "Z" => unsafe { import_var_bytes(array, len, offset, validity, true, false, ctx) },
         // SAFETY: Same as above.
-        "vu" => unsafe { import_view_bytes(array, len, offset, validity, true, ctx.owner) },
+        "vu" => unsafe {
+            import_view_bytes(array, len, offset, validity, true, ctx.owner, ctx.budget)
+        },
         // SAFETY: Same as above.
-        "vz" => unsafe { import_view_bytes(array, len, offset, validity, false, ctx.owner) },
+        "vz" => unsafe {
+            import_view_bytes(array, len, offset, validity, false, ctx.owner, ctx.budget)
+        },
         other if other.starts_with("d:") => {
             let (precision, scale) = parse_decimal_format(other)?;
             import_prim!(
@@ -1065,6 +1073,7 @@ pub unsafe fn import_column_with_tz(
     let mut ctx = ImportCtx {
         tz_table,
         owner: None,
+        budget: None,
         depth: 0,
     };
     // SAFETY: Forwarding caller's Arrow C Data invariants.
@@ -1088,6 +1097,7 @@ unsafe fn import_batch_inner(
     array: &ArrowArray,
     tz_table: &mut TimezoneTable,
     owner: Option<&Arc<OwnedArrowArray>>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<(Vec<String>, OwnedBatch), ArrowFfiError> {
     // SAFETY: Caller guarantees `schema.format` is a valid NUL-terminated C string.
     let fmt = unsafe { read_cstr(schema.format, "format")? };
@@ -1103,6 +1113,7 @@ unsafe fn import_batch_inner(
     let mut ctx = ImportCtx {
         tz_table,
         owner,
+        budget,
         depth: 0,
     };
     // SAFETY: Forwarding caller's Arrow C Data invariants.
@@ -1131,7 +1142,7 @@ pub unsafe fn import_batch_with_tz(
     tz_table: &mut TimezoneTable,
 ) -> Result<(Vec<String>, OwnedBatch), ArrowFfiError> {
     // SAFETY: Forwarding caller's Arrow C Data invariants.
-    unsafe { import_batch_inner(schema, array, tz_table, None) }
+    unsafe { import_batch_inner(schema, array, tz_table, None, None) }
 }
 
 /// Imports a top-level `"+s"` Struct `ArrowSchema` + `ArrowArray` without releasing them.
@@ -1144,6 +1155,33 @@ pub unsafe fn import_batch(
 ) -> Result<(Vec<String>, OwnedBatch), ArrowFfiError> {
     // SAFETY: Forwarding caller's Arrow C Data invariants.
     unsafe { import_batch_with_tz(schema, array, &mut TimezoneTable::new()) }
+}
+
+/// Borrows `schema` WITHOUT releasing it, consumes `*array` into an `Arc<OwnedArrowArray>`
+/// release guard shared by zero-copy [`BufferBacking::from_foreign`] string, binary, and view
+/// buffers (reserving bytes against `budget` when supplied), and always marks `*array` released
+/// (`release == NULL`).
+///
+/// # Safety
+/// `schema` must be a valid live `ArrowSchema`; `array` must be a valid non-NULL writable pointer
+/// to an `ArrowArray`.
+pub unsafe fn import_batch_consuming_array_with_tz(
+    schema: &ArrowSchema,
+    array: *mut ArrowArray,
+    tz_table: &mut TimezoneTable,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) -> Result<(Vec<String>, OwnedBatch), ArrowFfiError> {
+    if array.is_null() {
+        return Err(ArrowFfiError::InvalidArgument(
+            "NULL ArrowArray passed to import_batch_consuming_array_with_tz".into(),
+        ));
+    }
+    // SAFETY: Caller transfers ownership of `*array`; replacing with `empty()` marks it released.
+    let owned_arr = Arc::new(OwnedArrowArray(unsafe {
+        ptr::replace(array, ArrowArray::empty())
+    }));
+    // SAFETY: `schema` and `&owned_arr.0` are valid live Arrow C Data structures.
+    unsafe { import_batch_inner(schema, &owned_arr.0, tz_table, Some(&owned_arr), budget) }
 }
 
 /// Consuming zero-copy variant of [`import_batch_with_tz`]: transfers `*array` into an
@@ -1164,12 +1202,8 @@ pub unsafe fn import_batch_consuming_with_tz(
     }
     // SAFETY: Caller guarantees non-NULL `schema` is a valid mutable `ArrowSchema`.
     let _sg = ArrowSchemaGuard(unsafe { &mut *schema });
-    // SAFETY: Caller transfers ownership of `*array`; replacing with `empty()` marks it released.
-    let owned_arr = Arc::new(OwnedArrowArray(unsafe {
-        ptr::replace(array, ArrowArray::empty())
-    }));
-    // SAFETY: `_sg.0` and `&owned_arr.0` are valid Arrow C Data structures.
-    unsafe { import_batch_inner(_sg.0, &owned_arr.0, tz_table, Some(&owned_arr)) }
+    // SAFETY: `_sg.0` and `array` are valid Arrow C Data structures.
+    unsafe { import_batch_consuming_array_with_tz(_sg.0, array, tz_table, None) }
 }
 
 /// Consuming zero-copy variant of [`import_batch`].

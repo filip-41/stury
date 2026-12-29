@@ -368,9 +368,7 @@ fn generate_morsel(
     if cancelled.load(std::sync::atomic::Ordering::Acquire) || super::cancel::is_cancelled() {
         return Err(super::cancel::cancelled_error());
     }
-    let mut results = collected
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut results = collected.into_inner().unwrap_or_else(|e| e.into_inner());
     results.sort_unstable_by_key(|(lo, _)| *lo);
     let mut all_rows = Vec::with_capacity(count);
     let mut total_fb = 0u64;

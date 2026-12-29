@@ -48,6 +48,40 @@ impl Default for ArrowSchema {
     }
 }
 
+/// Runs `rel(ptr)` with `ptr.release` still intact (as required by the Arrow C Data/Stream spec,
+/// where every release callback checks `if release == NULL { return; }`), then unconditionally
+/// clears `*release_slot = None` when `rel` finishes or unwinds.
+#[inline]
+fn run_release_once<T>(
+    this: &mut T,
+    release_of: fn(&mut T) -> &mut Option<unsafe extern "C" fn(*mut T)>,
+) {
+    ffi_guard!(ret: (), {
+        let Some(rel) = *release_of(this) else {
+            return;
+        };
+        struct ClearOnDrop<T> {
+            ptr: *mut T,
+            release_of: fn(&mut T) -> &mut Option<unsafe extern "C" fn(*mut T)>,
+        }
+        impl<T> Drop for ClearOnDrop<T> {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr` remains uniquely borrowed by `run_release_once` for its
+                // entire scope, so clearing `release` after `rel` finishes or unwinds is sound.
+                unsafe { *(self.release_of)(&mut *self.ptr) = None };
+            }
+        }
+        let guard = ClearOnDrop {
+            ptr: this as *mut T,
+            release_of,
+        };
+        // SAFETY: Calling the producer-supplied `release` callback with a valid mutable pointer
+        // and non-NULL `release` field per the Arrow C Data / Stream Interface specification.
+        unsafe { rel(guard.ptr) };
+        drop(guard);
+    })
+}
+
 impl ArrowSchema {
     /// Returns a zeroed/released `ArrowSchema` (`release == None`).
     #[inline]
@@ -66,14 +100,9 @@ impl ArrowSchema {
         }
     }
 
-    /// Invokes `self.release` if present and marks the schema released.
+    /// Invokes `self.release` if present and marks the schema released afterward.
     pub fn release_in_place(&mut self) {
-        if let Some(rel) = self.release {
-            // SAFETY: Calling the producer-supplied `release` callback with a valid mutable
-            // pointer to this live `ArrowSchema` per the Arrow C Data Interface spec.
-            unsafe { rel(self as *mut Self) };
-            self.release = None;
-        }
+        run_release_once(self, |s| &mut s.release);
     }
 }
 
@@ -118,14 +147,9 @@ impl ArrowArray {
         }
     }
 
-    /// Invokes `self.release` if present and marks the array released.
+    /// Invokes `self.release` if present and marks the array released afterward.
     pub fn release_in_place(&mut self) {
-        if let Some(rel) = self.release {
-            // SAFETY: Calling the producer-supplied `release` callback with a valid mutable
-            // pointer to this live `ArrowArray` per the Arrow C Data Interface spec.
-            unsafe { rel(self as *mut Self) };
-            self.release = None;
-        }
+        run_release_once(self, |a| &mut a.release);
     }
 }
 
@@ -160,14 +184,9 @@ impl ArrowArrayStream {
         }
     }
 
-    /// Invokes `self.release` if present and marks the stream released.
+    /// Invokes `self.release` if present and marks the stream released afterward.
     pub fn release_in_place(&mut self) {
-        if let Some(rel) = self.release {
-            // SAFETY: Calling the producer-supplied `release` callback with a valid mutable
-            // pointer to this live `ArrowArrayStream` per the Arrow C Stream Interface spec.
-            unsafe { rel(self as *mut Self) };
-            self.release = None;
-        }
+        run_release_once(self, |s| &mut s.release);
     }
 }
 

@@ -46,7 +46,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "__columnar")]
 pub use backing::*;
 #[cfg(feature = "__columnar")]
-pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch};
+pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch, concat_batches};
 #[cfg(feature = "__columnar")]
 pub use bitmap::ValidityBitmap;
 #[cfg(feature = "__columnar")]

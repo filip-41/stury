@@ -434,12 +434,13 @@ pub struct Database {
 
 /// Opens (or creates when `create=True`) a `.dbsty/` directory database at `path`.
 #[pyfunction]
-#[pyo3(signature = (path, *, create=true, read_only=false))]
+#[pyo3(signature = (path, *, create=true, read_only=false, busy_timeout_ms=0))]
 pub fn open_db(
     py: Python<'_>,
     path: &Bound<'_, PyAny>,
     create: bool,
     read_only: bool,
+    busy_timeout_ms: u64,
 ) -> PyResult<Database> {
     let path_buf: PathBuf = path.extract()?;
     let engine = py.detach(move || {
@@ -448,10 +449,13 @@ pub fn open_db(
         }
         let vfs = Arc::new(OsStoreVfs::new(path_buf));
         if read_only {
-            DbEngine::open_read_only(vfs, DbOptions::read_only()).map_err(db_err)
+            let mut opts = DbOptions::read_only();
+            opts.busy_timeout_ms = busy_timeout_ms;
+            DbEngine::open_read_only(vfs, opts).map_err(db_err)
         } else {
             let mut opts = DbOptions::read_write();
             opts.create_if_missing = create;
+            opts.busy_timeout_ms = busy_timeout_ms;
             DbEngine::open(vfs, opts).map_err(db_err)
         }
     })?;
@@ -530,6 +534,11 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
         let eng = Arc::clone(&self.engine);
         let report = py.detach(move || eng.verify().map_err(db_err))?;
         verify_report_to_pydict(py, &report)
+    }
+
+    fn refresh(&self, py: Python<'_>) -> PyResult<bool> {
+        let eng = Arc::clone(&self.engine);
+        py.detach(move || eng.refresh().map_err(db_err))
     }
 
     #[pyo3(signature = (table, name, cols, *, kind="unique", weights=None))]

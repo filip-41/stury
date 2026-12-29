@@ -1,20 +1,25 @@
-//! Shared conversions between Python objects, raw byte buffers, formats, and `stury` values.
+//! Shared conversions between Python objects, raw byte buffers, formats, options, thread pools,
+//! and `stury` values.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PySequence,
+    PyString, PyTuple,
 };
-use stury::host::AtomicCancelToken;
-use stury::model::columnar::{ScalarValue, TimeUnit};
+use stury::formats::dispatch::{ProtoReadOptions, ReadOptions};
+use stury::host::{AtomicCancelToken, Executor, InlineExecutor, ThreadPoolExecutor};
+use stury::model::columnar::{ScalarValue, TimeUnit, TimezoneTable};
 use stury::model::write::{FactsPolicy, WriteOptions};
 use stury::{FormatId, ValueSpec};
 use stury_c::ops::scalar_to_json_bytes;
 
-use crate::error::{SturyError, SturySyntaxError, ffi_err};
+use crate::error::{
+    SturyError, SturyInvalidOptionError, SturySyntaxError, SturyUnsupportedError, ffi_err,
+};
 
 /// Polling interval used to check Python signals (Ctrl-C) during blocking Rust operations.
 pub const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -22,6 +27,112 @@ pub const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Input byte threshold above which non-query operations run on a cancellable worker thread so
 /// Ctrl-C interrupts large inputs within [`SIGNAL_POLL_INTERVAL`].
 const CANCELLABLE_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Immutable pinned Python `bytes` buffer safe to read zero-copy across `py.detach` and worker
+/// threads without copying.
+///
+/// The raw `(ptr, len)` span is captured while holding the GIL and remains valid for as long as
+/// `_inner` is alive because Python `bytes` objects are strictly immutable. PyO3 0.29 routes any
+/// off-thread `Py<PyBytes>::drop` through its deferred drop pool without requiring `Python::attach`.
+pub struct PinnedPyBytes {
+    _inner: Py<PyBytes>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `PyBytes` payload is immutable and `Py<PyBytes>` is `Send + Sync`.
+unsafe impl Send for PinnedPyBytes {}
+// SAFETY: Shared immutable byte reads across threads are sound.
+unsafe impl Sync for PinnedPyBytes {}
+
+impl PinnedPyBytes {
+    pub fn new(bytes: &Bound<'_, PyBytes>) -> Self {
+        let slice = bytes.as_bytes();
+        Self {
+            _inner: bytes.clone().unbind(),
+            ptr: slice.as_ptr(),
+            len: slice.len(),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `self._inner` keeps the immutable `PyBytes` allocation alive.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+/// Zero-copy input buffer for immutable `bytes`, or upfront owned copy for `bytearray`,
+/// `memoryview`, and UTF-8 `str`.
+pub enum InputBytes {
+    Pinned(PinnedPyBytes),
+    Owned(Vec<u8>),
+}
+
+impl InputBytes {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned(p) => p.as_slice(),
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// Caller-owned reusable scoped thread pool (`ThreadPool(max_workers=None)`).
+///
+/// Zero global pools are created; pass an instance explicitly via `executor=` to parallel paths.
+#[pyclass(frozen, module = "stury")]
+pub struct ThreadPool {
+    inner: Arc<ThreadPoolExecutor>,
+}
+
+#[pymethods]
+impl ThreadPool {
+    #[new]
+    #[pyo3(signature = (max_workers=None))]
+    fn new(max_workers: Option<usize>) -> PyResult<Self> {
+        let exec = match max_workers {
+            Some(0) => {
+                return Err(PyValueError::new_err("max_workers must be >= 1 (got 0)"));
+            }
+            Some(n) => ThreadPoolExecutor::new(n),
+            None => ThreadPoolExecutor::available(),
+        };
+        Ok(Self {
+            inner: Arc::new(exec),
+        })
+    }
+
+    #[getter]
+    fn max_workers(&self) -> usize {
+        self.inner.parallelism()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ThreadPool(max_workers={})", self.inner.parallelism())
+    }
+}
+
+impl ThreadPool {
+    pub fn executor_arc(&self) -> Arc<ThreadPoolExecutor> {
+        Arc::clone(&self.inner)
+    }
+}
+
+/// Resolves an optional Python [`ThreadPool`] into an owned `Option<Arc<ThreadPoolExecutor>>`.
+pub fn opt_executor(pool: Option<&ThreadPool>) -> Option<Arc<ThreadPoolExecutor>> {
+    pool.map(ThreadPool::executor_arc)
+}
 
 /// Runs `work` off-GIL with periodic `py.check_signals()` polling and an [`AtomicCancelToken`].
 pub fn run_cancellable<T: Send + 'static>(
@@ -90,7 +201,8 @@ pub fn run_detach_or_cancellable<T: Send + 'static>(
     res
 }
 
-/// Extracts an owned byte vector from Python `bytes`, `bytearray`, `memoryview`, or `str` (UTF-8).
+/// Extracts an owned byte vector explicitly from `bytes`, `str` (UTF-8), `bytearray`, or
+/// `memoryview` (copying mutable buffers upfront — never duck-typing `.tobytes()`).
 pub fn extract_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(b.as_bytes().to_vec());
@@ -101,9 +213,11 @@ pub fn extract_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(ba) = obj.cast::<PyByteArray>() {
         return Ok(ba.to_vec());
     }
-    if let Ok(mv) = obj.call_method0("tobytes")
-        && let Ok(b) = mv.cast::<PyBytes>()
-    {
+    if obj.is_instance_of::<PyMemoryView>() {
+        // Strict `PyMemoryView` check avoids duck-typing `.tobytes()` on arbitrary objects while
+        // remaining compatible with `abi3-py39` (where `pyo3::buffer` is gated to `Py_3_11+`).
+        let mv = obj.call_method0("tobytes")?;
+        let b = mv.cast::<PyBytes>()?;
         return Ok(b.as_bytes().to_vec());
     }
     Err(PyTypeError::new_err(
@@ -111,9 +225,29 @@ pub fn extract_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     ))
 }
 
+/// Extracts a zero-copy [`InputBytes::Pinned`] for immutable `bytes`, or copies upfront for
+/// `str` (UTF-8), `bytearray`, and `memoryview` (preventing data races across `py.detach` on
+/// free-threaded Python `3.13t`/`3.14t`).
+pub fn extract_input_bytes(obj: &Bound<'_, PyAny>) -> PyResult<InputBytes> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        return Ok(InputBytes::Pinned(PinnedPyBytes::new(b)));
+    }
+    Ok(InputBytes::Owned(extract_bytes(obj)?))
+}
+
+/// Returns an `&dyn Executor` borrowing `exec` when present or [`InlineExecutor`] otherwise.
+#[inline]
+pub fn as_executor(exec: Option<&Arc<ThreadPoolExecutor>>) -> &dyn Executor {
+    match exec {
+        Some(e) => e.as_ref(),
+        None => &InlineExecutor,
+    }
+}
+
 /// Parses an explicit format name (e.g. `"json"`, `"parquet"`, `"ndjson"`, `"arrow"`).
 pub fn parse_format(name: &str) -> PyResult<FormatId> {
-    FormatId::from_name(name).ok_or_else(|| SturyError::new_err(format!("unknown format `{name}`")))
+    FormatId::from_name(name)
+        .ok_or_else(|| SturyUnsupportedError::new_err(format!("unknown format `{name}`")))
 }
 
 /// Resolves an optional format name, sniffing `bytes` when `format` is `None`.
@@ -122,8 +256,115 @@ pub fn resolve_format(bytes: &[u8], format: Option<&str>) -> PyResult<FormatId> 
         Some(name) => parse_format(name),
         None => stury::sniff(bytes)
             .format
-            .ok_or_else(|| SturyError::new_err("could not auto-detect input format")),
+            .ok_or_else(|| SturyUnsupportedError::new_err("could not auto-detect input format")),
     }
+}
+
+/// Parses an optional Python `options: dict[str, Any]` into [`ReadOptions`], rejecting unknown
+/// keys with [`SturyInvalidOptionError`].
+pub fn parse_read_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<ReadOptions> {
+    let mut ro = ReadOptions::default();
+    let Some(dict) = options else {
+        return Ok(ro);
+    };
+    let mut proto_schema: Option<String> = None;
+    let mut proto_message: Option<String> = None;
+
+    for (k_any, v) in dict.iter() {
+        let key: String = k_any
+            .extract()
+            .map_err(|_| SturyInvalidOptionError::new_err("read option keys must be strings"))?;
+        match key.as_str() {
+            "encoding" | "encoding_lossy" => {
+                return Err(SturyUnsupportedError::new_err(format!(
+                    "read option `{key}` is not supported yet"
+                )));
+            }
+            "proto_schema" | "proto_message" | "table" | "sheet" | "delimiter" | "has_header"
+            | "duplicates"
+                if v.is_none() => {}
+            "proto_schema" => {
+                proto_schema = Some(v.extract::<String>().map_err(|_| {
+                    SturyInvalidOptionError::new_err("'proto_schema' must be a str")
+                })?);
+            }
+            "proto_message" => {
+                proto_message = Some(v.extract::<String>().map_err(|_| {
+                    SturyInvalidOptionError::new_err("'proto_message' must be a str")
+                })?);
+            }
+            "table" | "sheet" => {
+                let s = if let Ok(st) = v.extract::<String>() {
+                    st
+                } else if v.is_instance_of::<PyBool>() {
+                    return Err(SturyInvalidOptionError::new_err(format!(
+                        "'{key}' must be a str or non-negative int (not bool)"
+                    )));
+                } else if let Ok(idx) = v.extract::<usize>() {
+                    idx.to_string()
+                } else {
+                    return Err(SturyInvalidOptionError::new_err(format!(
+                        "'{key}' must be a str or non-negative int"
+                    )));
+                };
+                ro.sheet = Some(s);
+            }
+            "delimiter" => {
+                let s: String = v.extract().map_err(|_| {
+                    SturyInvalidOptionError::new_err("'delimiter' must be a 1-byte str")
+                })?;
+                if s.len() != 1 {
+                    return Err(SturyInvalidOptionError::new_err(
+                        "'delimiter' must be a single ASCII byte",
+                    ));
+                }
+                ro.delimiter = Some(s.as_bytes()[0]);
+            }
+            "has_header" => {
+                if !v.is_instance_of::<PyBool>() {
+                    return Err(SturyInvalidOptionError::new_err(
+                        "'has_header' must be a bool",
+                    ));
+                }
+                ro.csv_header = Some(v.extract::<bool>()?);
+            }
+            "duplicates" => {
+                let mode: String = v
+                    .extract()
+                    .map_err(|_| SturyInvalidOptionError::new_err("'duplicates' must be a str"))?;
+                ro.duplicates = Some(match mode.to_ascii_lowercase().as_str() {
+                    "last" => 0,
+                    "first" => 1,
+                    "refuse" => 2,
+                    "all" => 3,
+                    other => {
+                        return Err(SturyInvalidOptionError::new_err(format!(
+                            "invalid 'duplicates' value `{other}` (expected 'last', 'first', 'refuse', or 'all')"
+                        )));
+                    }
+                });
+            }
+            other => {
+                return Err(SturyInvalidOptionError::new_err(format!(
+                    "unknown read option `{other}`"
+                )));
+            }
+        }
+    }
+
+    if let Some(schema) = proto_schema {
+        ro.proto = Some(Box::new(ProtoReadOptions {
+            schema,
+            message: proto_message,
+            imports: Vec::new(),
+            parsed: None,
+        }));
+    } else if proto_message.is_some() {
+        return Err(SturyInvalidOptionError::new_err(
+            "'proto_message' requires 'proto_schema'",
+        ));
+    }
+    Ok(ro)
 }
 
 /// Builds [`WriteOptions`] from Python keyword flags.
@@ -149,14 +390,14 @@ pub fn make_write_options(
 }
 
 /// Formats an unscaled `Decimal128` as a decimal string for `decimal.Decimal`.
-fn format_decimal(value: i128, scale: i8) -> String {
+pub(crate) fn format_decimal(value: i128, scale: i8) -> String {
     if scale == 0 {
         return value.to_string();
     }
     let neg = value < 0;
     let abs = value.unsigned_abs().to_string();
     if scale < 0 {
-        let zeros = "0".repeat((-scale) as usize);
+        let zeros = "0".repeat(scale.unsigned_abs() as usize);
         return if neg {
             format!("-{abs}{zeros}")
         } else {
@@ -173,8 +414,13 @@ fn format_decimal(value: i128, scale: i8) -> String {
     if neg { format!("-{body}") } else { body }
 }
 
-/// Converts a [`ScalarValue`] into a native Python object.
-pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
+/// Converts a [`ScalarValue`] into a native Python object, resolving named non-UTC timestamp
+/// timezones via `tz_table` / `zoneinfo.ZoneInfo` when available.
+pub fn scalar_to_py_with_tz(
+    py: Python<'_>,
+    val: &ScalarValue,
+    tz_table: Option<&TimezoneTable>,
+) -> PyResult<Py<PyAny>> {
     match val {
         ScalarValue::Null | ScalarValue::Absent => Ok(py.None()),
         ScalarValue::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any().unbind()),
@@ -198,14 +444,7 @@ pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
         }
         ScalarValue::Timestamp64 { ticks, unit, tz_id } => {
             let dt = py.import("datetime")?;
-            let tz = if *tz_id != 0 {
-                dt.getattr("timezone")?.getattr("utc")?
-            } else {
-                py.None().into_bound(py)
-            };
-            let epoch = dt
-                .getattr("datetime")?
-                .call1((1970, 1, 1, 0, 0, 0, 0, tz))?;
+            let utc = dt.getattr("timezone")?.getattr("utc")?;
             let us: i128 = match unit {
                 TimeUnit::Second => i128::from(*ticks) * 1_000_000,
                 TimeUnit::Millisecond => i128::from(*ticks) * 1_000,
@@ -217,7 +456,31 @@ pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
             let secs = rem_us / 1_000_000;
             let micros = rem_us % 1_000_000;
             let delta = dt.getattr("timedelta")?.call1((days, secs, micros))?;
-            Ok(epoch.call_method1("__add__", (delta,))?.unbind())
+            let epoch_tz = if *tz_id == TimezoneTable::NAIVE {
+                py.None().into_bound(py)
+            } else {
+                utc.clone()
+            };
+            let epoch = dt
+                .getattr("datetime")?
+                .call1((1970, 1, 1, 0, 0, 0, 0, epoch_tz))?;
+            let base = epoch.call_method1("__add__", (delta,))?;
+            if *tz_id >= 2
+                && let Some(tz_name) = tz_table.and_then(|t| t.resolve(*tz_id))
+                && tz_name != "UTC"
+            {
+                if let Some(offset_secs) = parse_fixed_offset_secs(tz_name) {
+                    let off_td = dt.getattr("timedelta")?.call1((0, offset_secs))?;
+                    let tz_obj = dt.getattr("timezone")?.call1((off_td,))?;
+                    return Ok(base.call_method1("astimezone", (tz_obj,))?.unbind());
+                }
+                let zi = py
+                    .import("zoneinfo")?
+                    .getattr("ZoneInfo")?
+                    .call1((tz_name,))?;
+                return Ok(base.call_method1("astimezone", (zi,))?.unbind());
+            }
+            Ok(base.unbind())
         }
         ScalarValue::Variant(_) => {
             let json_bytes = scalar_to_json_bytes(val).map_err(ffi_err)?;
@@ -229,19 +492,52 @@ pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
         ScalarValue::Struct(fields) => {
             let dict = PyDict::new(py);
             for (k, v) in fields {
-                dict.set_item(k.as_ref(), scalar_to_py(py, v)?)?;
+                dict.set_item(k.as_ref(), scalar_to_py_with_tz(py, v, tz_table)?)?;
             }
             Ok(dict.into_any().unbind())
         }
         ScalarValue::List(items) => {
             let list = PyList::empty(py);
             for item in items {
-                list.append(scalar_to_py(py, item)?)?;
+                list.append(scalar_to_py_with_tz(py, item, tz_table)?)?;
             }
             Ok(list.into_any().unbind())
         }
         _ => Ok(py.None()),
     }
+}
+
+/// Parses fixed-offset Arrow timezone strings (`+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`) into seconds.
+pub(crate) fn parse_fixed_offset_secs(tz: &str) -> Option<i32> {
+    if !tz.is_ascii() {
+        return None;
+    }
+    let bytes = tz.as_bytes();
+    let sign = match *bytes.first()? {
+        b'+' => 1i32,
+        b'-' => -1i32,
+        _ => return None,
+    };
+    let rest = &tz[1..];
+    let (hh, mm) = match rest.len() {
+        5 if rest.as_bytes()[2] == b':' => (&rest[..2], &rest[3..5]),
+        4 => (&rest[..2], &rest[2..4]),
+        _ => return None,
+    };
+    if !hh.bytes().all(|b| b.is_ascii_digit()) || !mm.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h: i32 = hh.parse().ok()?;
+    let m: i32 = mm.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60))
+}
+
+/// Converts a [`ScalarValue`] into a native Python object (using UTC for timezone-aware values).
+pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
+    scalar_to_py_with_tz(py, val, None)
 }
 
 fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
@@ -250,23 +546,48 @@ fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
             "non-finite decimal.Decimal cannot be converted to Decimal128",
         ));
     }
-    let formatted: String = obj.call_method1("__format__", ("f",))?.extract()?;
-    let (neg, rest) = match formatted.strip_prefix('-') {
+    let s: String = obj.str()?.extract()?;
+    let (neg, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
-        None => (false, formatted.as_str()),
+        None => (false, s.strip_prefix('+').unwrap_or(s.as_str())),
     };
-    let (digits, scale_usize) = match rest.split_once('.') {
-        Some((int_part, frac_part)) => (format!("{int_part}{frac_part}"), frac_part.len()),
-        None => (rest.to_owned(), 0usize),
+    let (mant, exp) = match rest.find(['e', 'E']) {
+        Some(idx) => {
+            let e: i64 = rest[idx + 1..]
+                .parse()
+                .map_err(|_| SturyError::new_err("decimal.Decimal exponent out of range"))?;
+            (&rest[..idx], e)
+        }
+        None => (rest, 0i64),
     };
-    let scale = i8::try_from(scale_usize)
-        .map_err(|_| SturyError::new_err("decimal.Decimal scale exceeds i8 range"))?;
-    let abs_val: i128 = digits
-        .parse()
-        .map_err(|_| SturyError::new_err("decimal.Decimal exceeds 128-bit integer range"))?;
+    let (int_part, frac_part) = match mant.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mant, ""),
+    };
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed = digits.trim_start_matches('0');
+    let sig_digits = trimmed.len();
+    if sig_digits > 38 {
+        return Err(SturyError::new_err(
+            "decimal.Decimal exceeds 38-digit precision",
+        ));
+    }
+    let scale_i64 = (frac_part.len() as i64)
+        .checked_sub(exp)
+        .filter(|&sc| (-38..=38).contains(&sc))
+        .ok_or_else(|| SturyError::new_err("decimal.Decimal scale exceeds [-38, 38] range"))?;
+    let scale = scale_i64 as i8;
+    let abs_val: i128 = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed
+            .parse()
+            .map_err(|_| SturyError::new_err("decimal.Decimal exceeds 128-bit integer range"))?
+    };
     let value = if neg { -abs_val } else { abs_val };
-    let sig_digits = digits.trim_start_matches('0').len().max(1);
-    let precision = sig_digits.max(scale_usize).min(38) as u8;
+    let precision = sig_digits.max(1).max(scale.max(0) as usize).min(38) as u8;
     Ok(ScalarValue::Decimal128 {
         value,
         precision,

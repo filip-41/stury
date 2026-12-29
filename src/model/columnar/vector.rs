@@ -558,6 +558,7 @@ impl<'src> ColumnVector<'src> {
     }
 
     /// Returns this dictionary value table's immutable identity token, if sealed.
+    #[allow(dead_code)]
     #[inline(always)]
     #[must_use]
     pub(crate) fn dict_identity(&self) -> Option<&Arc<()>> {
@@ -577,6 +578,7 @@ impl<'src> ColumnVector<'src> {
 
     /// Converts an immutable sealed dictionary table into an owned `'static` `Arc` preserving its
     /// identity token so downstream operators reuse cross-batch caches across lifetime boundaries.
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn clone_to_owned_dict_arc(&self) -> Arc<ColumnVector<'static>> {
         if let Some(arc) = self.upgrade_static_dict_arc() {
@@ -991,6 +993,7 @@ impl<'src> ColumnVector<'src> {
 
     /// Clears all row data while preserving allocated `Vec` capacities and keeping shared
     /// `Arc<ColumnVector>` dictionary value tables intact for cursor reuse.
+    #[allow(dead_code)]
     pub(crate) fn clear_for_reuse_keep_shared_dicts(&mut self) {
         self.clear_for_reuse_inner(true);
     }
@@ -1560,6 +1563,7 @@ impl ColumnVector<'static> {
     /// Seals an immutable `'static` dictionary value table into a shared `Arc` stamped with a
     /// unique identity token and weak self-reference so `into_owned` and indexed gathers upgrade
     /// to the canonical `Arc<ColumnVector<'static>>` in O(1) without cloning buffers or views.
+    #[allow(dead_code)]
     #[inline]
     #[must_use]
     pub(crate) fn seal_dict_arc(mut self) -> Arc<Self> {
@@ -1575,6 +1579,7 @@ impl ColumnVector<'static> {
     /// Seals a `'static` dictionary value table with an identity token only (no weak self-ref)
     /// so single-owner `Arc::make_mut` callers (such as Arrow IPC delta dictionaries) can still
     /// mutate in place when `strong_count == 1`.
+    #[allow(dead_code)]
     #[inline]
     #[must_use]
     pub(crate) fn seal_mutable_dict_arc(mut self) -> Arc<Self> {

@@ -12,8 +12,7 @@ use crate::host::CancelToken;
 use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    OwnedBatch, ScalarValue, StringView, ValidityBitmap, coerce_scalar_to_type,
-    widen_logical_type,
+    OwnedBatch, ScalarValue, StringView, ValidityBitmap, coerce_scalar_to_type, widen_logical_type,
 };
 use crate::model::{
     DemandSink, NodeKind as NK, NodeRole, SinkAction, SourceError, SourceErrorKind, node_flags,
@@ -771,8 +770,10 @@ pub fn read_logfmt_table_batches(
                     return false;
                 };
                 columns.push(cv);
-                self.cols
-                    .push(new_adaptive_for_type(&self.schema[ci], self.has_gt_2p53[ci]));
+                self.cols.push(new_adaptive_for_type(
+                    &self.schema[ci],
+                    self.has_gt_2p53[ci],
+                ));
             }
             self.batches.push(OwnedBatch {
                 columns,
@@ -1086,14 +1087,20 @@ mod tests {
         buf.extend_from_slice(b"k=last n=1.5 extra=ok\n");
         let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
         assert_eq!(res.batches.len(), 2);
-        assert_eq!(res.schema, vec![LogicalType::Utf8, LogicalType::Variant, LogicalType::Utf8]);
+        assert_eq!(
+            res.schema,
+            vec![LogicalType::Utf8, LogicalType::Variant, LogicalType::Utf8]
+        );
         assert_eq!(res.batches[0].columns.len(), 3);
         assert_eq!(res.batches[0].columns[1].logical_type, LogicalType::Variant);
         assert_eq!(
             res.batches[0].columns[1].slice_row_typed_scalar(0),
             ScalarValue::Int64(9_007_199_254_740_993)
         );
-        assert_eq!(res.batches[0].columns[2].slice_row_typed_scalar(0), ScalarValue::Null);
+        assert_eq!(
+            res.batches[0].columns[2].slice_row_typed_scalar(0),
+            ScalarValue::Null
+        );
         assert_eq!(
             res.batches[1].columns[2].slice_row_typed_scalar(0),
             ScalarValue::Utf8(String::from("ok"))

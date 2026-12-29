@@ -8,7 +8,7 @@ use stury::ops::schema::{EmptyResolver, SchemaDialect, SchemaDoc, SchemaLoadOpti
 use stury_c::schema::{check_schema_doc, infer_schema_doc};
 
 use crate::convert::{extract_bytes, resolve_format, run_detach_or_cancellable};
-use crate::error::{SturyError, SturySchemaError, ffi_err, stury_err};
+use crate::error::{SturyError, ffi_err, stury_err, validation_err};
 
 type Finding = (String, String, String);
 
@@ -90,16 +90,20 @@ pub fn compile_schema(
 ) -> PyResult<Schema> {
     let bytes = extract_bytes(src)?;
     let fmt_opt = format.map(str::to_owned);
-    let doc = py.detach(move || {
-        let dialect = resolve_dialect(&bytes, fmt_opt.as_deref())?;
-        load_schema(
-            &bytes,
-            dialect,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-        )
-        .map_err(|e| stury_err(stury::Error::from(e)))
-    })?;
+    let doc = py
+        .detach(move || {
+            let dialect = resolve_dialect(&bytes, fmt_opt.as_deref())?;
+            Ok::<_, PyErr>(
+                load_schema(
+                    &bytes,
+                    dialect,
+                    &SchemaLoadOptions::default(),
+                    &EmptyResolver,
+                )
+                .map_err(stury::Error::from),
+            )
+        })?
+        .map_err(|e| stury_err(py, e))?;
     Ok(Schema { doc: Arc::new(doc) })
 }
 
@@ -127,7 +131,7 @@ impl Schema {
                 || String::from("schema validation failed"),
                 |(_, _, m)| m.clone(),
             );
-            return Err(SturySchemaError::new_err(msg));
+            return Err(validation_err(py, msg, &findings));
         }
         Ok(ValidationResult { valid, findings })
     }
