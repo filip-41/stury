@@ -13,6 +13,8 @@ pub use graph::{PipelineGraph, PipelineStage};
 pub(crate) use ops::FilterOp;
 pub use ops::{OpFactory, OpStatus, ProjectOp, PushOperator, VmPushOp};
 pub use sinks::{LimitSink, PipelineSink, Sink, SinkContext, WorkerSink, WriterBatchSink};
+#[cfg(test)]
+pub(crate) use spool::SpoolBatchSink;
 pub use spool::{ArtifactStore, BatchSink, StageArtifact};
 pub(crate) use spool::{
     BatchSpool, CollectBatchSink, LockedSeqSink, SharedSeqSink, take_to_owned_batch,
@@ -975,5 +977,343 @@ mod tests {
         assert!(spool.is_spilled() && spilled.load(Ordering::Relaxed) > 0);
         drop(spool);
         assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn sink_topk_single_worker_finalize_reuses_worker_collector_over_half_budget() {
+        // 8 Int64 columns (64 B/row + 4 B heap = 68 B/row) with limit = 64 -> 4,352 B in worker 0,
+        // exceeding 50% of the 6 KiB budget so cloning into a fresh merged collector would OOM.
+        let ncols = 8usize;
+        let nrows = 96usize;
+        let k = 64usize;
+        let schema = vec![LogicalType::Int64; ncols];
+        let mut batch = VectorBatch::new_with_schema(&schema, nrows);
+        for (c, col) in batch.columns.iter_mut().enumerate() {
+            if let ColumnData::FlatI64(v) = &mut col.data {
+                for r in 0..nrows {
+                    let key = (nrows - 1 - r) as i64;
+                    v.push(if c == 0 { key } else { key * 10 + c as i64 });
+                }
+            }
+        }
+        batch.raw_len = nrows;
+        let batches = [batch];
+        let src = BatchSliceSource::from_batches(&batches);
+
+        let budget_limit = 6 * 1024usize;
+        let expected_worker_bytes = k * (ncols * 8 + 4);
+        assert!(expected_worker_bytes > budget_limit / 2);
+        assert!(expected_worker_bytes * 2 > budget_limit);
+
+        let pool = Arc::new(BudgetPool::new(budget_limit, None));
+        let graph = PipelineGraph::new()
+            .with_budget(Arc::clone(&pool))
+            .with_sink(Sink::TopK {
+                keys: vec![SortKey::asc(0)],
+                limit: k,
+            });
+        let (out, _) = graph
+            .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
+            .unwrap();
+        assert!(pool.peak() > budget_limit / 2);
+        assert!(pool.peak() <= budget_limit);
+        assert_eq!(pool.used(), 0);
+
+        let got: Vec<(i64, i64)> = out
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                    ) {
+                        (ScalarValue::Int64(k0), ScalarValue::Int64(v1)) => (k0, v1),
+                        other => panic!("unexpected row {other:?}"),
+                    }
+                })
+            })
+            .collect();
+        let want: Vec<(i64, i64)> = (0..k as i64).map(|i| (i, i * 10 + 1)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn sink_topk_multi_worker_finalize_empty_worker0_and_largest_base_over_half_budget() {
+        use crate::engine::StageCancel;
+        use crate::ir::CmpMode;
+
+        let ncols = 8usize;
+        let nrows = 96usize;
+        let k = 64usize;
+        let schema = vec![LogicalType::Int64; ncols];
+        let make_batch = |keys_in: &[i64]| -> VectorBatch<'static> {
+            let mut batch = VectorBatch::new_with_schema(&schema, keys_in.len());
+            for (c, col) in batch.columns.iter_mut().enumerate() {
+                if let ColumnData::FlatI64(v) = &mut col.data {
+                    for &key in keys_in {
+                        v.push(if c == 0 { key } else { key * 10 + c as i64 });
+                    }
+                }
+            }
+            batch.raw_len = keys_in.len();
+            batch
+        };
+
+        let budget_limit = 6 * 1024usize;
+        let expected_worker_bytes = k * (ncols * 8 + 4);
+        assert!(expected_worker_bytes > budget_limit / 2);
+        assert!(expected_worker_bytes * 2 > budget_limit);
+
+        let sink = Sink::TopK {
+            keys: vec![SortKey::asc(0)],
+            limit: k,
+        };
+        let big_keys: Vec<i64> = (0..nrows as i64).rev().collect();
+        let big_batch = make_batch(&big_keys);
+
+        // 1. Worker 0 is empty while worker 1 holds >50% of the tight budget:
+        //    `finalize` picks the largest worker as base and succeeds with zero OOM.
+        {
+            let pool = Arc::new(BudgetPool::new(budget_limit, None));
+            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
+            let spilled = AtomicU64::new(0);
+            let cancel = StageCancel::new();
+            let ctx = SinkContext {
+                cmp_mode: CmpMode::Sql3vl,
+                hash_seed: 0,
+                workers: 2,
+                budget: &pool,
+                budget_acct: &acct,
+                spilled_bytes: &spilled,
+                stage_cancel: &cancel,
+            };
+            let w0 = sink.new_worker(&schema, &ctx).unwrap();
+            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
+            w1.consume_borrowed(&big_batch, &ctx).unwrap();
+            let mut out = CollectBatchSink::new();
+            sink.finalize(
+                vec![w0, w1],
+                &schema,
+                &ctx,
+                &InlineExecutor,
+                &NeverCancel,
+                &mut out,
+            )
+            .unwrap();
+            assert!(pool.peak() > budget_limit / 2);
+            assert!(pool.peak() <= budget_limit);
+            assert_eq!(pool.used(), 0);
+            let got: Vec<(i64, i64)> = out
+                .batches()
+                .iter()
+                .flat_map(|b| {
+                    (0..b.len()).map(|r| {
+                        match (
+                            b.columns[0].slice_row_scalar(r),
+                            b.columns[1].slice_row_scalar(r),
+                        ) {
+                            (ScalarValue::Int64(k0), ScalarValue::Int64(v1)) => (k0, v1),
+                            other => panic!("unexpected row {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            let want: Vec<(i64, i64)> = (0..k as i64).map(|i| (i, i * 10 + 1)).collect();
+            assert_eq!(got, want);
+        }
+
+        // 2. Worker 0 has a small non-empty heap (2 rows) while worker 1 holds >50% of budget
+        //    and worker 2 is empty: selecting worker 1 as base avoids copying >50% into worker 0.
+        {
+            let pool = Arc::new(BudgetPool::new(budget_limit, None));
+            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
+            let spilled = AtomicU64::new(0);
+            let cancel = StageCancel::new();
+            let ctx = SinkContext {
+                cmp_mode: CmpMode::Sql3vl,
+                hash_seed: 0,
+                workers: 3,
+                budget: &pool,
+                budget_acct: &acct,
+                spilled_bytes: &spilled,
+                stage_cancel: &cancel,
+            };
+            let small_batch = make_batch(&[-2, -1]);
+            let mut w0 = sink.new_worker(&schema, &ctx).unwrap();
+            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
+            let w2 = sink.new_worker(&schema, &ctx).unwrap();
+            w0.consume_borrowed(&small_batch, &ctx).unwrap();
+            w1.consume_borrowed(&big_batch, &ctx).unwrap();
+            let mut out = CollectBatchSink::new();
+            sink.finalize(
+                vec![w0, w1, w2],
+                &schema,
+                &ctx,
+                &InlineExecutor,
+                &NeverCancel,
+                &mut out,
+            )
+            .unwrap();
+            assert!(pool.peak() > budget_limit / 2);
+            assert!(pool.peak() <= budget_limit);
+            assert_eq!(pool.used(), 0);
+            let got: Vec<(i64, i64)> = out
+                .batches()
+                .iter()
+                .flat_map(|b| {
+                    (0..b.len()).map(|r| {
+                        match (
+                            b.columns[0].slice_row_scalar(r),
+                            b.columns[1].slice_row_scalar(r),
+                        ) {
+                            (ScalarValue::Int64(k0), ScalarValue::Int64(v1)) => (k0, v1),
+                            other => panic!("unexpected row {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            let want: Vec<(i64, i64)> = (-2..(k as i64 - 2)).map(|i| (i, i * 10 + 1)).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn sink_topk_finalize_shrinks_source_slack_under_tight_budget() {
+        use crate::engine::StageCancel;
+        use crate::ir::CmpMode;
+
+        // 32 Int64 columns -> 260 B/row (256 B cols + 4 B heap slot).
+        let ncols = 32usize;
+        let schema = vec![LogicalType::Int64; ncols];
+        let make_batch = |start: i64, count: usize| -> VectorBatch<'static> {
+            let mut batch = VectorBatch::new_with_schema(&schema, count);
+            for (c, col) in batch.columns.iter_mut().enumerate() {
+                if let ColumnData::FlatI64(v) = &mut col.data {
+                    for r in 0..count {
+                        let key = start + (count - 1 - r) as i64;
+                        v.push(if c == 0 { key } else { key + c as i64 });
+                    }
+                }
+            }
+            batch.raw_len = count;
+            batch
+        };
+
+        // 1. Two workers under a 160 KiB tight budget (`chunk_size = limit / 8 = 20 KiB`):
+        //    worker 0 holds 236 rows (61,360 B, reserved 60 KiB, slack 80 B);
+        //    worker 1 holds 170 rows (44,200 B, reserved 60 KiB, slack 17,240 B).
+        //    Unreserved headroom is 40 KiB (40,960 B) while worker 0 needs 44,120 B beyond its
+        //    slack; shrinking worker 1's slack before merging makes `finalize` succeed cleanly.
+        {
+            let limit = 160 * 1024usize;
+            let sink = Sink::TopK {
+                keys: vec![SortKey::asc(0)],
+                limit: 500,
+            };
+            let pool = Arc::new(BudgetPool::new(limit, None));
+            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
+            let spilled = AtomicU64::new(0);
+            let cancel = StageCancel::new();
+            let ctx = SinkContext {
+                cmp_mode: CmpMode::Sql3vl,
+                hash_seed: 0,
+                workers: 2,
+                budget: &pool,
+                budget_acct: &acct,
+                spilled_bytes: &spilled,
+                stage_cancel: &cancel,
+            };
+            let mut w0 = sink.new_worker(&schema, &ctx).unwrap();
+            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
+            w0.consume_borrowed(&make_batch(1000, 236), &ctx).unwrap();
+            w1.consume_borrowed(&make_batch(0, 170), &ctx).unwrap();
+            assert_eq!(pool.used(), 120 * 1024);
+
+            let mut out = CollectBatchSink::new();
+            sink.finalize(
+                vec![w0, w1],
+                &schema,
+                &ctx,
+                &InlineExecutor,
+                &NeverCancel,
+                &mut out,
+            )
+            .unwrap();
+            assert!(pool.peak() <= limit);
+            assert_eq!(pool.used(), 0);
+            let got: Vec<i64> = out
+                .batches()
+                .iter()
+                .flat_map(|b| {
+                    (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected row {other:?}"),
+                    })
+                })
+                .collect();
+            let want: Vec<i64> = (0..170).chain(1000..1236).collect();
+            assert_eq!(got, want);
+        }
+
+        // 2. Three workers under a 160 KiB tight budget (`chunk_size = limit / 8 = 20 KiB`):
+        //    worker 0 holds 236 rows (61,360 B, reserved 60 KiB, slack 80 B);
+        //    worker 1 holds 156 rows (40,560 B, reserved 40 KiB, slack 400 B);
+        //    worker 2 holds 80 rows (20,800 B, reserved 40 KiB, slack 20,160 B).
+        //    Total reserved = 140 KiB (20 KiB free). Merging worker 1 into worker 0 requires
+        //    40,480 B beyond worker 0's slack, exceeding `20 KiB + worker 1 slack (400 B)`.
+        //    Shrinking all non-base `parts` before the merge loop frees worker 2's 20,160 B slack
+        //    upfront so `finalize` succeeds cleanly.
+        {
+            let limit = 160 * 1024usize;
+            let sink = Sink::TopK {
+                keys: vec![SortKey::asc(0)],
+                limit: 500,
+            };
+            let pool = Arc::new(BudgetPool::new(limit, None));
+            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
+            let spilled = AtomicU64::new(0);
+            let cancel = StageCancel::new();
+            let ctx = SinkContext {
+                cmp_mode: CmpMode::Sql3vl,
+                hash_seed: 0,
+                workers: 3,
+                budget: &pool,
+                budget_acct: &acct,
+                spilled_bytes: &spilled,
+                stage_cancel: &cancel,
+            };
+            let mut w0 = sink.new_worker(&schema, &ctx).unwrap();
+            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
+            let mut w2 = sink.new_worker(&schema, &ctx).unwrap();
+            w0.consume_borrowed(&make_batch(2000, 236), &ctx).unwrap();
+            w1.consume_borrowed(&make_batch(1000, 156), &ctx).unwrap();
+            w2.consume_borrowed(&make_batch(0, 80), &ctx).unwrap();
+            assert_eq!(pool.used(), 140 * 1024);
+
+            let mut out = CollectBatchSink::new();
+            sink.finalize(
+                vec![w0, w1, w2],
+                &schema,
+                &ctx,
+                &InlineExecutor,
+                &NeverCancel,
+                &mut out,
+            )
+            .unwrap();
+            assert!(pool.peak() <= limit);
+            assert_eq!(pool.used(), 0);
+            let got: Vec<i64> = out
+                .batches()
+                .iter()
+                .flat_map(|b| {
+                    (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
+                        ScalarValue::Int64(v) => v,
+                        other => panic!("unexpected row {other:?}"),
+                    })
+                })
+                .collect();
+            let want: Vec<i64> = (0..80).chain(1000..1156).chain(2000..2236).collect();
+            assert_eq!(got, want);
+        }
     }
 }

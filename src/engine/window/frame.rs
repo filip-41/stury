@@ -166,6 +166,9 @@ pub(super) fn compute_peer_bounds(
 
 /// Shifts a Unix-epoch day count by signed calendar `months` (clamping day-of-month to the
 /// target month's last day) plus signed `days`.
+///
+/// Epoch-day inputs outside `i32::MIN..=i32::MAX` (roughly `±5.8 million` years, far beyond
+/// `Date32` and `Timestamp64` nanosecond representability) are clamped before civil-date conversion.
 #[inline]
 fn shift_calendar_days(epoch_days: i64, months: i64, days: i64) -> i64 {
     let shifted_days = if months != 0 {
@@ -382,16 +385,22 @@ pub(super) fn compute_frame_bounds(
                 .collect())
         }
         FrameKind::Range => {
-            let has_iv = |b| {
+            let is_peer_only = |b| {
                 matches!(
                     b,
-                    FrameBound::PrecedingInterval(_) | FrameBound::FollowingInterval(_)
+                    FrameBound::UnboundedPreceding
+                        | FrameBound::CurrentRow
+                        | FrameBound::UnboundedFollowing
                 )
             };
-            let has_nz_num =
-                |b| matches!(b, FrameBound::Preceding(k) | FrameBound::Following(k) if k != 0);
-            let needs_iv = has_iv(frame.start) || has_iv(frame.end);
-            if !needs_iv && !has_nz_num(frame.start) && !has_nz_num(frame.end) {
+            let needs_iv = matches!(
+                frame.start,
+                FrameBound::PrecedingInterval(_) | FrameBound::FollowingInterval(_)
+            ) || matches!(
+                frame.end,
+                FrameBound::PrecedingInterval(_) | FrameBound::FollowingInterval(_)
+            );
+            if is_peer_only(frame.start) && is_peer_only(frame.end) {
                 return Ok((0..n)
                     .map(|i| peer_bound_range(frame, i, n, peer_start, peer_end))
                     .collect());
@@ -411,6 +420,7 @@ pub(super) fn compute_frame_bounds(
                     ty,
                     LogicalType::Int32
                         | LogicalType::Int64
+                        | LogicalType::UInt64
                         | LogicalType::Date32
                         | LogicalType::Timestamp64 { .. }
                         | LogicalType::Decimal { .. }

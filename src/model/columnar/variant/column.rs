@@ -37,26 +37,35 @@ impl Default for VariantMeta {
 }
 
 #[inline]
-fn intern_meta_view(meta: &[u8], buffers: &mut BufferBackingList<'static>) -> StringView {
+fn intern_meta_view_tracked(
+    meta: &[u8],
+    buffers: &mut BufferBackingList<'static>,
+) -> (StringView, usize) {
     let m = if meta.is_empty() {
         &VARIANT_EMPTY_METADATA[..]
     } else {
         meta
     };
-    StringView::try_new_inline(m).unwrap_or_else(|| {
-        if let Some(pos) = buffers
-            .as_slice()
-            .iter()
-            .enumerate()
-            .rev()
-            .take(8)
-            .find_map(|(i, b)| (b.as_slice() == m).then_some(i as u32))
-        {
-            return StringView::new_outline(m, pos, 0);
-        }
-        let idx = buffers.push(BufferBacking::from_vec(m.to_vec()));
-        StringView::new_outline(m, idx, 0)
-    })
+    if let Some(sv) = StringView::try_new_inline(m) {
+        return (sv, 0);
+    }
+    if let Some(pos) = buffers
+        .as_slice()
+        .iter()
+        .enumerate()
+        .rev()
+        .take(8)
+        .find_map(|(i, b)| (b.as_slice() == m).then_some(i as u32))
+    {
+        return (StringView::new_outline(m, pos, 0), 0);
+    }
+    let idx = buffers.push(BufferBacking::from_vec(m.to_vec()));
+    (StringView::new_outline(m, idx, 0), m.len())
+}
+
+#[inline]
+fn intern_meta_view(meta: &[u8], buffers: &mut BufferBackingList<'static>) -> StringView {
+    intern_meta_view_tracked(meta, buffers).0
 }
 
 impl VariantMeta {
@@ -124,44 +133,68 @@ impl VariantMeta {
     }
 
     /// Appends one row's metadata `meta` onto `self` (currently covering `self_rows`).
-    #[inline(never)]
+    #[inline]
     pub fn push_row_meta(&mut self, self_rows: usize, meta: &[u8]) {
+        let _ = self.push_row_meta_tracked(self_rows, meta);
+    }
+
+    /// Appends one row's metadata `meta` onto `self` (currently covering `self_rows`), returning
+    /// the newly added estimated metadata bytes in amortized O(1) (O(self_rows) on the first
+    /// `Shared -> PerRow` transition).
+    #[inline]
+    pub(crate) fn push_row_meta_tracked(&mut self, self_rows: usize, meta: &[u8]) -> usize {
         let m = if meta.is_empty() {
             &VARIANT_EMPTY_METADATA[..]
         } else {
             meta
         };
-        if let Self::Shared(a) = &*self {
-            if a.as_ref() == m || m == VARIANT_EMPTY_METADATA {
-                return;
-            }
-            if self_rows == 0 || a.as_ref() == VARIANT_EMPTY_METADATA {
-                *self = Self::from_shared(m);
-                return;
-            }
+        if let Self::Shared(a) = &*self
+            && (a.as_ref() == m || m == VARIANT_EMPTY_METADATA)
+        {
+            return 0;
         }
-        if self_rows == 0 {
-            *self = Self::from_shared(m);
-            return;
-        }
-        let (views, buffers) = self.ensure_per_row(self_rows);
-        views.push(intern_meta_view(m, buffers));
+        self.push_row_meta_tracked_slow(self_rows, m)
     }
 
-    fn ensure_per_row(
+    #[inline(never)]
+    fn push_row_meta_tracked_slow(&mut self, self_rows: usize, m: &[u8]) -> usize {
+        if let Self::Shared(a) = &*self
+            && (self_rows == 0 || a.as_ref() == VARIANT_EMPTY_METADATA)
+        {
+            let prev = a.len();
+            *self = Self::from_shared(m);
+            return m.len().saturating_sub(prev);
+        }
+        if self_rows == 0 {
+            let prev = self.estimated_bytes();
+            *self = Self::from_shared(m);
+            return m.len().saturating_sub(prev);
+        }
+        let (views, buffers, added) = self.ensure_per_row_tracked(self_rows);
+        let (sv, m_bytes) = intern_meta_view_tracked(m, buffers);
+        views.push(sv);
+        added.saturating_add(16).saturating_add(m_bytes)
+    }
+
+    fn ensure_per_row_tracked(
         &mut self,
         self_rows: usize,
-    ) -> (&mut Vec<StringView>, &mut BufferBackingList<'static>) {
+    ) -> (&mut Vec<StringView>, &mut BufferBackingList<'static>, usize) {
+        let mut added = 0usize;
         if let Self::Shared(a) = self {
             let mut buffers = BufferBackingList::Empty;
-            let sv_a = intern_meta_view(a, &mut buffers);
+            let (sv_a, a_bytes) = intern_meta_view_tracked(a, &mut buffers);
+            added = self_rows
+                .saturating_mul(16)
+                .saturating_add(a_bytes)
+                .saturating_sub(a.len());
             *self = Self::PerRow {
                 views: vec![sv_a; self_rows],
                 buffers,
             };
         }
         match self {
-            Self::PerRow { views, buffers } => (views, buffers),
+            Self::PerRow { views, buffers } => (views, buffers, added),
             Self::Shared(_) => unreachable!(),
         }
     }
@@ -188,7 +221,7 @@ impl VariantMeta {
             *self = other.clone();
             return;
         }
-        let (views, buffers) = self.ensure_per_row(self_rows);
+        let (views, buffers, _) = self.ensure_per_row_tracked(self_rows);
         Self::push_per_row_view(views, buffers, other, other_rows);
     }
 
@@ -447,4 +480,67 @@ pub(crate) fn pack_variant_view<'src>(
     let off = u32::try_from(pack_buf.len()).ok()?;
     pack_buf.extend_from_slice(encoded);
     Some(StringView::new_outline(encoded, buf_idx, off))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variant_meta_push_row_meta_tracked_matches_estimated_bytes_delta() {
+        let assert_step = |meta: &mut VariantMeta, self_rows: usize, next: &[u8]| {
+            let before = meta.estimated_bytes();
+            let tracked = meta.push_row_meta_tracked(self_rows, next);
+            let after = meta.estimated_bytes();
+            assert_eq!(tracked, after.saturating_sub(before));
+        };
+
+        // Shared(empty) -> Shared(empty) and Shared(empty) -> Shared(inline)
+        let mut m_empty = VariantMeta::empty();
+        assert_step(&mut m_empty, 0, &VARIANT_EMPTY_METADATA);
+        assert!(m_empty.is_shared());
+        let inline_a = b"abcd1234"; // 8 B (inline <= 12 B)
+        let inline_b = b"efgh5678"; // 8 B (inline <= 12 B)
+        assert_step(&mut m_empty, 0, inline_a);
+        assert!(m_empty.is_shared());
+        assert_eq!(m_empty.meta_for_row(0), inline_a);
+
+        // Shared(empty) with existing rows -> Shared(outline)
+        let outline_a = vec![b'x'; 24];
+        let outline_b = vec![b'y'; 32];
+        let outline_c = vec![b'z'; 40];
+        let mut m_from_empty = VariantMeta::empty();
+        assert_step(&mut m_from_empty, 3, &outline_a);
+        assert!(m_from_empty.is_shared());
+
+        // Shared(inline) -> PerRow (inline)
+        let mut m_inline = VariantMeta::from_shared(inline_a.as_slice());
+        assert_step(&mut m_inline, 4, inline_b);
+        assert!(!m_inline.is_shared());
+        assert_eq!(m_inline.meta_for_row(3), inline_a);
+        assert_eq!(m_inline.meta_for_row(4), inline_b);
+
+        // Shared(outline) -> PerRow (outline), then PerRow dedup hit and miss
+        let mut m_outline = VariantMeta::from_shared(outline_a.clone());
+        assert_step(&mut m_outline, 3, &outline_b);
+        assert!(!m_outline.is_shared());
+        // Dedup hit for outline_a and outline_b
+        assert_step(&mut m_outline, 4, &outline_a);
+        assert_step(&mut m_outline, 5, &outline_b);
+        // Dedup miss for outline_c
+        assert_step(&mut m_outline, 6, &outline_c);
+        assert_eq!(m_outline.meta_for_row(2), outline_a.as_slice());
+        assert_eq!(m_outline.meta_for_row(3), outline_b.as_slice());
+        assert_eq!(m_outline.meta_for_row(4), outline_a.as_slice());
+        assert_eq!(m_outline.meta_for_row(5), outline_b.as_slice());
+        assert_eq!(m_outline.meta_for_row(6), outline_c.as_slice());
+
+        // PerRow compacted down to 0 rows -> Shared: delta subtracts previous estimated_bytes.
+        m_outline.compact_by_sel(&[]);
+        assert!(!m_outline.is_shared());
+        assert!(m_outline.estimated_bytes() > 0);
+        assert_step(&mut m_outline, 0, &outline_a);
+        assert!(m_outline.is_shared());
+        assert_eq!(m_outline.meta_for_row(0), outline_a.as_slice());
+    }
 }

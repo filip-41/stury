@@ -153,7 +153,13 @@ fn row_block_store_roundtrip_eq_cmp_gather_and_multi_block() {
     assert!(Arc::ptr_eq(&s1.file, &s2.file));
     let pool = BudgetPool::new(4 << 20, None);
     let mut res = pool.register_reservation(0);
-    let reloaded = reload_segments_tracked(&[s1, s2], None, &mut res).unwrap();
+    let mut reloaded = Vec::new();
+    for seg in [&s1, &s2] {
+        let mut reader = crate::engine::spill::SpillBatchReader::from_segment(seg).unwrap();
+        while let Some(batch) = reader.next_batch_reserved(&mut res).unwrap() {
+            reloaded.push(batch);
+        }
+    }
     assert_eq!(reloaded[0].len() + reloaded[1].len(), 16);
     assert!(res.used() > 0);
     drop(res);

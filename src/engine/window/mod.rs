@@ -151,7 +151,7 @@ fn build_partition_batch(
     funcs: &[WindowOp],
 ) -> Result<OwnedBatch, EngineError> {
     let n = pf.order.len();
-    let mut out_cols = parallel::copy_input_columns_range(combined, Some(pf.order), 0, n);
+    let mut out_cols = parallel::copy_input_columns_range(combined, Some(pf.order), 0, n)?;
     out_cols.reserve(funcs.len());
     for op in funcs {
         out_cols.push(eval_op_on_partition(combined, pf, cmp_mode, op)?);
@@ -254,7 +254,7 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
             kind: spec.frame.kind,
             exclude: spec.frame.exclude,
         };
-        split_dense_owned_batch(build_partition_batch(combined, pf, cmp_mode, &spec.funcs)?)
+        split_dense_owned_batch(build_partition_batch(combined, pf, cmp_mode, &spec.funcs)?)?
     };
     for (seq, b) in out_batches.iter_mut().enumerate() {
         b.batch_seq = seq as u64;
@@ -505,7 +505,7 @@ pub fn eval_window_with_budget(
                 .collect();
             return eval_window_owned(owned, Vec::new(), spec, cmp_mode, Some(pool), exec, cancel);
         }
-        let combined = concat_to_owned_batch_parallel(batches, &in_schema, exec);
+        let combined = concat_to_owned_batch_parallel(batches, &in_schema, exec)?;
         if combined.is_empty() {
             return Ok(Vec::new());
         }
@@ -538,6 +538,7 @@ pub fn eval_window_with_budget(
         spec,
         cmp_mode,
         bounded,
+        None,
         exec,
         cancel,
         &mut collect,
@@ -611,7 +612,7 @@ pub(crate) fn eval_window_owned(
         } else {
             None
         };
-        let combined = concat_to_owned_batch_parallel(&batches, &in_schema, exec);
+        let combined = concat_to_owned_batch_parallel(&batches, &in_schema, exec)?;
         drop(batches);
         if combined_guard.is_some() {
             drop(input_reservations);

@@ -153,6 +153,12 @@ impl BudgetPool {
         self.inner.limit
     }
 
+    /// Returns `true` when `self` and `other` share the same underlying [`BudgetPool`] instance.
+    #[inline]
+    fn same_pool(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Returns a reference to the optional attached [`SpillIo`] backend.
     #[inline]
     #[must_use]
@@ -161,7 +167,7 @@ impl BudgetPool {
     }
 
     #[inline]
-    fn is_unbounded(&self) -> bool {
+    pub(crate) fn is_unbounded(&self) -> bool {
         self.inner.limit == usize::MAX && self.inner.spill.is_none()
     }
 
@@ -468,6 +474,38 @@ impl MemoryReservation {
         };
         self.pool
             .release_raw(actual.saturating_add(slack), self.spillable);
+    }
+
+    /// Returns `true` when `self` can atomically transfer tracked usage into `dst` (same
+    /// [`BudgetPool`] instance and matching spillability bucket).
+    #[inline]
+    pub(crate) fn can_transfer_to(&self, dst: &Self) -> bool {
+        self.pool.same_pool(&dst.pool) && self.spillable == dst.spillable
+    }
+
+    /// Atomically transfers up to `bytes` of tracked usage from `self` to `dst` on the same
+    /// [`BudgetPool`] without transiently releasing bytes back to the pool.
+    #[inline]
+    pub(crate) fn transfer_to(&self, bytes: usize, dst: &Self) {
+        debug_assert!(self.can_transfer_to(dst));
+        if bytes == 0 || core::ptr::eq(self, dst) {
+            return;
+        }
+        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
+        let Ok(prev) = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                (cur > 0).then_some(cur.saturating_sub(bytes))
+            })
+        else {
+            return;
+        };
+        let actual = bytes.min(prev);
+        dst.used.fetch_add(actual, Ordering::AcqRel);
+        if prev <= bytes {
+            let slack = self.slack.swap(0, Ordering::AcqRel);
+            self.pool.release_raw(slack, self.spillable);
+        }
     }
 
     /// Coarse-chunked incremental usage update amortizing pool atomics on hot operator paths.
@@ -870,5 +908,162 @@ mod tests {
         let tb = TrackedBuf::with_budget(alloc::vec![0u8; 64], raw, Arc::clone(&unbounded) as _);
         drop(tb);
         assert_eq!(unbounded.used(), 0);
+    }
+
+    #[test]
+    fn memory_reservation_transfer_to_cases() {
+        let pool = BudgetPool::new(1 << 20, None);
+        {
+            let mut src = pool.register_default_reservation();
+            let dst = pool.register_reservation(0);
+
+            // 1. `used == 0`: no-op.
+            src.transfer_to(1024, &dst);
+            assert_eq!(src.used(), 0);
+            assert_eq!(src.reserved(), 0);
+            assert_eq!(dst.used(), 0);
+            assert_eq!(pool.used(), 0);
+
+            // 2. `bytes == 0` with non-zero `used` and `slack`: no-op.
+            src.track_add(10_000).unwrap();
+            assert_eq!(src.used(), 10_000);
+            assert_eq!(src.reserved(), BUDGET_CHUNK_BYTES);
+            assert_eq!(pool.used(), BUDGET_CHUNK_BYTES);
+            src.transfer_to(0, &dst);
+            assert_eq!(src.used(), 10_000);
+            assert_eq!(src.reserved(), BUDGET_CHUNK_BYTES);
+            assert_eq!(dst.used(), 0);
+            assert_eq!(pool.used(), BUDGET_CHUNK_BYTES);
+
+            // 2b. Self-transfer (`ptr::eq(self, dst)`): O(1) no-op preserving `used` and `slack`.
+            src.transfer_to(4_000, &src);
+            src.transfer_to(50_000, &src);
+            assert_eq!(src.used(), 10_000);
+            assert_eq!(src.reserved(), BUDGET_CHUNK_BYTES);
+            assert_eq!(pool.used(), BUDGET_CHUNK_BYTES);
+
+            // 3. Partial transfer (`bytes < used`): moves `bytes`, keeps `slack` on `src`.
+            src.transfer_to(4_000, &dst);
+            assert_eq!(src.used(), 6_000);
+            assert_eq!(src.reserved(), BUDGET_CHUNK_BYTES - 4_000);
+            assert_eq!(dst.used(), 4_000);
+            assert_eq!(dst.reserved(), 4_000);
+            assert_eq!(pool.used(), BUDGET_CHUNK_BYTES);
+            assert_eq!(pool.peak(), BUDGET_CHUNK_BYTES);
+
+            // 4. Exact full transfer (`bytes == used`): drains `src` and flushes `slack` to `pool`.
+            src.transfer_to(6_000, &dst);
+            assert_eq!(src.used(), 0);
+            assert_eq!(src.reserved(), 0);
+            assert_eq!(dst.used(), 10_000);
+            assert_eq!(dst.reserved(), 10_000);
+            assert_eq!(pool.used(), 10_000);
+            assert_eq!(pool.spillable_bytes(), 10_000);
+
+            // 5. Over-sized transfer (`bytes > used`): clamps to `prev` and flushes `slack`.
+            src.track_add(5_000).unwrap();
+            assert_eq!(src.used(), 5_000);
+            assert_eq!(src.reserved(), BUDGET_CHUNK_BYTES);
+            assert_eq!(pool.used(), 10_000 + BUDGET_CHUNK_BYTES);
+            let dst2 = pool.register_reservation(0);
+            src.transfer_to(50_000, &dst2);
+            assert_eq!(src.used(), 0);
+            assert_eq!(src.reserved(), 0);
+            assert_eq!(dst2.used(), 5_000);
+            assert_eq!(dst2.reserved(), 5_000);
+            assert_eq!(pool.used(), 15_000);
+            assert_eq!(pool.spillable_bytes(), 15_000);
+
+            // 6. Transfer when `used == 0` again: no-op.
+            src.transfer_to(2_000, &dst2);
+            assert_eq!(src.used(), 0);
+            assert_eq!(dst2.used(), 5_000);
+            assert_eq!(pool.used(), 15_000);
+        }
+        assert_eq!(pool.used(), 0);
+        assert_eq!(pool.spillable_bytes(), 0);
+
+        // 7. Tight pool (`limit == used`): transfer succeeds with zero transient release/spike.
+        let tight = BudgetPool::new(4096, None);
+        {
+            let a = tight.reserve(4096).unwrap();
+            let b = tight.register_reservation(0);
+            assert!(a.can_transfer_to(&b));
+            a.transfer_to(4096, &b);
+            assert_eq!(a.used(), 0);
+            assert_eq!(b.used(), 4096);
+            assert_eq!(tight.used(), 4096);
+            assert_eq!(tight.peak(), 4096);
+        }
+        assert_eq!(tight.used(), 0);
+
+        // 8. `can_transfer_to` false cases: mismatched spillability or distinct pools.
+        let pool_a = BudgetPool::new(4096, None);
+        let pool_b = BudgetPool::new(4096, None);
+        let spillable = pool_a.register_reservation(0);
+        let pinned = pool_a.register_pinned_reservation();
+        let pool_a_res = pool_a.register_reservation(0);
+        let pool_b_res = pool_b.register_reservation(0);
+        assert!(!spillable.can_transfer_to(&pinned));
+        assert!(!pinned.can_transfer_to(&spillable));
+        assert!(!pool_a_res.can_transfer_to(&pool_b_res));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn memory_reservation_concurrent_transfer_and_release() {
+        extern crate std;
+        use std::sync::Barrier;
+
+        let rounds = if cfg!(miri) { 4usize } else { 32usize };
+        let initial_used = BUDGET_CHUNK_BYTES + 1234;
+        let pool = BudgetPool::new(1 << 20, None);
+
+        for _ in 0..rounds {
+            let mut src = pool.register_default_reservation();
+            src.track_add(initial_used).unwrap();
+            assert_eq!(src.reserved(), BUDGET_CHUNK_BYTES * 2);
+            let src = Arc::new(src);
+            let barrier = Arc::new(Barrier::new(4));
+
+            let mut handles = alloc::vec::Vec::with_capacity(4);
+            for tid in 0..4usize {
+                let src = Arc::clone(&src);
+                let barrier = Arc::clone(&barrier);
+                let pool_c = pool.clone();
+                handles.push(std::thread::spawn(move || {
+                    let dst = pool_c.register_reservation(0);
+                    barrier.wait();
+                    let step = 300 + tid * 113;
+                    for _ in 0..160 {
+                        if tid % 2 == 0 {
+                            src.transfer_to(step, &dst);
+                        } else {
+                            src.release(step);
+                        }
+                    }
+                    // Oversized final drain so threads race on hitting `prev <= bytes`.
+                    if tid % 2 == 0 {
+                        src.transfer_to(initial_used, &dst);
+                    } else {
+                        src.release(initial_used);
+                    }
+                    dst
+                }));
+            }
+
+            let dsts: alloc::vec::Vec<MemoryReservation> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let transferred: usize = dsts.iter().map(MemoryReservation::used).sum();
+            assert!(transferred <= initial_used);
+            assert_eq!(src.used(), 0);
+            assert_eq!(src.reserved(), 0);
+            assert_eq!(pool.used(), transferred);
+            assert_eq!(pool.spillable_bytes(), transferred);
+            drop(dsts);
+            drop(src);
+            assert_eq!(pool.used(), 0);
+            assert_eq!(pool.spillable_bytes(), 0);
+        }
     }
 }

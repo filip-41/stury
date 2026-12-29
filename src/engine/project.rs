@@ -333,7 +333,7 @@ mod tests {
         )
         .unwrap();
         topk.push_batch(&projected).unwrap();
-        let top = topk.finish();
+        let top = topk.finish().unwrap();
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].len(), 2);
         assert_eq!(

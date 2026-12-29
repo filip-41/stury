@@ -15,21 +15,15 @@ use crate::model::columnar::{BufferBacking, ColumnData, ColumnVector, StringView
 
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation};
-use super::{check_sort_keys, cmp_batch_rows, col_row_is_null, effective_nulls_first};
+use super::{
+    check_sort_keys, cmp_batch_rows, col_row_is_null, effective_nulls_first, try_vec_with_capacity,
+};
 
 const RADIX_THRESHOLD: usize = 64;
 const PARALLEL_SORT_THRESHOLD: usize = 65_536;
 const PART_K: usize = 256;
 const PART_LOG_K: u32 = 8;
 const SAMPLE_SIZE: usize = PART_K * 16;
-
-#[inline]
-fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, EngineError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(cap)
-        .map_err(|_| EngineError::OutOfMemory)?;
-    Ok(v)
-}
 
 /// Packed `(batch_idx, phys_row)` address codec fitting in a single `u32`.
 /// When `row_bits == 0`, all rows belong to batch `0` and `id == phys_row`.
@@ -2455,7 +2449,7 @@ mod tests {
             )
         );
 
-        // P1-5: Tight budget without SpillIo returns OutOfMemory cleanly; with SpillIo succeeds.
+        // Tight budget without SpillIo returns OutOfMemory cleanly; with SpillIo succeeds.
         let big = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Int64,

@@ -203,9 +203,9 @@ fn finalize_agg_batches(
     mut aggs: GroupAggStates,
     agg_schema: &[LogicalType],
     raw_len: usize,
-) -> Vec<OwnedBatch> {
+) -> Result<Vec<OwnedBatch>, EngineError> {
     if raw_len == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if raw_len <= BATCH_SIZE {
         if let Some(v) = aggs.fused_cs.take() {
@@ -218,14 +218,14 @@ fn finalize_agg_batches(
                 columns.push(agg_col.into_column(ty.clone()));
             }
         }
-        return vec![VectorBatch::dense(columns, raw_len, 0)];
+        return Ok(vec![VectorBatch::dense(columns, raw_len, 0)]);
     }
     // Chunk and drop one column at a time so full-size key/agg buffers are never held alongside
     // the entire split output simultaneously.
     let total_cols = columns.len() + agg_schema.len();
     let mut out_batches: Vec<OwnedBatch> = Vec::new();
-    let mut push_col = |col: ColumnVector<'static>| {
-        let parts = split_dense_owned_batch(VectorBatch::dense(vec![col], raw_len, 0));
+    let mut push_col = |col: ColumnVector<'static>| -> Result<(), EngineError> {
+        let parts = split_dense_owned_batch(VectorBatch::dense(vec![col], raw_len, 0))?;
         if out_batches.is_empty() {
             out_batches = parts;
             for b in &mut out_batches {
@@ -238,9 +238,10 @@ fn finalize_agg_batches(
                 }
             }
         }
+        Ok(())
     };
     for col in columns {
-        push_col(col);
+        push_col(col)?;
     }
     if let Some(mut v) = aggs.fused_cs.take() {
         // Drop unused vector slack capacity before chunking so peak RSS stays bounded.
@@ -253,10 +254,10 @@ fn finalize_agg_batches(
         }
     } else {
         for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
-            push_col(agg_col.into_column(ty.clone()));
+            push_col(agg_col.into_column(ty.clone()))?;
         }
     }
-    out_batches
+    Ok(out_batches)
 }
 
 // ============================================================================
@@ -690,10 +691,13 @@ macro_rules! impl_single_key_common {
                 Some(build_partial_batch(hashes, vec![key_col], self.aggs, n))
             }
 
-            pub(super) fn into_batches(mut self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
+            pub(super) fn into_batches(
+                mut self,
+                out_schema: &[LogicalType],
+            ) -> Result<Vec<OwnedBatch>, EngineError> {
                 let n = self.keys.len();
                 if n == 0 {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 self.slots = Vec::new();
                 let key_col = self.build_key_col();
@@ -1296,10 +1300,13 @@ impl GeneralAggTable {
         Some(build_partial_batch(self.hashes, key_cols, self.aggs, n))
     }
 
-    pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
+    pub(super) fn into_batches(
+        self,
+        out_schema: &[LogicalType],
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
         let n = self.hashes.len();
         if n == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         drop(self.dir);
         drop(self.hashes);
@@ -2146,7 +2153,10 @@ impl LocalTable {
         delegate_local!(self, |t| t.into_partial_batch())
     }
 
-    pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
+    pub(super) fn into_batches(
+        self,
+        out_schema: &[LogicalType],
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
         delegate_local!(self, |t| t.into_batches(out_schema))
     }
 }
@@ -2501,7 +2511,9 @@ mod tests {
             tbl.consume_batch_with_hashes(b, None, &mut gids).unwrap();
         }
         assert_eq!(tbl.num_groups(), 4); // eng, ops, sales, NULL
-        let out = tbl.into_batches(&[LogicalType::Utf8, LogicalType::Int64]);
+        let out = tbl
+            .into_batches(&[LogicalType::Utf8, LogicalType::Int64])
+            .unwrap();
         let mut by_key = alloc::collections::BTreeMap::new();
         for b in &out {
             for r in 0..b.len() {
@@ -2539,7 +2551,9 @@ mod tests {
             ftbl.consume_batch_with_hashes(b, None, &mut gids).unwrap();
         }
         assert_eq!(ftbl.num_groups(), 3); // eng, ops, NULL
-        let fout = ftbl.into_batches(&[LogicalType::Utf8, LogicalType::Int64]);
+        let fout = ftbl
+            .into_batches(&[LogicalType::Utf8, LogicalType::Int64])
+            .unwrap();
         let mut fby = alloc::collections::BTreeMap::new();
         for b in &fout {
             for r in 0..b.len() {

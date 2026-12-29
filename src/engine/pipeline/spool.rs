@@ -341,7 +341,7 @@ impl BatchSpool {
     }
 }
 
-pub(super) struct SpoolBatchSink<'a>(pub(super) BatchSpool, pub(super) &'a AtomicU64);
+pub(crate) struct SpoolBatchSink<'a>(pub(crate) BatchSpool, pub(crate) &'a AtomicU64);
 impl BatchSink for SpoolBatchSink<'_> {
     #[inline]
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {

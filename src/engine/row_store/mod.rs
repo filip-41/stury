@@ -22,11 +22,8 @@ use crate::model::columnar::{
 use crate::model::value_view::ValueView;
 
 use super::EngineError;
-use super::budget::MemoryReservation;
 use super::sort::{col_row_is_null, push_default_slot, push_scalar_into_col_data};
-use super::spill::{
-    SpillBatchReader, SpillBatchWriter, SpillSegment, decode_scalar_slice, encode_scalar_into,
-};
+use super::spill::{SpillBatchWriter, SpillSegment, decode_scalar_slice, encode_scalar_into};
 use super::unwrap_dict_type;
 
 /// Target fixed-stride row block size (`64 KiB`) and variable-width heap block size.
@@ -1823,23 +1820,6 @@ impl MultiplexedSpillAppender {
         self.cursor = end;
         Ok((shared, res))
     }
-}
-
-/// Reloads all [`OwnedBatch`]es stored in `segments`, charging both tracked backing buffers
-/// (`budget_acct`) and untracked column-vector bytes (`reservation`).
-pub(crate) fn reload_segments_tracked(
-    segments: &[SpillSegment],
-    budget_acct: Option<&Arc<dyn BudgetAccount>>,
-    reservation: &mut MemoryReservation,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let mut out = Vec::new();
-    for seg in segments {
-        let mut reader = SpillBatchReader::from_segment(seg)?.with_budget(budget_acct.cloned());
-        while let Some(batch) = reader.next_batch_reserved(reservation)? {
-            out.push(batch);
-        }
-    }
-    Ok(out)
 }
 
 /// Validates that `ColumnData` physical variant matches `LogicalType`.

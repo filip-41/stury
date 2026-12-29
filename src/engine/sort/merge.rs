@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::parallel::DisjointBuf;
 use crate::host::{CancelToken, Executor, SpillFile};
@@ -34,21 +34,13 @@ use super::gather::{
 use super::radix::{
     PrimaryFlatKind, RowAddrCodec, SortedRows, sort_batches_rows, sort_dense_indices,
 };
-use super::{check_sort_keys, cmp_batch_rows, col_row_is_null};
+use super::{check_sort_keys, cmp_batch_rows, col_row_is_null, try_vec_with_capacity};
 
 /// Maximum number of sorted runs merged concurrently in one k-way merge pass.
 const MAX_MERGE_FANIN: usize = 32;
 
 /// Empty dictionary placeholder for zero-row batches in dictionary gather plans.
 static EMPTY_DICT: DictKeys = DictKeys::U16(Vec::new());
-
-#[inline]
-fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, EngineError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(cap)
-        .map_err(|_| EngineError::OutOfMemory)?;
-    Ok(v)
-}
 
 #[inline]
 fn finish_segments(
@@ -84,15 +76,13 @@ fn sort_and_chunk_run(
     cmp_mode: CmpMode,
     chunk_rows: usize,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
-    let combined = concat_to_owned_batch(&batches, schema);
+    let combined = concat_to_owned_batch(&batches, schema)?;
     drop(batches);
     if combined.is_empty() {
         return Ok(Vec::new());
     }
     let order = sort_dense_indices(&combined, keys, cmp_mode)?;
-    Ok(gather_to_owned_batches_chunked(
-        &combined, &order, chunk_rows,
-    ))
+    gather_to_owned_batches_chunked(&combined, &order, chunk_rows)
 }
 
 /// Bit-exact scalar equality distinguishing `-0.0` from `+0.0` (and matching NaN payloads).
@@ -717,10 +707,67 @@ fn gather_sorted_chunk(
     Ok(VectorBatch::dense(columns, n, seq))
 }
 
+/// Executes `wave_len` chunk jobs across up to `workers` threads, latching worker cancellation
+/// (including non-monotonic one-shot tokens) and early-aborting remaining chunks on the first
+/// error while surfacing any chunk error ahead of cancellation.
+pub(super) fn run_gather_wave<T: Send>(
+    wave_len: usize,
+    workers: usize,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    f: impl Fn(usize) -> Result<T, EngineError> + Sync,
+) -> Result<Vec<T>, EngineError> {
+    let mut wave_out: Vec<Option<Result<T, EngineError>>> = (0..wave_len).map(|_| None).collect();
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let worker_cancelled = AtomicBool::new(false);
+    {
+        let view = DisjointBuf::from_slice(&mut wave_out);
+        exec.run_parallel(workers, &|_wid, _active| loop {
+            if aborted.load(AtomicOrdering::Relaxed)
+                || worker_cancelled.load(AtomicOrdering::Acquire)
+            {
+                break;
+            }
+            if cancel.is_cancelled() {
+                worker_cancelled.store(true, AtomicOrdering::Release);
+                break;
+            }
+            let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+            if i >= wave_len {
+                break;
+            }
+            let res = f(i);
+            let is_err = res.is_err();
+            if is_err {
+                aborted.store(true, AtomicOrdering::Relaxed);
+            }
+            // SAFETY: each `i` in `0..wave_len` is claimed at most once via atomic `fetch_add`.
+            unsafe { *view.get_mut(i) = Some(res) };
+            if is_err {
+                break;
+            }
+        });
+    }
+    let mut ready = Vec::with_capacity(wave_len);
+    let mut any_none = false;
+    for slot in wave_out {
+        match slot {
+            Some(Ok(v)) => ready.push(v),
+            Some(Err(e)) => return Err(e),
+            None => any_none = true,
+        }
+    }
+    if worker_cancelled.load(AtomicOrdering::Acquire) || cancel.is_cancelled() || any_none {
+        return Err(EngineError::Cancelled);
+    }
+    Ok(ready)
+}
+
 /// Bounded-wave multi-core gather streaming ordered [`BATCH_SIZE`] chunks directly into `sink`
 /// from multi-batch inputs + [`SortedRows`] without concatenating input batches.
 #[allow(clippy::too_many_arguments)]
-fn gather_sorted_into_sink(
+pub(super) fn gather_sorted_into_sink(
     batches: &[VectorBatch<'_>],
     codec: RowAddrCodec,
     sorted: &SortedRows,
@@ -784,51 +831,33 @@ fn gather_sorted_into_sink(
             return Err(EngineError::Cancelled);
         }
         let wave_len = (num_chunks - wave_start).min(wave_chunks);
-        let mut wave_out: Vec<Option<Result<(OwnedBatch, usize), EngineError>>> =
-            (0..wave_len).map(|_| None).collect();
-        let next_idx = AtomicUsize::new(0);
         let track_wave = wave_res.is_some();
-        {
-            let view = DisjointBuf::from_slice(&mut wave_out);
-            exec.run_parallel(workers, &|_wid, _active| loop {
-                let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                if i >= wave_len {
-                    break;
-                }
-                let seq = wave_start + i;
-                let lo = seq * BATCH_SIZE;
-                let hi = lo.saturating_add(BATCH_SIZE).min(total);
-                let res = gather_sorted_chunk(
-                    batches,
-                    codec,
-                    sorted,
-                    &flat_schema,
-                    &plans,
-                    lo..hi,
-                    seq as u64,
-                )
-                .map(|b| {
-                    (
-                        if track_wave {
-                            estimate_batch_untracked_bytes(&b)
-                        } else {
-                            0
-                        },
-                        b,
-                    )
-                })
-                .map(|(bytes, b)| (b, bytes));
-                // SAFETY: each `i` in `0..wave_len` is claimed at most once via atomic `fetch_add`.
-                unsafe { *view.get_mut(i) = Some(res) };
-            });
-        }
-        let mut ready = Vec::with_capacity(wave_len);
-        let mut wave_bytes = 0usize;
-        for slot in wave_out.into_iter().flatten() {
-            let (b, bytes) = slot?;
-            wave_bytes = wave_bytes.saturating_add(bytes);
-            ready.push((b, bytes));
-        }
+        let ready = run_gather_wave(wave_len, workers, exec, cancel, |i| {
+            let seq = wave_start + i;
+            let lo = seq * BATCH_SIZE;
+            let hi = lo.saturating_add(BATCH_SIZE).min(total);
+            gather_sorted_chunk(
+                batches,
+                codec,
+                sorted,
+                &flat_schema,
+                &plans,
+                lo..hi,
+                seq as u64,
+            )
+            .map(|b| {
+                let bytes = if track_wave {
+                    estimate_batch_untracked_bytes(&b)
+                } else {
+                    0
+                };
+                (b, bytes)
+            })
+        })?;
+        let wave_bytes: usize = ready
+            .iter()
+            .map(|&(_, bytes)| bytes)
+            .fold(0usize, usize::saturating_add);
         if let Some(res) = wave_res.as_mut()
             && res.set_usage(wave_bytes).is_err()
         {
@@ -890,7 +919,7 @@ fn emit_identity_batches<'a>(
         let owned = if b.sel.is_none() && !has_dict {
             take_to_owned_batch(b, None)?
         } else {
-            concat_to_owned_batch(&[b], schema)
+            concat_to_owned_batch(&[b], schema)?
         };
         if owned.len() <= BATCH_SIZE {
             let mut b = owned;
@@ -898,7 +927,7 @@ fn emit_identity_batches<'a>(
             seq += 1;
             sink.push_batch(b)?;
         } else {
-            for mut chunk in split_dense_owned_batch(owned) {
+            for mut chunk in split_dense_owned_batch(owned)? {
                 chunk.batch_seq = seq;
                 seq += 1;
                 sink.push_batch(chunk)?;
@@ -940,7 +969,7 @@ fn prepare_in_memory_sort(
     let comb_guard = budget
         .map(|p| p.reserve(estimate_input_bytes(batches, schema)))
         .transpose()?;
-    let combined = concat_to_owned_batch_parallel(batches, schema, exec);
+    let combined = concat_to_owned_batch_parallel(batches, schema, exec)?;
     if combined.is_empty() {
         return Ok(None);
     }
@@ -1305,7 +1334,7 @@ pub(super) fn spill_batches_multiplexed(
         if b.is_empty() {
             continue;
         }
-        let b_bytes = estimate_batch_untracked_bytes(&b);
+        let b_bytes = estimate_batch_untracked_bytes(&b).saturating_add(b.tracked_buffer_bytes());
         if !acc.is_empty() && acc_bytes.saturating_add(b_bytes) > run_target_bytes {
             flush_acc(&mut acc)?;
             acc_bytes = 0;

@@ -30,7 +30,8 @@ pub(crate) use gather::{
     DictOwnedCache, append_indexed_col_rows, concat_to_owned_batch, concat_to_owned_batch_parallel,
     copy_non_null_row, flush_col_arena, gather_to_owned_batch_cached, gather_to_owned_batch_ex,
     gather_to_owned_batches_chunked, push_default_slot, push_scalar_into_col_data,
-    record_null_absent, spill_chunk_rows_for_budget, split_dense_owned_batch,
+    push_scalar_into_col_data_checked, record_null_absent, spill_chunk_rows_for_budget,
+    split_dense_owned_batch,
 };
 pub(crate) use merge::SortCollector;
 pub use merge::sort_batches;
@@ -55,6 +56,14 @@ pub(crate) fn cmp_nulls(
     } else {
         Ordering::Greater
     })
+}
+
+#[inline]
+pub(super) fn try_vec_with_capacity<T>(cap: usize) -> Result<alloc::vec::Vec<T>, EngineError> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|_| EngineError::OutOfMemory)?;
+    Ok(v)
 }
 
 #[inline]
@@ -104,17 +113,18 @@ fn cmp_col_non_null_across(
     r_b: usize,
     mode: CmpMode,
 ) -> Ordering {
+    let same_ty = || core::ptr::eq(col_a, col_b) || col_a.logical_type == col_b.logical_type;
     macro_rules! cmp_flat {
-        ($($var:ident => |$x:ident, $y:ident| $ord:expr),+ $(,)?) => {
+        ($($var:ident $(if $guard:expr)? => |$x:ident, $y:ident| $ord:expr),+ $(,)?) => {
             match (&col_a.data, &col_b.data) {
-                $((ColumnData::$var(a), ColumnData::$var(b)) => {
+                $((ColumnData::$var(a), ColumnData::$var(b)) $(if $guard)? => {
                     let ($x, $y) = (a[r_a], b[r_b]);
                     $ord
                 })+
                 (
                     ColumnData::StringView { views: va, buffers: ba },
                     ColumnData::StringView { views: vb, buffers: bb },
-                ) => va[r_a].cmp_with_buffers(&vb[r_b], ba, bb),
+                ) if same_ty() => va[r_a].cmp_with_buffers(&vb[r_b], ba, bb),
                 (ColumnData::Dictionary { keys: ka, values: va }, _) => {
                     cmp_col_non_null_across(va, ka.get(r_a), col_b, r_b, mode)
                 }
@@ -142,10 +152,10 @@ fn cmp_col_non_null_across(
         };
     }
     cmp_flat!(
-        FlatI32 => |x, y| x.cmp(&y),
-        FlatI64 => |x, y| x.cmp(&y),
-        FlatU64 => |x, y| x.cmp(&y),
-        FlatI128 => |x, y| x.cmp(&y),
+        FlatI32 if same_ty() => |x, y| x.cmp(&y),
+        FlatI64 if same_ty() => |x, y| x.cmp(&y),
+        FlatU64 if same_ty() => |x, y| x.cmp(&y),
+        FlatI128 if same_ty() => |x, y| x.cmp(&y),
         FlatF64 => |x, y| f64_sort_key(x, mode).cmp(&f64_sort_key(y, mode)),
         FlatBool => |x, y| (x != 0).cmp(&(y != 0)),
     )

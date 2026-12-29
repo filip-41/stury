@@ -970,7 +970,7 @@ pub(crate) fn merge_grouped_workers_into_sink(
                 }
                 flush_table_to_run(&mut table, &mut res, &mut runs, &mut appender)?;
             } else {
-                let batches = table.into_batches(out_schema);
+                let batches = table.into_batches(out_schema)?;
                 drop(res);
                 return emit_seq_batches(batches, seq, out_sink);
             }

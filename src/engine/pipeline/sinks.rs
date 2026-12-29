@@ -1032,16 +1032,27 @@ impl PipelineSink for Sink {
                 out_sink,
             )?,
             Self::TopK { keys, limit } => {
-                let mut merged = TopKCollector::with_reservation(
-                    schema.to_vec(),
-                    keys.clone(),
-                    *limit,
-                    ctx.cmp_mode,
-                    ctx.budget.register_reservation(0),
-                )?;
-                let parts: Vec<TopKCollector> = take_builtin!(BuiltInWorker::TopK(c) => c);
+                let mut parts: Vec<TopKCollector> = take_builtin!(BuiltInWorker::TopK(c) => c);
+                let mut merged = if let Some((best_idx, _)) = parts
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, c)| (c.estimated_bytes(), c.heap_len()))
+                {
+                    parts.remove(best_idx)
+                } else {
+                    TopKCollector::with_reservation(
+                        schema.to_vec(),
+                        keys.clone(),
+                        *limit,
+                        ctx.cmp_mode,
+                        ctx.budget.register_reservation(0),
+                    )?
+                };
+                for c in &mut parts {
+                    c.shrink_reservation();
+                }
                 for c in parts {
-                    merged.merge_checked(c)?;
+                    merged.merge(c)?;
                 }
                 push_all_batches(out_sink, merged.finish_with_budget(Some(ctx.budget_acct))?)?;
             }
@@ -1112,6 +1123,7 @@ impl PipelineSink for Sink {
                 spec,
                 ctx.cmp_mode,
                 Some(ctx.budget),
+                Some(ctx.spilled_bytes),
                 exec,
                 cancel,
                 out_sink,

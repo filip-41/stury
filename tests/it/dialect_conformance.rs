@@ -621,7 +621,7 @@ fn parquet_variant_v1_round_trip_predicate_sort_hash_and_dead_buffer_compaction(
     )
     .unwrap();
     topk.push_batch(&batch).unwrap();
-    let top = topk.finish();
+    let top = topk.finish().unwrap();
     assert_eq!(top[0].len(), 2);
     let ColumnData::Variant(top_vc) = &top[0].columns[0].data else {
         panic!("expected VariantColumn from TopK");
@@ -1890,8 +1890,8 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         TopKCollector::new(schema, vec![SortKey::asc(0)], 4, CmpMode::JqTotalOrder).unwrap();
     t1.push_batch(&b1).unwrap();
     t2.push_batch(&b2).unwrap();
-    t1.merge(t2);
-    let top = t1.finish();
+    t1.merge(t2).unwrap();
+    let top = t1.finish().unwrap();
     let ColumnData::Variant(tvc) = &top[0].columns[1].data else {
         panic!("expected VariantColumn from TopK");
     };
@@ -2362,7 +2362,7 @@ fn topk_absent_preservation_and_ungrouped_variant_null_count() {
     )
     .unwrap();
     topk.push_batch(&batch).unwrap();
-    let res = topk.finish();
+    let res = topk.finish().unwrap();
     assert_eq!(res[0].len(), 3);
     assert_eq!(
         res[0].columns[0].slice_row_scalar(0),

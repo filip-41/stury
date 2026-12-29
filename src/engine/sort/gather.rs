@@ -84,7 +84,7 @@ pub(crate) fn concat_to_owned_batch_parallel(
     batches: &[VectorBatch<'_>],
     schema: &[LogicalType],
     exec: &dyn Executor,
-) -> OwnedBatch {
+) -> Result<OwnedBatch, EngineError> {
     let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
     let can_parallel = total_rows >= 65_536
         && exec.parallelism() > 1
@@ -140,19 +140,19 @@ pub(crate) fn concat_to_owned_batch_parallel(
         })
         .collect();
 
-    VectorBatch::dense(columns, total_rows, 0)
+    Ok(VectorBatch::dense(columns, total_rows, 0))
 }
 
 /// Concatenates an arbitrary slice of [`VectorBatch`]es into a single dense [`OwnedBatch`].
 pub(crate) fn concat_to_owned_batch(
     batches: &[VectorBatch<'_>],
     schema: &[LogicalType],
-) -> OwnedBatch {
+) -> Result<OwnedBatch, EngineError> {
     let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
     let flat_schema: Vec<LogicalType> = schema.iter().map(unwrap_dict_type).collect();
     let mut out = VectorBatch::new_with_schema(&flat_schema, total_rows);
     if total_rows == 0 {
-        return out;
+        return Ok(out);
     }
 
     for (c_idx, dst_col) in out.columns.iter_mut().enumerate() {
@@ -166,7 +166,7 @@ pub(crate) fn concat_to_owned_batch(
                 continue;
             }
             if let Some(sel) = batch.sel.as_deref() {
-                let _ = append_indexed_col_rows(
+                append_indexed_col_rows(
                     &batch.columns[c_idx],
                     sel,
                     row_cursor,
@@ -174,7 +174,7 @@ pub(crate) fn concat_to_owned_batch(
                     &mut dst_valid,
                     &mut dst_absent,
                     &mut str_arena,
-                );
+                )?;
             } else {
                 append_dense_col_rows(
                     &batch.columns[c_idx],
@@ -184,15 +184,15 @@ pub(crate) fn concat_to_owned_batch(
                     &mut dst_absent,
                     row_cursor,
                     &mut str_arena,
-                );
+                )?;
             }
             row_cursor += blen;
         }
-        let _ = flush_col_arena(&mut dst_col.data, &mut str_arena, None);
+        flush_col_arena(&mut dst_col.data, &mut str_arena, None)?;
         dst_col.set_validity_and_absent(dst_valid, dst_absent);
     }
     out.raw_len = total_rows;
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -244,7 +244,7 @@ fn append_dense_col_rows(
     dst_absent: &mut Option<Box<ValidityBitmap>>,
     row_offset: usize,
     str_arena: &mut Vec<u8>,
-) {
+) -> Result<(), EngineError> {
     let target_len = row_offset + raw_len;
     extend_validity_len(dst_valid, dst_absent, target_len);
 
@@ -254,7 +254,7 @@ fn append_dense_col_rows(
                 match (&src.data, &mut dst.data) {
                     $((ColumnData::$var(s), ColumnData::$var(d)) => {
                         d.extend_from_slice(&s[..raw_len]);
-                        return;
+                        return Ok(());
                     })+
                     _ => {}
                 }
@@ -268,9 +268,10 @@ fn append_dense_col_rows(
             record_null_absent(src, i, row_offset + i, target_len, dst_valid, dst_absent);
             push_default_slot(&mut dst.data);
         } else {
-            copy_non_null_row(src, i, &mut dst.data, str_arena);
+            copy_non_null_row(src, i, &mut dst.data, str_arena)?;
         }
     }
+    Ok(())
 }
 
 #[inline]
@@ -334,23 +335,23 @@ pub(crate) fn copy_non_null_row_checked(
                 }
                 (ColumnData::Variant(s), ColumnData::Variant(d)) => {
                     let raw = s.raw_value(phys);
-                    d.metadata.push_row_meta(d.values.len(), s.meta_for_row(phys));
-                    d.values.push(append_arena_view(raw, str_arena, &mut d.buffers, None)?);
-                    Ok(raw.len())
+                    let sv = append_arena_view(raw, str_arena, &mut d.buffers, None)?;
+                    let meta_added = d
+                        .metadata
+                        .push_row_meta_tracked(d.values.len(), s.meta_for_row(phys));
+                    d.values.push(sv);
+                    let val_added = if sv.is_inline() { 0 } else { raw.len() };
+                    Ok(val_added.saturating_add(meta_added))
                 }
                 (ColumnData::Dictionary { keys, values }, dst_data) => {
                     copy_non_null_row_checked(values, keys.get(phys), dst_data, str_arena)
                 }
                 (ColumnData::Constant { value, .. }, dst_data) => {
-                    let before = str_arena.len();
-                    push_scalar_into_col_data_budgeted(value, dst_data, str_arena, None)?;
-                    Ok(str_arena.len().saturating_sub(before))
+                    push_scalar_into_col_data_budgeted(value, dst_data, str_arena, None)
                 }
                 (_, dst_data) => {
-                    let before = str_arena.len();
                     let scalar = src.slice_row_typed_scalar(phys);
-                    push_scalar_into_col_data_budgeted(&scalar, dst_data, str_arena, None)?;
-                    Ok(str_arena.len().saturating_sub(before))
+                    push_scalar_into_col_data_budgeted(&scalar, dst_data, str_arena, None)
                 }
             }
         };
@@ -364,8 +365,18 @@ pub(crate) fn copy_non_null_row(
     phys: usize,
     dst: &mut ColumnData<'static>,
     str_arena: &mut Vec<u8>,
-) {
-    let _ = copy_non_null_row_checked(src, phys, dst, str_arena);
+) -> Result<(), EngineError> {
+    let _ = copy_non_null_row_checked(src, phys, dst, str_arena)?;
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn push_scalar_into_col_data_checked(
+    val: &ScalarValue,
+    dst: &mut ColumnData<'static>,
+    str_arena: &mut Vec<u8>,
+) -> Result<usize, EngineError> {
+    push_scalar_into_col_data_budgeted(val, dst, str_arena, None)
 }
 
 #[inline]
@@ -374,7 +385,8 @@ pub(crate) fn push_scalar_into_col_data(
     dst: &mut ColumnData<'static>,
     str_arena: &mut Vec<u8>,
 ) {
-    let _ = push_scalar_into_col_data_budgeted(val, dst, str_arena, None);
+    let _ = push_scalar_into_col_data_budgeted(val, dst, str_arena, None)
+        .expect("scalar arena append overflow or OOM");
 }
 
 #[inline]
@@ -383,7 +395,8 @@ fn push_scalar_into_col_data_budgeted(
     dst: &mut ColumnData<'static>,
     str_arena: &mut Vec<u8>,
     budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), EngineError> {
+) -> Result<usize, EngineError> {
+    let mut written = 0usize;
     match (val, dst) {
         (ScalarValue::Int32(x) | ScalarValue::Date32(x), ColumnData::FlatI32(d)) => d.push(*x),
         (ScalarValue::Decimal128 { value, .. }, ColumnData::FlatI32(d)) => d.push(*value as i32),
@@ -400,37 +413,54 @@ fn push_scalar_into_col_data_budgeted(
         (ScalarValue::Float64(x), ColumnData::FlatF64(d)) => d.push(*x),
         (ScalarValue::Bool(x), ColumnData::FlatBool(d)) => d.push(u8::from(*x)),
         (ScalarValue::Utf8(s), ColumnData::StringView { views, buffers }) => {
-            views.push(append_arena_view(s.as_bytes(), str_arena, buffers, budget)?);
+            let sv = append_arena_view(s.as_bytes(), str_arena, buffers, budget)?;
+            if !sv.is_inline() {
+                written = s.len();
+            }
+            views.push(sv);
         }
         (ScalarValue::Binary(b), ColumnData::StringView { views, buffers }) => {
-            views.push(append_arena_view(b, str_arena, buffers, budget)?);
+            let sv = append_arena_view(b, str_arena, buffers, budget)?;
+            if !sv.is_inline() {
+                written = b.len();
+            }
+            views.push(sv);
         }
         (ScalarValue::Variant(framed), ColumnData::Variant(d)) => {
             let (meta, raw) =
                 decode_variant_framed(framed).unwrap_or((&VARIANT_EMPTY_METADATA[..], &[]));
-            d.metadata.push_row_meta(d.values.len(), meta);
-            d.values
-                .push(append_arena_view(raw, str_arena, &mut d.buffers, budget)?);
+            let sv = append_arena_view(raw, str_arena, &mut d.buffers, budget)?;
+            if !sv.is_inline() {
+                written = raw.len();
+            }
+            written =
+                written.saturating_add(d.metadata.push_row_meta_tracked(d.values.len(), meta));
+            d.values.push(sv);
         }
         (val, ColumnData::Variant(d)) => {
             let mut tmp = Vec::with_capacity(16);
             variant_enc::encode_scalar(&mut tmp, val);
-            d.metadata
-                .push_row_meta(d.values.len(), &VARIANT_EMPTY_METADATA);
-            d.values
-                .push(append_arena_view(&tmp, str_arena, &mut d.buffers, budget)?);
+            let sv = append_arena_view(&tmp, str_arena, &mut d.buffers, budget)?;
+            if !sv.is_inline() {
+                written = tmp.len();
+            }
+            written = written.saturating_add(
+                d.metadata
+                    .push_row_meta_tracked(d.values.len(), &VARIANT_EMPTY_METADATA),
+            );
+            d.values.push(sv);
         }
         (ScalarValue::Struct(vals), ColumnData::Struct { fields, len }) => {
             let row = *len;
             for (fi, (_, fc)) in fields.iter_mut().enumerate() {
                 let mut child_arena = Vec::new();
-                push_child_scalar(
+                written = written.saturating_add(push_child_scalar(
                     vals.get(fi).map_or(&ScalarValue::Null, |(_, sv)| sv),
                     fc,
                     row,
                     &mut child_arena,
                     budget,
-                )?;
+                )?);
                 flush_col_arena(&mut fc.data, &mut child_arena, budget)?;
             }
             *len += 1;
@@ -440,16 +470,25 @@ fn push_scalar_into_col_data_budgeted(
                 offsets.push(0);
             }
             let mut child_arena = Vec::new();
+            written = items
+                .len()
+                .saturating_mul(logical_type_row_width(&values.logical_type));
             for item in items {
                 let idx = values.len();
-                push_child_scalar(item, values, idx, &mut child_arena, budget)?;
+                written = written.saturating_add(push_child_scalar(
+                    item,
+                    values,
+                    idx,
+                    &mut child_arena,
+                    budget,
+                )?);
             }
             flush_col_arena(&mut values.data, &mut child_arena, budget)?;
             offsets.push(values.len() as u32);
         }
         (_, dst_data) => push_default_slot(dst_data),
     }
-    Ok(())
+    Ok(written)
 }
 
 #[inline]
@@ -459,7 +498,7 @@ fn push_child_scalar(
     row: usize,
     arena: &mut Vec<u8>,
     budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), EngineError> {
+) -> Result<usize, EngineError> {
     if val.is_null_or_absent() {
         push_default_slot(&mut col.data);
         if val.is_absent() {
@@ -467,11 +506,11 @@ fn push_child_scalar(
         } else {
             col.set_null(row);
         }
-        Ok(())
+        Ok(0)
     } else {
-        push_scalar_into_col_data_budgeted(val, &mut col.data, arena, budget)?;
+        let written = push_scalar_into_col_data_budgeted(val, &mut col.data, arena, budget)?;
         col.push_valid_row();
-        Ok(())
+        Ok(written)
     }
 }
 
@@ -524,13 +563,13 @@ fn slice_col_aligned(col: &ColumnVector<'static>, lo: usize, hi: usize) -> Colum
 /// Splits a dense [`OwnedBatch`] into standard [`BATCH_SIZE`] chunks using fast contiguous slice
 /// copies for flat fixed-width and zero-copy `StringView` columns, draining column-by-column so
 /// each source buffer is freed immediately after chunking.
-pub(crate) fn split_dense_owned_batch(batch: OwnedBatch) -> Vec<OwnedBatch> {
+pub(crate) fn split_dense_owned_batch(batch: OwnedBatch) -> Result<Vec<OwnedBatch>, EngineError> {
     let n = batch.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if n <= BATCH_SIZE {
-        return vec![batch];
+        return Ok(vec![batch]);
     }
 
     let all_sliceable = batch.sel.is_none()
@@ -560,17 +599,11 @@ pub(crate) fn split_dense_owned_batch(batch: OwnedBatch) -> Vec<OwnedBatch> {
             }
             drop(col);
         }
-        return out_batches;
+        return Ok(out_batches);
     }
 
     let indices: Vec<u32> = (0..n as u32).collect();
-    gather_to_owned_batches(&batch, &indices)
-}
-
-/// Gathers `indices` from a dense `batch` into chunked [`OwnedBatch`]es of at most [`BATCH_SIZE`]
-/// rows each.
-pub(crate) fn gather_to_owned_batches(batch: &VectorBatch<'_>, indices: &[u32]) -> Vec<OwnedBatch> {
-    gather_to_owned_batches_chunked(batch, indices, BATCH_SIZE)
+    gather_to_owned_batches_chunked(&batch, &indices, BATCH_SIZE)
 }
 
 /// Computes a spill run chunk row count sized so `fanin` concurrent merge cursors fit inside
@@ -789,13 +822,13 @@ fn resolve_owned_dict_values(
 /// marked `false` in `live_cols` and preserving [`ColumnData::Dictionary`] with O(1) cross-batch
 /// value-table reuse via `dict_cache`.
 #[inline]
-pub(crate) fn gather_to_owned_batch_cached(
+fn gather_to_owned_batch_cached_checked(
     batch: &VectorBatch<'_>,
     rows: &[u32],
     is_identity: bool,
     live_cols: Option<&[bool]>,
     mut dict_cache: Option<&mut DictOwnedCache>,
-) -> OwnedBatch {
+) -> Result<OwnedBatch, EngineError> {
     let n = rows.len();
     let mut columns = Vec::with_capacity(batch.columns.len());
     for (c_idx, col) in batch.columns.iter().enumerate() {
@@ -867,12 +900,24 @@ pub(crate) fn gather_to_owned_batch_cached(
         }
         let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), n);
         let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
-        let _ = append_indexed_col_rows(col, rows, 0, &mut dst.data, &mut bm, &mut ab, &mut arena);
-        let _ = flush_col_arena(&mut dst.data, &mut arena, None);
+        append_indexed_col_rows(col, rows, 0, &mut dst.data, &mut bm, &mut ab, &mut arena)?;
+        flush_col_arena(&mut dst.data, &mut arena, None)?;
         dst.set_validity_and_absent(bm, ab);
         columns.push(dst);
     }
-    VectorBatch::dense(columns, n, 0)
+    Ok(VectorBatch::dense(columns, n, 0))
+}
+
+#[inline]
+pub(crate) fn gather_to_owned_batch_cached(
+    batch: &VectorBatch<'_>,
+    rows: &[u32],
+    is_identity: bool,
+    live_cols: Option<&[bool]>,
+    dict_cache: Option<&mut DictOwnedCache>,
+) -> OwnedBatch {
+    gather_to_owned_batch_cached_checked(batch, rows, is_identity, live_cols, dict_cache)
+        .expect("column gather arena overflow or OOM")
 }
 
 /// Gathers `rows` (`<= BATCH_SIZE`) from `batch` into a dense [`OwnedBatch`], using fast contiguous
@@ -890,18 +935,18 @@ pub(crate) fn gather_to_owned_batches_chunked(
     batch: &VectorBatch<'_>,
     indices: &[u32],
     chunk_rows: usize,
-) -> Vec<OwnedBatch> {
+) -> Result<Vec<OwnedBatch>, EngineError> {
     if indices.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let chunk_rows = chunk_rows.clamp(1, BATCH_SIZE);
     indices
         .chunks(chunk_rows)
         .enumerate()
         .map(|(seq, chunk)| {
-            let mut out = gather_to_owned_batch_ex(batch, chunk, false);
+            let mut out = gather_to_owned_batch_cached_checked(batch, chunk, false, None, None)?;
             out.batch_seq = seq as u64;
-            out
+            Ok(out)
         })
         .collect()
 }

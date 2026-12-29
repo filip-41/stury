@@ -7,30 +7,35 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, FrameExclude, FrameKind, NullTreatment, WindowOp};
-use crate::model::columnar::hash::f64_to_minmax_u64;
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap, VariantRef,
+    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap,
 };
 
-use super::super::eval_ops::{extract_col_f64, extract_col_i128};
+use super::super::eval_ops::{decimal_to_f64, extract_col_f64, extract_col_i128};
 use super::super::sort::{
     cmp_col_non_null_with_mode, col_row_is_null, copy_non_null_row, flush_col_arena,
-    push_default_slot, push_scalar_into_col_data, record_null_absent,
+    push_default_slot, push_scalar_into_col_data_checked, record_null_absent,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::frame::excluded_subranges;
-use super::segtree::{MinMaxRowMonoid, SegmentTree, SumF64Monoid, WindowMonoid};
+use super::segtree::{I192, MinMaxRowMonoid, SegmentTree, SumF64Monoid, WindowMonoid};
 use super::sum_output_type;
 
-fn scale_f64_pow10(mut v: f64, exp: i8) -> f64 {
-    for _ in 0..exp.unsigned_abs() {
-        if exp >= 0 {
-            v *= 10.0;
-        } else {
-            v /= 10.0;
+fn scale_f64_pow10(v: f64, exp: i8) -> f64 {
+    if v == 0.0 || exp == 0 || !v.is_finite() {
+        return v;
+    }
+    let (mut step, mut factor, mut base) = (exp.unsigned_abs(), 1.0f64, 10.0f64);
+    while step > 0 {
+        if (step & 1) != 0 {
+            factor *= base;
+        }
+        step >>= 1;
+        if step > 0 {
+            base *= base;
         }
     }
-    v
+    if exp > 0 { v * factor } else { v / factor }
 }
 
 fn rescale_decimal_checked(
@@ -152,7 +157,7 @@ pub(super) fn coerce_lag_lead_default(
         }
         (LogicalType::Float64, _) => Ok(ScalarValue::Float64(match *def {
             ScalarValue::Float64(x) => x,
-            ScalarValue::Decimal128 { value, scale, .. } => scale_f64_pow10(value as f64, -scale),
+            ScalarValue::Decimal128 { value, scale, .. } => decimal_to_f64(value, scale),
             _ if !matches!(def, ScalarValue::Date32(_)) => to_i128().ok_or_else(bad)? as f64,
             _ => return Err(bad()),
         })),
@@ -225,12 +230,13 @@ pub(super) fn copy_or_null_row(
     bm: &mut Option<ValidityBitmap>,
     ab: &mut Option<Box<ValidityBitmap>>,
     arena: &mut Vec<u8>,
-) {
+) -> Result<(), EngineError> {
     if col_row_is_null(col, phys) {
         record_null_absent(col, phys, dst_r, len, bm, ab);
         push_default_slot(dst);
+        Ok(())
     } else {
-        copy_non_null_row(col, phys, dst, arena);
+        copy_non_null_row(col, phys, dst, arena)
     }
 }
 
@@ -240,12 +246,13 @@ pub(super) fn finish_col_vec(
     bm: Option<ValidityBitmap>,
     ab: Option<Box<ValidityBitmap>>,
     arena: &mut Vec<u8>,
-) {
-    let _ = flush_col_arena(&mut dst.data, arena, None);
+) -> Result<(), EngineError> {
+    flush_col_arena(&mut dst.data, arena, None)?;
     dst.set_validity_and_absent(
         bm.filter(|b| !b.all_are_valid()),
         ab.filter(|b| b.count_valid() > 0),
     );
+    Ok(())
 }
 fn build_non_null_index(col: &ColumnVector<'_>, order: &[u32]) -> (Vec<usize>, Vec<usize>) {
     let mut pos = Vec::new();
@@ -507,7 +514,7 @@ fn eval_framed_value_op(
                 &mut bm,
                 &mut ab,
                 &mut arena,
-            ),
+            )?,
             None => {
                 bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
                     .set_null(i);
@@ -515,7 +522,7 @@ fn eval_framed_value_op(
             }
         }
     }
-    finish_col_vec(&mut dst, bm, ab, &mut arena);
+    finish_col_vec(&mut dst, bm, ab, &mut arena)?;
     Ok(dst)
 }
 
@@ -543,10 +550,10 @@ fn emit_lag_lead_rows(
                 &mut bm,
                 &mut ab,
                 &mut arena,
-            ),
+            )?,
             None => match coerced_default.as_ref() {
                 Some(def) if !def.is_null_or_absent() => {
-                    push_scalar_into_col_data(def, &mut dst.data, &mut arena);
+                    let _ = push_scalar_into_col_data_checked(def, &mut dst.data, &mut arena)?;
                 }
                 def_opt => {
                     bm.get_or_insert_with(|| ValidityBitmap::all_valid(len))
@@ -560,7 +567,7 @@ fn emit_lag_lead_rows(
             },
         }
     }
-    finish_col_vec(&mut dst, bm, ab, &mut arena);
+    finish_col_vec(&mut dst, bm, ab, &mut arena)?;
     Ok(dst)
 }
 
@@ -655,20 +662,15 @@ fn eval_framed_sum_or_avg(
     }
 
     let (mut pref_sum, mut pref_cnt) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-    pref_sum.push(0i128);
+    pref_sum.push(I192::ZERO);
     pref_cnt.push(0u64);
-    let (mut s, mut c, mut pref_overflow) = (0i128, 0u64, false);
+    let (mut s, mut c) = (I192::ZERO, 0u64);
     for &r in pf.order {
         let phys = r as usize;
         if !col_row_is_null(col, phys) {
             let v = extract_col_i128(col, phys)
                 .ok_or(EngineError::TypeMismatch("SUM/AVG requires numeric column"))?;
-            if !pref_overflow {
-                match s.checked_add(v) {
-                    Some(next) => s = next,
-                    None => pref_overflow = true,
-                }
-            }
+            s = s.add(I192::from_i128(v));
             c += 1;
         }
         pref_sum.push(s);
@@ -680,34 +682,17 @@ fn eval_framed_sum_or_avg(
             let mut out = Vec::with_capacity(n);
             for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
                 let (subs, k) = pf.subranges(i, lo, hi);
-                let (mut $sum, mut $cnt) = (0i128, 0u64);
-                if pref_overflow {
-                    for &(a, b) in &subs[..k] {
-                        for &r in &pf.order[a..=b] {
-                            let phys = r as usize;
-                            if !col_row_is_null(col, phys) {
-                                let v = extract_col_i128(col, phys).ok_or(
-                                    EngineError::TypeMismatch("SUM/AVG requires numeric column"),
-                                )?;
-                                $sum = $sum.checked_add(v).ok_or(EngineError::Overflow)?;
-                                $cnt += 1;
-                            }
-                        }
-                    }
-                } else {
-                    for &(a, b) in &subs[..k] {
-                        let part = pref_sum[b + 1]
-                            .checked_sub(pref_sum[a])
-                            .ok_or(EngineError::Overflow)?;
-                        $sum = $sum.checked_add(part).ok_or(EngineError::Overflow)?;
-                        $cnt += pref_cnt[b + 1] - pref_cnt[a];
-                    }
+                let (mut acc, mut $cnt) = (I192::ZERO, 0u64);
+                for &(a, b) in &subs[..k] {
+                    acc = acc.add(pref_sum[b + 1].sub(pref_sum[a]));
+                    $cnt += pref_cnt[b + 1] - pref_cnt[a];
                 }
                 if $cnt == 0 {
                     bm.set_null(i);
                     any_null = true;
                     out.push($zero);
                 } else {
+                    let $sum = acc.try_to_i128().ok_or(EngineError::Overflow)?;
                     out.push($val);
                 }
             }
@@ -724,7 +709,7 @@ fn eval_framed_sum_or_avg(
     };
     if is_avg {
         emit_prefix!(LogicalType::Float64, FlatF64, 0.0, |sum, cnt| {
-            super::super::eval_ops::decimal_to_f64(sum, scale) / cnt as f64
+            decimal_to_f64(sum, scale) / cnt as f64
         })
     } else {
         emit_prefix!(out_ty, FlatI128, 0, |sum, _cnt| sum)
@@ -741,14 +726,15 @@ fn eval_framed_minmax(
     let n = pf.order.len();
     let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), n);
     let (mut bm, mut any_null, mut str_arena) = (ValidityBitmap::all_valid(n), false, Vec::new());
-    let mut emit_best = |i: usize, best: Option<usize>| {
+    let mut emit_best = |i: usize, best: Option<usize>| -> Result<(), EngineError> {
         if let Some(p) = best {
-            copy_non_null_row(col, p, &mut dst.data, &mut str_arena);
+            copy_non_null_row(col, p, &mut dst.data, &mut str_arena)?;
         } else {
             bm.set_null(i);
             any_null = true;
             push_default_slot(&mut dst.data);
         }
+        Ok(())
     };
 
     if pf.needs_segtree() {
@@ -769,14 +755,14 @@ fn eval_framed_minmax(
             let best = subs[..k]
                 .iter()
                 .fold(None, |acc, &(a, b)| monoid.combine(&acc, &tree.query(a, b)));
-            emit_best(i, best.map(|p| p as usize));
+            emit_best(i, best.map(|p| p as usize))?;
         }
     } else {
         let (mut deq, mut cur_hi, mut last_lo) =
             (VecDeque::<(usize, usize)>::new(), 0usize, 0usize);
         for (i, &(lo, hi)) in pf.bounds.iter().enumerate() {
             if lo > hi {
-                emit_best(i, None);
+                emit_best(i, None)?;
                 continue;
             }
             if lo < last_lo || hi + 1 < cur_hi {
@@ -788,7 +774,7 @@ fn eval_framed_minmax(
                 let phys = pf.order[cur_hi] as usize;
                 if !col_row_is_null(col, phys) {
                     while deq.back().is_some_and(|&(_, bp)| {
-                        let ord = cmp_window_val(col, phys, bp, cmp_mode);
+                        let ord = cmp_col_non_null_with_mode(col, phys, bp, cmp_mode);
                         if is_max {
                             ord != Ordering::Less
                         } else {
@@ -804,39 +790,12 @@ fn eval_framed_minmax(
             while deq.front().is_some_and(|&(pos, _)| pos < lo) {
                 deq.pop_front();
             }
-            emit_best(i, deq.front().map(|&(_, p)| p));
+            emit_best(i, deq.front().map(|&(_, p)| p))?;
         }
     }
 
-    finish_col_vec(&mut dst, any_null.then_some(bm), None, &mut str_arena);
+    finish_col_vec(&mut dst, any_null.then_some(bm), None, &mut str_arena)?;
     Ok(dst)
-}
-
-#[inline]
-pub(super) fn cmp_window_val(
-    col: &ColumnVector<'_>,
-    a: usize,
-    b: usize,
-    cmp_mode: CmpMode,
-) -> Ordering {
-    if cmp_mode == CmpMode::Sql3vl {
-        match &col.data {
-            ColumnData::FlatF64(v) => {
-                return f64_to_minmax_u64(v[a]).cmp(&f64_to_minmax_u64(v[b]));
-            }
-            ColumnData::Variant(vc) => {
-                return vc
-                    .value_ref(a)
-                    .unwrap_or(VariantRef::Null)
-                    .cmp_sql_minmax(&vc.value_ref(b).unwrap_or(VariantRef::Null));
-            }
-            ColumnData::Dictionary { keys, values } => {
-                return cmp_window_val(values, keys.get(a), keys.get(b), cmp_mode);
-            }
-            _ => {}
-        }
-    }
-    cmp_col_non_null_with_mode(col, a, b, cmp_mode)
 }
 
 #[inline(always)]
@@ -996,6 +955,28 @@ mod tests {
         assert_eq!(
             coerce_lag_lead_default(&d10_2, &ScalarValue::Float64(1.25)).unwrap(),
             dec(125)
+        );
+        // Negative-scale Decimal exercises `scale_f64_pow10` division path.
+        let d10_neg2 = LogicalType::Decimal {
+            precision: 10,
+            scale: -2,
+        };
+        assert_eq!(scale_f64_pow10(1250.0, -2), 12.5);
+        assert_eq!(
+            coerce_lag_lead_default(&d10_neg2, &ScalarValue::Float64(1250.0)).unwrap(),
+            ScalarValue::Decimal128 {
+                value: 13,
+                precision: 10,
+                scale: -2,
+            }
+        );
+        assert_eq!(
+            coerce_lag_lead_default(&d10_neg2, &ScalarValue::Float64(-1250.0)).unwrap(),
+            ScalarValue::Decimal128 {
+                value: -13,
+                precision: 10,
+                scale: -2,
+            }
         );
         assert!(matches!(
             coerce_lag_lead_default(

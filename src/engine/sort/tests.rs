@@ -543,3 +543,240 @@ fn sort_fallback_multiplexes_runs_into_single_spill_file() {
     assert_eq!(spill.spill_bytes(), 0);
     assert_eq!(pool.used(), 0);
 }
+
+#[test]
+fn cmp_col_non_null_across_respects_logical_type_scale_and_unit() {
+    use super::cmp_col_non_null_across;
+    use crate::model::columnar::TimeUnit;
+
+    // Decimal(18, 2) 1.50 (raw 150) > Decimal(18, 4) 1.0000 (raw 10000).
+    let dec_a = ColumnVector::new(
+        LogicalType::Decimal {
+            precision: 18,
+            scale: 2,
+        },
+        ColumnData::FlatI64(vec![150]),
+    );
+    let dec_b = ColumnVector::new(
+        LogicalType::Decimal {
+            precision: 18,
+            scale: 4,
+        },
+        ColumnData::FlatI64(vec![10_000]),
+    );
+    assert_eq!(
+        cmp_col_non_null_across(&dec_a, 0, &dec_b, 0, CmpMode::Sql3vl),
+        Ordering::Greater
+    );
+
+    // Timestamp64(Second) 2s (raw 2) > Timestamp64(Millisecond) 1500ms (raw 1500).
+    let ts_a = ColumnVector::new(
+        LogicalType::Timestamp64 {
+            unit: TimeUnit::Second,
+            tz_id: 0,
+        },
+        ColumnData::FlatI64(vec![2]),
+    );
+    let ts_b = ColumnVector::new(
+        LogicalType::Timestamp64 {
+            unit: TimeUnit::Millisecond,
+            tz_id: 0,
+        },
+        ColumnData::FlatI64(vec![1_500]),
+    );
+    assert_eq!(
+        cmp_col_non_null_across(&ts_a, 0, &ts_b, 0, CmpMode::Sql3vl),
+        Ordering::Greater
+    );
+
+    // Utf8("z") < Binary(b"a") under JqTotalOrder (distinct LogicalType tags must not
+    // short-circuit through raw StringView byte comparison).
+    let utf8_col = ColumnVector::new(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: vec![StringView::try_new_inline(b"z").unwrap()],
+            buffers: crate::model::columnar::BufferBackingList::Empty,
+        },
+    );
+    let bin_col = ColumnVector::new(
+        LogicalType::Binary,
+        ColumnData::StringView {
+            views: vec![StringView::try_new_inline(b"a").unwrap()],
+            buffers: crate::model::columnar::BufferBackingList::Empty,
+        },
+    );
+    assert_eq!(
+        cmp_col_non_null_across(&utf8_col, 0, &bin_col, 0, CmpMode::JqTotalOrder),
+        Ordering::Less
+    );
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn gather_sorted_into_sink_cancels_mid_wave() {
+    use crate::engine::pipeline::{PipelineGraph, Sink};
+    use crate::host::NoopClock;
+    use crate::model::columnar::BatchSliceSource;
+
+    struct CancelAfterCalls {
+        calls: AtomicUsize,
+        limit: usize,
+    }
+    impl crate::host::CancelToken for CancelAfterCalls {
+        fn is_cancelled(&self) -> bool {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed) >= self.limit
+        }
+    }
+
+    let n = if cfg!(miri) {
+        return;
+    } else {
+        16_384 + 2_048
+    };
+    let mut vals = Vec::with_capacity(n);
+    for i in 0..n {
+        vals.push(((i * 7_919 + 13) % n) as i64);
+    }
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vals),
+        )],
+        n,
+        0,
+    );
+    let exec = crate::host::ThreadPoolExecutor::new(4);
+    let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
+    let cancel = CancelAfterCalls {
+        calls: AtomicUsize::new(0),
+        limit: 8,
+    };
+    let res = PipelineGraph::new()
+        .with_sink(Sink::Sort(vec![SortKey::asc(0)]))
+        .execute(&src, &exec, &cancel, &NoopClock);
+    assert_eq!(res.unwrap_err(), EngineError::Cancelled);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
+    use crate::host::CancelToken;
+    use core::sync::atomic::AtomicBool;
+
+    if cfg!(miri) {
+        return;
+    }
+
+    struct OneShotCancel {
+        calls: AtomicUsize,
+        trigger_at: usize,
+    }
+    impl crate::host::CancelToken for OneShotCancel {
+        fn is_cancelled(&self) -> bool {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed) == self.trigger_at
+        }
+    }
+
+    // 1. Non-monotonic one-shot CancelToken triggers once inside `gather_sorted_into_sink`'s
+    // worker loop (call 0 is the pre-wave check, call 1 is the first worker check) and returns
+    // `false` thereafter. `worker_cancelled` must latch it so `gather_sorted_into_sink` returns
+    // `Cancelled` even when another worker could otherwise finish the remaining wave chunks.
+    let n = 16_384 + 2_048;
+    let vals: Vec<i64> = (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect();
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vals),
+        )],
+        n,
+        0,
+    );
+    let schema = [LogicalType::Int64];
+    let keys = [SortKey::asc(0)];
+    let (codec, total) =
+        super::radix::RowAddrCodec::try_for_batches(core::slice::from_ref(&batch)).expect("codec");
+    let exec = crate::host::ThreadPoolExecutor::new(2);
+    let sorted = super::radix::sort_batches_rows(
+        core::slice::from_ref(&batch),
+        codec,
+        total,
+        &keys,
+        CmpMode::Sql3vl,
+        None,
+        &exec,
+    )
+    .expect("sort");
+
+    let cancel = OneShotCancel {
+        calls: AtomicUsize::new(0),
+        trigger_at: 1,
+    };
+    let mut sink = CollectBatchSink::new();
+    let err = super::merge::gather_sorted_into_sink(
+        core::slice::from_ref(&batch),
+        codec,
+        &sorted,
+        &schema,
+        &keys,
+        None,
+        &exec,
+        &cancel,
+        &mut sink,
+    )
+    .unwrap_err();
+    assert_eq!(err, EngineError::Cancelled);
+    assert!(
+        !cancel.is_cancelled(),
+        "one-shot cancel token must already have returned to false"
+    );
+
+    // 2. Worker error early-aborts remaining chunks in the wave rather than running all 64.
+    let ran_inline = AtomicUsize::new(0);
+    let err = super::merge::run_gather_wave(64, 1, &InlineExecutor, &NeverCancel, |i| {
+        ran_inline.fetch_add(1, AtomicOrdering::Relaxed);
+        if i == 2 {
+            Err(EngineError::OutOfMemory)
+        } else {
+            Ok(i)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err, EngineError::OutOfMemory);
+    assert_eq!(ran_inline.load(AtomicOrdering::Relaxed), 3);
+
+    let ran_par = AtomicUsize::new(0);
+    let err = super::merge::run_gather_wave(64, 2, &exec, &NeverCancel, |_i| {
+        ran_par.fetch_add(1, AtomicOrdering::Relaxed);
+        Err::<usize, _>(EngineError::OutOfMemory)
+    })
+    .unwrap_err();
+    assert_eq!(err, EngineError::OutOfMemory);
+    assert!(
+        ran_par.load(AtomicOrdering::Relaxed) <= 2,
+        "each worker must break immediately on error (ran {})",
+        ran_par.load(AtomicOrdering::Relaxed)
+    );
+
+    // 3. If a chunk error occurs alongside cancellation, the error is surfaced ahead of `Cancelled`.
+    struct CancelOnFlag {
+        flag: AtomicBool,
+    }
+    impl crate::host::CancelToken for CancelOnFlag {
+        fn is_cancelled(&self) -> bool {
+            self.flag.load(AtomicOrdering::Acquire)
+        }
+    }
+    let cancel_after_err = CancelOnFlag {
+        flag: AtomicBool::new(false),
+    };
+    let err = super::merge::run_gather_wave(64, 2, &exec, &cancel_after_err, |i| {
+        if i == 0 {
+            cancel_after_err.flag.store(true, AtomicOrdering::Release);
+            Err(EngineError::OutOfMemory)
+        } else {
+            Ok(i)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(err, EngineError::OutOfMemory);
+}

@@ -43,7 +43,7 @@ pub(super) fn write_sorted_partial_run(
     }
     let sort_keys = partial_sort_keys(n_keys);
     let order = sort_dense_indices(&batch, &sort_keys, CmpMode::JqTotalOrder)?;
-    let chunks = gather_to_owned_batches_chunked(&batch, &order, chunk_rows);
+    let chunks = gather_to_owned_batches_chunked(&batch, &order, chunk_rows)?;
     let seg = appender.append_batches(&chunks, spill_io, Some(spilled_counter))?;
     Ok((seg.len > 0).then_some(seg))
 }

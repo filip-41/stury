@@ -20,7 +20,9 @@ use super::agg::{
     eval_lag_lead_slice, eval_op_on_partition, finish_col_vec,
 };
 use super::frame::bounded_rows_offsets;
-use super::segtree::{CountMonoid, MinMaxRowMonoid, SumF64Monoid, SumI128Monoid, WindowMonoid};
+use super::segtree::{
+    CountMonoid, I192, MinMaxRowMonoid, SumF64Monoid, SumI128Monoid, WindowMonoid,
+};
 use super::{build_partition_batches_auto, needs_full_partition_ops, sum_output_type};
 
 /// Cache-friendly bounded-ROWS block size (`65_536` rows = 32 `BATCH_SIZE` chunks).
@@ -140,14 +142,14 @@ pub(super) fn copy_input_columns_range(
     full_order: Option<&[u32]>,
     start: usize,
     end: usize,
-) -> Vec<ColumnVector<'static>> {
+) -> Result<Vec<ColumnVector<'static>>, EngineError> {
     let block_len = end - start;
     combined
         .columns
         .iter()
         .map(|col| {
             if is_flat_non_null_col(col) && col.absent().is_none() {
-                return copy_or_gather_flat_col(col, full_order, start, end, None);
+                return Ok(copy_or_gather_flat_col(col, full_order, start, end, None));
             }
             let mut dst = ColumnVector::new_empty(unwrap_dict_type(&col.logical_type), block_len);
             let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
@@ -162,10 +164,10 @@ pub(super) fn copy_input_columns_range(
                     &mut bm,
                     &mut ab,
                     &mut arena,
-                );
+                )?;
             }
-            finish_col_vec(&mut dst, bm, ab, &mut arena);
-            dst
+            finish_col_vec(&mut dst, bm, ab, &mut arena)?;
+            Ok(dst)
         })
         .collect()
 }
@@ -362,10 +364,14 @@ pub(super) fn eval_bounded_block_split(
                     );
                     let sb: Vec<(usize, usize)> = (0..sub_len)
                         .map(|i| {
-                            (
-                                i.saturating_sub(span.0),
-                                i.saturating_add(span.1).min(sub_len - 1),
-                            )
+                            if i < local.0 || i >= local.1 {
+                                (1, 0)
+                            } else {
+                                (
+                                    i.saturating_sub(span.0),
+                                    i.saturating_add(span.1).min(sub_len - 1),
+                                )
+                            }
                         })
                         .collect();
                     let ss = if needs_slice {
@@ -436,11 +442,9 @@ pub(super) fn eval_bounded_block_split(
         return Ok(out_batches);
     }
 
-    let mut out_cols = copy_input_columns_range(combined, full_order, start, end);
+    let mut out_cols = copy_input_columns_range(combined, full_order, start, end)?;
     out_cols.extend(win_cols);
-    Ok(split_dense_owned_batch(VectorBatch::dense(
-        out_cols, block_len, 0,
-    )))
+    split_dense_owned_batch(VectorBatch::dense(out_cols, block_len, 0))
 }
 
 /// Generic two-pass parallel block prefix scan over any associative [`WindowMonoid`].
@@ -452,7 +456,7 @@ fn parallel_monoid_prefix<M: WindowMonoid + Sync>(
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
     leaf: impl Fn(usize) -> M::Item + Sync,
-    emit_block: impl Fn(usize, usize, M::Item) -> ColumnVector<'static> + Sync,
+    emit_block: impl Fn(usize, usize, M::Item) -> Result<ColumnVector<'static>, EngineError> + Sync,
 ) -> Result<Vec<ColumnVector<'static>>, EngineError>
 where
     M::Item: Send + Sync,
@@ -476,7 +480,9 @@ where
             ((b + 1) * block_size).min(n),
             prefixes[b].clone(),
         )
-    })
+    })?
+    .into_iter()
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,14 +536,17 @@ fn eval_unbounded_prefix_parallel(
                         acc += i64::from(is_ok(i));
                         out.push(acc);
                     }
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(out))
+                    Ok(ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(out),
+                    ))
                 })
             }
             WindowOp::Sum(c) | WindowOp::Avg(c) => {
                 let (is_avg, src) = (matches!(op, WindowOp::Avg(_)), &combined.columns[c]);
                 let out_ty = sum_output_type(&src.logical_type)?;
                 macro_rules! prefix_sum_avg {
-                    ($monoid:expr, $extract:ident, $z_out:expr, $ty:expr, $var:ident, |$acc:ident, $cnt:ident| $emit:expr) => {{
+                    ($monoid:expr, $extract:ident, $wrap:expr, $unwrap:expr, $z_out:expr, $ty:expr, $var:ident, |$acc:ident, $cnt:ident| $emit:expr) => {{
                         let read = |i: usize| {
                             let p = phys_at(i);
                             (!col_row_is_null(src, p))
@@ -546,7 +555,7 @@ fn eval_unbounded_prefix_parallel(
                         };
                         run_prefix!(
                             $monoid,
-                            |i| read(i).map_or(($monoid).identity(), |v| (v, 1)),
+                            |i| read(i).map_or(($monoid).identity(), |v| ($wrap(v), 1)),
                             |s, e, mut st| {
                                 let (mut out, mut bm, mut any_null) = (
                                     Vec::with_capacity(e - s),
@@ -555,22 +564,23 @@ fn eval_unbounded_prefix_parallel(
                                 );
                                 for i in s..e {
                                     if let Some(v) = read(i) {
-                                        st = ($monoid).combine(&st, &(v, 1));
+                                        st = ($monoid).combine(&st, &($wrap(v), 1));
                                     }
-                                    let ($acc, $cnt) = st;
+                                    let (raw_acc, $cnt) = st;
                                     if $cnt == 0 {
                                         bm.set_null(i - s);
                                         any_null = true;
                                         out.push($z_out);
                                     } else {
+                                        let $acc = $unwrap(raw_acc)?;
                                         out.push($emit);
                                     }
                                 }
-                                ColumnVector::with_validity(
+                                Ok(ColumnVector::with_validity(
                                     $ty,
                                     ColumnData::$var(out),
                                     any_null.then_some(bm),
-                                )
+                                ))
                             }
                         )
                     }};
@@ -579,6 +589,8 @@ fn eval_unbounded_prefix_parallel(
                     (LogicalType::Float64, _) => prefix_sum_avg!(
                         &SumF64Monoid,
                         extract_col_f64,
+                        |v| v,
+                        Ok::<f64, EngineError>,
                         0.0f64,
                         LogicalType::Float64,
                         FlatF64,
@@ -592,6 +604,8 @@ fn eval_unbounded_prefix_parallel(
                         prefix_sum_avg!(
                             &SumI128Monoid,
                             extract_col_i128,
+                            I192::from_i128,
+                            |acc: I192| acc.try_to_i128().ok_or(EngineError::Overflow),
                             0.0f64,
                             LogicalType::Float64,
                             FlatF64,
@@ -602,6 +616,8 @@ fn eval_unbounded_prefix_parallel(
                     (_, false) => prefix_sum_avg!(
                         &SumI128Monoid,
                         extract_col_i128,
+                        I192::from_i128,
+                        |acc: I192| acc.try_to_i128().ok_or(EngineError::Overflow),
                         0i128,
                         out_ty.clone(),
                         FlatI128,
@@ -634,7 +650,7 @@ fn eval_unbounded_prefix_parallel(
                             }
                             match best {
                                 Some(bp) => {
-                                    copy_non_null_row(src, bp as usize, &mut dst.data, &mut arena)
+                                    copy_non_null_row(src, bp as usize, &mut dst.data, &mut arena)?
                                 }
                                 None => {
                                     bm.set_null(i - s);
@@ -643,8 +659,8 @@ fn eval_unbounded_prefix_parallel(
                                 }
                             }
                         }
-                        finish_col_vec(&mut dst, any_null.then_some(bm), None, &mut arena);
-                        dst
+                        finish_col_vec(&mut dst, any_null.then_some(bm), None, &mut arena)?;
+                        Ok(dst)
                     }
                 )
             }
@@ -687,9 +703,9 @@ fn eval_unbounded_prefix_parallel(
         .collect();
     for b in 0..num_blocks {
         let (s, e) = (b * block_size, ((b + 1) * block_size).min(n));
-        let mut cols = copy_input_columns_range(combined, order, s, e);
+        let mut cols = copy_input_columns_range(combined, order, s, e)?;
         cols.extend(iters.iter_mut().map(|it| it.next().unwrap()));
-        out_batches.extend(split_dense_owned_batch(VectorBatch::dense(cols, e - s, 0)));
+        out_batches.extend(split_dense_owned_batch(VectorBatch::dense(cols, e - s, 0))?);
     }
     for (seq, b) in out_batches.iter_mut().enumerate() {
         b.batch_seq = seq as u64;
