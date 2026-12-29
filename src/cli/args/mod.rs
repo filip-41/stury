@@ -467,6 +467,10 @@ pub(crate) struct CliOptions {
     pub(crate) follow_poll_ms: Option<u64>,
     pub(crate) from_start: bool,
     pub(crate) follow_max_events: Option<u64>,
+    pub(crate) every_ns: Option<u64>,
+    pub(crate) window_ns: Option<u64>,
+    pub(crate) emit_empty: bool,
+    pub(crate) no_window_meta: bool,
     pub(crate) serve_stdio: bool,
     pub(crate) serve_socket: Option<String>,
     pub(crate) serve_db: Option<String>,
@@ -681,6 +685,10 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "follow-poll-ms",
     "from-start",
     "follow-max-events",
+    "every",
+    "window",
+    "emit-empty",
+    "no-window-meta",
     "stdio",
     "socket",
     "http",
@@ -1281,5 +1289,6 @@ mod tests {
                 "args={flag:?}"
             );
         }
+        assert!(usage_err(&["--every", "1s", "--to", "protobuf", "."]).contains("protobuf"));
     }
 }

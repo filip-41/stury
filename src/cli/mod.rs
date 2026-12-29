@@ -11,6 +11,7 @@ pub(crate) mod diag;
 pub(crate) mod edit;
 pub(crate) mod eval;
 pub(crate) mod follow;
+pub(crate) mod follow_window;
 pub(crate) mod highlight;
 pub(crate) mod input;
 pub(crate) mod inspect;
@@ -76,7 +77,7 @@ fn run_edit_dispatch(o: &CliOptions, cfg: Option<&config::ProjectConfig>) -> inp
 }
 
 fn run_query(o: &CliOptions, cfg: Option<&config::ProjectConfig>) -> input::Res {
-    if o.follow {
+    if o.follow || o.every_ns.is_some() {
         return follow::run_follow(o);
     }
     if o.in_place || o.check {

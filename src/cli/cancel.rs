@@ -1,15 +1,15 @@
-//! Shared cooperative SIGINT/Ctrl-C cancellation token for all CLI commands.
+//! Shared cooperative SIGINT/Ctrl-C and SIGTERM cancellation token for all CLI commands.
 
-#[cfg(any(unix, windows))]
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(unix, windows))]
+use std::sync::atomic::{AtomicU8, AtomicUsize};
 
 use stury::engine::EngineError;
 use stury::host::CancelToken;
 use stury::model::{SourceError, SourceErrorKind};
 use stury::ops::query::QueryError;
 
-use super::diag::{CliError, EXIT_SIGINT};
+use super::diag::{CliError, EXIT_SIGINT, EXIT_SIGTERM};
 
 /// Resettable process-wide CLI [`CancelToken`] (supports REPL in-flight Ctrl-C recovery).
 pub(crate) struct CliCancelToken(AtomicBool);
@@ -41,7 +41,9 @@ impl CancelToken for CliCancelToken {
 static CANCEL: CliCancelToken = CliCancelToken::new();
 static REPL_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(unix, windows))]
-static SIGINT_COUNT: AtomicU8 = AtomicU8::new(0);
+static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(unix, windows))]
+static SIGNAL_EXIT_CODE: AtomicU8 = AtomicU8::new(0);
 
 /// Returns the process-wide CLI [`CancelToken`].
 #[inline]
@@ -49,27 +51,61 @@ pub(crate) fn token() -> &'static CliCancelToken {
     &CANCEL
 }
 
+/// Returns `true` once `SIGTERM` has been received (cannot be cleared by [`reset`]).
+#[inline]
+pub(crate) fn is_terminated() -> bool {
+    #[cfg(any(unix, windows))]
+    {
+        SIGNAL_EXIT_CODE.load(Ordering::Acquire) == EXIT_SIGTERM
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 /// Resets the process-wide cancellation flag (used by interactive REPL between queries).
+/// Never clears a pending `SIGTERM`.
 #[inline]
 pub(crate) fn reset() {
-    CANCEL.reset();
     #[cfg(any(unix, windows))]
-    SIGINT_COUNT.store(0, Ordering::Release);
+    {
+        let _ =
+            SIGNAL_EXIT_CODE.compare_exchange(EXIT_SIGINT, 0, Ordering::AcqRel, Ordering::Acquire);
+        if is_terminated() {
+            CANCEL.cancel();
+            return;
+        }
+        CANCEL.reset();
+        if is_terminated() {
+            CANCEL.cancel();
+            return;
+        }
+        let _ = SIGNAL_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+            (!is_terminated() && c > 0).then_some(0)
+        });
+        if is_terminated() {
+            CANCEL.cancel();
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    CANCEL.reset();
 }
 
 /// Toggles REPL Ctrl-C mode so repeated Ctrl-C cancels queries instead of aborting the process.
+/// Does not suppress `SIGTERM`.
 #[inline]
 pub(crate) fn set_repl_mode(enabled: bool) {
     REPL_MODE.store(enabled, Ordering::Release);
 }
 
-/// Returns `true` once SIGINT/Ctrl-C has been received.
+/// Returns `true` once SIGINT/Ctrl-C or SIGTERM has been received.
 #[inline]
 pub(crate) fn is_cancelled() -> bool {
     CANCEL.is_cancelled()
 }
 
-/// Returns `Err` with exit code 130 if cancellation has been requested.
+/// Returns `Err` with exit code 130 (SIGINT) or 143 (SIGTERM) if cancellation has been requested.
 #[inline]
 pub(crate) fn check_cancelled() -> Result<(), CliError> {
     if CANCEL.is_cancelled() {
@@ -79,9 +115,13 @@ pub(crate) fn check_cancelled() -> Result<(), CliError> {
     }
 }
 
-/// Canonical CLI error for SIGINT cancellation (exit code 130).
+/// Canonical CLI error for SIGINT (130) or SIGTERM (143) cancellation.
 pub(crate) fn cancelled_error() -> CliError {
-    CliError::with_code(EXIT_SIGINT, "stury: interrupted")
+    if is_terminated() {
+        CliError::with_code(EXIT_SIGTERM, "stury: terminated")
+    } else {
+        CliError::with_code(EXIT_SIGINT, "stury: interrupted")
+    }
 }
 
 /// Returns `true` if `err` represents cooperative cancellation.
@@ -100,29 +140,60 @@ pub(crate) fn is_query_cancelled(err: &QueryError) -> bool {
     matches!(err, QueryError::Engine(ee) if is_engine_cancelled(ee))
 }
 
+#[cfg(any(unix, windows))]
+#[inline]
+fn bump_signal_count() -> usize {
+    let mut prev = SIGNAL_COUNT.load(Ordering::Relaxed);
+    loop {
+        let next = prev.saturating_add(1).min(2);
+        match SIGNAL_COUNT.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return prev,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
 #[cfg(unix)]
 #[allow(unsafe_code)]
 unsafe extern "C" fn handle_sigint(_sig: i32) {
-    let prev = SIGINT_COUNT.load(Ordering::Relaxed);
-    SIGINT_COUNT.store(if prev == 0 { 1 } else { 2 }, Ordering::Relaxed);
+    let prev = bump_signal_count();
+    let _ = SIGNAL_EXIT_CODE.compare_exchange(0, EXIT_SIGINT, Ordering::AcqRel, Ordering::Acquire);
     CANCEL.cancel();
     if prev >= 1 && !REPL_MODE.load(Ordering::Relaxed) {
         unsafe extern "C" {
             fn _exit(status: i32) -> !;
         }
-        // SAFETY: POSIX async-signal-safe immediate process termination on second SIGINT.
-        unsafe { _exit(i32::from(EXIT_SIGINT)) };
+        let code = SIGNAL_EXIT_CODE.load(Ordering::Acquire);
+        let status = if code == 0 { EXIT_SIGINT } else { code };
+        // SAFETY: POSIX async-signal-safe immediate process termination on second signal.
+        unsafe { _exit(i32::from(status)) };
     }
 }
 
-/// Installs the platform SIGINT/Ctrl-C handler that trips [`token()`].
+#[cfg(unix)]
+#[allow(unsafe_code)]
+unsafe extern "C" fn handle_sigterm(_sig: i32) {
+    let prev = bump_signal_count();
+    SIGNAL_EXIT_CODE.store(EXIT_SIGTERM, Ordering::Release);
+    CANCEL.cancel();
+    if prev >= 1 {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        // SAFETY: POSIX async-signal-safe immediate process termination on second SIGTERM.
+        unsafe { _exit(i32::from(EXIT_SIGTERM)) };
+    }
+}
+
+/// Installs the platform SIGINT/Ctrl-C and SIGTERM handlers that trip [`token()`].
 ///
 /// Uses `sigaction` with `sa_flags = 0` (no `SA_RESTART`) so blocking reads return `EINTR`
-/// on the first Ctrl-C, and preserves `SIG_IGN` when invoked as a backgrounded job.
+/// on the first signal, and independently preserves `SIG_IGN` for `SIGINT` and `SIGTERM`.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub(crate) fn install_signal_handler() {
     const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
     const SIG_IGN: usize = 1;
 
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "openbsd"))]
@@ -179,17 +250,22 @@ pub(crate) fn install_signal_handler() {
         unsafe extern "C" {
             fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
         }
-        // SAFETY: `SigAction` matches the platform POSIX `struct sigaction` ABI, zero-init
-        // yields an empty `sa_mask` and `sa_flags = 0` (no `SA_RESTART`), and `handle_sigint`
-        // performs only async-signal-safe atomic ops and `_exit`.
-        unsafe {
-            let mut old: SigAction = core::mem::zeroed();
-            if sigaction(SIGINT, core::ptr::null(), &mut old) == 0 && old.sa_handler == SIG_IGN {
-                return;
+        for (sig, handler) in [
+            (SIGINT, handle_sigint as *const () as usize),
+            (SIGTERM, handle_sigterm as *const () as usize),
+        ] {
+            // SAFETY: `SigAction` matches the platform POSIX `struct sigaction` ABI, zero-init
+            // yields an empty `sa_mask` and `sa_flags = 0` (no `SA_RESTART`), and each handler
+            // performs only async-signal-safe atomic ops and `_exit`.
+            unsafe {
+                let mut old: SigAction = core::mem::zeroed();
+                if sigaction(sig, core::ptr::null(), &mut old) == 0 && old.sa_handler == SIG_IGN {
+                    continue;
+                }
+                let mut act: SigAction = core::mem::zeroed();
+                act.sa_handler = handler;
+                let _ = sigaction(sig, &act, core::ptr::null_mut());
             }
-            let mut act: SigAction = core::mem::zeroed();
-            act.sa_handler = handle_sigint as *const () as usize;
-            let _ = sigaction(SIGINT, &act, core::ptr::null_mut());
         }
     }
 
@@ -205,11 +281,16 @@ pub(crate) fn install_signal_handler() {
         unsafe extern "C" {
             fn signal(sig: i32, handler: usize) -> usize;
         }
-        // SAFETY: Fallback for other Unix targets; preserves `SIG_IGN`.
-        unsafe {
-            let prev = signal(SIGINT, handle_sigint as *const () as usize);
-            if prev == SIG_IGN {
-                let _ = signal(SIGINT, SIG_IGN);
+        for (sig, handler) in [
+            (SIGINT, handle_sigint as *const () as usize),
+            (SIGTERM, handle_sigterm as *const () as usize),
+        ] {
+            // SAFETY: Fallback for other Unix targets; preserves `SIG_IGN` per signal.
+            unsafe {
+                let prev = signal(sig, handler);
+                if prev == SIG_IGN {
+                    let _ = signal(sig, SIG_IGN);
+                }
             }
         }
     }
@@ -221,8 +302,9 @@ extern "system" fn handle_ctrl_c(ctrl_type: u32) -> i32 {
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
     if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
-        let prev = SIGINT_COUNT.load(Ordering::Relaxed);
-        SIGINT_COUNT.store(if prev == 0 { 1 } else { 2 }, Ordering::Relaxed);
+        let prev = bump_signal_count();
+        let _ =
+            SIGNAL_EXIT_CODE.compare_exchange(0, EXIT_SIGINT, Ordering::AcqRel, Ordering::Acquire);
         CANCEL.cancel();
         return if prev == 0 || REPL_MODE.load(Ordering::Relaxed) {
             1
@@ -250,3 +332,48 @@ pub(crate) fn install_signal_handler() {
 /// No-op signal installation on targets without POSIX/Win32 console signals (e.g. WASI).
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn install_signal_handler() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_does_not_clear_sigterm() {
+        // Restore state cleanly after testing.
+        CANCEL.reset();
+        #[cfg(any(unix, windows))]
+        {
+            SIGNAL_COUNT.store(0, Ordering::Release);
+            SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            assert_eq!(bump_signal_count(), 0);
+            assert_eq!(bump_signal_count(), 1);
+            assert_eq!(bump_signal_count(), 2);
+            assert_eq!(SIGNAL_COUNT.load(Ordering::Acquire), 2);
+
+            SIGNAL_EXIT_CODE.store(EXIT_SIGINT, Ordering::Release);
+            CANCEL.cancel();
+            assert!(!is_terminated());
+            assert_eq!(cancelled_error().exit_code, EXIT_SIGINT);
+            reset();
+            assert!(!is_cancelled());
+            assert_eq!(SIGNAL_EXIT_CODE.load(Ordering::Acquire), 0);
+
+            SIGNAL_EXIT_CODE.store(EXIT_SIGTERM, Ordering::Release);
+            CANCEL.cancel();
+            assert!(is_terminated());
+            assert_eq!(cancelled_error().exit_code, EXIT_SIGTERM);
+            reset();
+            assert!(is_terminated());
+            assert!(is_cancelled());
+
+            // Cleanup for sibling tests in same process.
+            SIGNAL_COUNT.store(0, Ordering::Release);
+            SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+            CANCEL.reset();
+        }
+    }
+}

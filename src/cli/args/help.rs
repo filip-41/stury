@@ -134,7 +134,11 @@ INPUT, I/O, COMPRESSION & ENCODING:
   -F/--follow                  Incrementally tail NDJSON/JSON-seq/line files
   --follow-poll-ms N           Poll interval in ms for --follow (default: 25)
   --from-start                 Read followed files from byte 0
-  --follow-max-events N        Stop --follow cleanly after N records
+  --follow-max-events N        Stop --follow/--every cleanly after N records/windows
+  --every DUR                  Aggregate into tumbling windows (e.g. 500ms, 5s, 1m30s)
+  --window DUR                 Sliding window span (integer multiple of --every, max 360 panes)
+  --emit-empty                 Emit empty windows on idle ticks (catch-up capped at 10)
+  --no-window-meta             Suppress _window_start, _window_end, _window_count fields
   -g/--glob PAT, --include PAT, --exclude PAT
                                Filter directory walk with gitignore-style globs
   --no-ignore, --hidden, -r/--recursive, --files-from FILE
@@ -1674,6 +1678,10 @@ STREAMING MODES:
   --follow-poll-ms N           Idle poll interval in ms (default: 25)
   --from-start                 Start reading followed files from byte 0 (default: EOF)
   --follow-max-events N        Stop cleanly with exit 0 after N emitted events
+  --every DUR                  Aggregate into tumbling windows (files or piped stdin)
+  --window DUR                 Sliding window span (multiple of --every, max 360 panes)
+  --emit-empty                 Emit empty windows on idle ticks
+  --no-window-meta             Suppress _window_start/_window_end/_window_count metadata
   --seq                        Read and write RFC 7464 RS-delimited JSON text sequences
   stury rewrite --html         Constant-RAM streaming HTML5 rewriter driven by CSS selectors
 

@@ -1,6 +1,6 @@
 [workspace]
 members = [".", "crates/stury-derive", "bindings/c"]
-exclude = ["lab", "fuzz", "bench", "bindings/python"]
+exclude = ["lab", "fuzz", "bench", "bindings/python", "bindings/wasm"]
 
 [package]
 name = "stury"

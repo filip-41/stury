@@ -246,7 +246,22 @@ const FLAGS: &[FlagSpec] = &[
     flag!(
         "follow-max-events",
         Any,
-        "Stop --follow after N emitted events"
+        "Stop --follow/--every after N emitted events/windows"
+    ),
+    flag!(
+        "every",
+        Any,
+        "Aggregate into tumbling windows of duration DUR"
+    ),
+    flag!(
+        "window",
+        Any,
+        "Sliding window span (integer multiple of --every, max 360 panes)"
+    ),
+    flag!("emit-empty", "Emit empty windows on idle ticks"),
+    flag!(
+        "no-window-meta",
+        "Suppress _window_start, _window_end, _window_count metadata"
     ),
     flag!("stdio", "Serve JSON-RPC/NDJSON over stdin/stdout"),
     flag!("socket", File, "Unix domain socket path for serve"),
@@ -844,7 +859,11 @@ OPTIONS:
   -F, --follow             Follow growing NDJSON, JSON-seq, or raw-line files
   --follow-poll-ms N       Poll interval in milliseconds while idle (default: 25)
   --from-start             Start reading from byte 0 (default: tail from EOF)
-  --follow-max-events N    Stop cleanly after emitting N output events
+  --follow-max-events N    Stop cleanly after emitting N output events/windows
+  --every DUR              Aggregate into tumbling windows (e.g. 500ms, 5s, 1m30s)
+  --window DUR             Sliding window span (integer multiple of --every, max 360 panes)
+  --emit-empty             Emit empty windows on idle ticks (catch-up capped at 10)
+  --no-window-meta         Suppress _window_start, _window_end, _window_count fields
   -R, --raw-input          Read newline-delimited raw strings instead of JSON
   --seq                    Follow RFC 7464 JSON text sequences
   --skip-bad               Skip malformed records instead of aborting
@@ -866,6 +885,7 @@ EXIT CODES:
   3    Query or grammar compile error
   5    Runtime, parse, or resource-limit error
   130  Interrupted by SIGINT / Ctrl-C
+  143  Terminated by SIGTERM
 
 SEE ALSO:
   stury help streaming, stury help jq, stury help exit-codes
@@ -906,6 +926,7 @@ EXIT CODES:
   2    CLI usage, invalid option, or socket bind error
   5    Runtime or resource-limit error
   130  Interrupted by SIGINT / Ctrl-C
+  143  Terminated by SIGTERM
 
 SEE ALSO:
   stury help mcp, stury help ci, stury help exit-codes
@@ -954,6 +975,7 @@ EXIT CODES:
   2    CLI usage or invalid option error
   5    Runtime or resource-limit error
   130  Interrupted by SIGINT / Ctrl-C
+  143  Terminated by SIGTERM
 
 SEE ALSO:
   stury help serve, stury help edit, stury help exit-codes
@@ -1062,6 +1084,7 @@ stury help exit-codes - CLI exit status codes
   4    No output produced under -e
   5    Runtime, parse, validation, or resource-budget limit error
   130  Interrupted by SIGINT / Ctrl-C
+  143  Terminated by SIGTERM
 ";
 
 pub(crate) fn validate_shell_or_err(s: &str) -> Result<Shell, E> {

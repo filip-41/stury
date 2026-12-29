@@ -84,7 +84,10 @@ pub(crate) fn finish_qg(qg: &mut Option<QuarantineGuard>) -> Result<(), E> {
 }
 
 pub(crate) fn is_fatal_batch_err(e: &E) -> bool {
-    e.exit_code == super::diag::EXIT_SIGINT || is_circuit_breaker_error(e)
+    matches!(
+        e.exit_code,
+        super::diag::EXIT_SIGINT | super::diag::EXIT_SIGTERM
+    ) || is_circuit_breaker_error(e)
 }
 
 pub(crate) fn handle_empty_walk(o: &CliOptions, cfg: Option<&ProjectConfig>) -> OptExit {

@@ -908,6 +908,22 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("follow-poll-ms") => set_pos!(follow_poll_ms, "--follow-poll-ms"),
             Long("from-start") => o.from_start = true,
             Long("follow-max-events") => set_pos!(follow_max_events, "--follow-max-events"),
+            Long("every") => {
+                let raw = next_val(&mut p, "--every")?;
+                o.every_ns = Some(
+                    crate::cli::follow_window::parse_duration_ns(&raw)
+                        .map_err(|m| uerr(format!("--every: {m}")))?,
+                );
+            }
+            Long("window") => {
+                let raw = next_val(&mut p, "--window")?;
+                o.window_ns = Some(
+                    crate::cli::follow_window::parse_duration_ns(&raw)
+                        .map_err(|m| uerr(format!("--window: {m}")))?,
+                );
+            }
+            Long("emit-empty") => o.emit_empty = true,
+            Long("no-window-meta") => o.no_window_meta = true,
             Long("stdio") => o.serve_stdio = true,
             Long("socket") => set_str!(serve_socket, "--socket"),
             Long("db") => set_str!(serve_db, "--db"),

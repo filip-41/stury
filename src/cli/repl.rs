@@ -440,7 +440,15 @@ impl ReplState<'_> {
         false
     }
 
-    fn eval_and_print(&self, expr: &str, out: &mut impl Write, err: &mut impl Write) {
+    fn eval_and_print(
+        &self,
+        expr: &str,
+        out: &mut impl Write,
+        err: &mut impl Write,
+    ) -> Result<(), E> {
+        if cancel::is_terminated() {
+            return Err(cancel::cancelled_error());
+        }
         cancel::reset();
         if self.lang == QueryLang::Peg {
             let _ = writeln!(
@@ -448,10 +456,13 @@ impl ReplState<'_> {
                 "error: PEG queries are not supported in REPL (use :lang sq|jq|sql|jsonpath|xpath|css)"
             );
             let _ = err.flush();
-            return;
+            return Ok(());
         }
         let res = compile_query(self.lang, expr, self.o)
             .and_then(|c| eval_compiled(&c, self.doc.as_input(), self.o, &self.eng, &self.clock));
+        if cancel::is_terminated() {
+            return Err(cancel::cancelled_error());
+        }
         match res {
             Ok(vals) if !cancel::is_cancelled() => {
                 if let Err(msg) = render_scalars(&vals, self.out_fmt, self.o, out) {
@@ -469,6 +480,7 @@ impl ReplState<'_> {
             }
         }
         let _ = err.flush();
+        Ok(())
     }
 }
 
@@ -510,6 +522,9 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
 
     let (mut pending, mut empty_ctrl_c) = (String::new(), 0u8);
     loop {
+        if cancel::is_terminated() {
+            return Err(cancel::cancelled_error());
+        }
         if is_tty {
             let _ = if pending.is_empty() {
                 write!(stderr, "stury({})> ", st.lang.name())
@@ -521,8 +536,11 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
         let max_piece = MAX_REPL_LINE_BYTES.saturating_sub(pending.len());
         let raw_line = match read_bounded_line(&mut reader, max_piece, true) {
             Ok(ReadLineOutcome::Eof) => {
+                if cancel::is_terminated() {
+                    return Err(cancel::cancelled_error());
+                }
                 if !pending.trim().is_empty() {
-                    st.eval_and_print(pending.trim(), &mut stdout, &mut stderr);
+                    st.eval_and_print(pending.trim(), &mut stdout, &mut stderr)?;
                 }
                 break;
             }
@@ -534,6 +552,9 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
             }
             Ok(ReadLineOutcome::Line(b)) => b,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if cancel::is_terminated() {
+                    return Err(cancel::cancelled_error());
+                }
                 cancel::reset();
                 if !pending.is_empty() {
                     pending.clear();
@@ -558,6 +579,9 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
             Err(e) => return Err(E::rt_at("repl", e)),
         };
         if cancel::is_cancelled() {
+            if cancel::is_terminated() {
+                return Err(cancel::cancelled_error());
+            }
             cancel::reset();
             pending.clear();
             empty_ctrl_c = 0;
@@ -619,7 +643,7 @@ pub(crate) fn run_repl(o: &CliOptions) -> Res {
             st.history.remove(0);
         }
         st.history.push(trimmed.to_owned());
-        st.eval_and_print(trimmed, &mut stdout, &mut stderr);
+        st.eval_and_print(trimmed, &mut stdout, &mut stderr)?;
     }
     Ok(RunExit::Code(EXIT_OK))
 }

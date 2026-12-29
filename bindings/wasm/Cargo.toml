@@ -1,0 +1,49 @@
+# Standalone workspace so `wasm-pack` / `wasm32-unknown-unknown` builds `@stury/wasm`
+# without pulling `wasm-bindgen` into the root Rust workspace.
+[workspace]
+
+[package]
+name = "stury-wasm"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Zero-WASI WebAssembly bindings for stury (no_std + alloc)"
+repository = "https://github.com/filip-41/stury"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+all = [
+    "stury/fmt-parquet",
+    "stury/fmt-arrow",
+    "stury/fmt-sty",
+    "stury/fmt-sheet",
+]
+
+[dependencies]
+stury = { path = "../..", default-features = false, features = [
+    "cst",
+    "fmt-json",
+    "fmt-csv",
+    "fmt-yaml",
+    "fmt-xml",
+    "fmt-html",
+    "fmt-config",
+    "fmt-binary",
+    "query-core",
+    "schema",
+    "io-gzip",
+    "io-zstd",
+] }
+wasm-bindgen = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+all = { level = "warn", priority = -1 }

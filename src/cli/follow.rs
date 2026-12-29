@@ -26,11 +26,11 @@ use super::input::{Res, map_write_err, resolve_filter};
 use super::io::detect_format_from_path;
 use super::out::{OutWriter, build_write_options, compact_json_scalar};
 
-const DEFAULT_POLL_MS: u64 = 25;
-const DEFAULT_MAX_CARRY_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const DEFAULT_POLL_MS: u64 = 25;
+pub(super) const DEFAULT_MAX_CARRY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FollowMode {
+pub(super) enum FollowMode {
     Ndjson,
     Rfc7464,
     RawLines,
@@ -42,19 +42,19 @@ fn file_id_of(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-struct TrackedFile {
+pub(super) struct TrackedFile {
     path: String,
     file: File,
     pos: u64,
     #[cfg(unix)]
     id: (u64, u64),
-    mode: FollowMode,
-    carry: Vec<u8>,
+    pub(super) mode: FollowMode,
+    pub(super) carry: Vec<u8>,
     carry_pos: usize,
 }
 
 impl TrackedFile {
-    fn open(path: &str, o: &CliOptions) -> Result<Self, E> {
+    pub(super) fn open(path: &str, o: &CliOptions) -> Result<Self, E> {
         let mut file = File::open(path).map_err(|e| E::usage(format!("stury: {path}: {e}")))?;
         let meta = file
             .metadata()
@@ -103,7 +103,7 @@ impl TrackedFile {
         }
     }
 
-    fn read_chunk(&mut self, tmp: &mut [u8], max_carry: usize) -> Result<usize, E> {
+    pub(super) fn read_chunk(&mut self, tmp: &mut [u8], max_carry: usize) -> Result<usize, E> {
         loop {
             match self.file.read(tmp) {
                 Ok(0) => return Ok(0),
@@ -142,7 +142,7 @@ impl TrackedFile {
         }
     }
 
-    fn next_record_range(&mut self) -> Option<(usize, usize)> {
+    pub(super) fn next_record_range(&mut self) -> Option<(usize, usize)> {
         if self.mode == FollowMode::Rfc7464 {
             while self.carry.get(self.carry_pos) == Some(&0x1E) {
                 self.carry_pos += 1;
@@ -158,7 +158,29 @@ impl TrackedFile {
         Some((start, end))
     }
 
-    fn compact_carry(&mut self) {
+    pub(super) fn take_remaining(&mut self) -> Option<Vec<u8>> {
+        if self.mode == FollowMode::Rfc7464 {
+            while self.carry.get(self.carry_pos) == Some(&0x1E) {
+                self.carry_pos += 1;
+            }
+        }
+        if self.carry_pos >= self.carry.len() {
+            self.carry.clear();
+            self.carry_pos = 0;
+            return None;
+        }
+        let mut end = self.carry.len();
+        if self.mode != FollowMode::Rfc7464 && end > self.carry_pos && self.carry[end - 1] == b'\r'
+        {
+            end -= 1;
+        }
+        let out = self.carry[self.carry_pos..end].to_vec();
+        self.carry.clear();
+        self.carry_pos = 0;
+        Some(out)
+    }
+
+    pub(super) fn compact_carry(&mut self) {
         if self.carry_pos == 0 {
             return;
         }
@@ -178,7 +200,7 @@ impl TrackedFile {
         self.carry_pos = 0;
     }
 
-    fn check_truncate(&mut self) -> bool {
+    pub(super) fn check_truncate(&mut self) -> bool {
         if let Ok(meta) = self.file.metadata()
             && meta.len() < self.pos
         {
@@ -191,7 +213,7 @@ impl TrackedFile {
     }
 
     #[cfg(unix)]
-    fn check_rotate(&mut self) -> bool {
+    pub(super) fn check_rotate(&mut self) -> bool {
         use std::os::unix::fs::MetadataExt;
         let unlinked = self.file.metadata().is_ok_and(|m| m.nlink() == 0);
         let Ok(path_meta) = fs::metadata(&self.path) else {
@@ -215,7 +237,7 @@ impl TrackedFile {
     }
 
     #[cfg(not(unix))]
-    fn check_rotate(&mut self) -> bool {
+    pub(super) fn check_rotate(&mut self) -> bool {
         false
     }
 }
@@ -258,6 +280,9 @@ fn emit_follow_value(
 }
 
 pub(crate) fn run_follow(o: &CliOptions) -> Res {
+    if o.every_ns.is_some() {
+        return super::follow_window::run_follow_window(o);
+    }
     let (flt, _) = resolve_filter(o)?;
     let filter: CompiledQuery = compile_query(o.lang, &flt, o).map_err(|e| match e {
         EvalError::Compile(m, off) => E::compile(

@@ -295,6 +295,7 @@ pub(crate) fn compile_query(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_nav_bytes(
     raw: &[u8],
     fmt: F,
@@ -303,6 +304,7 @@ fn eval_nav_bytes(
     o: &CliOptions,
     eng: &QueryEngine,
     clock: &MonotonicClock,
+    cancel_tok: &dyn stury::host::CancelToken,
 ) -> Result<Vec<ScalarValue>, EvalError> {
     let mut out = Vec::new();
     let has_embeds = stury::engine::nav::plan_has_embeds(plan);
@@ -310,19 +312,19 @@ fn eval_nav_bytes(
         eng.embed_hook(
             super::nav_peg::cli_embed_cfg(o),
             Some(clock),
-            Some(cancel::token()),
+            Some(cancel_tok),
         )
     });
     let ro = read_opts_from_cli(o).map_err(|e| EvalError::Runtime(e.message))?;
     with_doc_tape::<(), StrErr>(raw, fmt, &ro, |tape, _| {
-        if cancel::is_cancelled() {
+        if cancel_tok.is_cancelled() {
             return Err(StrErr("cancelled".into()));
         }
         if let Some(h) = hook.as_mut() {
             let vals = eng
                 .eval_nav_on_tape_with_hook(tape, plan, nopts, h)
                 .map_err(|e| {
-                    if cancel::is_query_cancelled(&e) || cancel::is_cancelled() {
+                    if cancel::is_query_cancelled(&e) || cancel_tok.is_cancelled() {
                         StrErr("cancelled".into())
                     } else {
                         StrErr(e.to_string())
@@ -331,18 +333,18 @@ fn eval_nav_bytes(
             out.extend(vals);
         } else {
             let nr = eval_plan(tape, plan, nopts).map_err(|e| StrErr(e.to_string()))?;
-            collect_nav_scalars(&nr, tape, &mut out);
+            collect_nav_scalars(&nr, tape, &mut out, cancel_tok);
         }
         Ok(())
     })
     .map_err(|e| {
-        if cancel::is_cancelled() {
+        if cancel_tok.is_cancelled() {
             EvalError::Cancelled
         } else {
             EvalError::Runtime(e.0)
         }
     })?;
-    if cancel::is_cancelled() {
+    if cancel_tok.is_cancelled() {
         return Err(EvalError::Cancelled);
     }
     Ok(out)
@@ -355,7 +357,18 @@ pub(crate) fn eval_compiled(
     eng: &QueryEngine,
     clock: &MonotonicClock,
 ) -> Result<Vec<ScalarValue>, EvalError> {
-    if cancel::is_cancelled() {
+    eval_compiled_with_cancel(compiled, inp, o, eng, clock, cancel::token())
+}
+
+pub(crate) fn eval_compiled_with_cancel(
+    compiled: &CompiledQuery,
+    inp: QueryInput<'_>,
+    o: &CliOptions,
+    eng: &QueryEngine,
+    clock: &MonotonicClock,
+    cancel_tok: &dyn stury::host::CancelToken,
+) -> Result<Vec<ScalarValue>, EvalError> {
+    if cancel_tok.is_cancelled() {
         return Err(EvalError::Cancelled);
     }
     let to_scalar = |i: &QueryInput<'_>| -> Result<ScalarValue, EvalError> {
@@ -372,7 +385,7 @@ pub(crate) fn eval_compiled(
             .map_err(EvalError::Runtime)
     };
     let map_qerr = |e: QueryError| {
-        if cancel::is_query_cancelled(&e) || cancel::is_cancelled() {
+        if cancel::is_query_cancelled(&e) || cancel_tok.is_cancelled() {
             EvalError::Cancelled
         } else {
             EvalError::Runtime(e.to_string())
@@ -383,7 +396,7 @@ pub(crate) fn eval_compiled(
         CompiledQuery::Sq(c) => {
             let mut ro = SqRunOptions {
                 clock: Some(clock),
-                cancel: Some(cancel::token()),
+                cancel: Some(cancel_tok),
                 ..Default::default()
             };
             ro.max_steps = o.max_steps.unwrap_or(ro.max_steps);
@@ -401,11 +414,11 @@ pub(crate) fn eval_compiled(
                 &to_scalar(&inp)?,
                 cfg,
                 Some(clock),
-                Some(cancel::token()),
+                Some(cancel_tok),
             );
             if let Some(err) = res.error {
                 return Err(
-                    if err.kind == JqEvalErrorKind::Cancelled || cancel::is_cancelled() {
+                    if err.kind == JqEvalErrorKind::Cancelled || cancel_tok.is_cancelled() {
                         EvalError::Cancelled
                     } else {
                         EvalError::Runtime(err.to_string())
@@ -448,7 +461,7 @@ pub(crate) fn eval_compiled(
                 .compile_sql(sql)
                 .map_err(|e| EvalError::Compile(e.to_string(), None))?;
             let res = se
-                .execute(&plan, &InlineExecutor, cancel::token(), clock)
+                .execute(&plan, &InlineExecutor, cancel_tok, clock)
                 .map_err(map_qerr)?;
             Ok(res
                 .rows()
@@ -483,7 +496,16 @@ pub(crate) fn eval_compiled(
                 let j = compact_json_scalar(&ScalarValue::Utf8(
                     String::from_utf8_lossy(inp.raw).into_owned(),
                 ));
-                return eval_nav_bytes(j.as_bytes(), F::Json, plan, &nopts, o, eng, clock);
+                return eval_nav_bytes(
+                    j.as_bytes(),
+                    F::Json,
+                    plan,
+                    &nopts,
+                    o,
+                    eng,
+                    clock,
+                    cancel_tok,
+                );
             }
             if let Some(sc) = inp.scalar
                 && (!inp.format.caps().flags.contains(C::READ_TREE)
@@ -497,9 +519,10 @@ pub(crate) fn eval_compiled(
                     o,
                     eng,
                     clock,
+                    cancel_tok,
                 );
             }
-            eval_nav_bytes(inp.raw, inp.format, plan, &nopts, o, eng, clock)
+            eval_nav_bytes(inp.raw, inp.format, plan, &nopts, o, eng, clock, cancel_tok)
         }
         CompiledQuery::Peg(peg) => {
             let mut scratch = PegScratch::new();
@@ -513,7 +536,7 @@ pub(crate) fn eval_compiled(
                         String::from_utf8_lossy(&inp.raw[..tr.end_pos]).into_owned(),
                     )]),
                     Err(stury::engine::auto::PegError::NoMatch(_)) => Ok(Vec::new()),
-                    Err(e) => Err(if cancel::is_cancelled() {
+                    Err(e) => Err(if cancel_tok.is_cancelled() {
                         EvalError::Cancelled
                     } else {
                         EvalError::Runtime(e.to_string())
@@ -523,7 +546,7 @@ pub(crate) fn eval_compiled(
             let mut hook = eng.embed_hook(
                 super::nav_peg::cli_embed_cfg(o),
                 Some(clock),
-                Some(cancel::token()),
+                Some(cancel_tok),
             );
             eng.eval_peg_bytes_diag_with_hook(
                 peg,
@@ -540,7 +563,12 @@ pub(crate) fn eval_compiled(
     }
 }
 
-pub(crate) fn collect_nav_scalars(nr: &NavResult, tape: &TreeTape<'_>, out: &mut Vec<ScalarValue>) {
+pub(crate) fn collect_nav_scalars(
+    nr: &NavResult,
+    tape: &TreeTape<'_>,
+    out: &mut Vec<ScalarValue>,
+    cancel_tok: &dyn stury::host::CancelToken,
+) {
     let handles = match &nr.value {
         NavValue::NodeSet(h) => h,
         NavValue::Boolean(b) => return out.push(ScalarValue::Bool(*b)),
@@ -548,7 +576,7 @@ pub(crate) fn collect_nav_scalars(nr: &NavResult, tape: &TreeTape<'_>, out: &mut
         NavValue::String(s) => return out.push(ScalarValue::Utf8(s.clone())),
     };
     for &h in handles {
-        if cancel::is_cancelled() {
+        if cancel_tok.is_cancelled() {
             return;
         }
         let idx = h as usize;

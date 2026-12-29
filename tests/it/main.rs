@@ -34,6 +34,9 @@ mod cli_config_ci;
 mod cli_conformance;
 
 #[cfg(feature = "cli")]
+mod cli_follow_window;
+
+#[cfg(feature = "cli")]
 mod cli_interactive_serve;
 
 #[cfg(feature = "cli")]

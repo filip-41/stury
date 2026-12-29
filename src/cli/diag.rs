@@ -20,6 +20,7 @@ pub(crate) const EXIT_COMPILE: u8 = 3;
 pub(crate) const EXIT_NO_OUTPUT: u8 = 4;
 pub(crate) const EXIT_RUNTIME: u8 = 5;
 pub(crate) const EXIT_SIGINT: u8 = 130;
+pub(crate) const EXIT_SIGTERM: u8 = 143;
 
 const TAB_SPACES: &str = "    ";
 

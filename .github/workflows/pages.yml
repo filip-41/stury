@@ -61,6 +61,7 @@ jobs:
           cargo build --locked --target wasm32-wasip1 --bin stury --profile release-cli
           mkdir -p build/wasm
           wasm-opt -Oz \
+            --skip-pass=memory-packing \
             --enable-simd \
             --enable-bulk-memory \
             --enable-nontrapping-float-to-int \

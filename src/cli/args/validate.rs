@@ -199,7 +199,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             !o.serve_stdio && o.serve_socket.is_none() => "serve requires either --stdio or --socket PATH";
         },
         Subcommand::Mcp => deny! {
-            o.in_place || o.check || o.diff_preview || o.follow || o.repl => "--in-place/--check/--diff/--follow/--repl not supported with 'mcp'";
+            o.in_place || o.check || o.diff_preview || o.follow || o.every_ns.is_some() || o.repl => "--in-place/--check/--diff/--follow/--every/--repl not supported with 'mcp'";
             o.serve_socket.is_some() => "--socket is not supported with 'mcp' (use stdio or --http ADDR)";
             o.serve_db.is_some() => "--db is not supported with 'mcp'";
             o.serve_stdio && o.serve_http.is_some() => "--stdio and --http cannot be combined";
@@ -209,7 +209,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.serve_socket.is_some() || o.serve_http.is_some() || o.serve_db.is_some() => "--socket/--http/--db not supported with 'lsp' (use --stdio)";
         },
         Subcommand::Repl => deny! {
-            o.in_place || o.check || o.diff_preview || o.follow || o.mcp => "--in-place/--check/--diff/--follow/--mcp not supported with 'repl'";
+            o.in_place || o.check || o.diff_preview || o.follow || o.every_ns.is_some() || o.mcp => "--in-place/--check/--diff/--follow/--every/--mcp not supported with 'repl'";
             o.files.len() > 1 => "repl accepts at most one initial FILE (use :load inside REPL to switch files)";
         },
         _ => {}
@@ -233,8 +233,12 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--socket/--max-cache/--conn-timeout/--idle-timeout/--request-timeout/--max-conns require 'serve' or 'mcp'";
         o.subcommand != Subcommand::Lsp && (o.lsp_no_formatting || o.lsp_max_doc_bytes.is_some() || o.lsp_max_docs.is_some())
             => "--no-formatting/--max-doc-bytes/--max-docs require 'lsp'";
-        !o.follow && (o.follow_poll_ms.is_some() || o.from_start || o.follow_max_events.is_some())
-            => "--follow-poll-ms/--from-start/--follow-max-events require -F/--follow";
+        !o.follow && (o.follow_poll_ms.is_some() || o.from_start)
+            => "--follow-poll-ms/--from-start require -F/--follow";
+        !o.follow && o.every_ns.is_none() && o.follow_max_events.is_some()
+            => "--follow-max-events requires -F/--follow or --every";
+        o.every_ns.is_none() && (o.window_ns.is_some() || o.emit_empty || o.no_window_meta)
+            => "--window/--emit-empty/--no-window-meta require --every";
         o.subcommand != Subcommand::Rewrite && (o.rewrite_html || !o.rewrite_rules.is_empty())
             => "--html and rewrite action flags require 'rewrite'";
         o.subcommand == Subcommand::Rewrite && !o.rewrite_html
@@ -261,6 +265,61 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--schema-draft requires 'check --schema' or 'schema'";
         o.proto_message.is_some() && o.proto_file.is_none()
             => "--proto-message requires --proto <FILE>";
+    }
+
+    if let Some(every_ns) = o.every_ns {
+        deny! {
+            o.subcommand != Subcommand::Query => "--every cannot be combined with subcommands";
+            o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview
+                => "--every cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff";
+            o.files.len() > 1 && o.files.iter().any(|p| p == "-")
+                => "--every cannot mix stdin ('-') with named files";
+        }
+        if let Some(window_ns) = o.window_ns {
+            deny! {
+                window_ns < every_ns => "--window must be >= --every";
+                !window_ns.is_multiple_of(every_ns) => "--window must be an integer multiple of --every";
+                (window_ns / every_ns) > crate::cli::follow_window::MAX_PANES as u64
+                    => "--window/--every pane count exceeds maximum (360)";
+            }
+        }
+        if let Some(OutputFormat::Format(f)) = o.to
+            && matches!(
+                f,
+                FormatId::Parquet
+                    | FormatId::Orc
+                    | FormatId::ArrowIpc
+                    | FormatId::Avro
+                    | FormatId::Sty
+                    | FormatId::Xlsx
+                    | FormatId::Ods
+                    | FormatId::Sqlite
+                    | FormatId::Protobuf
+            )
+        {
+            return Err(uerr(format!(
+                "--every does not support non-streamable/container binary output format '{}'",
+                f.name()
+            )));
+        }
+        if !o.follow
+            && o.files.is_empty()
+            && o.filter_file.is_none()
+            && let Some(ref f) = o.filter
+        {
+            let p = Path::new(f);
+            let looks_like_path = !p.is_dir()
+                && !f.starts_with('.')
+                && (f.contains('/')
+                    || f.contains('\\')
+                    || crate::cli::io::detect_format_from_path(Some(f)).is_some()
+                    || f.ends_with(".log")
+                    || f.ends_with(".txt"));
+            if o.lang.default_identity().is_some() && (p.is_file() || looks_like_path) {
+                o.files.push(f.clone());
+                o.filter = None;
+            }
+        }
     }
 
     if o.follow {
