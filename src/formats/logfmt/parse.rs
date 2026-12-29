@@ -1465,6 +1465,7 @@ pub fn parse_logfmt_record_pairs(
 /// [`ScalarValue`], requiring `f64::is_finite()` before selecting `LogicalType::Float64` so
 /// overflowing exponents (e.g. `1e999`) stay exact strings instead of silently becoming `inf`.
 #[cfg(feature = "__columnar")]
+#[allow(dead_code)]
 pub(crate) fn classify_logfmt_number(
     raw: &str,
     has_frac_or_exp: bool,

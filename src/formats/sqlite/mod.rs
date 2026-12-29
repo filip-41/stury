@@ -18,20 +18,24 @@ pub mod varint;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::host::{CancelToken, IoError, ReadAt, SliceReadAt};
+use crate::host::{CancelToken, Executor, IoError, ReadAt, SliceReadAt};
 use crate::model::typed_model::TapeBuilder;
 use crate::model::{SourceError, SourceErrorKind, TreeTape};
 
 pub(crate) use btree::PageBitset;
-pub use btree::{BtreeCell, BtreeCellRef, BtreeCursor, OwnedBtreeCursor};
+pub use btree::{
+    BtreeCell, BtreeCellRef, BtreeCursor, BtreePartition, BtreeSubtree,
+    MAX_PARTITION_TRAILING_BYTES, OwnedBtreeCursor, partition_root_subtrees,
+};
 pub use columnar::{
     SqliteBatchBuilder, SqliteTableBatches, affinity_default_type, read_sqlite_batches,
-    rows_to_owned_batch, rows_to_owned_batch_with_schema, sqlite_column_stream_type,
-    table_stream_schema, widen_sqlite_type,
+    read_sqlite_batches_projected, rows_to_owned_batch, rows_to_owned_batch_with_schema,
+    sqlite_column_stream_type, table_stream_schema, widen_sqlite_type,
 };
 use header::SQLITE_HEADER_LEN;
 pub use header::{SQLITE_MAGIC, SqliteEncoding, SqliteHeader};
@@ -374,6 +378,19 @@ impl<R: ReadAt> SqliteReader<R> {
         Ok(count)
     }
 
+    /// Scans `table` into columnar [`crate::model::columnar::OwnedBatch`]es with optional DDL column `projection`,
+    /// zero-copy page borrowing, single-pass adaptive column builders, and optional parallel
+    /// B-tree subtree execution over `exec`.
+    pub fn read_table_batches_projected(
+        &self,
+        table: &SqliteTableInfo,
+        projection: Option<&[usize]>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<SqliteTableBatches, SqliteError> {
+        columnar::read_table_batches_projected_impl(self, table, projection, exec, cancel)
+    }
+
     /// Validates page 1, all non-virtual tables, all non-zero-root indexes, and the freelist using
     /// shared dense bitsets to catch cross-table/index page reuse, shared overflow bombs, and
     /// corrupt freelist chains with zero per-value heap allocations.
@@ -451,6 +468,14 @@ pub(crate) struct RowProjection {
     pub(crate) multi_out: Vec<(usize, Vec<usize>)>,
     pub(crate) has_dups: bool,
     pub(crate) need_storage: Vec<bool>,
+    /// Highest storage slot index needed by this projection (`None` if no record slot is needed).
+    pub(crate) max_needed_slot: Option<usize>,
+    /// Precomputed `affinity == Real && !is_rowid_alias` flag per output position.
+    pub(crate) is_real_out: Vec<bool>,
+    /// Storage slot feeding each output position (`u32::MAX` for rowid alias / virtual / OOB).
+    pub(crate) out_storage_slot: Vec<u32>,
+    /// `true` if any output position is NOT read from a record slot (rowid alias, virtual, OOB).
+    pub(crate) has_non_storage_out: bool,
     pub(crate) has_projection: bool,
 }
 
@@ -461,12 +486,25 @@ impl RowProjection {
             None => (0..table.columns.len()).collect(),
         };
         if table.columns.is_empty() {
-            let slot_count = out_cols.iter().copied().max().map_or(0, |m| m + 1);
+            let slot_count = out_cols
+                .iter()
+                .copied()
+                .filter(|&s| s < record::MAX_RECORD_COLUMNS)
+                .max()
+                .map_or(0, |m| m + 1);
             let mut single_out = vec![u32::MAX; slot_count];
             let mut multi_out: Vec<(usize, Vec<usize>)> = Vec::new();
             let mut need_storage = vec![false; slot_count];
+            let mut out_storage_slot = Vec::with_capacity(out_cols.len());
+            let mut has_non_storage_out = false;
             for (out_pos, &slot) in out_cols.iter().enumerate() {
+                if slot >= record::MAX_RECORD_COLUMNS {
+                    out_storage_slot.push(u32::MAX);
+                    has_non_storage_out = true;
+                    continue;
+                }
                 need_storage[slot] = true;
+                out_storage_slot.push(slot as u32);
                 if single_out[slot] == u32::MAX {
                     single_out[slot] = out_pos as u32;
                 } else if let Some((_, list)) = multi_out.iter_mut().find(|(s, _)| *s == slot) {
@@ -476,12 +514,18 @@ impl RowProjection {
                 }
             }
             let has_dups = !multi_out.is_empty();
+            let max_needed_slot = need_storage.iter().rposition(|&b| b);
+            let is_real_out = vec![false; out_cols.len()];
             return Self {
                 out_cols,
                 single_out,
                 multi_out,
                 has_dups,
                 need_storage,
+                max_needed_slot,
+                is_real_out,
+                out_storage_slot,
+                has_non_storage_out,
                 has_projection: projection.is_some(),
             };
         }
@@ -495,33 +539,50 @@ impl RowProjection {
         let mut single_out = vec![u32::MAX; slot_count];
         let mut multi_out: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut need_storage = vec![false; slot_count];
+        let mut is_real_out = Vec::with_capacity(out_cols.len());
+        let mut out_storage_slot = Vec::with_capacity(out_cols.len());
+        let mut has_non_storage_out = false;
         for (out_pos, &ddl_idx) in out_cols.iter().enumerate() {
+            let is_real = table
+                .columns
+                .get(ddl_idx)
+                .is_some_and(|c| c.affinity == SqliteAffinity::Real && !c.is_rowid_alias);
+            is_real_out.push(is_real);
             if table.rowid_alias_col == Some(ddl_idx) {
+                out_storage_slot.push(u32::MAX);
+                has_non_storage_out = true;
                 continue;
             }
             if let Some(&slot_u32) = ddl_to_storage.get(ddl_idx)
                 && slot_u32 != u32::MAX
             {
                 let slot = slot_u32 as usize;
+                out_storage_slot.push(slot_u32);
                 need_storage[slot] = true;
                 if single_out[slot] == u32::MAX {
                     single_out[slot] = out_pos as u32;
+                } else if let Some((_, list)) = multi_out.iter_mut().find(|(s, _)| *s == slot) {
+                    list.push(out_pos);
                 } else {
-                    if let Some((_, list)) = multi_out.iter_mut().find(|(s, _)| *s == slot) {
-                        list.push(out_pos);
-                    } else {
-                        multi_out.push((slot, vec![single_out[slot] as usize, out_pos]));
-                    }
+                    multi_out.push((slot, vec![single_out[slot] as usize, out_pos]));
                 }
+            } else {
+                out_storage_slot.push(u32::MAX);
+                has_non_storage_out = true;
             }
         }
         let has_dups = !multi_out.is_empty();
+        let max_needed_slot = need_storage.iter().rposition(|&b| b);
         Self {
             out_cols,
             single_out,
             multi_out,
             has_dups,
             need_storage,
+            max_needed_slot,
+            is_real_out,
+            out_storage_slot,
+            has_non_storage_out,
             has_projection: projection.is_some(),
         }
     }
@@ -581,9 +642,9 @@ impl<R: ReadAt> SqliteRowCursor<'_, R> {
 /// Owned `'static`-compatible streaming cursor yielding projected rows from a SQLite 3 table.
 pub struct OwnedSqliteRowCursor<R: ReadAt> {
     btree: Option<OwnedBtreeCursor<R>>,
-    table: SqliteTableInfo,
+    table: Arc<SqliteTableInfo>,
     encoding: SqliteEncoding,
-    proj: RowProjection,
+    proj: Arc<RowProjection>,
     entries_scratch: Vec<(usize, u64, usize, usize)>,
 }
 
@@ -595,6 +656,19 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
         max_pages: u32,
         table: SqliteTableInfo,
         projection: Option<&[usize]>,
+    ) -> Result<Self, SqliteError> {
+        let table = Arc::new(table);
+        let proj = Arc::new(RowProjection::new(&table, projection));
+        Self::open_shared(reader, header, max_pages, table, proj)
+    }
+
+    /// Opens an owned streaming row cursor sharing prebuilt `table` and `proj` metadata.
+    pub(crate) fn open_shared(
+        reader: R,
+        header: SqliteHeader,
+        max_pages: u32,
+        table: Arc<SqliteTableInfo>,
+        proj: Arc<RowProjection>,
     ) -> Result<Self, SqliteError> {
         if table.is_virtual {
             return Err(SqliteError::Unsupported(format!(
@@ -613,7 +687,6 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
                 table.without_rowid,
             )?)
         };
-        let proj = RowProjection::new(&table, projection);
         Ok(Self {
             btree,
             table,
@@ -621,6 +694,57 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
             proj,
             entries_scratch: Vec::new(),
         })
+    }
+
+    /// Opens an owned streaming row cursor rooted at an explicit `root_page` (used for parallel
+    /// B-tree subtree scans), enforcing immutable base visited/overflow page sets.
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_subtree(
+        reader: R,
+        header: SqliteHeader,
+        max_pages: u32,
+        table: Arc<SqliteTableInfo>,
+        root_page: u32,
+        proj: Arc<RowProjection>,
+        base_visited: Option<Arc<PageBitset>>,
+        base_overflow: Option<Arc<PageBitset>>,
+    ) -> Result<Self, SqliteError> {
+        let btree = Some(OwnedBtreeCursor::open_with_base(
+            reader,
+            header,
+            max_pages,
+            root_page,
+            table.without_rowid,
+            base_visited,
+            base_overflow,
+        )?);
+        Ok(Self {
+            btree,
+            table,
+            encoding: header.text_encoding,
+            proj,
+            entries_scratch: Vec::new(),
+        })
+    }
+
+    /// Re-roots this cursor at `root_page` without cloning `table`, rebuilding `proj`, or
+    /// reallocating page/cell pools or visited bitsets.
+    #[allow(dead_code)]
+    pub(crate) fn reset_subtree(&mut self, root_page: u32) -> Result<(), SqliteError> {
+        if let Some(ref mut btree) = self.btree {
+            btree.reset_root(root_page)
+        } else {
+            Err(SqliteError::Corrupt(
+                "cannot reset empty SQLite subtree cursor".into(),
+            ))
+        }
+    }
+
+    /// Consumes this cursor and returns its visited B-tree and overflow page bitsets.
+    #[allow(dead_code)]
+    pub(crate) fn into_sets(self) -> Option<(PageBitset, PageBitset)> {
+        self.btree.map(OwnedBtreeCursor::into_sets)
     }
 
     /// Decodes and returns the next row in table order, or `Ok(None)` at EOF.

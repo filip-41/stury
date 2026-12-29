@@ -238,10 +238,14 @@ fn decode_value(
 }
 
 /// Streams through a SQLite record's `(col_idx, serial_type, body_start, body_end)` entries
-/// strictly validating header bounds, serial types, column limits, and body bounds.
+/// strictly validating header bounds, serial types, column limits, and body bounds up to
+/// `max_slot` (inclusive). When `max_slot` is `None`, every column in the record is validated.
+/// When `max_slot` is `Some(ms)`, the header loop exits immediately once `col_idx > ms`
+/// (matching SQLite `OP_Column` projected column reads).
 #[inline]
-pub(crate) fn walk_record_fields(
+pub(crate) fn walk_record_fields_until(
     payload: &[u8],
+    max_slot: Option<usize>,
     mut f: impl FnMut(usize, u64, usize, usize) -> Result<(), SqliteError>,
 ) -> Result<usize, SqliteError> {
     if payload.is_empty() {
@@ -259,7 +263,11 @@ pub(crate) fn walk_record_fields(
     }
     let mut bpos = hdr_size;
     let mut col_idx = 0usize;
+    let stop_at = max_slot.unwrap_or(usize::MAX);
     while hpos < hdr_size {
+        if col_idx > stop_at {
+            return Ok(col_idx);
+        }
         if col_idx >= MAX_RECORD_COLUMNS {
             return Err(SqliteError::Corrupt(
                 "SQLite record exceeds maximum column count".into(),
@@ -286,6 +294,16 @@ pub(crate) fn walk_record_fields(
         col_idx += 1;
     }
     Ok(col_idx)
+}
+
+/// Streams through all of a SQLite record's `(col_idx, serial_type, body_start, body_end)` entries
+/// strictly validating header bounds, serial types, column limits, and body bounds.
+#[inline]
+pub(crate) fn walk_record_fields(
+    payload: &[u8],
+    f: impl FnMut(usize, u64, usize, usize) -> Result<(), SqliteError>,
+) -> Result<usize, SqliteError> {
+    walk_record_fields_until(payload, None, f)
 }
 
 /// Counts the number of columns stored in a validated SQLite record payload.

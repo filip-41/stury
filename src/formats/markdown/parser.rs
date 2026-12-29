@@ -1078,16 +1078,19 @@ fn parse_blocks(
             }
             let (lang, extra) = split_fence_info(info);
             let mut cls = String::new();
-            let mut code_attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(2);
+            let mut code_attrs: [(&[u8], &[u8]); 2] = [(b"", b""), (b"", b"")];
+            let mut na = 0usize;
             if !lang.is_empty() {
                 cls.push_str("language-");
                 cls.push_str(lang);
-                code_attrs.push((b"class", cls.as_bytes()));
+                code_attrs[na] = (b"class", cls.as_bytes());
+                na += 1;
             }
             if !extra.is_empty() {
-                code_attrs.push((b"data-info", extra.as_bytes()));
+                code_attrs[na] = (b"data-info", extra.as_bytes());
+                na += 1;
             }
-            out.open_elem(b"code", &code_attrs)?;
+            out.open_elem(b"code", &code_attrs[..na])?;
             if !body.is_empty() {
                 out.emit_text(body.as_bytes())?;
             }
@@ -1529,23 +1532,30 @@ fn emit_inlines(nodes: &[InlineNode<'_>], out: &mut TapeOut<'_>) -> Result<(), M
                 title,
                 children,
             } => {
-                let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(2);
-                attrs.push((b"href", href.as_bytes()));
-                if let Some(t) = title {
-                    attrs.push((b"title", t.as_bytes()));
-                }
-                out.open_elem(b"a", &attrs)?;
+                let mut attrs: [(&[u8], &[u8]); 2] = [(b"href", href.as_bytes()), (b"", b"")];
+                let na = if let Some(t) = title {
+                    attrs[1] = (b"title", t.as_bytes());
+                    2
+                } else {
+                    1
+                };
+                out.open_elem(b"a", &attrs[..na])?;
                 emit_inlines(children, out)?;
                 out.close_elem(0)?;
             }
             InlineNode::Image { src, alt, title } => {
-                let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(3);
-                attrs.push((b"src", src.as_bytes()));
-                attrs.push((b"alt", alt.as_bytes()));
-                if let Some(t) = title {
-                    attrs.push((b"title", t.as_bytes()));
-                }
-                out.open_elem(b"img", &attrs)?;
+                let mut attrs: [(&[u8], &[u8]); 3] = [
+                    (b"src", src.as_bytes()),
+                    (b"alt", alt.as_bytes()),
+                    (b"", b""),
+                ];
+                let na = if let Some(t) = title {
+                    attrs[2] = (b"title", t.as_bytes());
+                    3
+                } else {
+                    2
+                };
+                out.open_elem(b"img", &attrs[..na])?;
                 out.close_elem(0)?;
             }
         }

@@ -4,10 +4,7 @@
 
 #[allow(unused_imports)]
 use alloc::format;
-#[cfg(all(
-    feature = "__columnar",
-    any(feature = "fmt-json", feature = "fmt-logfmt")
-))]
+#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
 use alloc::string::String;
 #[cfg(any(
     feature = "fmt-parquet",
@@ -25,10 +22,7 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use crate::formats as fmts;
 use crate::host::{CancelToken, Executor};
-#[cfg(all(
-    feature = "__columnar",
-    any(feature = "fmt-json", feature = "fmt-logfmt")
-))]
+#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
 use crate::model::columnar::{LogicalType, OwnedBatch};
 use crate::model::facts::TreeFacts;
 use crate::model::format::{CapFlags as C, FormatId as F};

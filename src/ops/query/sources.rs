@@ -2928,7 +2928,7 @@ impl LogfmtMorselCursor<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn drain_chunk_into_batch(
-        &mut self,
+        &self,
         slice: &[u8],
         base_file_off: usize,
         strip_bom: bool,
@@ -3295,9 +3295,8 @@ impl DynMorselCursor<'static> for LogfmtMorselCursor<'_> {
                 if let Some(rel_nl) = memchr::memrchr(b'\n', unread) {
                     let base_off = self.offset.saturating_sub(unread.len() as u64) as usize;
                     let end = self.carry_pos + rel_nl + 1;
-                    let slice = self.carry[self.carry_pos..end].to_vec();
                     let consumed = self.drain_chunk_into_batch(
-                        &slice,
+                        &self.carry[self.carry_pos..end],
                         base_off,
                         false,
                         &mut builders,
@@ -3311,9 +3310,8 @@ impl DynMorselCursor<'static> for LogfmtMorselCursor<'_> {
                 if self.offset >= self.total {
                     if !unread.is_empty() {
                         let base_off = self.offset.saturating_sub(unread.len() as u64) as usize;
-                        let slice = unread.to_vec();
                         let consumed = self.drain_chunk_into_batch(
-                            &slice,
+                            unread,
                             base_off,
                             false,
                             &mut builders,
@@ -3558,29 +3556,64 @@ impl SqliteTableSource {
 }
 
 #[cfg(feature = "fmt-sqlite")]
+struct SqliteMorsel {
+    morsel_id: u64,
+    start: usize,
+    end: usize,
+    /// `true` when scanning `table.root_page` directly (unpartitioned).
+    single_root: bool,
+}
+
+#[cfg(feature = "fmt-sqlite")]
 struct SqliteMorselSource {
     reader: Arc<dyn crate::host::ReadAt>,
     header: crate::formats::sqlite::SqliteHeader,
     max_pages: u32,
-    table: crate::formats::sqlite::SqliteTableInfo,
-    projection: Option<Vec<usize>>,
+    table: Arc<crate::formats::sqlite::SqliteTableInfo>,
+    proj: Arc<crate::formats::sqlite::RowProjection>,
     schema: Vec<LogicalType>,
     budget: Option<Arc<dyn BudgetAccount>>,
-    claimed: core::sync::atomic::AtomicBool,
+    subtrees: Vec<crate::formats::sqlite::BtreeSubtree>,
+    base_visited: Option<Arc<crate::formats::sqlite::PageBitset>>,
+    base_overflow: Option<Arc<crate::formats::sqlite::PageBitset>>,
+    merged_sets: Option<crate::host::SyncLock<crate::formats::sqlite::BtreePartition>>,
+    morsel_ranges: Vec<(usize, usize)>,
+    next_morsel: core::sync::atomic::AtomicUsize,
 }
 
 #[cfg(feature = "fmt-sqlite")]
 struct SqliteMorselState {
     cursor: Option<crate::formats::sqlite::OwnedSqliteRowCursor<Arc<dyn crate::host::ReadAt>>>,
+    next_sub: usize,
+    pending_trailing: Option<usize>,
     budget: Option<Arc<dyn BudgetAccount>>,
     reserved_bytes: usize,
-    seq: u64,
-    done: bool,
+    sub_seq: u32,
+    active_morsel: Option<u64>,
 }
 
 #[cfg(feature = "fmt-sqlite")]
-impl Drop for SqliteMorselState {
-    fn drop(&mut self) {
+impl SqliteMorselState {
+    #[inline]
+    fn sync_budget(&mut self, cur_bytes: usize) -> Result<(), SourceError> {
+        if let Some(ref acct) = self.budget
+            && cur_bytes > self.reserved_bytes
+        {
+            let delta = cur_bytes - self.reserved_bytes;
+            if !acct.try_reserve(delta) {
+                return Err(SourceError::new(
+                    "sqlite",
+                    SourceErrorKind::OutOfMemory,
+                    "SQLite cursor memory budget exceeded",
+                ));
+            }
+            self.reserved_bytes = cur_bytes;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn release_budget(&mut self) {
         self.cursor = None;
         if let Some(ref acct) = self.budget
             && self.reserved_bytes > 0
@@ -3592,8 +3625,15 @@ impl Drop for SqliteMorselState {
 }
 
 #[cfg(feature = "fmt-sqlite")]
+impl Drop for SqliteMorselState {
+    fn drop(&mut self) {
+        self.release_budget();
+    }
+}
+
+#[cfg(feature = "fmt-sqlite")]
 impl MorselSource<'static> for SqliteMorselSource {
-    type Morsel = Option<()>;
+    type Morsel = Option<SqliteMorsel>;
     type WorkerState = SqliteMorselState;
 
     #[inline]
@@ -3602,20 +3642,30 @@ impl MorselSource<'static> for SqliteMorselSource {
     }
     #[inline]
     fn suggested_parallelism(&self) -> usize {
-        1
+        self.morsel_ranges.len().max(1)
     }
     #[inline]
     fn claim_morsel(&self) -> Option<Self::Morsel> {
-        (!self.claimed.swap(true, Ordering::Relaxed)).then_some(Some(()))
+        let idx = self.next_morsel.fetch_add(1, Ordering::Relaxed);
+        let &(start, end) = self.morsel_ranges.get(idx)?;
+        let single_root = self.subtrees.is_empty();
+        Some(Some(SqliteMorsel {
+            morsel_id: idx as u64,
+            start,
+            end,
+            single_root,
+        }))
     }
     #[inline]
     fn new_worker_state(&self) -> Self::WorkerState {
         SqliteMorselState {
             cursor: None,
+            next_sub: 0,
+            pending_trailing: None,
             budget: self.budget.clone(),
             reserved_bytes: 0,
-            seq: 0,
-            done: false,
+            sub_seq: 0,
+            active_morsel: None,
         }
     }
     fn next_batch(
@@ -3626,82 +3676,158 @@ impl MorselSource<'static> for SqliteMorselSource {
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
         check_src_cancel(cancel, "sqlite")?;
-        if morsel.is_none() || state.done {
-            state.cursor = None;
-            if let Some(ref acct) = self.budget
-                && state.reserved_bytes > 0
-            {
-                acct.release(state.reserved_bytes);
-                state.reserved_bytes = 0;
-            }
-            return Ok(false);
-        }
-        if state.cursor.is_none() {
-            if self.table.is_virtual {
-                state.done = true;
-                *morsel = None;
-                return Err(SourceError::from(
-                    crate::formats::sqlite::SqliteError::Unsupported(format!(
-                        "SQLite virtual table '{}' is not supported",
-                        self.table.name
-                    )),
-                ));
-            }
-            if self.table.root_page == 0 {
-                state.done = true;
-                *morsel = None;
+        let (morsel_id, m_start, m_end, single_root) = match *morsel {
+            Some(ref m) => (m.morsel_id, m.start, m.end, m.single_root),
+            None => {
+                state.release_budget();
                 return Ok(false);
             }
-            let cur = crate::formats::sqlite::OwnedSqliteRowCursor::open(
-                Arc::clone(&self.reader),
-                self.header,
-                self.max_pages,
-                self.table.clone(),
-                self.projection.as_deref(),
-            )
-            .map_err(SourceError::from)?;
-            state.cursor = Some(cur);
+        };
+        if state.active_morsel != Some(morsel_id) {
+            state.release_budget();
+            state.active_morsel = Some(morsel_id);
+            state.next_sub = m_start;
+            state.pending_trailing = None;
+            state.sub_seq = 0;
         }
-        let cur = state.cursor.as_mut().unwrap();
-        let mut builder = crate::formats::sqlite::SqliteBatchBuilder::new(
-            &self.schema,
-            crate::model::columnar::BATCH_SIZE,
-            self.budget.clone(),
-        );
-        let filled = cur
-            .fill_batch(&mut builder, crate::model::columnar::BATCH_SIZE, cancel)
-            .map_err(SourceError::from)?;
-        if let Some(ref acct) = self.budget {
-            let now = cur.retained_bytes();
-            if now > state.reserved_bytes {
-                let delta = now - state.reserved_bytes;
-                if !acct.try_reserve(delta) {
-                    return Err(SourceError::new(
-                        "sqlite",
-                        SourceErrorKind::OutOfMemory,
-                        "SQLite cursor memory budget exceeded",
-                    ));
-                }
-                state.reserved_bytes = now;
-            }
-        }
-        if filled < crate::model::columnar::BATCH_SIZE {
-            state.done = true;
-            state.cursor = None;
+        if self.table.is_virtual {
+            state.release_budget();
             *morsel = None;
-            if let Some(ref acct) = self.budget
-                && state.reserved_bytes > 0
-            {
-                acct.release(state.reserved_bytes);
-                state.reserved_bytes = 0;
-            }
+            return Err(SourceError::from(
+                crate::formats::sqlite::SqliteError::Unsupported(format!(
+                    "SQLite virtual table '{}' is not supported",
+                    self.table.name
+                )),
+            ));
         }
-        if filled == 0 {
+        if self.table.root_page == 0 {
+            state.release_budget();
+            *morsel = None;
             return Ok(false);
         }
-        let seq = state.seq;
-        state.seq += 1;
-        *out = builder.finish(seq).map_err(SourceError::from)?;
+
+        let target = crate::model::columnar::BATCH_SIZE;
+        let mut builder = crate::formats::sqlite::SqliteBatchBuilder::new(
+            &self.schema,
+            target,
+            self.budget.clone(),
+        );
+
+        while builder.len() < target {
+            if let Some(sub_idx) = state.pending_trailing.take() {
+                if let Some(ref tc) = self.subtrees[sub_idx].trailing_cell {
+                    builder
+                        .push_cell(
+                            crate::formats::sqlite::BtreeCellRef {
+                                rowid: tc.rowid,
+                                payload: &tc.payload,
+                            },
+                            &self.table,
+                            self.header.text_encoding,
+                            &self.proj,
+                        )
+                        .map_err(SourceError::from)?;
+                }
+                continue;
+            }
+            if state.cursor.is_none() {
+                let opened = if single_root {
+                    Some(
+                        crate::formats::sqlite::OwnedSqliteRowCursor::open_shared(
+                            Arc::clone(&self.reader),
+                            self.header,
+                            self.max_pages,
+                            Arc::clone(&self.table),
+                            Arc::clone(&self.proj),
+                        )
+                        .map_err(SourceError::from)?,
+                    )
+                } else if state.next_sub < m_end {
+                    let sub = &self.subtrees[state.next_sub];
+                    Some(
+                        crate::formats::sqlite::OwnedSqliteRowCursor::open_subtree(
+                            Arc::clone(&self.reader),
+                            self.header,
+                            self.max_pages,
+                            Arc::clone(&self.table),
+                            sub.root_page,
+                            Arc::clone(&self.proj),
+                            self.base_visited.clone(),
+                            self.base_overflow.clone(),
+                        )
+                        .map_err(SourceError::from)?,
+                    )
+                } else {
+                    None
+                };
+                match opened {
+                    Some(cur) => {
+                        let retained = cur.retained_bytes();
+                        state.cursor = Some(cur);
+                        state.sync_budget(retained)?;
+                    }
+                    None => break,
+                }
+            }
+
+            let remaining = target - builder.len();
+            let (filled, retained) = {
+                let cur = state.cursor.as_mut().unwrap();
+                let f = cur
+                    .fill_batch(&mut builder, remaining, cancel)
+                    .map_err(SourceError::from)?;
+                (f, cur.retained_bytes())
+            };
+            state.sync_budget(retained)?;
+            if filled < remaining {
+                if !single_root {
+                    if self.subtrees[state.next_sub].trailing_cell.is_some() {
+                        state.pending_trailing = Some(state.next_sub);
+                    }
+                    state.next_sub += 1;
+                    if state.next_sub < m_end {
+                        let next_root = self.subtrees[state.next_sub].root_page;
+                        let retained = {
+                            let cur = state.cursor.as_mut().unwrap();
+                            cur.reset_subtree(next_root).map_err(SourceError::from)?;
+                            cur.retained_bytes()
+                        };
+                        state.sync_budget(retained)?;
+                    } else {
+                        let finished_cur = state.cursor.take();
+                        state.release_budget();
+                        if let (Some(c), Some(lock)) = (finished_cur, &self.merged_sets)
+                            && let Some((sv, so)) = c.into_sets()
+                        {
+                            lock.with(|part| part.check_and_merge(&sv, &so))
+                                .map_err(SourceError::from)?;
+                        }
+                    }
+                } else {
+                    state.release_budget();
+                    *morsel = None;
+                    break;
+                }
+            }
+        }
+
+        if builder.is_empty() {
+            state.release_budget();
+            *morsel = None;
+            return Ok(false);
+        }
+        let batch_seq = (morsel_id << 32) | u64::from(state.sub_seq);
+        let batch = builder.finish(batch_seq).map_err(SourceError::from)?;
+        state.sub_seq = state.sub_seq.saturating_add(1);
+        if !single_root
+            && state.cursor.is_none()
+            && state.pending_trailing.is_none()
+            && state.next_sub >= m_end
+        {
+            state.release_budget();
+            *morsel = None;
+        }
+        *out = batch;
         Ok(true)
     }
 }
@@ -3717,7 +3843,7 @@ impl TableSource for SqliteTableSource {
         predicates: &[ScanPredicate],
         dynamic_filter: Option<Arc<DynamicFilterSlot>>,
         budget: Option<Arc<dyn BudgetAccount>>,
-        _: &dyn Executor,
+        exec: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         check_cancel(cancel)?;
@@ -3742,15 +3868,60 @@ impl TableSource for SqliteTableSource {
                 .map(|c| c.logical_type.clone())
                 .collect(),
         };
+        let workers = exec.parallelism().max(1);
+        let partition = if workers > 1 && self.table.root_page != 0 && !self.table.is_virtual {
+            crate::formats::sqlite::partition_root_subtrees(
+                self.reader.as_ref(),
+                &self.header,
+                self.max_pages,
+                self.table.root_page,
+                self.table.without_rowid,
+                (workers * 4).max(2),
+                crate::formats::sqlite::MAX_PARTITION_TRAILING_BYTES,
+                cancel,
+            )
+            .map_err(SourceError::from)?
+        } else {
+            None
+        };
+        let (subtrees, base_visited, base_overflow, merged_sets, morsel_ranges) = match partition {
+            Some(mut part) => {
+                let (bv, bo) = part.base_sets();
+                let subtrees = core::mem::take(&mut part.subtrees);
+                let n_sub = subtrees.len();
+                let n_morsels = (workers * 2).min(n_sub).max(1);
+                let ranges = (0..n_morsels)
+                    .map(|i| (i * n_sub / n_morsels, (i + 1) * n_sub / n_morsels))
+                    .filter(|(s, e)| s < e)
+                    .collect();
+                (
+                    subtrees,
+                    Some(bv),
+                    Some(bo),
+                    Some(crate::host::SyncLock::new(part)),
+                    ranges,
+                )
+            }
+            None => (Vec::new(), None, None, None, vec![(0, 0)]),
+        };
+        let table = Arc::new(self.table.clone());
+        let proj = Arc::new(crate::formats::sqlite::RowProjection::new(
+            &table, projection,
+        ));
         let src = SqliteMorselSource {
             reader: Arc::clone(&self.reader),
             header: self.header,
             max_pages: self.max_pages,
-            table: self.table.clone(),
-            projection: projection.map(<[usize]>::to_vec),
+            table,
+            proj,
             schema: out_schema,
             budget,
-            claimed: core::sync::atomic::AtomicBool::new(false),
+            subtrees,
+            base_visited,
+            base_overflow,
+            merged_sets,
+            morsel_ranges,
+            next_morsel: core::sync::atomic::AtomicUsize::new(0),
         };
         Ok(wrap_filtered(src, predicates, dynamic_filter))
     }

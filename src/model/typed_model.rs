@@ -336,7 +336,9 @@ impl Default for TapeBuilder {
 macro_rules! tb_fns { ($($(#[$m:meta])* fn $name:ident ($($a:ident : $t:ty),*) => |$s:ident| $body:expr;)*) => {
     impl TapeBuilder {
         /// Creates an empty [`TapeBuilder`].
-        #[must_use] pub fn new() -> Self { let mut sink = TapeSink::with_capacity(b"", 32); let regs = sink.init_regs(); Self { sink, regs, depth: 0, err: None } }
+        #[must_use] pub fn new() -> Self { Self::with_capacity(32) }
+        /// Creates an empty [`TapeBuilder`] pre-sized for `nodes` tape entries.
+        #[must_use] pub fn with_capacity(nodes: usize) -> Self { let mut sink = TapeSink::with_capacity(b"", nodes.max(32)); let regs = sink.init_regs(); Self { sink, regs, depth: 0, err: None } }
         #[inline] fn step(&mut self, (regs, act): (TapeRegs, SinkAction)) { self.regs = regs; if act == SinkAction::Abort && self.err.is_none() { self.err = Some(ParseError::new(0, self.sink.failure_kind().unwrap_or(ParseErrorKind::SinkAborted))); } }
         #[inline] fn emit(&mut self, p: u64, b: Option<(&[u8], u16)>, k: NodeKind, role: NodeRole) { if self.err.is_none() { let r = match b { Some((sl, fl)) => self.sink.on_scalar_bytes(self.regs, sl, k, role, fl), None => self.sink.on_typed_scalar(self.regs, p, 0, k, role, 0) }; self.step(r); } }
         #[inline] fn container(&mut self, k: NodeKind, open: bool) {

@@ -8,17 +8,24 @@ use super::SqliteError;
 ///
 /// The first 8 bytes carry 7 payload bits each with MSB (`0x80`) as the continuation flag.
 /// When a 9th byte is present, all 8 bits belong to the value.
-#[inline]
+#[inline(always)]
 pub(crate) fn read_varint(buf: &[u8]) -> Result<(u64, usize), SqliteError> {
-    if buf.is_empty() {
+    let Some(&b0) = buf.first() else {
         return Err(SqliteError::Corrupt("truncated SQLite varint".into()));
+    };
+    if b0 < 0x80 {
+        return Ok((u64::from(b0), 1));
     }
-    let mut val = 0u64;
+    read_varint_slow(buf, b0)
+}
+
+fn read_varint_slow(buf: &[u8], b0: u8) -> Result<(u64, usize), SqliteError> {
+    let mut val = u64::from(b0 & 0x7F);
     let limit = buf.len().min(8);
-    for (i, &byte) in buf[..limit].iter().enumerate() {
+    for (i, &byte) in buf[1..limit].iter().enumerate() {
         val = (val << 7) | u64::from(byte & 0x7F);
         if (byte & 0x80) == 0 {
-            return Ok((val, i + 1));
+            return Ok((val, i + 2));
         }
     }
     if buf.len() < 9 {
@@ -31,7 +38,7 @@ pub(crate) fn read_varint(buf: &[u8]) -> Result<(u64, usize), SqliteError> {
 }
 
 /// Decodes a SQLite varint starting at `*pos` inside `buf` and advances `*pos`.
-#[inline]
+#[inline(always)]
 pub(crate) fn take_varint(buf: &[u8], pos: &mut usize) -> Result<u64, SqliteError> {
     let slice = buf
         .get(*pos..)

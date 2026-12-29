@@ -1392,3 +1392,61 @@ fn extreme_timestamp_in_variant_and_writer_overflow_checks() {
         .is_err()
     );
 }
+
+#[test]
+fn non_slice_read_at_persists_read_ahead_and_absent_encodes_null() {
+    use crate::host::ReadAt;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingReadAt {
+        data: Vec<u8>,
+        calls: AtomicUsize,
+    }
+    impl ReadAt for CountingReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_exact_at(&self, off: u64, dst: &mut [u8]) -> Result<(), crate::host::IoError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let s = off as usize;
+            dst.copy_from_slice(&self.data[s..s + dst.len()]);
+            Ok(())
+        }
+        // Intentionally returns None so ReadAtCursor is exercised.
+    }
+
+    let sync = [0x42u8; 16];
+    let mut ocf = Vec::new();
+    write_avro_header(r#""long""#, AvroCodec::Null, &sync, &mut ocf).unwrap();
+    for v in [1i64, 2, 3] {
+        write_zigzag_i64(1, &mut ocf); // count = 1
+        let mut payload = Vec::new();
+        write_zigzag_i64(v, &mut payload);
+        write_zigzag_i64(payload.len() as i64, &mut ocf);
+        ocf.extend_from_slice(&payload);
+        ocf.extend_from_slice(&sync);
+    }
+    let rd = Arc::new(CountingReadAt {
+        data: ocf,
+        calls: AtomicUsize::new(0),
+    });
+    let (_, batches) = read_avro_file(
+        Arc::clone(&rd) as Arc<dyn ReadAt>,
+        Default::default(),
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(batches.len(), 3);
+    // Header read + single 64 KiB read-ahead refill serving all 3 small blocks (never discarded!).
+    assert!(
+        rd.calls.load(Ordering::Relaxed) <= 2,
+        "expected <= 2 read_exact_at calls, got {}",
+        rd.calls.load(Ordering::Relaxed)
+    );
+
+    // ScalarValue::Absent encodes identically to ScalarValue::Null for AvroType::Null.
+    let mut enc = Vec::new();
+    assert!(
+        super::write::encode_scalar(&ScalarValue::Absent, &super::AvroType::Null, &mut enc).is_ok()
+    );
+    assert!(enc.is_empty());
+}

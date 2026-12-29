@@ -48,16 +48,29 @@ pub fn parse_textproto_with_options(
 ) -> Result<TreeTape<'static>, ProtobufError> {
     let src = core::str::from_utf8(bytes)
         .map_err(|e| ProtobufError::InvalidUtf8(e.valid_up_to() as u64))?;
+    let mut entry_cap = (bytes.len() / 16).clamp(16, 65_536);
+    if opts.max_nodes > 0 {
+        entry_cap = entry_cap.min(opts.max_nodes);
+    }
     let mut p = TpParser {
         b: src.as_bytes(),
         pos: 0,
         opts,
         nodes: 0,
+        entries: Vec::with_capacity(entry_cap),
     };
-    let msg = p.parse_message_body(None, 0)?;
-    let mut tb = TapeBuilder::new();
-    emit_tp_msg(&msg, &mut tb);
+    let (head, len) = p.parse_message_body(None, 0)?;
+    let mut tb = TapeBuilder::with_capacity(p.entries.len().saturating_mul(2).saturating_add(2));
+    emit_tp_msg(&p.entries, head, len, &mut tb);
     Ok(tb.finish()?)
+}
+
+const TP_NONE: u32 = u32::MAX;
+
+struct TpEntry<'a> {
+    key: &'a str,
+    next: u32,
+    val: TpVal<'a>,
 }
 
 enum TpVal<'a> {
@@ -68,7 +81,7 @@ enum TpVal<'a> {
     String(Cow<'a, str>),
     Bytes(Vec<u8>),
     List(Vec<TpVal<'a>>),
-    Msg(Vec<(&'a str, TpVal<'a>)>),
+    Msg { head: u32, len: u32 },
 }
 
 struct TpParser<'a> {
@@ -76,6 +89,7 @@ struct TpParser<'a> {
     pos: usize,
     opts: ProtobufOptions,
     nodes: usize,
+    entries: Vec<TpEntry<'a>>,
 }
 
 impl<'a> TpParser<'a> {
@@ -113,11 +127,13 @@ impl<'a> TpParser<'a> {
         &mut self,
         close_delim: Option<u8>,
         depth: usize,
-    ) -> Result<Vec<(&'a str, TpVal<'a>)>, ProtobufError> {
+    ) -> Result<(u32, u32), ProtobufError> {
         if depth > self.opts.max_depth {
             return Err(ProtobufError::DepthExceeded(self.pos as u64));
         }
-        let mut fields = Vec::new();
+        let mut head = TP_NONE;
+        let mut tail = TP_NONE;
+        let mut len = 0u32;
         loop {
             self.skip_ws_and_comments();
             if self.pos >= self.b.len() {
@@ -147,18 +163,37 @@ impl<'a> TpParser<'a> {
                 let open = self.b[self.pos];
                 let close = if open == b'{' { b'}' } else { b'>' };
                 self.pos += 1;
-                TpVal::Msg(self.parse_message_body(Some(close), depth + 1)?)
+                let (sh, sl) = self.parse_message_body(Some(close), depth + 1)?;
+                TpVal::Msg { head: sh, len: sl }
             } else {
                 return Err(self.err("expected ':', '{', or '<' after field name"));
             };
             self.bump_node()?;
-            fields.push((key, val));
+            if self.entries.len() >= TP_NONE as usize {
+                return Err(ProtobufError::LimitExceeded(
+                    self.pos as u64,
+                    "arena overflow",
+                ));
+            }
+            let idx = self.entries.len() as u32;
+            self.entries.push(TpEntry {
+                key,
+                next: TP_NONE,
+                val,
+            });
+            if tail == TP_NONE {
+                head = idx;
+            } else {
+                self.entries[tail as usize].next = idx;
+            }
+            tail = idx;
+            len += 1;
             self.skip_ws_and_comments();
             if matches!(self.b.get(self.pos), Some(b',' | b';')) {
                 self.pos += 1;
             }
         }
-        Ok(fields)
+        Ok((head, len))
     }
 
     fn parse_value(&mut self, depth: usize, in_list: bool) -> Result<TpVal<'a>, ProtobufError> {
@@ -169,11 +204,13 @@ impl<'a> TpParser<'a> {
         match c {
             b'{' => {
                 self.pos += 1;
-                Ok(TpVal::Msg(self.parse_message_body(Some(b'}'), depth + 1)?))
+                let (sh, sl) = self.parse_message_body(Some(b'}'), depth + 1)?;
+                Ok(TpVal::Msg { head: sh, len: sl })
             }
             b'<' => {
                 self.pos += 1;
-                Ok(TpVal::Msg(self.parse_message_body(Some(b'>'), depth + 1)?))
+                let (sh, sl) = self.parse_message_body(Some(b'>'), depth + 1)?;
+                Ok(TpVal::Msg { head: sh, len: sl })
             }
             b'[' => {
                 if in_list {
@@ -617,7 +654,7 @@ fn parse_hex_n(b: &[u8], max: usize, exact: bool) -> Result<(u32, usize), &'stat
     Ok((val, used))
 }
 
-fn emit_tp_val(v: &TpVal<'_>, tb: &mut TapeBuilder) {
+fn emit_tp_val(entries: &[TpEntry<'_>], v: &TpVal<'_>, tb: &mut TapeBuilder) {
     match v {
         TpVal::Bool(b) => tb.bool(*b),
         TpVal::Int(i) => tb.i64(*i),
@@ -628,22 +665,30 @@ fn emit_tp_val(v: &TpVal<'_>, tb: &mut TapeBuilder) {
         TpVal::List(items) => {
             tb.begin_array();
             for it in items {
-                emit_tp_val(it, tb);
+                emit_tp_val(entries, it, tb);
             }
             tb.end_array();
         }
-        TpVal::Msg(fields) => emit_tp_msg(fields, tb),
+        TpVal::Msg { head, len } => emit_tp_msg(entries, *head, *len, tb),
     }
 }
 
-fn emit_tp_msg(fields: &[(&str, TpVal<'_>)], tb: &mut TapeBuilder) {
+fn emit_tp_msg(entries: &[TpEntry<'_>], head: u32, len: u32, tb: &mut TapeBuilder) {
     tb.begin_object();
+    let n = len as usize;
     // Fast path: small messages with distinct keys avoid BTreeMap and order Vec allocations.
-    if fields.len() <= 16 {
+    if n <= 16 {
+        let mut idxs = [0u32; 16];
+        let mut cur = head;
+        for slot in idxs.iter_mut().take(n) {
+            *slot = cur;
+            cur = entries[cur as usize].next;
+        }
         let mut has_dup = false;
-        for i in 0..fields.len() {
-            for j in (i + 1)..fields.len() {
-                if fields[i].0 == fields[j].0 {
+        for i in 0..n {
+            let ki = entries[idxs[i] as usize].key;
+            for j in (i + 1)..n {
+                if ki == entries[idxs[j] as usize].key {
                     has_dup = true;
                     break;
                 }
@@ -653,9 +698,10 @@ fn emit_tp_msg(fields: &[(&str, TpVal<'_>)], tb: &mut TapeBuilder) {
             }
         }
         if !has_dup {
-            for (k, v) in fields {
-                tb.key(k);
-                emit_tp_val(v, tb);
+            for &idx in &idxs[..n] {
+                let e = &entries[idx as usize];
+                tb.key(e.key);
+                emit_tp_val(entries, &e.val, tb);
             }
             tb.end_object();
             return;
@@ -664,24 +710,27 @@ fn emit_tp_msg(fields: &[(&str, TpVal<'_>)], tb: &mut TapeBuilder) {
     use alloc::collections::btree_map::Entry;
     let mut grouped: BTreeMap<&str, Vec<&TpVal<'_>>> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
-    for (k, v) in fields {
-        match grouped.entry(*k) {
-            Entry::Vacant(e) => {
-                order.push(*k);
-                e.insert(alloc::vec![v]);
+    let mut cur = head;
+    while cur != TP_NONE {
+        let e = &entries[cur as usize];
+        match grouped.entry(e.key) {
+            Entry::Vacant(slot) => {
+                order.push(e.key);
+                slot.insert(alloc::vec![&e.val]);
             }
-            Entry::Occupied(mut e) => e.get_mut().push(v),
+            Entry::Occupied(mut slot) => slot.get_mut().push(&e.val),
         }
+        cur = e.next;
     }
     for k in order {
         tb.key(k);
         let vals = &grouped[k];
         if vals.len() == 1 {
-            emit_tp_val(vals[0], tb);
+            emit_tp_val(entries, vals[0], tb);
         } else {
             tb.begin_array();
             for v in vals {
-                emit_tp_val(v, tb);
+                emit_tp_val(entries, v, tb);
             }
             tb.end_array();
         }

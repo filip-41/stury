@@ -39,7 +39,7 @@ pub(crate) fn validate_block_size(block_size: u64) -> Result<usize, OrcError> {
 }
 
 /// Decompresses a complete ORC stream into `out`, reusing `tmp` scratch storage across blocks
-/// and enforcing both per-block (`block_size`) and cumulative (`max_out`) limits.
+/// and enforcing per-block (`block_size`), cumulative (`max_out`), and `on_grow` budget limits.
 pub(crate) fn decompress_orc_stream_into(
     src: &[u8],
     codec: OrcCodec,
@@ -47,12 +47,14 @@ pub(crate) fn decompress_orc_stream_into(
     max_out: usize,
     out: &mut Vec<u8>,
     tmp: &mut Vec<u8>,
+    mut on_grow: impl FnMut(usize) -> Result<(), OrcError>,
 ) -> Result<(), OrcError> {
     out.clear();
     if codec == OrcCodec::None {
         if src.len() > max_out {
             return Err(OrcError::OutOfMemory);
         }
+        on_grow(src.len())?;
         out.try_reserve(src.len())
             .map_err(|_| OrcError::OutOfMemory)?;
         out.extend_from_slice(src);
@@ -87,6 +89,7 @@ pub(crate) fn decompress_orc_stream_into(
             if chunk.len() > cap {
                 return Err(OrcError::OutOfMemory);
             }
+            on_grow(chunk.len())?;
             out.try_reserve(chunk.len())
                 .map_err(|_| OrcError::OutOfMemory)?;
             out.extend_from_slice(chunk);
@@ -100,6 +103,7 @@ pub(crate) fn decompress_orc_stream_into(
             OrcCodec::Lzo => return Err(OrcError::Unsupported("ORC LZO codec is not supported")),
             OrcCodec::Snappy => {
                 decompress_snappy(chunk, tmp, cap)?;
+                on_grow(tmp.len())?;
                 out.try_reserve(tmp.len())
                     .map_err(|_| OrcError::OutOfMemory)?;
                 out.extend_from_slice(tmp);
@@ -116,11 +120,13 @@ pub(crate) fn decompress_orc_stream_into(
                 if produced > cap {
                     return Err(OrcError::OutOfMemory);
                 }
+                on_grow(produced)?;
             }
             OrcCodec::Zlib => {
                 #[cfg(feature = "io-gzip")]
                 {
                     decompress_deflate_raw(chunk, tmp, cap)?;
+                    on_grow(tmp.len())?;
                     out.try_reserve(tmp.len())
                         .map_err(|_| OrcError::OutOfMemory)?;
                     out.extend_from_slice(tmp);
@@ -137,6 +143,7 @@ pub(crate) fn decompress_orc_stream_into(
                 #[cfg(feature = "io-zstd")]
                 {
                     decompress_stream(OutputCodec::Zstd, chunk, tmp, cap)?;
+                    on_grow(tmp.len())?;
                     out.try_reserve(tmp.len())
                         .map_err(|_| OrcError::OutOfMemory)?;
                     out.extend_from_slice(tmp);
@@ -163,7 +170,7 @@ pub(crate) fn decompress_orc_stream(
 ) -> Result<Vec<u8>, OrcError> {
     let mut out = Vec::new();
     let mut tmp = Vec::new();
-    decompress_orc_stream_into(src, codec, block_size, max_out, &mut out, &mut tmp)?;
+    decompress_orc_stream_into(src, codec, block_size, max_out, &mut out, &mut tmp, |_| Ok(()))?;
     Ok(out)
 }
 

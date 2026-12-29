@@ -165,7 +165,6 @@ fn logical_to_avro_inner(lt: &LogicalType, next_rec: &mut usize) -> Result<AvroT
                     name: unique_ident(fname, i, &mut used),
                     schema: logical_to_avro_nullable(fty, next_rec)?,
                     aliases: Vec::new(),
-                    default_json: None,
                 });
             }
             AvroType::Record(AvroRecord {
@@ -209,7 +208,6 @@ fn build_root_record(names: &[&str], schema: &[LogicalType]) -> Result<AvroType,
             name: unique_ident(n, i, &mut used),
             schema: logical_to_avro_nullable(ty, &mut next_rec)?,
             aliases: Vec::new(),
-            default_json: None,
         });
     }
     Ok(AvroType::Record(AvroRecord {
@@ -328,7 +326,7 @@ pub(super) fn encode_scalar(
     }
 
     match (val, ty) {
-        (ScalarValue::Null, AvroType::Null) => Ok(()),
+        (ScalarValue::Null | ScalarValue::Absent, AvroType::Null) => Ok(()),
         (ScalarValue::Bool(b), AvroType::Boolean) => {
             out.push(u8::from(*b));
             Ok(())

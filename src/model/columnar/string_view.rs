@@ -201,7 +201,6 @@ impl StringView {
     ///   `lo4_masked` / `hi8_masked`.
     /// - If `len > 12`: `len <= i32::MAX`, `lo4_masked` is the little-endian 4-byte prefix, and
     ///   `hi8_masked == ((offset as u64) << 32) | (buf_idx as u64)` with `buf_idx, offset <= i32::MAX`.
-    #[cfg(any(feature = "fmt-arrow", test))]
     #[inline(always)]
     #[must_use]
     pub(crate) const fn from_inline_masked(len: u32, lo4_masked: u32, hi8_masked: u64) -> Self {

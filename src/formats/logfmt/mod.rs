@@ -76,8 +76,7 @@ mod tests {
 
     use super::*;
     #[cfg(feature = "__columnar")]
-    use crate::model::write::FormatBatchWriter;
-    use crate::model::write::{FormatWriter, WriteOptions};
+    use crate::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
     use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TreeTape, node_flags};
 
     fn tape_to_json(tape: &TreeTape<'_>) -> String {

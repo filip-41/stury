@@ -16,14 +16,15 @@ use crate::model::columnar::{
 use super::codec::{AvroCursor, ColBuilder, MAX_ZERO_BYTE_ELEMS, min_encoded_size};
 use super::container::{
     AvroFileMeta, BudgetLease, ReadAtCursor, parse_avro_header_stream, read_avro_header,
-    read_next_block, read_next_block_from_cursor, skip_and_verify_next_block,
-    skip_and_verify_next_block_cursor,
+    read_next_block, read_next_block_from_cursor, read_next_block_from_slice,
+    skip_and_verify_next_block, skip_and_verify_next_block_cursor,
 };
 use super::schema::AvroType;
 use super::{AvroError, AvroReadOptions, ensure};
 
 struct ActiveBlock {
     data: Vec<u8>,
+    slice_range: Option<(usize, usize)>,
     pos_cursor: usize,
     rows_left: usize,
 }
@@ -146,6 +147,9 @@ struct BlockReaderState {
     raw_buf: Vec<u8>,
     raw_hwm: usize,
     read_ahead: Vec<u8>,
+    ra_file_pos: u64,
+    ra_pos: usize,
+    ra_end: usize,
     lease: BudgetLease,
     active: Option<ActiveBlock>,
     seq: u64,
@@ -166,6 +170,9 @@ impl BlockReaderState {
             raw_buf: Vec::new(),
             raw_hwm: 0,
             read_ahead: Vec::new(),
+            ra_file_pos: start_offset,
+            ra_pos: 0,
+            ra_end: 0,
             lease: BudgetLease::new(opts.budget.as_ref()),
             active: None,
             seq: 0,
@@ -181,6 +188,7 @@ impl BlockReaderState {
         meta: &AvroFileMeta,
         plan: &ProjPlan,
         opts: &AvroReadOptions,
+        slice_src: Option<&[u8]>,
         out: &mut VectorBatch<'static>,
     ) -> Result<usize, AvroError> {
         let blk = self.active.as_mut().expect("active block checked");
@@ -203,8 +211,12 @@ impl BlockReaderState {
             )?);
         }
 
+        let block_bytes = match (blk.slice_range, slice_src) {
+            (Some((s, e)), Some(full)) => &full[s..e],
+            _ => blk.data.as_slice(),
+        };
         let mut cur = AvroCursor::with_zero_byte_budget(
-            &blk.data[blk.pos_cursor..],
+            &block_bytes[blk.pos_cursor..],
             opts.max_depth,
             self.zero_byte_elems,
         );
@@ -243,7 +255,7 @@ impl BlockReaderState {
                     cur.skip_value(root, 0)?;
                 }
             }
-            consumed_bytes = blk.data.len() - blk.pos_cursor - cur.remaining();
+            consumed_bytes = block_bytes.len() - blk.pos_cursor - cur.remaining();
         }
         self.zero_byte_elems = cur.zero_byte_elems();
         blk.pos_cursor += consumed_bytes;
@@ -269,14 +281,19 @@ impl BlockReaderState {
 
     fn finish_empty_active(&mut self, skip_trailing_check: bool) -> Result<(), AvroError> {
         if let Some(mut blk) = self.active.take() {
+            let expected_len = blk
+                .slice_range
+                .map_or(blk.data.len(), |(s, e)| e - s);
             if !skip_trailing_check {
                 ensure(
-                    blk.pos_cursor == blk.data.len(),
+                    blk.pos_cursor == expected_len,
                     "trailing unconsumed bytes in Avro data block",
                 )?;
             }
-            blk.data.clear();
-            self.raw_buf = blk.data;
+            if blk.slice_range.is_none() {
+                blk.data.clear();
+                self.raw_buf = blk.data;
+            }
         }
         Ok(())
     }
@@ -296,7 +313,7 @@ impl BlockReaderState {
             }
             if let Some(ref blk) = self.active {
                 if blk.rows_left > 0 {
-                    self.decode_active_chunk(meta, plan, opts, out)?;
+                    self.decode_active_chunk(meta, plan, opts, None, out)?;
                     return Ok(true);
                 }
                 self.finish_empty_active(plan.is_empty_proj())?;
@@ -313,7 +330,10 @@ impl BlockReaderState {
                     opts,
                     &mut self.cumulative,
                     &mut self.comp_buf,
+                    &mut self.comp_hwm,
                     &mut self.raw_buf,
+                    &mut self.raw_hwm,
+                    &mut self.lease,
                     cancel,
                 )?
             };
@@ -331,6 +351,7 @@ impl BlockReaderState {
                     }
                     self.active = Some(ActiveBlock {
                         data: core::mem::take(&mut self.raw_buf),
+                        slice_range: None,
                         pos_cursor: 0,
                         rows_left: count,
                     });
@@ -352,13 +373,14 @@ impl BlockReaderState {
         out: &mut VectorBatch<'static>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, AvroError> {
+        let slice_src = reader.as_slice();
         loop {
             if cancel.is_cancelled() {
                 return Err(AvroError::Cancelled);
             }
             if let Some(ref blk) = self.active {
                 if blk.rows_left > 0 {
-                    self.decode_active_chunk(meta, plan, opts, out)?;
+                    self.decode_active_chunk(meta, plan, opts, slice_src, out)?;
                     return Ok(true);
                 }
                 self.finish_empty_active(plan.is_empty_proj())?;
@@ -366,8 +388,60 @@ impl BlockReaderState {
             if self.done {
                 return Ok(false);
             }
-            let mut cur =
-                ReadAtCursor::with_buf(reader, self.offset, core::mem::take(&mut self.read_ahead));
+            if let Some(full) = slice_src {
+                let mut pos = self.offset as usize;
+                let next = read_next_block_from_slice(
+                    full,
+                    &mut pos,
+                    meta,
+                    opts,
+                    plan.is_empty_proj(),
+                    &mut self.cumulative,
+                    &mut self.raw_buf,
+                    &mut self.raw_hwm,
+                    &mut self.lease,
+                    cancel,
+                );
+                self.offset = pos as u64;
+                match next? {
+                    Some((0, _)) => continue,
+                    Some((count, slice_range)) => {
+                        let blen = slice_range.map_or(self.raw_buf.len(), |(s, e)| e - s);
+                        if !plan.is_empty_proj() {
+                            check_block_count(
+                                meta,
+                                count,
+                                blen,
+                                opts.max_depth,
+                                &mut self.zero_byte_elems,
+                            )?;
+                        }
+                        let data = if slice_range.is_some() {
+                            Vec::new()
+                        } else {
+                            core::mem::take(&mut self.raw_buf)
+                        };
+                        self.active = Some(ActiveBlock {
+                            data,
+                            slice_range,
+                            pos_cursor: 0,
+                            rows_left: count,
+                        });
+                    }
+                    None => {
+                        self.done = true;
+                        return Ok(false);
+                    }
+                }
+                continue;
+            }
+            let mut cur = ReadAtCursor::with_state(
+                reader,
+                self.ra_file_pos,
+                core::mem::take(&mut self.read_ahead),
+                self.ra_pos,
+                self.ra_end,
+            );
             let next = if plan.is_empty_proj() {
                 skip_and_verify_next_block_cursor(&mut cur, meta, opts, cancel)
             } else {
@@ -385,7 +459,11 @@ impl BlockReaderState {
                 )
             };
             self.offset = cur.position();
-            self.read_ahead = cur.into_buf();
+            let (buf, fp, bp, be) = cur.into_state();
+            self.read_ahead = buf;
+            self.ra_file_pos = fp;
+            self.ra_pos = bp;
+            self.ra_end = be;
             let next = next?;
             match next {
                 Some(0) => continue,
@@ -401,6 +479,7 @@ impl BlockReaderState {
                     }
                     self.active = Some(ActiveBlock {
                         data: core::mem::take(&mut self.raw_buf),
+                        slice_range: None,
                         pos_cursor: 0,
                         rows_left: count,
                     });

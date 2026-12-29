@@ -860,3 +860,63 @@ con.close()
         "got: {sout}"
     );
 }
+
+#[test]
+fn ddlless_sqlite_table_source_caps_wider_later_rows() {
+    let ps = 512usize;
+    let mut db = vec![0u8; ps * 2];
+    db[..16].copy_from_slice(b"SQLite format 3\0");
+    db[16..18].copy_from_slice(&(ps as u16).to_be_bytes());
+    db[18] = 1;
+    db[19] = 1;
+    db[21] = 64;
+    db[22] = 32;
+    db[23] = 32;
+    db[28..32].copy_from_slice(&2u32.to_be_bytes());
+    db[44..48].copy_from_slice(&4u32.to_be_bytes());
+    db[56..60].copy_from_slice(&1u32.to_be_bytes());
+    db[100] = stury::formats::sqlite::btree::PAGE_LEAF_TABLE;
+    // sqlite_schema row for table `nosql` with NULL sql and rootpage = 2.
+    let srec = [6u8, 23, 23, 23, 1, 0, b't', b'a', b'b', b'l', b'e', b'n', b'o', b's', b'q', b'l', b'n', b'o', b's', b'q', b'l', 2];
+    let soff = ps - (2 + srec.len());
+    db[103..105].copy_from_slice(&1u16.to_be_bytes());
+    db[105..107].copy_from_slice(&(soff as u16).to_be_bytes());
+    db[108..110].copy_from_slice(&(soff as u16).to_be_bytes());
+    db[soff] = srec.len() as u8;
+    db[soff + 1] = 1;
+    db[soff + 2..soff + 2 + srec.len()].copy_from_slice(&srec);
+
+    // Page 2: row 1 has 1 column (7); row 2 has 3 columns (9, 20, 30).
+    let p2 = ps;
+    db[p2] = stury::formats::sqlite::btree::PAGE_LEAF_TABLE;
+    let r0 = [2u8, 1, 7];
+    let r1 = [4u8, 9, 1, 1, 20, 30];
+    let off1 = ps - (2 + r1.len());
+    let off0 = off1 - (2 + r0.len());
+    db[p2 + 3..p2 + 5].copy_from_slice(&2u16.to_be_bytes());
+    db[p2 + 5..p2 + 7].copy_from_slice(&(off0 as u16).to_be_bytes());
+    db[p2 + 8..p2 + 10].copy_from_slice(&(off0 as u16).to_be_bytes());
+    db[p2 + 10..p2 + 12].copy_from_slice(&(off1 as u16).to_be_bytes());
+    db[p2 + off0] = r0.len() as u8;
+    db[p2 + off0 + 1] = 1;
+    db[p2 + off0 + 2..p2 + off0 + 2 + r0.len()].copy_from_slice(&r0);
+    db[p2 + off1] = r1.len() as u8;
+    db[p2 + off1 + 1] = 2;
+    db[p2 + off1 + 2..p2 + off1 + 2 + r1.len()].copy_from_slice(&r1);
+
+    let src = Arc::new(SqliteTableSource::from_bytes(db).unwrap());
+    assert_eq!(src.table_schema().columns.len(), 1);
+    let eng = QueryEngine::new().with_primary(src);
+    let res = eng.query_sql_serial("SELECT * FROM input").unwrap().batches;
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].columns.len(), 1);
+    assert_eq!(res[0].len(), 2);
+    assert_eq!(
+        res[0].columns[0].slice_row_typed_scalar(0),
+        stury::model::columnar::ScalarValue::Int64(7)
+    );
+    assert_eq!(
+        res[0].columns[0].slice_row_typed_scalar(1),
+        stury::model::columnar::ScalarValue::Int64(1)
+    );
+}

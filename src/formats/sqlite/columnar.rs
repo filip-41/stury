@@ -10,18 +10,18 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::host::{CancelToken, ReadAt};
+use crate::host::{CancelToken, Executor, InlineExecutor, ReadAt, SyncLock};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
     LogicalType, OwnedBatch, ScalarValue, StreamSchemaPolicy, StringView, ValidityBitmap,
     VariantColumn, VariantMeta, VectorBatch, align_batch_to_schema, variant_enc,
 };
 
-use super::btree::BtreeCellRef;
-use super::record::{decode_f64_be, decode_signed_be, decode_text_into, walk_record_fields};
+use super::btree::{self, BtreeCellRef, BtreeCursor, PageBitset};
+use super::record::{decode_f64_be, decode_signed_be, decode_text_into, walk_record_fields_until};
 use super::{
     RowProjection, SqliteAffinity, SqliteColumnInfo, SqliteEncoding, SqliteError, SqliteReader,
-    SqliteRowCursor, SqliteTableInfo, SqliteValue,
+    SqliteTableInfo, SqliteValue,
 };
 
 /// Threshold above which `i64` cannot be represented losslessly as `f64` (`2^53`).
@@ -140,16 +140,40 @@ fn mark_valid(valid: &mut Option<ValidityBitmap>) {
 }
 
 #[inline]
-fn set_row_valid(valid: &mut Option<ValidityBitmap>, row_idx: usize) {
-    if let Some(bm) = valid.as_mut() {
-        bm.set_valid(row_idx);
+fn prepare_pack_buf(
+    needed: usize,
+    buf: &mut Vec<u8>,
+    buffers: &mut BufferBackingList<'static>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) -> Result<(u32, u32), SqliteError> {
+    if needed > i32::MAX as usize {
+        return Err(SqliteError::Corrupt(
+            "SQLite StringView exceeds Arrow limits".into(),
+        ));
     }
-}
-
-#[inline]
-fn set_row_null(valid: &mut Option<ValidityBitmap>, row_idx: usize) {
-    let bm = valid.get_or_insert_with(|| ValidityBitmap::all_valid(row_idx + 1));
-    bm.set_null(row_idx);
+    let will_flush = !buf.is_empty() && buf.len().saturating_add(needed) > MAX_PACK_BUF_BYTES;
+    let next_bidx = if will_flush {
+        buffers.len().checked_add(1)
+    } else {
+        Some(buffers.len())
+    }
+    .filter(|&i| i <= i32::MAX as usize)
+    .ok_or_else(|| SqliteError::Corrupt("SQLite batch buffer index overflow".into()))?;
+    let next_off = if will_flush { 0 } else { buf.len() };
+    if next_off > i32::MAX as usize {
+        return Err(SqliteError::Corrupt(
+            "SQLite batch buffer offset overflow".into(),
+        ));
+    }
+    if will_flush {
+        let flushed = core::mem::take(buf);
+        let bk =
+            BufferBacking::from_vec_with_budget(flushed, budget).ok_or(SqliteError::OutOfMemory)?;
+        let _ = buffers.push(bk);
+    }
+    buf.try_reserve(needed)
+        .map_err(|_| SqliteError::OutOfMemory)?;
+    Ok((next_bidx as u32, next_off as u32))
 }
 
 #[inline]
@@ -164,138 +188,583 @@ fn append_view_bytes(
         views.push(inline);
         return Ok(());
     }
-    if !buf.is_empty() && buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES {
-        let flushed = core::mem::take(buf);
-        let bk =
-            BufferBacking::from_vec_with_budget(flushed, budget).ok_or(SqliteError::OutOfMemory)?;
-        let _ = buffers.push(bk);
-    }
-    let bidx = u32::try_from(buffers.len())
-        .map_err(|_| SqliteError::Corrupt("SQLite batch buffer index overflow".into()))?;
-    let off = u32::try_from(buf.len())
-        .map_err(|_| SqliteError::Corrupt("SQLite batch buffer offset overflow".into()))?;
-    buf.try_reserve(bytes.len())
-        .map_err(|_| SqliteError::OutOfMemory)?;
+    let (bidx, off) = prepare_pack_buf(bytes.len(), buf, buffers, budget)?;
     buf.extend_from_slice(bytes);
-    views.push(StringView::new_outline(bytes, bidx, off));
+    let sv = StringView::try_new_outline(bytes, bidx, off)
+        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
+    views.push(sv);
     Ok(())
 }
 
 #[inline]
-fn set_view_bytes(
-    row_idx: usize,
+fn append_variant_str(
     bytes: &[u8],
-    views: &mut [StringView],
+    views: &mut Vec<StringView>,
     buf: &mut Vec<u8>,
     buffers: &mut BufferBackingList<'static>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<(), SqliteError> {
-    if let Some(inline) = StringView::try_new_inline(bytes) {
-        views[row_idx] = inline;
+    if let Some(inline) = variant_enc::short_str_view(bytes) {
+        views.push(inline);
         return Ok(());
     }
-    if !buf.is_empty() && buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES {
-        let flushed = core::mem::take(buf);
-        let bk =
-            BufferBacking::from_vec_with_budget(flushed, budget).ok_or(SqliteError::OutOfMemory)?;
-        let _ = buffers.push(bk);
-    }
-    let bidx = u32::try_from(buffers.len())
-        .map_err(|_| SqliteError::Corrupt("SQLite batch buffer index overflow".into()))?;
-    let off = u32::try_from(buf.len())
-        .map_err(|_| SqliteError::Corrupt("SQLite batch buffer offset overflow".into()))?;
-    buf.try_reserve(bytes.len())
-        .map_err(|_| SqliteError::OutOfMemory)?;
-    buf.extend_from_slice(bytes);
-    views[row_idx] = StringView::new_outline(bytes, bidx, off);
-    Ok(())
-}
-
-#[inline]
-fn variant_int_inline(v: i64) -> StringView {
-    // Match `variant_enc::encode_scalar(ScalarValue::Int64(v))` (always 9-byte PRIM_INT64, still
-    // completely inline inside the 12-byte StringView payload).
-    let mut tmp = [0u8; 9];
-    tmp[0] = 0x18; // BASIC_PRIMITIVE (0) | PRIM_INT64 (6 << 2)
-    tmp[1..9].copy_from_slice(&v.to_le_bytes());
-    StringView::new_inline(&tmp)
-}
-
-#[inline]
-fn variant_f64_inline(f: f64) -> StringView {
-    let mut tmp = [0u8; 9];
-    tmp[0] = 0x1C; // PRIM_DOUBLE (7 << 2)
-    tmp[1..9].copy_from_slice(&f.to_le_bytes());
-    StringView::new_inline(&tmp)
-}
-
-#[inline]
-fn set_variant_str(
-    row_idx: usize,
-    bytes: &[u8],
-    views: &mut [StringView],
-    buf: &mut Vec<u8>,
-    buffers: &mut BufferBackingList<'static>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-) -> Result<(), SqliteError> {
-    if bytes.len() <= 11 {
-        let mut tmp = [0u8; 12];
-        tmp[0] = 0x01 | ((bytes.len() as u8) << 2); // BASIC_SHORT_STRING
-        tmp[1..1 + bytes.len()].copy_from_slice(bytes);
-        views[row_idx] = StringView::new_inline(&tmp[..1 + bytes.len()]);
-        return Ok(());
-    }
-    let header_len = if bytes.len() <= 63 { 1 } else { 5 };
-    let needed = header_len + bytes.len();
-    if !buf.is_empty() && buf.len().saturating_add(needed) > MAX_PACK_BUF_BYTES {
-        let flushed = core::mem::take(buf);
-        let bk =
-            BufferBacking::from_vec_with_budget(flushed, budget).ok_or(SqliteError::OutOfMemory)?;
-        let _ = buffers.push(bk);
-    }
-    let bidx = u32::try_from(buffers.len())
-        .map_err(|_| SqliteError::Corrupt("SQLite batch buffer index overflow".into()))?;
-    let off = u32::try_from(buf.len()).map_err(|_| SqliteError::OutOfMemory)?;
-    buf.try_reserve(needed)
-        .map_err(|_| SqliteError::OutOfMemory)?;
+    let header_len = if bytes.len() <= 63 { 1usize } else { 5usize };
+    let needed = header_len
+        .checked_add(bytes.len())
+        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
+    let (bidx, off) = prepare_pack_buf(needed, buf, buffers, budget)?;
     let start = buf.len();
     variant_enc::encode_str(buf, bytes);
-    views[row_idx] = StringView::new_outline(&buf[start..], bidx, off);
+    let sv = StringView::try_new_outline(&buf[start..], bidx, off)
+        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
+    views.push(sv);
     Ok(())
 }
 
 #[inline]
-fn set_variant_binary(
-    row_idx: usize,
+fn append_variant_binary(
     bytes: &[u8],
-    views: &mut [StringView],
+    views: &mut Vec<StringView>,
     buf: &mut Vec<u8>,
     buffers: &mut BufferBackingList<'static>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<(), SqliteError> {
-    if bytes.len() <= 7 {
-        let mut tmp = [0u8; 12];
-        tmp[0] = 0x3C; // PRIM_BINARY (15 << 2)
-        tmp[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        tmp[5..5 + bytes.len()].copy_from_slice(bytes);
-        views[row_idx] = StringView::new_inline(&tmp[..5 + bytes.len()]);
+    if let Some(inline) = variant_enc::short_binary_view(bytes) {
+        views.push(inline);
         return Ok(());
     }
-    let needed = 5 + bytes.len();
-    if !buf.is_empty() && buf.len().saturating_add(needed) > MAX_PACK_BUF_BYTES {
-        let flushed = core::mem::take(buf);
-        let bk =
-            BufferBacking::from_vec_with_budget(flushed, budget).ok_or(SqliteError::OutOfMemory)?;
-        let _ = buffers.push(bk);
-    }
-    let bidx = u32::try_from(buffers.len()).map_err(|_| SqliteError::OutOfMemory)?;
-    let off = u32::try_from(buf.len()).map_err(|_| SqliteError::OutOfMemory)?;
-    buf.try_reserve(needed)
-        .map_err(|_| SqliteError::OutOfMemory)?;
+    let needed = 5usize
+        .checked_add(bytes.len())
+        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
+    let (bidx, off) = prepare_pack_buf(needed, buf, buffers, budget)?;
     let start = buf.len();
     variant_enc::encode_binary(buf, bytes);
-    views[row_idx] = StringView::new_outline(&buf[start..], bidx, off);
+    let sv = StringView::try_new_outline(&buf[start..], bidx, off)
+        .ok_or_else(|| SqliteError::Corrupt("SQLite StringView exceeds Arrow limits".into()))?;
+    views.push(sv);
     Ok(())
+}
+
+/// Resolves the raw bytes of a `StringView` stored in `(old_buf, old_buffers)` before promotion.
+#[inline]
+fn resolve_view_bytes<'a>(
+    view: &'a StringView,
+    old_buf: &'a [u8],
+    old_buffers: &'a BufferBackingList<'static>,
+) -> &'a [u8] {
+    if let Some(inline) = view.inline_bytes() {
+        return inline;
+    }
+    let bidx = view.buf_idx().expect("outline view has buf_idx") as usize;
+    let off = view.offset().expect("outline view has offset") as usize;
+    let len = view.len();
+    if bidx < old_buffers.len() {
+        &old_buffers.as_slice()[bidx].as_slice()[off..off + len]
+    } else {
+        &old_buf[off..off + len]
+    }
+}
+
+#[inline]
+fn all_null_then_valid(null_prefix: usize) -> Option<ValidityBitmap> {
+    if null_prefix == 0 {
+        None
+    } else {
+        let mut bm = ValidityBitmap::all_null(null_prefix);
+        bm.push(true);
+        Some(bm)
+    }
+}
+
+enum AdaptiveCol {
+    AllNull,
+    Int64 {
+        vals: Vec<i64>,
+        valid: Option<ValidityBitmap>,
+        has_gt_2p53: bool,
+    },
+    Float64 {
+        vals: Vec<f64>,
+        valid: Option<ValidityBitmap>,
+        /// Lazy bitmask marking rows originally pushed as `Int64` (all satisfy `|v| <= 2^53`),
+        /// allocated only when `Int64` and `Float64` actually mix in this column.
+        was_int: Option<ValidityBitmap>,
+    },
+    Utf8 {
+        views: Vec<StringView>,
+        buf: Vec<u8>,
+        buffers: BufferBackingList<'static>,
+        valid: Option<ValidityBitmap>,
+    },
+    Binary {
+        views: Vec<StringView>,
+        buf: Vec<u8>,
+        buffers: BufferBackingList<'static>,
+        valid: Option<ValidityBitmap>,
+    },
+    Variant {
+        views: Vec<StringView>,
+        buf: Vec<u8>,
+        buffers: BufferBackingList<'static>,
+        valid: Option<ValidityBitmap>,
+    },
+}
+
+impl AdaptiveCol {
+    #[inline]
+    fn push_null(&mut self, row_idx: usize) {
+        match self {
+            Self::AllNull => {}
+            Self::Int64 { vals, valid, .. } => {
+                vals.push(0);
+                mark_null(valid, row_idx);
+            }
+            Self::Float64 {
+                vals,
+                valid,
+                was_int,
+            } => {
+                vals.push(0.0);
+                mark_null(valid, row_idx);
+                if let Some(w) = was_int.as_mut() {
+                    w.push(false);
+                }
+            }
+            Self::Utf8 { views, valid, .. } | Self::Binary { views, valid, .. } => {
+                views.push(StringView::EMPTY);
+                mark_null(valid, row_idx);
+            }
+            Self::Variant { views, valid, .. } => {
+                views.push(VariantColumn::null_view());
+                mark_null(valid, row_idx);
+            }
+        }
+    }
+
+    fn promote_to_variant(
+        &mut self,
+        row_idx: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), SqliteError> {
+        let prev = core::mem::replace(self, Self::AllNull);
+        let mut views = Vec::with_capacity(row_idx + 1);
+        let mut buf = Vec::new();
+        let mut buffers = BufferBackingList::Empty;
+        let valid = match prev {
+            Self::AllNull => {
+                views.resize(row_idx, VariantColumn::null_view());
+                if row_idx > 0 {
+                    Some(ValidityBitmap::all_null(row_idx))
+                } else {
+                    None
+                }
+            }
+            Self::Int64 { vals, valid, .. } => {
+                for (i, &v) in vals.iter().enumerate() {
+                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                        views.push(variant_enc::int64_view(v));
+                    } else {
+                        views.push(VariantColumn::null_view());
+                    }
+                }
+                valid
+            }
+            Self::Float64 {
+                vals,
+                valid,
+                was_int,
+            } => {
+                for (i, &f) in vals.iter().enumerate() {
+                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                        if was_int.as_ref().is_some_and(|w| w.is_valid(i)) {
+                            views.push(variant_enc::int64_view(f as i64));
+                        } else {
+                            views.push(variant_enc::f64_view(f));
+                        }
+                    } else {
+                        views.push(VariantColumn::null_view());
+                    }
+                }
+                valid
+            }
+            Self::Utf8 {
+                views: old_views,
+                buf: old_buf,
+                buffers: old_buffers,
+                valid,
+            } => {
+                for (i, sv) in old_views.iter().enumerate() {
+                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                        let bytes = resolve_view_bytes(sv, &old_buf, &old_buffers);
+                        append_variant_str(bytes, &mut views, &mut buf, &mut buffers, budget)?;
+                    } else {
+                        views.push(VariantColumn::null_view());
+                    }
+                }
+                valid
+            }
+            Self::Binary {
+                views: old_views,
+                buf: old_buf,
+                buffers: old_buffers,
+                valid,
+            } => {
+                for (i, sv) in old_views.iter().enumerate() {
+                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                        let bytes = resolve_view_bytes(sv, &old_buf, &old_buffers);
+                        append_variant_binary(bytes, &mut views, &mut buf, &mut buffers, budget)?;
+                    } else {
+                        views.push(VariantColumn::null_view());
+                    }
+                }
+                valid
+            }
+            Self::Variant {
+                views: old_views,
+                buf: old_buf,
+                buffers: old_buffers,
+                valid,
+            } => {
+                *self = Self::Variant {
+                    views: old_views,
+                    buf: old_buf,
+                    buffers: old_buffers,
+                    valid,
+                };
+                return Ok(());
+            }
+        };
+        *self = Self::Variant {
+            views,
+            buf,
+            buffers,
+            valid,
+        };
+        Ok(())
+    }
+
+    #[inline]
+    fn push_int(
+        &mut self,
+        row_idx: usize,
+        v: i64,
+        cap: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), SqliteError> {
+        let gt = v.unsigned_abs() > F64_EXACT_INT_LIMIT;
+        match self {
+            Self::AllNull => {
+                let mut vals = Vec::with_capacity(cap.max(row_idx + 1));
+                vals.resize(row_idx, 0);
+                vals.push(v);
+                *self = Self::Int64 {
+                    vals,
+                    valid: all_null_then_valid(row_idx),
+                    has_gt_2p53: gt,
+                };
+            }
+            Self::Int64 {
+                vals,
+                valid,
+                has_gt_2p53,
+            } => {
+                if gt {
+                    *has_gt_2p53 = true;
+                }
+                vals.push(v);
+                mark_valid(valid);
+            }
+            Self::Float64 {
+                vals,
+                valid,
+                was_int,
+            } if !gt => {
+                vals.push(v as f64);
+                mark_valid(valid);
+                let wi = was_int.get_or_insert_with(|| ValidityBitmap::all_null(row_idx));
+                wi.push(true);
+            }
+            Self::Variant { views, valid, .. } => {
+                views.push(variant_enc::int64_view(v));
+                mark_valid(valid);
+            }
+            _ => {
+                self.promote_to_variant(row_idx, budget)?;
+                if let Self::Variant { views, valid, .. } = self {
+                    views.push(variant_enc::int64_view(v));
+                    mark_valid(valid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_float(
+        &mut self,
+        row_idx: usize,
+        f: f64,
+        cap: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), SqliteError> {
+        match self {
+            Self::AllNull => {
+                let mut vals = Vec::with_capacity(cap.max(row_idx + 1));
+                vals.resize(row_idx, 0.0);
+                vals.push(f);
+                *self = Self::Float64 {
+                    vals,
+                    valid: all_null_then_valid(row_idx),
+                    was_int: None,
+                };
+            }
+            Self::Float64 {
+                vals,
+                valid,
+                was_int,
+            } => {
+                vals.push(f);
+                mark_valid(valid);
+                if let Some(w) = was_int.as_mut() {
+                    w.push(false);
+                }
+            }
+            Self::Int64 {
+                vals,
+                valid,
+                has_gt_2p53,
+            } if !*has_gt_2p53 => {
+                let mut fvals = Vec::with_capacity(vals.capacity().max(row_idx + 1));
+                for (i, &v) in vals.iter().enumerate() {
+                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                        fvals.push(v as f64);
+                    } else {
+                        fvals.push(0.0);
+                    }
+                }
+                fvals.push(f);
+                let mut wi = match valid {
+                    Some(bm) => bm.clone(),
+                    None => ValidityBitmap::all_valid(vals.len()),
+                };
+                wi.push(false);
+                let mut new_valid = valid.take();
+                mark_valid(&mut new_valid);
+                *self = Self::Float64 {
+                    vals: fvals,
+                    valid: new_valid,
+                    was_int: Some(wi),
+                };
+            }
+            Self::Variant { views, valid, .. } => {
+                views.push(variant_enc::f64_view(f));
+                mark_valid(valid);
+            }
+            _ => {
+                self.promote_to_variant(row_idx, budget)?;
+                if let Self::Variant { views, valid, .. } = self {
+                    views.push(variant_enc::f64_view(f));
+                    mark_valid(valid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_str(
+        &mut self,
+        row_idx: usize,
+        bytes: &[u8],
+        cap: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), SqliteError> {
+        match self {
+            Self::AllNull => {
+                let mut views = Vec::with_capacity(cap.max(row_idx + 1));
+                views.resize(row_idx, StringView::EMPTY);
+                let mut buf = Vec::new();
+                let mut buffers = BufferBackingList::Empty;
+                append_view_bytes(bytes, &mut views, &mut buf, &mut buffers, budget)?;
+                *self = Self::Utf8 {
+                    views,
+                    buf,
+                    buffers,
+                    valid: all_null_then_valid(row_idx),
+                };
+            }
+            Self::Utf8 {
+                views,
+                buf,
+                buffers,
+                valid,
+            } => {
+                append_view_bytes(bytes, views, buf, buffers, budget)?;
+                mark_valid(valid);
+            }
+            Self::Variant {
+                views,
+                buf,
+                buffers,
+                valid,
+            } => {
+                append_variant_str(bytes, views, buf, buffers, budget)?;
+                mark_valid(valid);
+            }
+            _ => {
+                self.promote_to_variant(row_idx, budget)?;
+                if let Self::Variant {
+                    views,
+                    buf,
+                    buffers,
+                    valid,
+                } = self
+                {
+                    append_variant_str(bytes, views, buf, buffers, budget)?;
+                    mark_valid(valid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_blob(
+        &mut self,
+        row_idx: usize,
+        bytes: &[u8],
+        cap: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), SqliteError> {
+        match self {
+            Self::AllNull => {
+                let mut views = Vec::with_capacity(cap.max(row_idx + 1));
+                views.resize(row_idx, StringView::EMPTY);
+                let mut buf = Vec::new();
+                let mut buffers = BufferBackingList::Empty;
+                append_view_bytes(bytes, &mut views, &mut buf, &mut buffers, budget)?;
+                *self = Self::Binary {
+                    views,
+                    buf,
+                    buffers,
+                    valid: all_null_then_valid(row_idx),
+                };
+            }
+            Self::Binary {
+                views,
+                buf,
+                buffers,
+                valid,
+            } => {
+                append_view_bytes(bytes, views, buf, buffers, budget)?;
+                mark_valid(valid);
+            }
+            Self::Variant {
+                views,
+                buf,
+                buffers,
+                valid,
+            } => {
+                append_variant_binary(bytes, views, buf, buffers, budget)?;
+                mark_valid(valid);
+            }
+            _ => {
+                self.promote_to_variant(row_idx, budget)?;
+                if let Self::Variant {
+                    views,
+                    buf,
+                    buffers,
+                    valid,
+                } = self
+                {
+                    append_variant_binary(bytes, views, buf, buffers, budget)?;
+                    mark_valid(valid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        rows: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<ColumnVector<'static>, SqliteError> {
+        match self {
+            Self::AllNull => Ok(ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len: rows,
+                },
+            )),
+            Self::Int64 { vals, valid, .. } => Ok(ColumnVector::with_validity(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+                valid,
+            )),
+            Self::Float64 { vals, valid, .. } => Ok(ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vals),
+                valid,
+            )),
+            Self::Utf8 {
+                views,
+                buf,
+                mut buffers,
+                valid,
+            } => {
+                if !buf.is_empty() {
+                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
+                        .ok_or(SqliteError::OutOfMemory)?;
+                    let _ = buffers.push(bk);
+                }
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView { views, buffers },
+                    valid,
+                ))
+            }
+            Self::Binary {
+                views,
+                buf,
+                mut buffers,
+                valid,
+            } => {
+                if !buf.is_empty() {
+                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
+                        .ok_or(SqliteError::OutOfMemory)?;
+                    let _ = buffers.push(bk);
+                }
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Binary,
+                    ColumnData::StringView { views, buffers },
+                    valid,
+                ))
+            }
+            Self::Variant {
+                views,
+                buf,
+                mut buffers,
+                valid,
+            } => {
+                if !buf.is_empty() {
+                    let bk = BufferBacking::from_vec_with_budget(buf, budget)
+                        .ok_or(SqliteError::OutOfMemory)?;
+                    let _ = buffers.push(bk);
+                }
+                Ok(ColumnVector::with_validity(
+                    LogicalType::Variant,
+                    ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
+                        VariantMeta::empty(),
+                        views,
+                        buffers,
+                    ))),
+                    valid,
+                ))
+            }
+        }
+    }
 }
 
 enum DirectCol {
@@ -324,6 +793,10 @@ enum DirectCol {
         buf: Vec<u8>,
         buffers: BufferBackingList<'static>,
         valid: Option<ValidityBitmap>,
+    },
+    Adaptive {
+        inner: AdaptiveCol,
+        cap: usize,
     },
 }
 
@@ -359,10 +832,19 @@ impl DirectCol {
         }
     }
 
+    #[inline]
+    fn new_adaptive(cap: usize) -> Self {
+        Self::Adaptive {
+            inner: AdaptiveCol::AllNull,
+            cap,
+        }
+    }
+
     fn push_default(
         &mut self,
         row_idx: usize,
         default: &SqliteValue,
+        is_real_affinity: bool,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(), SqliteError> {
         match self {
@@ -425,33 +907,55 @@ impl DirectCol {
                 buf,
                 buffers,
                 valid,
-            } => {
-                views.push(VariantColumn::null_view());
-                match default {
-                    SqliteValue::Null => mark_null(valid, row_idx),
-                    SqliteValue::Integer(v) => {
-                        views[row_idx] = variant_int_inline(*v);
-                        mark_valid(valid);
-                    }
-                    SqliteValue::Float(f) => {
-                        views[row_idx] = variant_f64_inline(*f);
-                        mark_valid(valid);
-                    }
-                    SqliteValue::Text(s) => {
-                        set_variant_str(row_idx, s.as_bytes(), views, buf, buffers, budget)?;
-                        mark_valid(valid);
-                    }
-                    SqliteValue::Blob(b) => {
-                        set_variant_binary(row_idx, b, views, buf, buffers, budget)?;
-                        mark_valid(valid);
+            } => match default {
+                SqliteValue::Null => {
+                    views.push(VariantColumn::null_view());
+                    mark_null(valid, row_idx);
+                }
+                SqliteValue::Integer(v) => {
+                    views.push(if is_real_affinity {
+                        variant_enc::f64_view(*v as f64)
+                    } else {
+                        variant_enc::int64_view(*v)
+                    });
+                    mark_valid(valid);
+                }
+                SqliteValue::Float(f) => {
+                    views.push(variant_enc::f64_view(*f));
+                    mark_valid(valid);
+                }
+                SqliteValue::Text(s) => {
+                    append_variant_str(s.as_bytes(), views, buf, buffers, budget)?;
+                    mark_valid(valid);
+                }
+                SqliteValue::Blob(b) => {
+                    append_variant_binary(b, views, buf, buffers, budget)?;
+                    mark_valid(valid);
+                }
+            },
+            Self::Adaptive { inner, cap } => match default {
+                SqliteValue::Null => inner.push_null(row_idx),
+                SqliteValue::Integer(v) => {
+                    if is_real_affinity {
+                        inner.push_float(row_idx, *v as f64, *cap, budget)?;
+                    } else {
+                        inner.push_int(row_idx, *v, *cap, budget)?;
                     }
                 }
-            }
+                SqliteValue::Float(f) => inner.push_float(row_idx, *f, *cap, budget)?,
+                SqliteValue::Text(s) => inner.push_str(row_idx, s.as_bytes(), *cap, budget)?,
+                SqliteValue::Blob(b) => inner.push_blob(row_idx, b, *cap, budget)?,
+            },
         }
         Ok(())
     }
 
-    fn push_rowid(&mut self, row_idx: usize, rowid: i64) -> Result<(), SqliteError> {
+    fn push_rowid(
+        &mut self,
+        row_idx: usize,
+        rowid: i64,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), SqliteError> {
         match self {
             Self::Int64 { vals, valid } => {
                 vals.push(rowid);
@@ -462,11 +966,13 @@ impl DirectCol {
                 mark_valid(valid);
             }
             Self::Variant { views, valid, .. } => {
-                views.push(variant_int_inline(rowid));
+                views.push(variant_enc::int64_view(rowid));
                 mark_valid(valid);
             }
+            Self::Adaptive { inner, cap } => {
+                inner.push_int(row_idx, rowid, *cap, budget)?;
+            }
             _ => {
-                let _ = row_idx;
                 return Err(SqliteError::Corrupt(
                     "SQLite rowid alias column has incompatible schema type".into(),
                 ));
@@ -475,8 +981,9 @@ impl DirectCol {
         Ok(())
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn set_field(
+    fn push_field(
         &mut self,
         row_idx: usize,
         col_idx: usize,
@@ -488,29 +995,48 @@ impl DirectCol {
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(), SqliteError> {
         match (self, st) {
+            (Self::Adaptive { inner, .. }, 0) => inner.push_null(row_idx),
+            (Self::Adaptive { inner, cap }, 1..=6 | 8 | 9) => {
+                let v = decode_signed_be(st, data);
+                if is_real_affinity {
+                    inner.push_float(row_idx, v as f64, *cap, budget)?;
+                } else {
+                    inner.push_int(row_idx, v, *cap, budget)?;
+                }
+            }
+            (Self::Adaptive { inner, cap }, 7) => {
+                inner.push_float(row_idx, decode_f64_be(data), *cap, budget)?;
+            }
+            (Self::Adaptive { inner, cap }, n) if n >= 13 && (n & 1) == 1 => {
+                let s = decode_text_into(data, encoding, utf16_scratch)?;
+                inner.push_str(row_idx, s.as_bytes(), *cap, budget)?;
+            }
+            (Self::Adaptive { inner, cap }, n) if n >= 12 && (n & 1) == 0 => {
+                inner.push_blob(row_idx, data, *cap, budget)?;
+            }
             (Self::Int64 { vals, valid }, 0) => {
-                vals[row_idx] = 0;
-                set_row_null(valid, row_idx);
+                vals.push(0);
+                mark_null(valid, row_idx);
             }
             (Self::Int64 { vals, valid }, 1..=6 | 8 | 9) => {
-                vals[row_idx] = decode_signed_be(st, data);
-                set_row_valid(valid, row_idx);
+                vals.push(decode_signed_be(st, data));
+                mark_valid(valid);
             }
             (Self::Float64 { vals, valid }, 0) => {
-                vals[row_idx] = 0.0;
-                set_row_null(valid, row_idx);
+                vals.push(0.0);
+                mark_null(valid, row_idx);
             }
             (Self::Float64 { vals, valid }, 7) => {
-                vals[row_idx] = decode_f64_be(data);
-                set_row_valid(valid, row_idx);
+                vals.push(decode_f64_be(data));
+                mark_valid(valid);
             }
             (Self::Float64 { vals, valid }, 1..=6 | 8 | 9) => {
-                vals[row_idx] = decode_signed_be(st, data) as f64;
-                set_row_valid(valid, row_idx);
+                vals.push(decode_signed_be(st, data) as f64);
+                mark_valid(valid);
             }
             (Self::Utf8 { views, valid, .. }, 0) => {
-                views[row_idx] = StringView::EMPTY;
-                set_row_null(valid, row_idx);
+                views.push(StringView::EMPTY);
+                mark_null(valid, row_idx);
             }
             (
                 Self::Utf8 {
@@ -522,12 +1048,12 @@ impl DirectCol {
                 n,
             ) if n >= 13 && (n & 1) == 1 => {
                 let s = decode_text_into(data, encoding, utf16_scratch)?;
-                set_view_bytes(row_idx, s.as_bytes(), views, buf, buffers, budget)?;
-                set_row_valid(valid, row_idx);
+                append_view_bytes(s.as_bytes(), views, buf, buffers, budget)?;
+                mark_valid(valid);
             }
             (Self::Binary { views, valid, .. }, 0) => {
-                views[row_idx] = StringView::EMPTY;
-                set_row_null(valid, row_idx);
+                views.push(StringView::EMPTY);
+                mark_null(valid, row_idx);
             }
             (
                 Self::Binary {
@@ -538,25 +1064,25 @@ impl DirectCol {
                 },
                 n,
             ) if n >= 12 && (n & 1) == 0 => {
-                set_view_bytes(row_idx, data, views, buf, buffers, budget)?;
-                set_row_valid(valid, row_idx);
+                append_view_bytes(data, views, buf, buffers, budget)?;
+                mark_valid(valid);
             }
             (Self::Variant { views, valid, .. }, 0) => {
-                views[row_idx] = VariantColumn::null_view();
-                set_row_null(valid, row_idx);
+                views.push(VariantColumn::null_view());
+                mark_null(valid, row_idx);
             }
             (Self::Variant { views, valid, .. }, 1..=6 | 8 | 9) => {
                 let v = decode_signed_be(st, data);
-                views[row_idx] = if is_real_affinity {
-                    variant_f64_inline(v as f64)
+                views.push(if is_real_affinity {
+                    variant_enc::f64_view(v as f64)
                 } else {
-                    variant_int_inline(v)
-                };
-                set_row_valid(valid, row_idx);
+                    variant_enc::int64_view(v)
+                });
+                mark_valid(valid);
             }
             (Self::Variant { views, valid, .. }, 7) => {
-                views[row_idx] = variant_f64_inline(decode_f64_be(data));
-                set_row_valid(valid, row_idx);
+                views.push(variant_enc::f64_view(decode_f64_be(data)));
+                mark_valid(valid);
             }
             (
                 Self::Variant {
@@ -567,8 +1093,8 @@ impl DirectCol {
                 },
                 n,
             ) if n >= 12 && (n & 1) == 0 => {
-                set_variant_binary(row_idx, data, views, buf, buffers, budget)?;
-                set_row_valid(valid, row_idx);
+                append_variant_binary(data, views, buf, buffers, budget)?;
+                mark_valid(valid);
             }
             (
                 Self::Variant {
@@ -580,8 +1106,8 @@ impl DirectCol {
                 n,
             ) if n >= 13 && (n & 1) == 1 => {
                 let s = decode_text_into(data, encoding, utf16_scratch)?;
-                set_variant_str(row_idx, s.as_bytes(), views, buf, buffers, budget)?;
-                set_row_valid(valid, row_idx);
+                append_variant_str(s.as_bytes(), views, buf, buffers, budget)?;
+                mark_valid(valid);
             }
             (_, other) => {
                 let got = match other {
@@ -600,15 +1126,17 @@ impl DirectCol {
 
     fn finish(
         self,
+        rows: usize,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<ColumnVector<'static>, SqliteError> {
         match self {
+            Self::Adaptive { inner, .. } => inner.finish(rows, budget),
             Self::Int64 { vals, valid } => Ok(ColumnVector::with_validity(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vals),
                 valid,
             )),
-            Self::Float64 { vals, valid } => Ok(ColumnVector::with_validity(
+            Self::Float64 { vals, valid, .. } => Ok(ColumnVector::with_validity(
                 LogicalType::Float64,
                 ColumnData::FlatF64(vals),
                 valid,
@@ -677,6 +1205,8 @@ impl DirectCol {
 pub struct SqliteBatchBuilder {
     cols: Vec<DirectCol>,
     rows: usize,
+    capacity: usize,
+    allow_grow_cols: bool,
     utf16_scratch: String,
     budget: Option<Arc<dyn BudgetAccount>>,
 }
@@ -696,6 +1226,30 @@ impl SqliteBatchBuilder {
         Self {
             cols,
             rows: 0,
+            capacity,
+            allow_grow_cols: false,
+            utf16_scratch: String::new(),
+            budget,
+        }
+    }
+
+    /// Creates a new builder whose columns start `AllNull` and adapt in-place to the observed
+    /// runtime storage classes (`Int64`, `Float64`, `Utf8`, `Binary`), widening to `Variant` only
+    /// on incompatible mixes or `Float` meeting `|i64| > 2^53`.
+    #[must_use]
+    pub fn new_adaptive(
+        num_cols: usize,
+        capacity: usize,
+        budget: Option<Arc<dyn BudgetAccount>>,
+    ) -> Self {
+        let cols = (0..num_cols)
+            .map(|_| DirectCol::new_adaptive(capacity))
+            .collect();
+        Self {
+            cols,
+            rows: 0,
+            capacity,
+            allow_grow_cols: true,
             utf16_scratch: String::new(),
             budget,
         }
@@ -715,7 +1269,7 @@ impl SqliteBatchBuilder {
         self.rows == 0
     }
 
-    /// Appends one borrowed B-tree cell directly into the typed column vectors.
+    /// Appends one borrowed B-tree cell directly into the typed column vectors in a single pass.
     pub(crate) fn push_cell(
         &mut self,
         cell: BtreeCellRef<'_>,
@@ -726,117 +1280,130 @@ impl SqliteBatchBuilder {
         let row_idx = self.rows;
         let budget = self.budget.as_ref();
 
+        // Schema-less table with no explicit projection: discover column count on the fly
+        // only for adaptive builders; fixed-schema callers cap at `self.cols.len()`.
         if table.columns.is_empty() && !proj.has_projection {
-            for (ci, col) in self.cols.iter_mut().enumerate() {
-                let _ = ci;
-                col.push_default(row_idx, &SqliteValue::Null, budget)?;
-            }
+            let max_slot = if self.allow_grow_cols {
+                None
+            } else {
+                let Some(last) = self.cols.len().checked_sub(1) else {
+                    self.rows += 1;
+                    return Ok(());
+                };
+                Some(last)
+            };
             let payload = cell.payload;
-            let num_cols = self.cols.len();
-            let _ = walk_record_fields(payload, |slot, st, s, e| {
-                if slot < num_cols {
-                    self.cols[slot].set_field(
-                        row_idx,
-                        slot,
-                        st,
-                        &payload[s..e],
-                        encoding,
-                        false,
-                        &mut self.utf16_scratch,
-                        budget,
-                    )?;
+            let visited = walk_record_fields_until(payload, max_slot, |slot, st, s, e| {
+                if self.allow_grow_cols {
+                    while slot >= self.cols.len() {
+                        self.cols.push(DirectCol::new_adaptive(self.capacity));
+                    }
                 }
-                Ok(())
+                self.cols[slot].push_field(
+                    row_idx,
+                    slot,
+                    st,
+                    &payload[s..e],
+                    encoding,
+                    false,
+                    &mut self.utf16_scratch,
+                    budget,
+                )
             })?;
+            for ci in visited..self.cols.len() {
+                self.cols[ci].push_default(row_idx, &SqliteValue::Null, false, budget)?;
+            }
             self.rows += 1;
             return Ok(());
         }
 
-        // Pre-populate row with rowid alias / column default / NULL.
-        for (out_pos, &ddl_idx) in proj.out_cols.iter().enumerate() {
-            if out_pos >= self.cols.len() {
-                break;
-            }
-            if table.rowid_alias_col == Some(ddl_idx)
-                && let Some(rid) = cell.rowid
-            {
-                self.cols[out_pos].push_rowid(row_idx, rid)?;
-            } else if let Some(col_info) = table.columns.get(ddl_idx) {
-                if col_info.is_virtual_generated {
-                    self.cols[out_pos].push_default(row_idx, &SqliteValue::Null, budget)?;
-                } else {
-                    let def = if col_info.affinity == SqliteAffinity::Real
-                        && !col_info.is_rowid_alias
-                        && let SqliteValue::Integer(i) = col_info.default_literal
-                    {
-                        SqliteValue::Float(i as f64)
-                    } else {
-                        col_info.default_literal.clone()
-                    };
-                    self.cols[out_pos].push_default(row_idx, &def, budget)?;
+        // Step 1: populate non-storage columns (rowid alias, virtual generated, OOB).
+        if proj.has_non_storage_out {
+            for (out_pos, &ddl_idx) in proj.out_cols.iter().enumerate() {
+                if out_pos >= self.cols.len() || proj.out_storage_slot[out_pos] != u32::MAX {
+                    continue;
                 }
-            } else {
-                self.cols[out_pos].push_default(row_idx, &SqliteValue::Null, budget)?;
+                if table.rowid_alias_col == Some(ddl_idx)
+                    && let Some(rid) = cell.rowid
+                {
+                    self.cols[out_pos].push_rowid(row_idx, rid, budget)?;
+                } else {
+                    self.cols[out_pos].push_default(row_idx, &SqliteValue::Null, false, budget)?;
+                }
             }
         }
 
-        // Decode needed storage slots directly into column builders in a single pass.
-        let payload = cell.payload;
-        let _ =
-            walk_record_fields(payload, |slot, st, s, e| {
-                if !proj.need_storage.get(slot).copied().unwrap_or(false) {
-                    return Ok(());
-                }
-                let data = &payload[s..e];
-                if !proj.has_dups {
-                    if let Some(&out_u32) = proj.single_out.get(slot)
-                        && out_u32 != u32::MAX
-                    {
-                        let out_pos = out_u32 as usize;
-                        let ddl_idx = proj.out_cols[out_pos];
-                        let is_real = table.columns.get(ddl_idx).is_some_and(|c| {
-                            c.affinity == SqliteAffinity::Real && !c.is_rowid_alias
+        // Step 2: single-pass push directly from validated record fields up to `max_needed_slot`.
+        if let Some(max_slot) = proj.max_needed_slot {
+            let payload = cell.payload;
+            let visited =
+                walk_record_fields_until(payload, Some(max_slot), |slot, st, s, e| {
+                    if !proj.need_storage[slot] {
+                        return Ok(());
+                    }
+                    let data = &payload[s..e];
+                    if !proj.has_dups {
+                        let out_pos = proj.single_out[slot] as usize;
+                        if out_pos < self.cols.len() {
+                            self.cols[out_pos].push_field(
+                                row_idx,
+                                out_pos,
+                                st,
+                                data,
+                                encoding,
+                                proj.is_real_out[out_pos],
+                                &mut self.utf16_scratch,
+                                budget,
+                            )?;
+                        }
+                    } else {
+                        let mut err: Option<SqliteError> = None;
+                        proj.for_each_out(slot, |out_pos| {
+                            if err.is_some() || out_pos >= self.cols.len() {
+                                return;
+                            }
+                            if let Err(e) = self.cols[out_pos].push_field(
+                                row_idx,
+                                out_pos,
+                                st,
+                                data,
+                                encoding,
+                                proj.is_real_out[out_pos],
+                                &mut self.utf16_scratch,
+                                budget,
+                            ) {
+                                err = Some(e);
+                            }
                         });
-                        self.cols[out_pos].set_field(
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                    }
+                    Ok(())
+                })?;
+
+            // Step 3: short ALTER TABLE row fallback — borrow defaults without cloning.
+            if visited <= max_slot {
+                for (out_pos, &slot_u32) in proj.out_storage_slot.iter().enumerate() {
+                    if out_pos >= self.cols.len() || slot_u32 == u32::MAX {
+                        continue;
+                    }
+                    if (slot_u32 as usize) >= visited {
+                        let ddl_idx = proj.out_cols[out_pos];
+                        let def = table
+                            .columns
+                            .get(ddl_idx)
+                            .map_or(&SqliteValue::Null, |c| &c.default_literal);
+                        self.cols[out_pos].push_default(
                             row_idx,
-                            out_pos,
-                            st,
-                            data,
-                            encoding,
-                            is_real,
-                            &mut self.utf16_scratch,
+                            def,
+                            proj.is_real_out[out_pos],
                             budget,
                         )?;
                     }
-                } else {
-                    let mut err: Option<SqliteError> = None;
-                    proj.for_each_out(slot, |out_pos| {
-                        if err.is_some() {
-                            return;
-                        }
-                        let ddl_idx = proj.out_cols[out_pos];
-                        let is_real = table.columns.get(ddl_idx).is_some_and(|c| {
-                            c.affinity == SqliteAffinity::Real && !c.is_rowid_alias
-                        });
-                        if let Err(e) = self.cols[out_pos].set_field(
-                            row_idx,
-                            out_pos,
-                            st,
-                            data,
-                            encoding,
-                            is_real,
-                            &mut self.utf16_scratch,
-                            budget,
-                        ) {
-                            err = Some(e);
-                        }
-                    });
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
                 }
-                Ok(())
-            })?;
+            }
+        }
 
         self.rows += 1;
         Ok(())
@@ -845,14 +1412,15 @@ impl SqliteBatchBuilder {
     /// Consumes the builder and returns the completed [`OwnedBatch`].
     pub fn finish(self, batch_seq: u64) -> Result<OwnedBatch, SqliteError> {
         let budget = self.budget.as_ref();
+        let rows = self.rows;
         let mut columns = Vec::with_capacity(self.cols.len());
         for col in self.cols {
-            columns.push(col.finish(budget)?);
+            columns.push(col.finish(rows, budget)?);
         }
         Ok(VectorBatch {
             columns,
             sel: None,
-            raw_len: self.rows,
+            raw_len: rows,
             batch_seq,
             batch_sub_seq: 0,
             outlier_mask: None,
@@ -971,69 +1539,205 @@ pub fn rows_to_owned_batch(
     rows_to_owned_batch_with_schema(num_cols, rows, batch_seq, None)
 }
 
-/// Reads the selected table from `reader` into `(column_names, logical_schema, batches)` with
-/// uniform schema promotion across every returned batch.
-pub fn read_sqlite_batches(
-    reader: Arc<dyn ReadAt>,
-    table_selector: Option<&str>,
+/// Scans `table` from an already-opened [`SqliteReader`] with optional DDL column `projection`
+/// and optional parallel B-tree subtree execution over `exec`.
+pub(crate) fn read_table_batches_projected_impl<R: ReadAt>(
+    db: &SqliteReader<R>,
+    table: &SqliteTableInfo,
+    projection: Option<&[usize]>,
+    exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<SqliteTableBatches, SqliteError> {
-    let db = SqliteReader::open(reader)?;
-    let table = db.resolve_table(table_selector)?;
-    let names: Vec<String> = if table.columns.is_empty() {
+    if table.is_virtual {
+        return Err(SqliteError::Unsupported(format!(
+            "SQLite virtual table '{}' cannot be scanned without its module",
+            table.name
+        )));
+    }
+    let proj = RowProjection::new(table, projection);
+    let num_out = proj.out_cols.len();
+    let names: Vec<String> = if table.columns.is_empty() && !proj.has_projection {
         Vec::new()
     } else {
-        table.columns.iter().map(|c| c.name.clone()).collect()
+        proj.out_cols
+            .iter()
+            .map(|&ddl_idx| {
+                table
+                    .columns
+                    .get(ddl_idx)
+                    .map_or_else(|| format!("col_{ddl_idx}"), |c| c.name.clone())
+            })
+            .collect()
     };
-    let mut actual_cols = names.len();
-    let mut cur: SqliteRowCursor<'_, Arc<dyn ReadAt>> = db.cursor(table, None)?;
-    let mut batches: Vec<OwnedBatch> = Vec::new();
-    let mut raw_chunks: Vec<(u64, Vec<Vec<SqliteValue>>)> = Vec::new();
-    let mut buf: Vec<Vec<SqliteValue>> = Vec::with_capacity(BATCH_SIZE);
-    let mut seq = 0u64;
 
-    while let Some(row) = cur.next_row(cancel)? {
-        if names.is_empty() {
-            actual_cols = actual_cols.max(row.len());
-        }
-        buf.push(row);
-        if buf.len() >= BATCH_SIZE {
-            let chunk = core::mem::take(&mut buf);
-            if names.is_empty() {
-                raw_chunks.push((seq, chunk));
-            } else {
-                batches.push(rows_to_owned_batch(actual_cols, chunk, seq)?);
-            }
-            seq += 1;
-        }
-    }
-    if !buf.is_empty() {
-        if names.is_empty() {
-            raw_chunks.push((seq, buf));
+    let empty_schema = |n: usize| -> Vec<LogicalType> {
+        if table.columns.is_empty() {
+            vec![LogicalType::Utf8; n]
         } else {
-            batches.push(rows_to_owned_batch(actual_cols, buf, seq)?);
+            proj.out_cols
+                .iter()
+                .map(|&ddl_idx| {
+                    table
+                        .columns
+                        .get(ddl_idx)
+                        .map_or(LogicalType::Utf8, |c| affinity_default_type(c.affinity))
+                })
+                .collect()
         }
+    };
+
+    if table.root_page == 0 {
+        return Ok((names, empty_schema(num_out), Vec::new()));
     }
 
-    for (bseq, chunk) in raw_chunks {
-        batches.push(rows_to_owned_batch(actual_cols, chunk, bseq)?);
-    }
+    let workers = exec.parallelism().max(1);
+    let encoding = db.header().text_encoding;
+    let header = *db.header();
+    let max_pages = db.page_count();
+    let reader = db.reader();
 
+    let batches: Vec<OwnedBatch> = if workers > 1
+        && let Some(mut part) = btree::partition_root_subtrees(
+            reader,
+            &header,
+            max_pages,
+            table.root_page,
+            table.without_rowid,
+            (workers * 4).max(2),
+            btree::MAX_PARTITION_TRAILING_BYTES,
+            cancel,
+        )? {
+        let (base_visited, base_overflow) = part.base_sets();
+        let subtrees = &part.subtrees;
+        let n_sub = subtrees.len();
+        let n_workers = workers.min(n_sub);
+        type SubtreeResult = Result<(Vec<OwnedBatch>, PageBitset, PageBitset), SqliteError>;
+        let slots: Vec<SyncLock<Option<SubtreeResult>>> =
+            (0..n_workers).map(|_| SyncLock::new(None)).collect();
+
+        exec.run_parallel(n_workers, &|worker_id, active_workers| {
+            let active = active_workers.max(1).min(n_workers);
+            if worker_id >= active {
+                return;
+            }
+            let start = worker_id * n_sub / active;
+            let end = (worker_id + 1) * n_sub / active;
+            if start >= end {
+                return;
+            }
+            let res = (|| -> Result<(Vec<OwnedBatch>, PageBitset, PageBitset), SqliteError> {
+                let mut local_batches = Vec::new();
+                let mut builder = SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None);
+                let mut cur = BtreeCursor::open_with_base(
+                    reader,
+                    header,
+                    max_pages,
+                    subtrees[start].root_page,
+                    table.without_rowid,
+                    Some(Arc::clone(&base_visited)),
+                    Some(Arc::clone(&base_overflow)),
+                )?;
+                for (offset, sub) in subtrees[start..end].iter().enumerate() {
+                    if offset > 0 {
+                        cur.reset_root(sub.root_page)?;
+                    }
+                    while let Some(cell) = cur.next_cell_ref()? {
+                        if (builder.len() & 63) == 0 && cancel.is_cancelled() {
+                            return Err(SqliteError::Cancelled);
+                        }
+                        builder.push_cell(cell, table, encoding, &proj)?;
+                        if builder.len() >= BATCH_SIZE {
+                            let finished = core::mem::replace(
+                                &mut builder,
+                                SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
+                            );
+                            local_batches.push(finished.finish(local_batches.len() as u64)?);
+                        }
+                    }
+                    if let Some(ref tc) = sub.trailing_cell {
+                        if cancel.is_cancelled() {
+                            return Err(SqliteError::Cancelled);
+                        }
+                        builder.push_cell(
+                            BtreeCellRef {
+                                rowid: tc.rowid,
+                                payload: &tc.payload,
+                            },
+                            table,
+                            encoding,
+                            &proj,
+                        )?;
+                        if builder.len() >= BATCH_SIZE {
+                            let finished = core::mem::replace(
+                                &mut builder,
+                                SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
+                            );
+                            local_batches.push(finished.finish(local_batches.len() as u64)?);
+                        }
+                    }
+                }
+                let (visited, seen_ovf) = cur.into_sets();
+                if !builder.is_empty() {
+                    local_batches.push(builder.finish(local_batches.len() as u64)?);
+                }
+                Ok((local_batches, visited, seen_ovf))
+            })();
+            slots[worker_id].with(|slot| *slot = Some(res));
+        });
+
+        let mut all_batches = Vec::new();
+        for slot in slots {
+            if let Some(res) = slot.into_inner() {
+                let (mut wb, wv, wo) = res?;
+                part.check_and_merge(&wv, &wo)?;
+                all_batches.append(&mut wb);
+            }
+        }
+        all_batches
+    } else {
+        let mut cur = BtreeCursor::open(
+            reader,
+            header,
+            max_pages,
+            table.root_page,
+            table.without_rowid,
+        )?;
+        let mut all_batches = Vec::new();
+        let mut builder = SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None);
+        while let Some(cell) = cur.next_cell_ref()? {
+            if (builder.len() & 63) == 0 && cancel.is_cancelled() {
+                return Err(SqliteError::Cancelled);
+            }
+            builder.push_cell(cell, table, encoding, &proj)?;
+            if builder.len() >= BATCH_SIZE {
+                let finished = core::mem::replace(
+                    &mut builder,
+                    SqliteBatchBuilder::new_adaptive(num_out, BATCH_SIZE, None),
+                );
+                all_batches.push(finished.finish(all_batches.len() as u64)?);
+            }
+        }
+        if !builder.is_empty() {
+            all_batches.push(builder.finish(all_batches.len() as u64)?);
+        }
+        all_batches
+    };
+
+    let mut actual_cols = num_out;
+    for b in &batches {
+        actual_cols = actual_cols.max(b.columns.len());
+    }
     let final_names = if names.is_empty() && actual_cols > 0 {
         (0..actual_cols).map(|i| format!("col_{i}")).collect()
     } else {
         names
     };
 
-    let mut schema: Vec<LogicalType> = if batches.is_empty() {
-        table
-            .columns
-            .iter()
-            .map(|c| affinity_default_type(c.affinity))
-            .collect()
-    } else {
-        vec![LogicalType::Null; actual_cols]
-    };
+    if batches.is_empty() {
+        return Ok((final_names, empty_schema(actual_cols), Vec::new()));
+    }
+
+    let mut schema = vec![LogicalType::Null; actual_cols];
     for batch in &batches {
         for (ci, col) in batch.columns.iter().enumerate() {
             schema[ci] = merge_sqlite_logical_type(&schema[ci], &col.logical_type);
@@ -1046,13 +1750,59 @@ pub fn read_sqlite_batches(
     }
 
     let mut aligned = Vec::with_capacity(batches.len());
-    for batch in batches {
-        aligned.push(
-            align_batch_to_schema(batch, &schema, StreamSchemaPolicy::PromoteToVariant)
-                .map_err(|e| SqliteError::Corrupt(e.message))?,
-        );
+    for (seq, mut batch) in batches.into_iter().enumerate() {
+        batch.batch_seq = seq as u64;
+        batch.batch_sub_seq = 0;
+        let nrows = batch.len();
+        while batch.columns.len() < actual_cols {
+            batch.columns.push(ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len: nrows,
+                },
+            ));
+        }
+        let needs_align = batch
+            .columns
+            .iter()
+            .zip(schema.iter())
+            .any(|(c, s)| c.logical_type != *s);
+        if needs_align {
+            aligned.push(
+                align_batch_to_schema(batch, &schema, StreamSchemaPolicy::PromoteToVariant)
+                    .map_err(|e| SqliteError::Corrupt(e.message))?,
+            );
+        } else {
+            aligned.push(batch);
+        }
     }
     Ok((final_names, schema, aligned))
+}
+
+/// Reads the selected table from `reader` with optional column `projection` and executor `exec`
+/// into `(column_names, logical_schema, batches)` with uniform schema promotion across every
+/// returned batch.
+pub fn read_sqlite_batches_projected(
+    reader: Arc<dyn ReadAt>,
+    table_selector: Option<&str>,
+    projection: Option<&[usize]>,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<SqliteTableBatches, SqliteError> {
+    let db = SqliteReader::open(reader)?;
+    let table = db.resolve_table(table_selector)?;
+    read_table_batches_projected_impl(&db, table, projection, exec, cancel)
+}
+
+/// Reads the selected table from `reader` into `(column_names, logical_schema, batches)` with
+/// uniform schema promotion across every returned batch.
+pub fn read_sqlite_batches(
+    reader: Arc<dyn ReadAt>,
+    table_selector: Option<&str>,
+    cancel: &dyn CancelToken,
+) -> Result<SqliteTableBatches, SqliteError> {
+    read_sqlite_batches_projected(reader, table_selector, None, &InlineExecutor, cancel)
 }
 
 /// Merges two per-batch SQLite column [`LogicalType`]s conservatively.

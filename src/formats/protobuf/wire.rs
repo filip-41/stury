@@ -231,45 +231,81 @@ pub fn parse_wire_with_options(
     bytes: &[u8],
     opts: ProtobufOptions,
 ) -> Result<TreeTape<'static>, ProtobufError> {
-    let mut tb = TapeBuilder::new();
     let mut nodes = 0usize;
-    let (entries, _) = decode_raw_fields(bytes, opts, 0, None, &mut nodes, 0, false)?;
-    emit_raw_entries(&entries, &mut tb);
+    let mut arena_cap = (bytes.len() / 6).clamp(16, 65_536);
+    if opts.max_nodes > 0 {
+        arena_cap = arena_cap.min(opts.max_nodes);
+    }
+    let mut arena: Vec<RawEntry<'_>> = Vec::with_capacity(arena_cap);
+    let ((head, len), _) =
+        decode_raw_fields(bytes, opts, 0, None, &mut nodes, 0, false, &mut arena)?;
+    let mut tb = TapeBuilder::with_capacity(arena.len().saturating_mul(2).saturating_add(2));
+    emit_raw_entries(&arena, head, len, &mut tb);
     Ok(tb.finish()?)
 }
 
-#[derive(Clone)]
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
 enum RawVal<'a> {
     Varint(u64),
     Fixed64(u64),
     Fixed32(u32),
     String(&'a str),
     Bytes(&'a [u8]),
-    Msg(Vec<(u32, RawVal<'a>)>),
+    Msg { head: u32, len: u32 },
 }
 
+#[derive(Clone, Copy)]
+struct RawEntry<'a> {
+    field_num: u32,
+    next: u32,
+    val: RawVal<'a>,
+}
+
+enum LenBytesClass<'a> {
+    PrintableNoNonTabCtrl(&'a str),
+    PrintableWithNonTabCtrl(&'a str),
+    Binary,
+}
+
+/// Single-pass UTF-8 + control-character classifier replacing separate `has_non_tab_control` and
+/// repeated `looks_like_printable_utf8` scans on every length-delimited field.
 #[inline]
-fn looks_like_printable_utf8(b: &[u8]) -> Option<&str> {
-    let s = core::str::from_utf8(b).ok()?;
-    s.chars()
-        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
-        .then_some(s)
+fn classify_len_bytes(b: &[u8]) -> LenBytesClass<'_> {
+    let Ok(s) = core::str::from_utf8(b) else {
+        return LenBytesClass::Binary;
+    };
+    let mut has_non_tab_ctrl = false;
+    for c in s.chars() {
+        if c.is_control() {
+            if c == '\t' {
+                continue;
+            }
+            if matches!(c, '\n' | '\r') {
+                has_non_tab_ctrl = true;
+            } else {
+                return LenBytesClass::Binary;
+            }
+        }
+    }
+    if has_non_tab_ctrl {
+        LenBytesClass::PrintableWithNonTabCtrl(s)
+    } else {
+        LenBytesClass::PrintableNoNonTabCtrl(s)
+    }
 }
 
-#[inline]
-fn has_non_tab_control(b: &[u8]) -> bool {
-    b.iter().any(|&c| c < 0x20 && c != b'\t')
-}
-
-/// Single-pass heuristic nested-message decode: propagates `LimitExceeded` and `DepthExceeded`
-/// immediately, rolling back `*nodes` ONLY on structural parse failure.
+/// Single-pass heuristic nested-message decode into shared `arena`: propagates `LimitExceeded`
+/// and `DepthExceeded` immediately, rolling back `arena` and `*nodes` in O(1) on parse failure.
 fn try_decode_heuristic_msg<'a>(
     b: &'a [u8],
     opts: ProtobufOptions,
     depth: usize,
     nodes: &mut usize,
     base_off: usize,
-) -> Result<Option<Vec<(u32, RawVal<'a>)>>, ProtobufError> {
+    arena: &mut Vec<RawEntry<'a>>,
+) -> Result<Option<(u32, u32)>, ProtobufError> {
     if b.is_empty() {
         return Ok(None);
     }
@@ -277,15 +313,18 @@ fn try_decode_heuristic_msg<'a>(
         return Err(ProtobufError::DepthExceeded(base_off as u64));
     }
     let saved_nodes = *nodes;
-    match decode_raw_fields(b, opts, depth, None, nodes, base_off, true) {
-        Ok((entries, _)) if !entries.is_empty() => Ok(Some(entries)),
+    let saved_len = arena.len();
+    match decode_raw_fields(b, opts, depth, None, nodes, base_off, true, arena) {
+        Ok(((head, len), _)) if len > 0 => Ok(Some((head, len))),
         Ok(_) => {
             *nodes = saved_nodes;
+            arena.truncate(saved_len);
             Ok(None)
         }
         Err(e @ (ProtobufError::LimitExceeded(_, _) | ProtobufError::DepthExceeded(_))) => Err(e),
         Err(_) => {
             *nodes = saved_nodes;
+            arena.truncate(saved_len);
             Ok(None)
         }
     }
@@ -300,18 +339,21 @@ fn decode_raw_fields<'a>(
     nodes: &mut usize,
     base_off: usize,
     heuristic: bool,
-) -> Result<(Vec<(u32, RawVal<'a>)>, usize), ProtobufError> {
+    arena: &mut Vec<RawEntry<'a>>,
+) -> Result<((u32, u32), usize), ProtobufError> {
     if depth > opts.max_depth {
         return Err(ProtobufError::DepthExceeded(base_off as u64));
     }
-    let mut fields: Vec<(u32, RawVal<'a>)> = Vec::new();
+    let mut head = NONE;
+    let mut tail = NONE;
+    let mut len = 0u32;
     let mut pos = 0usize;
     while pos < buf.len() {
         let abs_tag = base_off + pos;
         let (field_num, wt) = read_tag(buf, &mut pos, base_off)?;
         if wt == WIRE_END_GROUP {
             return if expected_end_group == Some(field_num) {
-                Ok((fields, pos))
+                Ok(((head, len), pos))
             } else {
                 Err(ProtobufError::InvalidGroup(abs_tag as u64))
             };
@@ -333,22 +375,42 @@ fn decode_raw_fields<'a>(
                 let payload = read_len_delimited(buf, &mut pos, opts, base_off)?;
                 if payload.is_empty() {
                     RawVal::String("")
-                } else if !has_non_tab_control(payload)
-                    && let Some(s) = looks_like_printable_utf8(payload)
-                {
-                    RawVal::String(s)
-                } else if let Some(sub) =
-                    try_decode_heuristic_msg(payload, opts, depth + 1, nodes, pay_off)?
-                {
-                    RawVal::Msg(sub)
-                } else if let Some(s) = looks_like_printable_utf8(payload) {
-                    RawVal::String(s)
                 } else {
-                    RawVal::Bytes(payload)
+                    match classify_len_bytes(payload) {
+                        LenBytesClass::PrintableNoNonTabCtrl(s) => RawVal::String(s),
+                        LenBytesClass::PrintableWithNonTabCtrl(s) => {
+                            if let Some((sh, sl)) = try_decode_heuristic_msg(
+                                payload,
+                                opts,
+                                depth + 1,
+                                nodes,
+                                pay_off,
+                                arena,
+                            )? {
+                                RawVal::Msg { head: sh, len: sl }
+                            } else {
+                                RawVal::String(s)
+                            }
+                        }
+                        LenBytesClass::Binary => {
+                            if let Some((sh, sl)) = try_decode_heuristic_msg(
+                                payload,
+                                opts,
+                                depth + 1,
+                                nodes,
+                                pay_off,
+                                arena,
+                            )? {
+                                RawVal::Msg { head: sh, len: sl }
+                            } else {
+                                RawVal::Bytes(payload)
+                            }
+                        }
+                    }
                 }
             }
             WIRE_START_GROUP => {
-                let (sub, consumed) = decode_raw_fields(
+                let ((sh, sl), consumed) = decode_raw_fields(
                     &buf[pos..],
                     opts,
                     depth + 1,
@@ -356,34 +418,50 @@ fn decode_raw_fields<'a>(
                     nodes,
                     base_off + pos,
                     false,
+                    arena,
                 )?;
                 pos += consumed;
-                RawVal::Msg(sub)
+                RawVal::Msg { head: sh, len: sl }
             }
             _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
         };
-        fields.push((field_num, val));
+        if arena.len() >= NONE as usize {
+            return Err(ProtobufError::LimitExceeded(abs_tag as u64, "arena overflow"));
+        }
+        let idx = arena.len() as u32;
+        arena.push(RawEntry {
+            field_num,
+            next: NONE,
+            val,
+        });
+        if tail == NONE {
+            head = idx;
+        } else {
+            arena[tail as usize].next = idx;
+        }
+        tail = idx;
+        len += 1;
     }
     if expected_end_group.is_some() {
         return Err(ProtobufError::InvalidGroup((base_off + pos) as u64));
     }
-    Ok((fields, pos))
+    Ok(((head, len), pos))
 }
 
-fn emit_raw_val(v: &RawVal<'_>, tb: &mut TapeBuilder) {
+fn emit_raw_val(arena: &[RawEntry<'_>], v: RawVal<'_>, tb: &mut TapeBuilder) {
     match v {
         RawVal::Varint(u) => {
-            if let Ok(i) = i64::try_from(*u) {
+            if let Ok(i) = i64::try_from(u) {
                 tb.i64(i);
             } else {
-                tb.u64(*u);
+                tb.u64(u);
             }
         }
-        RawVal::Fixed64(u) => tb.u64(*u),
-        RawVal::Fixed32(u) => tb.u64(u64::from(*u)),
+        RawVal::Fixed64(u) => tb.u64(u),
+        RawVal::Fixed32(u) => tb.u64(u64::from(u)),
         RawVal::String(s) => tb.str(s),
         RawVal::Bytes(b) => tb.bytes(b),
-        RawVal::Msg(m) => emit_raw_entries(m, tb),
+        RawVal::Msg { head, len } => emit_raw_entries(arena, head, len, tb),
     }
 }
 
@@ -400,54 +478,62 @@ fn write_u32_key(mut n: u32, buf: &mut [u8; 10]) -> &str {
     core::str::from_utf8(&buf[i..]).unwrap()
 }
 
-fn emit_raw_entries(entries: &[(u32, RawVal<'_>)], tb: &mut TapeBuilder) {
+fn emit_raw_entries(arena: &[RawEntry<'_>], head: u32, len: u32, tb: &mut TapeBuilder) {
     tb.begin_object();
-    if entries.is_empty() {
+    if len == 0 {
         tb.end_object();
         return;
     }
     let mut kbuf = [0u8; 10];
-    // Fast path: small entry lists without duplicates avoid BTreeMap allocation entirely.
-    if entries.len() <= 16 {
-        let mut has_dup = false;
-        for i in 0..entries.len() {
-            for j in (i + 1)..entries.len() {
-                if entries[i].0 == entries[j].0 {
-                    has_dup = true;
-                    break;
-                }
+    let n = len as usize;
+    // Fast path: small entry lists without duplicates avoid BTreeMap allocation entirely;
+    // strictly increasing field numbers also skip sorting completely.
+    if n <= 16 {
+        let mut idxs = [0u32; 16];
+        let mut cur = head;
+        let mut prev_fn = 0u32;
+        let mut strictly_sorted = true;
+        for (i, slot) in idxs.iter_mut().take(n).enumerate() {
+            let e = &arena[cur as usize];
+            *slot = cur;
+            if i > 0 && e.field_num <= prev_fn {
+                strictly_sorted = false;
             }
-            if has_dup {
-                break;
-            }
+            prev_fn = e.field_num;
+            cur = e.next;
         }
+        if !strictly_sorted {
+            idxs[..n].sort_unstable_by_key(|&idx| arena[idx as usize].field_num);
+        }
+        let has_dup = !strictly_sorted
+            && (1..n).any(|i| {
+                arena[idxs[i - 1] as usize].field_num == arena[idxs[i] as usize].field_num
+            });
         if !has_dup {
-            let mut order: [usize; 16] = [0; 16];
-            for (i, slot) in order.iter_mut().take(entries.len()).enumerate() {
-                *slot = i;
-            }
-            order[..entries.len()].sort_unstable_by_key(|&i| entries[i].0);
-            for &i in &order[..entries.len()] {
-                let (k, ref v) = entries[i];
-                tb.key(write_u32_key(k, &mut kbuf));
-                emit_raw_val(v, tb);
+            for &idx in &idxs[..n] {
+                let e = &arena[idx as usize];
+                tb.key(write_u32_key(e.field_num, &mut kbuf));
+                emit_raw_val(arena, e.val, tb);
             }
             tb.end_object();
             return;
         }
     }
-    let mut grouped: BTreeMap<u32, Vec<&RawVal<'_>>> = BTreeMap::new();
-    for (k, v) in entries {
-        grouped.entry(*k).or_default().push(v);
+    let mut grouped: BTreeMap<u32, Vec<RawVal<'_>>> = BTreeMap::new();
+    let mut cur = head;
+    while cur != NONE {
+        let e = &arena[cur as usize];
+        grouped.entry(e.field_num).or_default().push(e.val);
+        cur = e.next;
     }
     for (k, vals) in grouped {
         tb.key(write_u32_key(k, &mut kbuf));
         if vals.len() == 1 {
-            emit_raw_val(vals[0], tb);
+            emit_raw_val(arena, vals[0], tb);
         } else {
             tb.begin_array();
             for v in vals {
-                emit_raw_val(v, tb);
+                emit_raw_val(arena, v, tb);
             }
             tb.end_array();
         }
@@ -474,15 +560,22 @@ pub fn parse_wire_typed_with_options(
     let msg_idx = schema
         .find_message(msg_name)
         .ok_or_else(|| ProtobufError::UnknownMessage(msg_name.to_string()))?;
-    let mut tb = TapeBuilder::new();
     let mut nodes = 0usize;
-    let (decoded, _) = decode_typed_msg(bytes, schema, msg_idx, opts, 0, None, &mut nodes, 0)?;
-    validate_required_fields(&decoded, schema, msg_idx, 0)?;
-    emit_typed_msg(&decoded, schema, msg_idx, opts, &mut tb);
+    let mut arena_cap = (bytes.len() / 6).clamp(16, 65_536);
+    if opts.max_nodes > 0 {
+        arena_cap = arena_cap.min(opts.max_nodes);
+    }
+    let mut arena = TypedArena::with_capacity(arena_cap);
+    let (decoded, _) = decode_typed_msg(
+        bytes, schema, msg_idx, opts, 0, None, &mut nodes, 0, &mut arena,
+    )?;
+    validate_required_fields(&decoded, schema, msg_idx, 0, &arena)?;
+    let mut tb = TapeBuilder::with_capacity(arena.fields.len().saturating_mul(2).saturating_add(2));
+    emit_typed_msg(&decoded, schema, msg_idx, opts, &arena, &mut tb);
     Ok(tb.finish()?)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum TypedVal<'a> {
     Bool(bool),
     Int(i64),
@@ -490,50 +583,221 @@ enum TypedVal<'a> {
     Float(f64),
     String(&'a str),
     Bytes(&'a [u8]),
-    Msg(TypedMsg<'a>),
+    Msg(TypedMsg),
 }
 
-#[derive(Clone, Default)]
-struct TypedMsg<'a> {
-    /// Flat `(field_idx, value)` pairs; avoids `BTreeMap` and per-field `Vec` allocations.
-    fields: Vec<(usize, TypedVal<'a>)>,
-    /// Map entries keyed by `(field_idx, map_key_string)`.
-    maps: Vec<(usize, BTreeMap<String, TypedVal<'a>>)>,
-    /// Preserved unknown fields stored as flat `(field_number, raw_val)` pairs.
-    unknown: Vec<(u32, RawVal<'a>)>,
+#[derive(Clone, Copy)]
+struct TypedEntry<'a> {
+    field_idx: usize,
+    next: u32,
+    val: TypedVal<'a>,
 }
 
-impl<'a> TypedMsg<'a> {
-    #[inline]
-    fn has_field(&self, f_idx: usize) -> bool {
-        self.fields.iter().any(|(i, _)| *i == f_idx)
-    }
+/// Flat slab holding all decoded fields, map containers, and unknown fields for a single
+/// `parse_wire_typed_with_options` call (zero per-message `Vec` allocations).
+struct TypedArena<'a> {
+    fields: Vec<TypedEntry<'a>>,
+    maps: Vec<Vec<(usize, BTreeMap<String, TypedVal<'a>>)>>,
+    raw: Vec<RawEntry<'a>>,
+}
 
-    #[inline]
-    fn remove_field(&mut self, f_idx: usize) {
-        self.fields.retain(|(i, _)| *i != f_idx);
-    }
-
-    #[inline]
-    fn get_map_mut(&mut self, f_idx: usize) -> &mut BTreeMap<String, TypedVal<'a>> {
-        if let Some(pos) = self.maps.iter().position(|(i, _)| *i == f_idx) {
-            return &mut self.maps[pos].1;
+impl<'a> TypedArena<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            fields: Vec::with_capacity(cap),
+            maps: Vec::new(),
+            raw: Vec::new(),
         }
-        self.maps.push((f_idx, BTreeMap::new()));
-        &mut self.maps.last_mut().unwrap().1
     }
 
     #[inline]
-    fn get_map(&self, f_idx: usize) -> Option<&BTreeMap<String, TypedVal<'a>>> {
-        self.maps.iter().find(|(i, _)| *i == f_idx).map(|(_, m)| m)
+    fn alloc_field(&mut self, field_idx: usize, val: TypedVal<'a>) -> Result<u32, ProtobufError> {
+        if self.fields.len() >= NONE as usize {
+            return Err(ProtobufError::LimitExceeded(0, "typed arena overflow"));
+        }
+        let idx = self.fields.len() as u32;
+        self.fields.push(TypedEntry {
+            field_idx,
+            next: NONE,
+            val,
+        });
+        Ok(idx)
     }
 
     #[inline]
-    fn set_singular(&mut self, f_idx: usize, val: TypedVal<'a>) {
-        if let Some(pos) = self.fields.iter().position(|(i, _)| *i == f_idx) {
-            self.fields[pos].1 = val;
+    fn alloc_raw(&mut self, field_num: u32, val: RawVal<'a>) -> Result<u32, ProtobufError> {
+        if self.raw.len() >= NONE as usize {
+            return Err(ProtobufError::LimitExceeded(0, "raw arena overflow"));
+        }
+        let idx = self.raw.len() as u32;
+        self.raw.push(RawEntry {
+            field_num,
+            next: NONE,
+            val,
+        });
+        Ok(idx)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TypedMsg {
+    head: u32,
+    tail: u32,
+    maps_idx: u32,
+    unknown_head: u32,
+    unknown_tail: u32,
+}
+
+impl Default for TypedMsg {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            head: NONE,
+            tail: NONE,
+            maps_idx: NONE,
+            unknown_head: NONE,
+            unknown_tail: NONE,
+        }
+    }
+}
+
+impl TypedMsg {
+    #[inline]
+    fn link_existing_field(&mut self, arena: &mut TypedArena<'_>, idx: u32) {
+        arena.fields[idx as usize].next = NONE;
+        if self.tail == NONE {
+            self.head = idx;
         } else {
-            self.fields.push((f_idx, val));
+            arena.fields[self.tail as usize].next = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn push_field<'a>(
+        &mut self,
+        arena: &mut TypedArena<'a>,
+        f_idx: usize,
+        val: TypedVal<'a>,
+    ) -> Result<(), ProtobufError> {
+        let idx = arena.alloc_field(f_idx, val)?;
+        self.link_existing_field(arena, idx);
+        Ok(())
+    }
+
+    #[inline]
+    fn push_unknown<'a>(
+        &mut self,
+        arena: &mut TypedArena<'a>,
+        field_num: u32,
+        val: RawVal<'a>,
+    ) -> Result<(), ProtobufError> {
+        let idx = arena.alloc_raw(field_num, val)?;
+        if self.unknown_tail == NONE {
+            self.unknown_head = idx;
+        } else {
+            arena.raw[self.unknown_tail as usize].next = idx;
+        }
+        self.unknown_tail = idx;
+        Ok(())
+    }
+
+    #[inline]
+    fn has_field(&self, arena: &TypedArena<'_>, f_idx: usize) -> bool {
+        let mut cur = self.head;
+        while cur != NONE {
+            let e = &arena.fields[cur as usize];
+            if e.field_idx == f_idx {
+                return true;
+            }
+            cur = e.next;
+        }
+        false
+    }
+
+    #[inline]
+    fn find_field_entry(&self, arena: &TypedArena<'_>, f_idx: usize) -> Option<u32> {
+        let mut cur = self.head;
+        while cur != NONE {
+            let e = &arena.fields[cur as usize];
+            if e.field_idx == f_idx {
+                return Some(cur);
+            }
+            cur = e.next;
+        }
+        None
+    }
+
+    fn remove_field(&mut self, arena: &mut TypedArena<'_>, f_idx: usize) {
+        let mut prev = NONE;
+        let mut cur = self.head;
+        while cur != NONE {
+            let next = arena.fields[cur as usize].next;
+            if arena.fields[cur as usize].field_idx == f_idx {
+                if prev == NONE {
+                    self.head = next;
+                } else {
+                    arena.fields[prev as usize].next = next;
+                }
+                if self.tail == cur {
+                    self.tail = prev;
+                }
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+    }
+
+    #[inline]
+    fn get_map_mut<'a, 'b>(
+        &mut self,
+        arena: &'b mut TypedArena<'a>,
+        f_idx: usize,
+    ) -> Result<&'b mut BTreeMap<String, TypedVal<'a>>, ProtobufError> {
+        if self.maps_idx == NONE {
+            if arena.maps.len() >= NONE as usize {
+                return Err(ProtobufError::LimitExceeded(0, "map arena overflow"));
+            }
+            let mi = arena.maps.len() as u32;
+            arena.maps.push(Vec::new());
+            self.maps_idx = mi;
+        }
+        let list = &mut arena.maps[self.maps_idx as usize];
+        if let Some(pos) = list.iter().position(|(i, _)| *i == f_idx) {
+            return Ok(&mut list[pos].1);
+        }
+        list.push((f_idx, BTreeMap::new()));
+        Ok(&mut list.last_mut().unwrap().1)
+    }
+
+    #[inline]
+    fn get_map<'a, 'b>(
+        &self,
+        arena: &'b TypedArena<'a>,
+        f_idx: usize,
+    ) -> Option<&'b BTreeMap<String, TypedVal<'a>>> {
+        if self.maps_idx == NONE {
+            return None;
+        }
+        arena.maps[self.maps_idx as usize]
+            .iter()
+            .find(|(i, _)| *i == f_idx)
+            .map(|(_, m)| m)
+    }
+
+    #[inline]
+    fn set_singular<'a>(
+        &mut self,
+        arena: &mut TypedArena<'a>,
+        f_idx: usize,
+        val: TypedVal<'a>,
+    ) -> Result<(), ProtobufError> {
+        if let Some(idx) = self.find_field_entry(arena, f_idx) {
+            arena.fields[idx as usize].val = val;
+            Ok(())
+        } else {
+            self.push_field(arena, f_idx, val)
         }
     }
 }
@@ -548,7 +812,8 @@ fn decode_typed_msg<'a>(
     expected_end_group: Option<u32>,
     nodes: &mut usize,
     base_off: usize,
-) -> Result<(TypedMsg<'a>, usize), ProtobufError> {
+    arena: &mut TypedArena<'a>,
+) -> Result<(TypedMsg, usize), ProtobufError> {
     if depth > opts.max_depth {
         return Err(ProtobufError::DepthExceeded(base_off as u64));
     }
@@ -586,7 +851,7 @@ fn decode_typed_msg<'a>(
                 }
                 WIRE_START_GROUP => {
                     if opts.preserve_unknown_fields {
-                        let (sub, consumed) = decode_raw_fields(
+                        let ((sh, sl), consumed) = decode_raw_fields(
                             &buf[pos..],
                             opts,
                             depth + 1,
@@ -594,9 +859,10 @@ fn decode_typed_msg<'a>(
                             nodes,
                             base_off + pos,
                             false,
+                            &mut arena.raw,
                         )?;
                         pos += consumed;
-                        Some(RawVal::Msg(sub))
+                        Some(RawVal::Msg { head: sh, len: sl })
                     } else {
                         let consumed = validate_fields(
                             &buf[pos..],
@@ -613,7 +879,7 @@ fn decode_typed_msg<'a>(
                 _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
             };
             if let Some(rv) = rv {
-                out.unknown.push((field_num, rv));
+                out.push_unknown(arena, field_num, rv)?;
             }
             continue;
         };
@@ -631,7 +897,7 @@ fn decode_typed_msg<'a>(
                 check_nodes(nodes, opts, elem_off)?;
                 let v =
                     decode_typed_scalar_or_enum(packed, &mut ppos, &field.ty, schema, elem_off)?;
-                out.fields.push((f_idx, v));
+                out.push_field(arena, f_idx, v)?;
             }
             continue;
         }
@@ -651,47 +917,44 @@ fn decode_typed_msg<'a>(
                 depth + 1,
                 nodes,
                 entry_off,
+                arena,
             )?;
             // Per Protobuf spec, duplicate map keys REPLACE the previous value rather than merging.
-            out.get_map_mut(f_idx).insert(k_str, v_val);
+            out.get_map_mut(arena, f_idx)?.insert(k_str, v_val);
             continue;
         }
 
         let val = decode_typed_field_value(
-            buf, &mut pos, wt, field, schema, opts, depth, nodes, base_off, abs_tag,
+            buf, &mut pos, wt, field, schema, opts, depth, nodes, base_off, abs_tag, arena,
         )?;
 
         if let Some(oo_idx) = field.oneof_index {
             for &sibling in &msg.oneofs[oo_idx].fields {
                 if sibling != f_idx {
-                    out.remove_field(sibling);
+                    out.remove_field(arena, sibling);
                 }
             }
         }
 
         if matches!(field.label, ProtoFieldLabel::Repeated) {
-            out.fields.push((f_idx, val));
+            out.push_field(arena, f_idx, val)?;
         } else if let TypedVal::Msg(new_m) = val {
             let sub_idx = match field.ty {
                 ProtoFieldType::Message(idx) => idx,
                 _ => msg_idx,
             };
-            if let Some(existing) = out
-                .fields
-                .iter_mut()
-                .find(|(i, _)| *i == f_idx)
-                .map(|(_, v)| v)
-            {
-                if let TypedVal::Msg(old_m) = existing {
-                    merge_typed_msg(old_m, new_m, schema, sub_idx);
+            if let Some(existing_idx) = out.find_field_entry(arena, f_idx) {
+                if let TypedVal::Msg(mut old_m) = arena.fields[existing_idx as usize].val {
+                    merge_typed_msg(&mut old_m, new_m, schema, sub_idx, arena)?;
+                    arena.fields[existing_idx as usize].val = TypedVal::Msg(old_m);
                 } else {
-                    *existing = TypedVal::Msg(new_m);
+                    arena.fields[existing_idx as usize].val = TypedVal::Msg(new_m);
                 }
             } else {
-                out.fields.push((f_idx, TypedVal::Msg(new_m)));
+                out.push_field(arena, f_idx, TypedVal::Msg(new_m))?;
             }
         } else {
-            out.set_singular(f_idx, val);
+            out.set_singular(arena, f_idx, val)?;
         }
     }
     if expected_end_group.is_some() {
@@ -701,35 +964,39 @@ fn decode_typed_msg<'a>(
 }
 
 fn validate_required_fields(
-    m: &TypedMsg<'_>,
+    m: &TypedMsg,
     schema: &ProtoSchema,
     msg_idx: usize,
     base_off: usize,
+    arena: &TypedArena<'_>,
 ) -> Result<(), ProtobufError> {
     let msg = &schema.messages[msg_idx];
     for (f_idx, f) in msg.fields.iter().enumerate() {
-        if f.label == ProtoFieldLabel::Required && !m.has_field(f_idx) {
+        if f.label == ProtoFieldLabel::Required && !m.has_field(arena, f_idx) {
             return Err(ProtobufError::SchemaSyntax(
                 base_off as u64,
                 format!("missing required field '{}'", f.name),
             ));
         }
         if let ProtoFieldType::Message(sub_idx) = f.ty {
-            for &(i, ref v) in &m.fields {
-                if i == f_idx
-                    && let TypedVal::Msg(sub_m) = v
+            let mut cur = m.head;
+            while cur != NONE {
+                let e = &arena.fields[cur as usize];
+                if e.field_idx == f_idx
+                    && let TypedVal::Msg(sub_m) = e.val
                 {
-                    validate_required_fields(sub_m, schema, sub_idx, base_off)?;
+                    validate_required_fields(&sub_m, schema, sub_idx, base_off, arena)?;
                 }
+                cur = e.next;
             }
         }
         if let ProtoFieldType::Map(_, ref val_ty) = f.ty
             && let ProtoFieldType::Message(sub_idx) = **val_ty
-            && let Some(entries) = m.get_map(f_idx)
+            && let Some(entries) = m.get_map(arena, f_idx)
         {
             for v in entries.values() {
                 if let TypedVal::Msg(sub_m) = v {
-                    validate_required_fields(sub_m, schema, sub_idx, base_off)?;
+                    validate_required_fields(sub_m, schema, sub_idx, base_off, arena)?;
                 }
             }
         }
@@ -738,52 +1005,68 @@ fn validate_required_fields(
 }
 
 fn merge_typed_msg<'a>(
-    dst: &mut TypedMsg<'a>,
-    src: TypedMsg<'a>,
+    dst: &mut TypedMsg,
+    src: TypedMsg,
     schema: &ProtoSchema,
     msg_idx: usize,
-) {
+    arena: &mut TypedArena<'a>,
+) -> Result<(), ProtobufError> {
     let msg = &schema.messages[msg_idx];
-    for (f_idx, val) in src.fields {
+    let mut cur = src.head;
+    while cur != NONE {
+        let (f_idx, next, val) = {
+            let e = &arena.fields[cur as usize];
+            (e.field_idx, e.next, e.val)
+        };
         let field = &msg.fields[f_idx];
         if let Some(oo_idx) = field.oneof_index {
             for &sibling in &msg.oneofs[oo_idx].fields {
                 if sibling != f_idx {
-                    dst.remove_field(sibling);
+                    dst.remove_field(arena, sibling);
                 }
             }
         }
         if matches!(field.label, ProtoFieldLabel::Repeated) {
-            dst.fields.push((f_idx, val));
+            dst.link_existing_field(arena, cur);
         } else if let ProtoFieldType::Message(sub_idx) = field.ty
             && let TypedVal::Msg(new_m) = val
         {
-            if let Some(existing) = dst
-                .fields
-                .iter_mut()
-                .find(|(i, _)| *i == f_idx)
-                .map(|(_, v)| v)
-            {
-                if let TypedVal::Msg(old_m) = existing {
-                    merge_typed_msg(old_m, new_m, schema, sub_idx);
+            if let Some(existing_idx) = dst.find_field_entry(arena, f_idx) {
+                if let TypedVal::Msg(mut old_m) = arena.fields[existing_idx as usize].val {
+                    merge_typed_msg(&mut old_m, new_m, schema, sub_idx, arena)?;
+                    arena.fields[existing_idx as usize].val = TypedVal::Msg(old_m);
                 } else {
-                    *existing = TypedVal::Msg(new_m);
+                    arena.fields[existing_idx as usize].val = TypedVal::Msg(new_m);
                 }
             } else {
-                dst.fields.push((f_idx, TypedVal::Msg(new_m)));
+                dst.link_existing_field(arena, cur);
             }
+        } else if let Some(existing_idx) = dst.find_field_entry(arena, f_idx) {
+            arena.fields[existing_idx as usize].val = val;
         } else {
-            dst.set_singular(f_idx, val);
+            dst.link_existing_field(arena, cur);
+        }
+        cur = next;
+    }
+    if src.maps_idx != NONE {
+        let src_maps = core::mem::take(&mut arena.maps[src.maps_idx as usize]);
+        for (f_idx, kvs) in src_maps {
+            let entry = dst.get_map_mut(arena, f_idx)?;
+            for (k, v) in kvs {
+                // Per Protobuf spec, duplicate map keys replace rather than merge.
+                entry.insert(k, v);
+            }
         }
     }
-    for (f_idx, kvs) in src.maps {
-        let entry = dst.get_map_mut(f_idx);
-        for (k, v) in kvs {
-            // Per Protobuf spec, duplicate map keys replace rather than merge.
-            entry.insert(k, v);
+    if src.unknown_head != NONE {
+        if dst.unknown_tail == NONE {
+            dst.unknown_head = src.unknown_head;
+        } else {
+            arena.raw[dst.unknown_tail as usize].next = src.unknown_head;
         }
+        dst.unknown_tail = src.unknown_tail;
     }
-    dst.unknown.extend(src.unknown);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,6 +1081,7 @@ fn decode_typed_field_value<'a>(
     nodes: &mut usize,
     base_off: usize,
     abs_tag: usize,
+    arena: &mut TypedArena<'a>,
 ) -> Result<TypedVal<'a>, ProtobufError> {
     if field.is_group {
         let ProtoFieldType::Message(sub_idx) = field.ty else {
@@ -815,12 +1099,13 @@ fn decode_typed_field_value<'a>(
             Some(field.number),
             nodes,
             base_off + *pos,
+            arena,
         )?;
         *pos += consumed;
         return Ok(TypedVal::Msg(sub_msg));
     }
     decode_typed_value_by_type(
-        buf, pos, wt, &field.ty, schema, opts, depth, nodes, base_off, abs_tag,
+        buf, pos, wt, &field.ty, schema, opts, depth, nodes, base_off, abs_tag, arena,
     )
 }
 
@@ -836,6 +1121,7 @@ fn decode_typed_value_by_type<'a>(
     nodes: &mut usize,
     base_off: usize,
     abs_tag: usize,
+    arena: &mut TypedArena<'a>,
 ) -> Result<TypedVal<'a>, ProtobufError> {
     match ty {
         ProtoFieldType::Scalar(ProtoScalarType::String) => {
@@ -881,6 +1167,7 @@ fn decode_typed_value_by_type<'a>(
                 None,
                 nodes,
                 sub_off,
+                arena,
             )?;
             Ok(TypedVal::Msg(sub_msg))
         }
@@ -1022,6 +1309,7 @@ fn decode_map_entry<'a>(
     depth: usize,
     nodes: &mut usize,
     base_off: usize,
+    arena: &mut TypedArena<'a>,
 ) -> Result<(String, TypedVal<'a>), ProtobufError> {
     let key_ty = ProtoFieldType::Scalar(key_sc);
     let mut k = None;
@@ -1038,11 +1326,12 @@ fn decode_map_entry<'a>(
             1 => {
                 k = Some(decode_typed_value_by_type(
                     buf, &mut pos, wt, &key_ty, schema, opts, depth, nodes, base_off, abs_tag,
+                    arena,
                 )?);
             }
             2 => {
                 let new_v = decode_typed_value_by_type(
-                    buf, &mut pos, wt, val_ty, schema, opts, depth, nodes, base_off, abs_tag,
+                    buf, &mut pos, wt, val_ty, schema, opts, depth, nodes, base_off, abs_tag, arena,
                 )?;
                 match (&mut v, new_v, val_ty) {
                     (
@@ -1050,7 +1339,7 @@ fn decode_map_entry<'a>(
                         TypedVal::Msg(new_m),
                         ProtoFieldType::Message(sub_idx),
                     ) => {
-                        merge_typed_msg(old_m, new_m, schema, *sub_idx);
+                        merge_typed_msg(old_m, new_m, schema, *sub_idx, arena)?;
                     }
                     (slot, nv, _) => *slot = Some(nv),
                 }
@@ -1093,6 +1382,7 @@ fn emit_typed_val(
     ty: &ProtoFieldType,
     schema: &ProtoSchema,
     opts: ProtobufOptions,
+    arena: &TypedArena<'_>,
     tb: &mut TapeBuilder,
 ) {
     match v {
@@ -1104,7 +1394,7 @@ fn emit_typed_val(
         TypedVal::Bytes(b) => tb.bytes(b),
         TypedVal::Msg(m) => {
             if let ProtoFieldType::Message(sub_idx) = ty {
-                emit_typed_msg(m, schema, *sub_idx, opts, tb);
+                emit_typed_msg(m, schema, *sub_idx, opts, arena, tb);
             } else {
                 tb.begin_object();
                 tb.end_object();
@@ -1114,22 +1404,23 @@ fn emit_typed_val(
 }
 
 fn emit_typed_msg(
-    m: &TypedMsg<'_>,
+    m: &TypedMsg,
     schema: &ProtoSchema,
     msg_idx: usize,
     opts: ProtobufOptions,
+    arena: &TypedArena<'_>,
     tb: &mut TapeBuilder,
 ) {
     let def: &ProtoMessage = &schema.messages[msg_idx];
     tb.begin_object();
     for (f_idx, field) in def.fields.iter().enumerate() {
         if let ProtoFieldType::Map(_, ref val_ty) = field.ty {
-            if let Some(entries) = m.get_map(f_idx) {
+            if let Some(entries) = m.get_map(arena, f_idx) {
                 tb.key(&field.name);
                 tb.begin_object();
                 for (k, v) in entries {
                     tb.key(k);
-                    emit_typed_val(v, val_ty, schema, opts, tb);
+                    emit_typed_val(v, val_ty, schema, opts, arena, tb);
                 }
                 tb.end_object();
             }
@@ -1137,33 +1428,39 @@ fn emit_typed_msg(
         }
         if matches!(field.label, ProtoFieldLabel::Repeated) {
             let mut any = false;
-            for &(i, ref v) in &m.fields {
-                if i == f_idx {
+            let mut cur = m.head;
+            while cur != NONE {
+                let e = &arena.fields[cur as usize];
+                if e.field_idx == f_idx {
                     if !any {
                         tb.key(&field.name);
                         tb.begin_array();
                         any = true;
                     }
-                    emit_typed_val(v, &field.ty, schema, opts, tb);
+                    emit_typed_val(&e.val, &field.ty, schema, opts, arena, tb);
                 }
+                cur = e.next;
             }
             if any {
                 tb.end_array();
             }
-        } else if let Some((_, first)) = m.fields.iter().find(|(i, _)| *i == f_idx) {
+        } else if let Some(first_idx) = m.find_field_entry(arena, f_idx) {
             tb.key(&field.name);
-            emit_typed_val(first, &field.ty, schema, opts, tb);
+            emit_typed_val(&arena.fields[first_idx as usize].val, &field.ty, schema, opts, arena, tb);
         } else if opts.emit_defaults
             && let Some(dv) = field_default_val(field, schema)
         {
             tb.key(&field.name);
-            emit_typed_val(&dv, &field.ty, schema, opts, tb);
+            emit_typed_val(&dv, &field.ty, schema, opts, arena, tb);
         }
     }
-    if !m.unknown.is_empty() {
-        let mut grouped: BTreeMap<u32, Vec<&RawVal<'_>>> = BTreeMap::new();
-        for (k, v) in &m.unknown {
-            grouped.entry(*k).or_default().push(v);
+    if m.unknown_head != NONE {
+        let mut grouped: BTreeMap<u32, Vec<RawVal<'_>>> = BTreeMap::new();
+        let mut cur = m.unknown_head;
+        while cur != NONE {
+            let e = &arena.raw[cur as usize];
+            grouped.entry(e.field_num).or_default().push(e.val);
+            cur = e.next;
         }
         let mut kbuf = [0u8; 10];
         for (k, vs) in grouped {
@@ -1173,11 +1470,11 @@ fn emit_typed_msg(
             }
             tb.key(ks);
             if vs.len() == 1 {
-                emit_raw_val(vs[0], tb);
+                emit_raw_val(&arena.raw, vs[0], tb);
             } else {
                 tb.begin_array();
                 for v in vs {
-                    emit_raw_val(v, tb);
+                    emit_raw_val(&arena.raw, v, tb);
                 }
                 tb.end_array();
             }

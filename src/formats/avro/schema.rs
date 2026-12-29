@@ -378,8 +378,6 @@ pub struct AvroField {
     pub schema: AvroType,
     /// Optional schema evolution aliases.
     pub aliases: Vec<String>,
-    /// Optional raw JSON default value.
-    pub(crate) default_json: Option<JsonVal>,
 }
 
 /// Avro `record` complex type.
@@ -1180,8 +1178,7 @@ impl SchemaResolver {
                 .ok_or_else(|| AvroError::Schema(String::from("record field missing 'type'")))?;
             let fschema = self.resolve(ftype_node, namespace.as_deref(), depth + 1)?;
             let faliases = parse_aliases(fobj)?;
-            let default_json = JsonVal::obj_get(fobj, "default").cloned();
-            if let Some(ref def) = default_json
+            if let Some(def) = JsonVal::obj_get(fobj, "default")
                 && !validate_default(&fschema, def)
             {
                 return Err(AvroError::Schema(format!(
@@ -1192,7 +1189,6 @@ impl SchemaResolver {
                 name: fname.to_string(),
                 schema: fschema,
                 aliases: faliases,
-                default_json,
             });
         }
         self.visiting.remove(&fullname);

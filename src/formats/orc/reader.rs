@@ -475,8 +475,8 @@ impl OrcSource {
             self.max_stream_bytes,
             &mut sf_plain,
             &mut state.decomp_tmp,
+            |n| lease.grow(n),
         )?;
-        lease.grow(sf_plain.len())?;
         let stripe_footer: OrcStripeFooter = decode_stripe_footer(&sf_plain)?;
         drop(sf_plain);
 
@@ -579,11 +579,11 @@ impl OrcSource {
                     rem_cap,
                     &mut plain,
                     &mut state.decomp_tmp,
+                    |n| lease.grow(n),
                 )?;
                 cum_decompressed = cum_decompressed
                     .checked_add(plain.len())
                     .ok_or(OrcError::OutOfMemory)?;
-                lease.grow(plain.len())?;
                 let idx = decoded_streams.len();
                 if stream_index
                     .insert((ws.column, ws.kind as u8), idx)

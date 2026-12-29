@@ -716,26 +716,36 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 12. SQLite 3 table scan & score sum (50k rows): stury pure-Rust vs rusqlite
+    // 12. SQLite 3 table scan & score sum (50k rows): stury pure-Rust (1t & mt) vs rusqlite
     {
         let sq_path = fixtures_dir.join("table.sqlite");
         let sq_bytes = fs::read(&sq_path).map_err(|e| format!("read table.sqlite: {e}"))?;
         let sq_len = sq_bytes.len() as u64;
         let sq_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(sq_bytes));
+        let sq_db = stury::formats::sqlite::SqliteReader::open(Arc::clone(&sq_reader))
+            .map_err(|e| format!("open stury sqlite: {e}"))?;
+        let sq_tbl = sq_db
+            .resolve_table(Some("t"))
+            .map_err(|e| format!("resolve sqlite table t: {e}"))?
+            .clone();
         let conn = rusqlite::Connection::open_with_flags(
             &sq_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|e| format!("open table.sqlite: {e}"))?;
         let entries = vec![
+            measure_lib("stury-1t", Some(stury_ver), sq_len, cfg, || {
+                let (_names, _schema, batches) = sq_db
+                    .read_table_batches_projected(&sq_tbl, Some(&[3]), &InlineExecutor, &NeverCancel)
+                    .expect("stury sqlite 1t read");
+                let (rows, sum) = sum_i64_col(&batches, 0);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
             measure_lib("stury", Some(stury_ver), sq_len, cfg, || {
-                let (_names, _schema, batches) = stury::formats::sqlite::read_sqlite_batches(
-                    Arc::clone(&sq_reader),
-                    Some("t"),
-                    &NeverCancel,
-                )
-                .expect("stury sqlite read");
-                let (rows, sum) = sum_i64_col(&batches, 3);
+                let (_names, _schema, batches) = sq_db
+                    .read_table_batches_projected(&sq_tbl, Some(&[3]), &pool, &NeverCancel)
+                    .expect("stury sqlite mt read");
+                let (rows, sum) = sum_i64_col(&batches, 0);
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             }),
             measure_lib("rusqlite", Some("0.44"), sq_len, cfg, || {
@@ -754,8 +764,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         cases.push(CaseRecord {
             suite: "tabular".into(),
             case_id: "sqlite_scan_50k".into(),
-            description: "SQLite 3 table scan + score sum over 50,000 rows (stury vs rusqlite)"
-                .into(),
+            description:
+                "SQLite 3 projected table scan + score sum over 50,000 rows (1t/mt vs rusqlite)"
+                    .into(),
             input_bytes: sq_len,
             parity,
             extra_note: None,

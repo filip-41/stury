@@ -673,6 +673,73 @@ pub mod variant_enc {
         out.extend_from_slice(bytes);
     }
 
+    /// Encodes an `i64` directly into an inline 9-byte Parquet VARIANT v1 [`crate::model::columnar::StringView`].
+    #[inline(always)]
+    #[must_use]
+    pub fn int64_view(v: i64) -> super::super::super::StringView {
+        let raw = v as u64;
+        let lo4 = u32::from(make_header(BASIC_PRIMITIVE, PRIM_INT64)) | ((raw as u32) << 8);
+        let hi8 = raw >> 24;
+        super::super::super::StringView::from_inline_masked(9, lo4, hi8)
+    }
+
+    /// Encodes an `f64` directly into an inline 9-byte Parquet VARIANT v1 [`crate::model::columnar::StringView`].
+    #[inline(always)]
+    #[must_use]
+    pub fn f64_view(f: f64) -> super::super::super::StringView {
+        let raw = f.to_bits();
+        let lo4 = u32::from(make_header(BASIC_PRIMITIVE, PRIM_DOUBLE)) | ((raw as u32) << 8);
+        let hi8 = raw >> 24;
+        super::super::super::StringView::from_inline_masked(9, lo4, hi8)
+    }
+
+    /// Encodes a UTF-8 string of length `<= 11` directly into an inline Parquet VARIANT v1
+    /// [`crate::model::columnar::StringView`], returning `None` if `bytes.len() > 11`.
+    #[inline(always)]
+    #[must_use]
+    pub fn short_str_view(bytes: &[u8]) -> Option<super::super::super::StringView> {
+        let len = bytes.len();
+        if len > 11 {
+            return None;
+        }
+        let mut tmp = [0u8; 12];
+        tmp[0] = make_header(BASIC_SHORT_STRING, len as u8);
+        tmp[1..1 + len].copy_from_slice(bytes);
+        let lo4 = u32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]);
+        let hi8 = u64::from_le_bytes([
+            tmp[4], tmp[5], tmp[6], tmp[7], tmp[8], tmp[9], tmp[10], tmp[11],
+        ]);
+        Some(super::super::super::StringView::from_inline_masked(
+            (1 + len) as u32,
+            lo4,
+            hi8,
+        ))
+    }
+
+    /// Encodes a binary slice of length `<= 7` directly into an inline Parquet VARIANT v1
+    /// [`crate::model::columnar::StringView`], returning `None` if `bytes.len() > 7`.
+    #[inline(always)]
+    #[must_use]
+    pub fn short_binary_view(bytes: &[u8]) -> Option<super::super::super::StringView> {
+        let len = bytes.len();
+        if len > 7 {
+            return None;
+        }
+        let mut tmp = [0u8; 12];
+        tmp[0] = make_header(BASIC_PRIMITIVE, PRIM_BINARY);
+        tmp[1..5].copy_from_slice(&(len as u32).to_le_bytes());
+        tmp[5..5 + len].copy_from_slice(bytes);
+        let lo4 = u32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]);
+        let hi8 = u64::from_le_bytes([
+            tmp[4], tmp[5], tmp[6], tmp[7], tmp[8], tmp[9], tmp[10], tmp[11],
+        ]);
+        Some(super::super::super::StringView::from_inline_masked(
+            (5 + len) as u32,
+            lo4,
+            hi8,
+        ))
+    }
+
     #[inline]
     pub(super) fn write_container_len(out: &mut Vec<u8>, len: usize) {
         if len > 255 {

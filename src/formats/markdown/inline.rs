@@ -159,20 +159,11 @@ fn parse_inline_inner<'a>(
         None
     };
     let has_amp = memchr::memchr(b'&', input.as_bytes()).is_some();
-    let mut raw = tokenize(input, backticks, in_table_cell, has_amp);
-    let mut has_bracket = false;
-    let mut has_delim = false;
-    for (kind, _, _) in &raw {
-        match kind {
-            TokKind::OpenBracket { .. } | TokKind::CloseBracket => has_bracket = true,
-            TokKind::Delim { .. } => has_delim = true,
-            _ => {}
-        }
-    }
+    let (mut toks, has_bracket, has_delim) = tokenize(input, backticks, in_table_cell, has_amp);
     if !has_bracket && !has_delim {
-        let mut out = Vec::with_capacity(raw.len());
-        for (kind, _, _) in raw {
-            match kind {
+        let mut out = Vec::with_capacity(toks.len());
+        for tok in toks {
+            match tok.kind {
                 TokKind::Text(s) => out.push(InlineNode::Text(s)),
                 TokKind::Escaped(b) => {
                     out.push(InlineNode::Text(Cow::Owned(String::from(b as char))))
@@ -189,20 +180,6 @@ fn parse_inline_inner<'a>(
             }
         }
         return coalesce_text(out);
-    }
-
-    let mut toks: Vec<Tok<'a>> = Vec::with_capacity(raw.len());
-    for (i, (kind, start, end)) in raw.drain(..).enumerate() {
-        toks.push(Tok {
-            kind,
-            start,
-            end,
-            prev: if i == 0 { NONE } else { i - 1 },
-            next: i + 1,
-        });
-    }
-    if let Some(last) = toks.last_mut() {
-        last.next = NONE;
     }
 
     if has_bracket {
@@ -345,32 +322,35 @@ fn next_char(s: &str, idx: usize) -> Option<char> {
 }
 
 #[inline]
-fn push_text<'a>(tokens: &mut Vec<(TokKind<'a>, usize, usize)>, s: &'a str, start: usize) {
-    if s.is_empty() {
-        return;
+fn push_tok<'a>(tokens: &mut Vec<Tok<'a>>, kind: TokKind<'a>, start: usize, end: usize) {
+    let idx = tokens.len();
+    let prev = if idx == 0 { NONE } else { idx - 1 };
+    if idx > 0 {
+        tokens[idx - 1].next = idx;
     }
-    let end = start + s.len();
-    if let Some((TokKind::Text(prev), _, prev_end)) = tokens.last_mut()
-        && *prev_end == start
-        && matches!(prev, Cow::Borrowed(_))
-    {
-        // Keep a single zero-copy borrowed slice spanning adjacent plain text.
-        let _ = end;
-    }
-    tokens.push((TokKind::Text(Cow::Borrowed(s)), start, end));
+    tokens.push(Tok {
+        kind,
+        start,
+        end,
+        prev,
+        next: NONE,
+    });
 }
 
 #[inline]
-fn push_text_owned<'a>(
-    tokens: &mut Vec<(TokKind<'a>, usize, usize)>,
-    s: String,
-    start: usize,
-    end: usize,
-) {
+fn push_text<'a>(tokens: &mut Vec<Tok<'a>>, s: &'a str, start: usize) {
     if s.is_empty() {
         return;
     }
-    tokens.push((TokKind::Text(Cow::Owned(s)), start, end));
+    push_tok(tokens, TokKind::Text(Cow::Borrowed(s)), start, start + s.len());
+}
+
+#[inline]
+fn push_text_owned<'a>(tokens: &mut Vec<Tok<'a>>, s: String, start: usize, end: usize) {
+    if s.is_empty() {
+        return;
+    }
+    push_tok(tokens, TokKind::Text(Cow::Owned(s)), start, end);
 }
 
 fn normalize_code_span<'a>(raw: &'a str, unescape_pipes: bool) -> Cow<'a, str> {
@@ -500,9 +480,11 @@ fn tokenize<'a>(
     mut backticks: Option<BTreeMap<usize, VecDeque<usize>>>,
     in_table_cell: bool,
     has_amp: bool,
-) -> Vec<(TokKind<'a>, usize, usize)> {
+) -> (Vec<Tok<'a>>, bool, bool) {
     let bytes = input.as_bytes();
-    let mut tokens: Vec<(TokKind<'a>, usize, usize)> = Vec::new();
+    let mut tokens: Vec<Tok<'a>> = Vec::new();
+    let mut has_bracket = false;
+    let mut has_delim = false;
     let mut i = 0usize;
     let mut no_more_comment_end = false;
 
@@ -511,13 +493,13 @@ fn tokenize<'a>(
             b'\\' if i + 1 < bytes.len() => {
                 let nb = bytes[i + 1];
                 if nb == b'\n' {
-                    tokens.push((TokKind::Break, i, i + 2));
+                    push_tok(&mut tokens, TokKind::Break, i, i + 2);
                     i += 2;
                     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                         i += 1;
                     }
                 } else if is_ascii_punct(nb) {
-                    tokens.push((TokKind::Escaped(nb), i, i + 2));
+                    push_tok(&mut tokens, TokKind::Escaped(nb), i, i + 2);
                     i += 2;
                 } else {
                     push_text(&mut tokens, "\\", i);
@@ -534,7 +516,7 @@ fn tokenize<'a>(
                     && let Some(close) = find_closing_backtick(bt, run_len, i)
                 {
                     let body = normalize_code_span(&input[i..close], in_table_cell);
-                    tokens.push((TokKind::Code(body), start, close + run_len));
+                    push_tok(&mut tokens, TokKind::Code(body), start, close + run_len);
                     i = close + run_len;
                 } else {
                     push_text(&mut tokens, &input[start..i], start);
@@ -545,7 +527,7 @@ fn tokenize<'a>(
                     if let Some(rel) = find_subseq(&bytes[i + 4..], b"-->") {
                         let body = &input[i + 4..i + 4 + rel];
                         let end = i + 4 + rel + 3;
-                        tokens.push((TokKind::Comment(Cow::Borrowed(body)), i, end));
+                        push_tok(&mut tokens, TokKind::Comment(Cow::Borrowed(body)), i, end);
                         i = end;
                     } else {
                         no_more_comment_end = true;
@@ -553,14 +535,15 @@ fn tokenize<'a>(
                         i += 4;
                     }
                 } else if let Some((href, label, end)) = try_autolink(input, i) {
-                    tokens.push((
+                    push_tok(
+                        &mut tokens,
                         TokKind::Autolink {
                             href,
                             label: Cow::Borrowed(label),
                         },
                         i,
                         end,
-                    ));
+                    );
                     i = end;
                 } else {
                     push_text(&mut tokens, "<", i);
@@ -582,7 +565,13 @@ fn tokenize<'a>(
             }
             b'\n' => {
                 let mut is_hard = false;
-                if let Some((TokKind::Text(prev), pstart, pend)) = tokens.last_mut() {
+                if let Some(Tok {
+                    kind: TokKind::Text(prev),
+                    start: pstart,
+                    end: pend,
+                    ..
+                }) = tokens.last_mut()
+                {
                     let tlen = prev.trim_end_matches(' ').len();
                     let removed = prev.len() - tlen;
                     if removed >= 1 {
@@ -595,7 +584,7 @@ fn tokenize<'a>(
                     }
                 }
                 if is_hard {
-                    tokens.push((TokKind::Break, i, i + 1));
+                    push_tok(&mut tokens, TokKind::Break, i, i + 1);
                 } else {
                     push_text(&mut tokens, "\n", i);
                 }
@@ -629,7 +618,9 @@ fn tokenize<'a>(
                 } else {
                     (left_flanking, right_flanking)
                 };
-                tokens.push((
+                has_delim = true;
+                push_tok(
+                    &mut tokens,
                     TokKind::Delim {
                         ch,
                         orig_len: count,
@@ -639,7 +630,7 @@ fn tokenize<'a>(
                     },
                     start,
                     i,
-                ));
+                );
             }
             b'~' => {
                 let start = i;
@@ -650,7 +641,9 @@ fn tokenize<'a>(
                 if count == 1 || count == 2 {
                     let before = prev_char(input, start);
                     let after = next_char(input, i);
-                    tokens.push((
+                    has_delim = true;
+                    push_tok(
+                        &mut tokens,
                         TokKind::Delim {
                             ch: b'~',
                             orig_len: count,
@@ -660,35 +653,40 @@ fn tokenize<'a>(
                         },
                         start,
                         i,
-                    ));
+                    );
                 } else {
                     push_text(&mut tokens, &input[start..i], start);
                 }
             }
             b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'[' => {
-                tokens.push((
+                has_bracket = true;
+                push_tok(
+                    &mut tokens,
                     TokKind::OpenBracket {
                         is_image: true,
                         active: true,
                     },
                     i,
                     i + 2,
-                ));
+                );
                 i += 2;
             }
             b'[' => {
-                tokens.push((
+                has_bracket = true;
+                push_tok(
+                    &mut tokens,
                     TokKind::OpenBracket {
                         is_image: false,
                         active: true,
                     },
                     i,
                     i + 1,
-                ));
+                );
                 i += 1;
             }
             b']' => {
-                tokens.push((TokKind::CloseBracket, i, i + 1));
+                has_bracket = true;
+                push_tok(&mut tokens, TokKind::CloseBracket, i, i + 1);
                 i += 1;
             }
             _ => {
@@ -716,7 +714,7 @@ fn tokenize<'a>(
             }
         }
     }
-    tokens
+    (tokens, has_bracket, has_delim)
 }
 
 pub(crate) fn unescape_inline_cow<'a>(s: &'a str) -> Cow<'a, str> {
