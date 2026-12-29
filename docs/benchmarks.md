@@ -401,60 +401,71 @@ Every design makes trade-offs. Here is where peer tools are faster or a better f
 
    Eager typed decoding benchmarks are apples-to-apples (`#[derive(SturyModel)]` 3.93× vs `serde_yaml_ng`; `#[derive(SturyDecode)]` 1.29× vs `sonic-rs`). Callers that need every float parsed and every string unescaped into a mutable DOM up front (or already own a mutable buffer for `simd-json` in-place parsing) avoid per-access decode work with `yyjson` or `simd-json`.
 3. **Generic `serde::Deserialize` (`sonic-rs` vs `stury-serde-bridge`):** `#[derive(SturyDecode)]` beats `sonic-rs` on `typed_decode_logs` (`1.28 ms` vs `1.65 ms`, 1.29× faster). Going through the opt-in generic `serde` bridge (`stury-serde-bridge`, `1.73 ms`), `sonic-rs` (`1.65 ms`) is ~4.8% faster. Prefer `#[derive(SturyDecode)]` for hot Rust struct decoding.
-4. **Windows full-schema `parquet_read_50k` (`parquet-rs 60`) and CI log regex (`rg`):**
-   - On `windows-2025` CI (`x86_64-v4`), `parquet-rs 60` edges ahead of `stury` on full-schema `parquet_read_50k` (`2.86 ms` vs `2.94 ms`, `0.97×`), while `stury` leads on Linux x86-64 (`1.22×`), Linux ARM64 (`1.47×`), macOS CI (`2.03×`), Apple M5 Max (`2.14×`), and on Windows `container_full_scan_50k` (`stury-parquet` `1.94 ms` vs `parquet-rs 60` `2.26 ms`).
-   - On M5 Max (`1.35×`, `4.9 MiB` vs `5.4 MiB` RSS), Linux x86-64 CI (`1.11×`, `7.1 MiB` vs `9.2 MiB` RSS), and Windows CI (`5.04×`), `stury` leads `rg` on `log_5xx_regex_count`. On Linux ARM64 CI (`0.94×`, `2.91 ms` vs `2.74 ms`, lower RSS for `stury`: `6.0 MiB` vs `8.7 MiB`) and virtualized macOS CI (`0.75×`, `8.46 ms` vs `6.33 ms`), `rg` edges ahead; for recursive directory-wide plain-text grep, `rg` is built specifically for that job.
+4. **Platform-specific peer edges on CI runners (`parquet-rs 60`, `orc-rust`, `tpt-logfmt-parse`, `pulldown-cmark`, `prost-reflect`, `protoc`, `rg`):**
+   - On `windows-2025` CI (`x86_64-v4`), `parquet-rs 60` edges ahead on full-schema `parquet_read_50k` (`2.70 ms` vs `2.76 ms`, `0.98×`) and `prost-reflect` edges ahead on `protobuf_wire_4000` (`1.97 ms` vs `2.15 ms`, `0.92×`), while `stury` leads on Linux x86-64 (`1.19×` / `1.06×`), Linux ARM64 (`1.47×` / `1.96×`), macOS CI (`2.20×` / `1.31×`), Apple M5 Max (`2.14×`), and Windows `container_full_scan_50k` (`stury-parquet` `1.92 ms` vs `parquet-rs 60` `2.17 ms`). `arrow_ipc_read_50k` on Windows is a near-tie (`346.4 µs` vs `346.8 µs`, `1.00×`).
+   - Across all four CI runners, `orc-rust` leads `orc_scan_50k` (`0.63×–0.86×` vs `1.60×` on M5 Max), `pulldown-cmark` leads full-DOM `markdown_parse_500` (`0.65×–0.76×`; apples-to-apples streaming `markdown_stream_500` leads `1.19×–1.33×` on every runner), and `tpt-logfmt-parse` leads `logfmt_table_20k` (`0.71×–0.96×` vs `1.18×` on M5 Max; `stury-stream` beats `tpt-logfmt-parse` on Linux x86-64 `3.70 ms` vs `3.76 ms` and macOS CI `3.17 ms` vs `3.43 ms`).
+   - On `protobuf_decode_4000`, `protoc` leads on Linux x86-64 (`0.84×`) and Linux ARM64 (`0.91×`), while `stury` leads on macOS CI (`1.73×`), Windows CI (`2.35×`), and Apple M5 Max (`5.51×`).
+   - On M5 Max (`1.35×`, `4.9 MiB` vs `5.4 MiB` RSS), Linux x86-64 CI (`1.07×`, `10.6 MiB` vs `10.6 MiB` RSS), macOS CI (`1.14×`, `3.8 MiB` vs `4.1 MiB` RSS), and Windows CI (`4.70×`), `stury` leads `rg` on `log_5xx_regex_count`; on Linux ARM64 CI (`0.92×`, `2.70 ms` vs `2.47 ms`, `9.6 MiB` RSS each), `rg` edges ahead. For recursive directory-wide plain-text grep, `rg` is built specifically for that job.
+   - The virtualized `macos-15` CI runner exhibited wide variance on `dom_build_twitter` (`362.5 µs`, min `179.0 µs`–p95 `408.0 µs` vs `yyjson` `327.0 µs`, `0.90×`) and `dom_build_canada` (`5.00 ms`, min `3.00 ms`–p95 `5.64 ms` vs `yyjson` `2.74 ms`, `0.55×`); on Linux x86-64, Linux ARM64, Windows x86-64, and quiet Apple M5 Max, `stury` leads all peers on both workloads.
 5. **Concurrent multi-writer OLTP (`sqlite`, PostgreSQL):** `.dbsty/` is a single-writer local filestore built for analytics, batch ingest, point lookups (`26.2 µs` vs `109.0 µs`, `4.16×` vs single-tx `sqlite3-wal` on M5 Max), and BM25F search. Applications that need concurrent multi-writer OLTP transactions or networked database features should use SQLite or PostgreSQL.
 
 ---
 
 ## Cross-platform benchmarks (4 CI platforms)
 
-Measured by [`.github/workflows/bench-peer.yml`](../.github/workflows/bench-peer.yml) across all four GitHub Actions runners (`ubuntu-24.04` x86-64 v3, `ubuntu-24.04-arm` ARM64 NEON, `macos-15` ARM64 NEON, `windows-2025` x86-64 v4) with output parity verified (installed CLI peers vary by OS runner):
+Measured by [`.github/workflows/bench-peer.yml`](../.github/workflows/bench-peer.yml) across all four GitHub Actions runners (`ubuntu-24.04` x86-64 v3, `ubuntu-24.04-arm` ARM64 NEON, `macos-15` ARM64 NEON, `windows-2025` x86-64 v4) with `100%` `ok` output parity across all 416 cases (73 library + 31 CLI × 4 platforms; installed CLI peers vary by OS runner):
 
-- **Library:** `stury` leads every peer comparison on Linux x86-64, Linux ARM64, and macOS ARM64; on Windows x86-64, `parquet_read_50k` is a near-tie (`0.97×`) against `parquet-rs 60`.
-- **CLI:** `stury` leads every installed peer comparison on Linux x86-64 and Windows x86-64; `log_5xx_regex_count` vs `rg` is `0.94×` on Linux ARM64 (lower RSS: `6.0 MiB` vs `8.7 MiB`) and `0.75×` on virtualized macOS CI.
+- **Library:** `stury` leads most peer comparisons across all four platforms, including apples-to-apples streaming `markdown_stream_500` (`1.19×–1.33×`), `avro_scan_50k` (`2.61×–3.98×`), `sqlite_scan_50k` (`2.99×–7.63×`), and `textproto_parse_1500` (`2.26×–3.24×`). Peer edges are `orc_scan_50k` vs `orc-rust` (`0.63×–0.86×`), `logfmt_table_20k` vs `tpt-logfmt-parse` (`0.71×–0.96×`), full-DOM `markdown_parse_500` vs streaming `pulldown-cmark` (`0.65×–0.76×`), Windows `parquet_read_50k` (`0.98×`) and `protobuf_wire_4000` (`0.92×`), and noisy `macos-15` CI medians on `dom_build_twitter` (`0.90×`, min `179.0 µs`–p95 `408.0 µs`) and `dom_build_canada` (`0.55×`, min `3.00 ms`–p95 `5.64 ms`).
+- **CLI:** `stury` leads every installed peer comparison on macOS ARM64 and Windows x86-64 (including `markdown_to_html_500` `22.44×–96.70×` vs `pandoc` and `sqlite_groupby_50k` `2.83×–4.36×` vs `sqlite3`). Peer edges are `protobuf_decode_4000` vs `protoc` on Linux x86-64 (`0.84×`) and Linux ARM64 (`0.91×`), and `log_5xx_regex_count` vs `rg` on Linux ARM64 (`0.92×`).
 
 ### Cross-platform library scorecard (stury median and speedup vs fastest external peer)
 
 | Case | Linux x86-64 (v3) | Linux ARM64 (NEON) | macOS ARM64 (CI) | Windows x86-64 (v4) |
 | --- | --- | --- | --- | --- |
-| `validate_logs` | **643.5 µs** (1.71× `yyjson`) | **597.8 µs** (1.75× `yyjson`) | **1.10 ms** (2.37× `yyjson`) | **459.5 µs** (2.19× `sonic-rs`) |
-| `dom_build_logs` | **824.5 µs** (1.42× `yyjson`) | **779.8 µs** (1.34× `yyjson`) | **2.53 ms** (1.35× `yyjson`) | **1.19 ms** (1.39× `yyjson`) |
-| `validate_twitter` | **160.2 µs** (1.94× `yyjson`) | **176.9 µs** (1.41× `yyjson`) | **289.4 µs** (2.02× `yyjson`) | **102.8 µs** (1.35× `yyjson`) |
-| `dom_build_twitter` | **200.3 µs** (1.54× `yyjson`) | **208.6 µs** (1.17× `yyjson`) | **161.4 µs** (3.52× `yyjson`) | **154.1 µs** (1.16× `yyjson`) |
-| `validate_citm_catalog` | **339.2 µs** (2.06× `yyjson`) | **364.4 µs** (1.72× `yyjson`) | **616.2 µs** (1.42× `sonic-rs`) | **231.7 µs** (3.36× `serde_json`) |
-| `dom_build_citm_catalog` | **474.1 µs** (1.48× `yyjson`) | **455.4 µs** (1.37× `yyjson`) | **758.6 µs** (2.58× `simd-json`) | **478.3 µs** (1.79× `yyjson`) |
-| `validate_canada` | **597.6 µs** (2.61× `sonic-rs`) | **571.6 µs** (2.98× `serde_json`) | **397.0 µs** (6.52× `sonic-rs`) | **284.5 µs** (3.21× `serde_json`) |
-| `dom_build_canada` | **1.10 ms** (2.39× `yyjson`) | **1.14 ms** (1.64× `yyjson`) | **1.43 ms** (1.65× `yyjson`) | **1.51 ms** (1.59× `yyjson`) |
-| `typed_decode_logs` | **3.15 ms** (1.39× `sonic-rs`) | **2.89 ms** (1.35× `sonic-rs`) | **2.72 ms** (1.60× `serde_json`) | **3.84 ms** (1.17× `sonic-rs`) |
-| `ndjson_validate_20k` | **420.4 µs** (9.44× `serde_json`) | **252.5 µs** (16.63× `serde_json`) | **592.0 µs** (8.48× `serde_json`) | **272.6 µs** (11.08× `serde_json`) |
-| `ndjson_columnar_sum` | **4.23 ms** (1.27× `sonic-rs`) | **3.96 ms** (1.29× `sonic-rs`) | **3.48 ms** (1.53× `sonic-rs`) | **2.24 ms** (1.57× `sonic-rs`) |
-| `csv_scan_50k` | **1.23 ms** (5.18× `csv`) | **1.27 ms** (3.93× `csv`) | **1.36 ms** (3.71× `csv`) | **803.5 µs** (6.39× `csv`) |
-| `tsv_scan_50k` | **1.21 ms** (5.28× `csv`) | **1.23 ms** (4.01× `csv`) | **1.13 ms** (4.31× `csv`) | **1.06 ms** (4.37× `csv`) |
-| `parquet_read_50k` | **2.82 ms** (1.22× `parquet-rs`) | **1.85 ms** (1.47× `parquet-rs`) | **2.04 ms** (2.03× `parquet-rs`) | **2.94 ms** (0.97× `parquet-rs`) |
-| `arrow_ipc_read_50k` | **472.3 µs** (1.36× `arrow-ipc`) | **483.2 µs** (1.50× `arrow-ipc`) | **426.2 µs** (1.38× `arrow-ipc`) | **346.9 µs** (1.15× `arrow-ipc`) |
-| `parquet_nested_read_10k` | **689.0 µs** (1.45× `parquet-rs`) | **520.4 µs** (1.63× `parquet-rs`) | **424.2 µs** (2.25× `parquet-rs`) | **487.2 µs** (1.43× `parquet-rs`) |
-| `parquet_nested_write_10k` | **800.7 µs** (3.25× `parquet-rs`) | **892.7 µs** (2.32× `parquet-rs`) | **877.6 µs** (2.93× `parquet-rs`) | **471.8 µs** (3.89× `parquet-rs`) |
-| `yaml_parse_1500` | **476.1 µs** (13.83× `saphyr`) | **387.8 µs** (17.59× `saphyr`) | **353.7 µs** (13.94× `saphyr`) | **226.2 µs** (18.98× `saphyr`) |
-| `toml_parse_1500` | **386.4 µs** (16.97× `toml`) | **312.3 µs** (19.76× `toml`) | **333.4 µs** (14.82× `toml`) | **202.0 µs** (27.84× `toml`) |
-| `xml_parse_6000` | **1.21 ms** (1.95× `quick-xml`) | **1.07 ms** (1.87× `quick-xml`) | **978.6 µs** (1.94× `quick-xml`) | **1.06 ms** (1.15× `quick-xml`) |
-| `html_rewrite_stream_500` | **766.9 µs** (1.31× `lol_html`) | **606.4 µs** (1.53× `lol_html`) | **574.4 µs** (1.45× `lol_html`) | **437.4 µs** (1.84× `lol_html`) |
-| `typed_model_yaml_1500` | **1.44 ms** (4.57× `serde_yaml_ng`) | **1.24 ms** (4.98× `serde_yaml_ng`) | **1.25 ms** (4.27× `serde_yaml_ng`) | **1.14 ms** (5.31× `serde_yaml_ng`) |
-| `cbor_decode_4000` | **783.6 µs** (11.97× `ciborium`) | **632.0 µs** (15.46× `ciborium`) | **698.2 µs** (6.97× `ciborium`) | **751.4 µs** (21.22× `ciborium`) |
-| `msgpack_decode_4000` | **642.8 µs** (7.68× `rmp-serde`) | **538.4 µs** (9.45× `rmp-serde`) | **514.1 µs** (7.02× `rmp-serde`) | **826.1 µs** (4.19× `rmp-serde`) |
-| `xlsx_read_4000` | **3.74 ms** (3.88× `calamine`) | **3.09 ms** (4.19× `calamine`) | **3.47 ms** (2.94× `calamine`) | **2.24 ms** (4.15× `calamine`) |
-| `ods_read_4000` | **7.70 ms** (2.07× `calamine`) | **7.08 ms** (1.97× `calamine`) | **6.74 ms** (1.81× `calamine`) | **5.63 ms** (1.72× `calamine`) |
-| `log_extract_35k` | **6.17 ms** (2.14× `regex`) | **4.96 ms** (2.52× `regex`) | **5.35 ms** (2.25× `regex`) | **5.62 ms** (1.79× `regex`) |
-| `schema_tier1_4000` | **2.35 ms** (1.55× `jsonschema`) | **2.03 ms** (1.66× `jsonschema`) | **1.52 ms** (2.04× `jsonschema`) | **1.38 ms** (2.25× `jsonschema`) |
-| `schema_tier2_4000` | **3.29 ms** (1.25× `jsonschema`) | **2.72 ms** (1.41× `jsonschema`) | **2.09 ms** (1.61× `jsonschema`) | **1.92 ms** (1.80× `jsonschema`) |
-| `schema_validate_draft06` | **2.45 ms** (1.87× `jsonschema`) | **2.06 ms** (1.90× `jsonschema`) | **1.49 ms** (2.53× `jsonschema`) | **1.41 ms** (2.76× `jsonschema`) |
-| `container_full_scan_50k` | **1.71 ms** (2.01× `parquet-rs`) | **1.46 ms** (1.86× `parquet-rs`) | **2.44 ms** (1.76× `parquet-rs`) | **2.16 ms** (1.05× `parquet-rs`) |
-| `container_selective_prune` | **66.7 µs** (12.40× `parquet-rs`) | **53.1 µs** (12.95× `parquet-rs`) | **63.9 µs** (12.12× `parquet-rs`) | **40.1 µs** (14.77× `parquet-rs`) |
-| `db_batch_insert_5k` | **4.68 ms** (1.73× `sqlite3-wal`) | **4.69 ms** (3.77× `sqlite3-wal`) | **5.84 ms** (1.16× `sqlite3-wal`) | **8.19 ms** (8.76× `sqlite3-wal`) |
-| `db_point_lookup_1000` | **78.9 µs** (3.26× `sqlite3-wal`) | **61.8 µs** (3.70× `sqlite3-wal`) | **56.5 µs** (3.85× `sqlite3-wal`) | **84.6 µs** (1.81× `sqlite3-wal`) |
-| `db_sql_scan_sum_5k` | **113.9 µs** (1.84× `sqlite3-wal`) | **125.0 µs** (1.58× `sqlite3-wal`) | **90.6 µs** (1.96× `sqlite3-wal`) | **75.8 µs** (1.66× `sqlite3-wal`) |
-| `db_fts_search_5k` | **93.0 µs** (2.10× `sqlite3-fts5`) | **92.5 µs** (1.89× `sqlite3-fts5`) | **61.2 µs** (2.23× `sqlite3-fts5`) | **54.9 µs** (2.29× `sqlite3-fts5`) |
+| `validate_logs` | **654.9 µs** (1.73× `yyjson`) | **600.8 µs** (1.75× `yyjson`) | **628.7 µs** (2.53× `yyjson`) | **457.7 µs** (2.09× `sonic-rs`) |
+| `dom_build_logs` | **824.6 µs** (1.37× `yyjson`) | **768.1 µs** (1.37× `yyjson`) | **1.32 ms** (1.52× `sonic-rs`) | **1.11 ms** (1.18× `yyjson`) |
+| `validate_twitter` | **162.1 µs** (1.81× `yyjson`) | **176.0 µs** (1.39× `yyjson`) | **181.8 µs** (2.44× `sonic-rs`) | **101.6 µs** (1.28× `yyjson`) |
+| `dom_build_twitter` | **220.4 µs** (1.36× `yyjson`) | **209.9 µs** (1.16× `yyjson`) | **362.5 µs** (0.90× `yyjson`) | **141.9 µs** (1.18× `yyjson`) |
+| `validate_citm_catalog` | **336.6 µs** (2.07× `yyjson`) | **366.5 µs** (1.71× `yyjson`) | **287.0 µs** (2.36× `yyjson`) | **224.9 µs** (3.28× `serde_json`) |
+| `dom_build_citm_catalog` | **478.3 µs** (1.43× `yyjson`) | **461.4 µs** (1.35× `yyjson`) | **474.7 µs** (1.42× `yyjson`) | **445.0 µs** (1.80× `yyjson`) |
+| `validate_canada` | **576.4 µs** (2.69× `sonic-rs`) | **573.9 µs** (2.85× `serde_json`) | **379.3 µs** (5.42× `sonic-rs`) | **274.4 µs** (3.21× `serde_json`) |
+| `dom_build_canada` | **1.09 ms** (2.44× `yyjson`) | **1.14 ms** (1.63× `yyjson`) | **5.00 ms** (0.55× `yyjson`) | **1.40 ms** (1.64× `yyjson`) |
+| `typed_decode_logs` | **3.15 ms** (1.36× `sonic-rs`) | **2.93 ms** (1.33× `sonic-rs`) | **2.47 ms** (1.28× `sonic-rs`) | **3.56 ms** (1.21× `sonic-rs`) |
+| `ndjson_validate_20k` | **461.9 µs** (8.76× `serde_json`) | **253.4 µs** (16.42× `serde_json`) | **607.9 µs** (7.78× `serde_json`) | **355.6 µs** (8.24× `serde_json`) |
+| `ndjson_columnar_sum` | **4.45 ms** (1.25× `sonic-rs`) | **3.95 ms** (1.30× `sonic-rs`) | **2.95 ms** (1.80× `sonic-rs`) | **2.19 ms** (1.58× `sonic-rs`) |
+| `csv_scan_50k` | **1.22 ms** (5.40× `csv`) | **1.27 ms** (3.99× `csv`) | **1.36 ms** (3.64× `csv`) | **794.3 µs** (5.74× `csv`) |
+| `tsv_scan_50k` | **1.20 ms** (5.47× `csv`) | **1.25 ms** (4.02× `csv`) | **1.34 ms** (3.68× `csv`) | **754.5 µs** (5.88× `csv`) |
+| `parquet_read_50k` | **2.93 ms** (1.19× `parquet-rs`) | **1.84 ms** (1.47× `parquet-rs`) | **1.90 ms** (2.20× `parquet-rs`) | **2.76 ms** (0.98× `parquet-rs`) |
+| `arrow_ipc_read_50k` | **495.6 µs** (1.25× `arrow-ipc`) | **482.4 µs** (1.52× `arrow-ipc`) | **436.7 µs** (1.35× `arrow-ipc`) | **346.4 µs** (1.00× `arrow-ipc`) |
+| `parquet_nested_read_10k` | **705.0 µs** (1.41× `parquet-rs`) | **518.0 µs** (1.63× `parquet-rs`) | **550.6 µs** (1.69× `parquet-rs`) | **494.1 µs** (1.37× `parquet-rs`) |
+| `parquet_nested_write_10k` | **841.9 µs** (2.99× `parquet-rs`) | **940.3 µs** (2.20× `parquet-rs`) | **792.5 µs** (2.69× `parquet-rs`) | **487.4 µs** (3.68× `parquet-rs`) |
+| `avro_scan_50k` | **5.59 ms** (3.23× `apache-avro`) | **4.64 ms** (3.98× `apache-avro`) | **5.48 ms** (2.61× `apache-avro`) | **3.83 ms** (3.89× `apache-avro`) |
+| `orc_scan_50k` | **376.1 µs** (0.71× `orc-rust`) | **288.8 µs** (0.86× `orc-rust`) | **321.6 µs** (0.63× `orc-rust`) | **202.0 µs** (0.82× `orc-rust`) |
+| `sqlite_scan_50k` | **1.54 ms** (3.44× `rusqlite`) | **702.2 µs** (7.63× `rusqlite`) | **1.54 ms** (2.99× `rusqlite`) | **851.3 µs** (4.83× `rusqlite`) |
+| `logfmt_table_20k` | **4.44 ms** (0.85× `tpt-logfmt-parse`) | **4.36 ms** (0.72× `tpt-logfmt-parse`) | **3.56 ms** (0.96× `tpt-logfmt-parse`) | **2.90 ms** (0.71× `tpt-logfmt-parse`) |
+| `yaml_parse_1500` | **461.8 µs** (15.73× `saphyr`) | **385.7 µs** (17.69× `saphyr`) | **352.9 µs** (13.40× `saphyr`) | **222.0 µs** (19.55× `saphyr`) |
+| `toml_parse_1500` | **343.9 µs** (18.75× `toml`) | **318.0 µs** (19.22× `toml`) | **352.9 µs** (14.41× `toml`) | **219.3 µs** (25.63× `toml`) |
+| `xml_parse_6000` | **1.35 ms** (1.77× `quick-xml`) | **1.15 ms** (1.72× `quick-xml`) | **1.05 ms** (1.74× `quick-xml`) | **1.10 ms** (1.13× `quick-xml`) |
+| `html_rewrite_stream_500` | **790.5 µs** (1.25× `lol_html`) | **617.4 µs** (1.53× `lol_html`) | **694.0 µs** (1.30× `lol_html`) | **442.3 µs** (1.84× `lol_html`) |
+| `typed_model_yaml_1500` | **1.44 ms** (4.65× `serde_yaml_ng`) | **1.26 ms** (4.95× `serde_yaml_ng`) | **1.31 ms** (4.18× `serde_yaml_ng`) | **1.06 ms** (5.64× `serde_yaml_ng`) |
+| `markdown_parse_500` | **759.2 µs** (0.67× `pulldown-cmark`) | **579.5 µs** (0.76× `pulldown-cmark`) | **446.4 µs** (0.69× `pulldown-cmark`) | **441.9 µs** (0.65× `pulldown-cmark`) |
+| `markdown_stream_500` | **426.0 µs** (1.20× `pulldown-cmark`) | **330.3 µs** (1.33× `pulldown-cmark`) | **258.3 µs** (1.19× `pulldown-cmark`) | **238.6 µs** (1.22× `pulldown-cmark`) |
+| `textproto_parse_1500` | **918.6 µs** (2.56× `prost-reflect`) | **796.0 µs** (2.81× `prost-reflect`) | **772.9 µs** (2.26× `prost-reflect`) | **579.1 µs** (3.24× `prost-reflect`) |
+| `cbor_decode_4000` | **813.9 µs** (11.85× `ciborium`) | **605.1 µs** (15.80× `ciborium`) | **687.0 µs** (7.09× `ciborium`) | **711.8 µs** (19.34× `ciborium`) |
+| `msgpack_decode_4000` | **614.9 µs** (8.29× `rmp-serde`) | **520.1 µs** (9.57× `rmp-serde`) | **524.0 µs** (6.66× `rmp-serde`) | **776.9 µs** (4.37× `rmp-serde`) |
+| `xlsx_read_4000` | **3.09 ms** (4.59× `calamine`) | **2.87 ms** (4.50× `calamine`) | **2.58 ms** (3.90× `calamine`) | **1.83 ms** (4.68× `calamine`) |
+| `ods_read_4000` | **6.63 ms** (2.34× `calamine`) | **6.38 ms** (2.20× `calamine`) | **6.29 ms** (1.87× `calamine`) | **4.85 ms** (1.95× `calamine`) |
+| `protobuf_wire_4000` | **2.41 ms** (1.06× `prost-reflect`) | **1.67 ms** (1.96× `prost-reflect`) | **1.59 ms** (1.31× `prost-reflect`) | **2.15 ms** (0.92× `prost-reflect`) |
+| `log_extract_35k` | **6.13 ms** (2.11× `regex`) | **4.92 ms** (2.54× `regex`) | **5.21 ms** (2.29× `regex`) | **5.65 ms** (1.70× `regex`) |
+| `schema_tier1_4000` | **2.47 ms** (1.49× `jsonschema`) | **2.11 ms** (1.58× `jsonschema`) | **1.52 ms** (2.01× `jsonschema`) | **1.30 ms** (2.30× `jsonschema`) |
+| `schema_tier2_4000` | **3.37 ms** (1.30× `jsonschema`) | **2.87 ms** (1.32× `jsonschema`) | **2.02 ms** (1.63× `jsonschema`) | **1.79 ms** (1.79× `jsonschema`) |
+| `schema_validate_draft06` | **2.65 ms** (1.74× `jsonschema`) | **2.19 ms** (1.82× `jsonschema`) | **1.55 ms** (2.40× `jsonschema`) | **1.33 ms** (2.78× `jsonschema`) |
+| `container_full_scan_50k` | **2.00 ms** (1.73× `parquet-rs`) | **1.54 ms** (1.74× `parquet-rs`) | **1.76 ms** (2.18× `parquet-rs`) | **1.70 ms** (1.27× `parquet-rs`) |
+| `container_selective_prune` | **67.5 µs** (12.75× `parquet-rs`) | **52.1 µs** (13.44× `parquet-rs`) | **57.3 µs** (12.76× `parquet-rs`) | **38.8 µs** (14.18× `parquet-rs`) |
+| `db_batch_insert_5k` | **4.91 ms** (1.67× `sqlite3-wal`) | **4.56 ms** (2.24× `sqlite3-wal`) | **6.79 ms** (1.15× `sqlite3-wal`) | **6.83 ms** (8.89× `sqlite3-wal`) |
+| `db_point_lookup_1000` | **82.0 µs** (3.25× `sqlite3-wal`) | **60.8 µs** (3.72× `sqlite3-wal`) | **56.7 µs** (3.65× `sqlite3-wal`) | **77.3 µs** (1.95× `sqlite3-wal`) |
+| `db_sql_scan_sum_5k` | **118.5 µs** (1.85× `sqlite3-wal`) | **127.0 µs** (1.54× `sqlite3-wal`) | **91.8 µs** (1.83× `sqlite3-wal`) | **79.9 µs** (1.55× `sqlite3-wal`) |
+| `db_fts_search_5k` | **98.1 µs** (2.04× `sqlite3-fts5`) | **93.3 µs** (1.83× `sqlite3-fts5`) | **59.2 µs** (2.26× `sqlite3-fts5`) | **54.5 µs** (2.26× `sqlite3-fts5`) |
 
 ### Cross-platform CLI scorecard (stury median and speedup vs fastest installed peer)
 
@@ -462,25 +473,28 @@ Measured by [`.github/workflows/bench-peer.yml`](../.github/workflows/bench-peer
 
 | Case | Linux x86-64 | Linux ARM64 | macOS ARM64 (CI) | Windows x86-64 |
 | --- | --- | --- | --- | --- |
-| `json_filter_count` | **6.39 ms** (6.55× `jq`) | **6.08 ms** (6.61× `jq`) | **8.23 ms** (4.89× `jaq`) | **8.80 ms** (10.50× `jq`) |
-| `json_extract_field` | **5.53 ms** (6.87× `jq`) | **4.80 ms** (7.53× `jq`) | **12.23 ms** (4.15× `jaq`) | **7.94 ms** (10.21× `jq`) |
-| `ndjson_filter_sum` | **4.72 ms** (11.28× `jq`) | **4.00 ms** (12.82× `jq`) | **9.71 ms** (5.62× `jaq`) | **8.47 ms** (13.78× `jq`) |
-| `csv_count_50k` | **5.44 ms** (14.64× `mlr`) | **5.33 ms** (11.54× `mlr`) | **8.20 ms** (4.92× `qsv`) | **8.22 ms** |
-| `csv_groupby_sum_50k` | **6.28 ms** (13.46× `duckdb`) | **6.19 ms** (11.41× `mlr`) | **17.20 ms** (6.20× `mlr`) | **9.54 ms** |
-| `csv_groupby_sum_500k` | **19.63 ms** (7.39× `duckdb`) | **12.39 ms** (9.83× `duckdb`) | **39.86 ms** (4.47× `duckdb`) | **23.98 ms** |
-| `tsv_filter_count_50k` | **5.73 ms** (13.35× `duckdb`) | **5.77 ms** (13.03× `duckdb`) | **10.19 ms** (8.95× `duckdb`) | **9.26 ms** |
-| `parquet_groupby_sum_50k` | **3.16 ms** (13.50× `duckdb`) | **3.15 ms** (13.31× `duckdb`) | **8.01 ms** (6.39× `duckdb`) | **5.76 ms** |
-| `parquet_groupby_sum_500k` | **6.41 ms** (7.18× `duckdb`) | **5.37 ms** (8.35× `duckdb`) | **13.66 ms** (4.23× `duckdb`) | **8.55 ms** |
-| `parquet_join_dim` | **3.87 ms** (12.72× `duckdb`) | **3.90 ms** (12.78× `duckdb`) | **7.00 ms** (8.83× `duckdb`) | **6.66 ms** |
-| `parquet_join_500k` | **8.58 ms** (5.94× `duckdb`) | **6.40 ms** (7.63× `duckdb`) | **10.65 ms** (5.96× `duckdb`) | **10.32 ms** |
-| `parquet_window_top10` | **10.02 ms** (4.45× `duckdb`) | **8.42 ms** (5.41× `duckdb`) | **25.28 ms** (2.70× `duckdb`) | **10.76 ms** |
-| `parquet_nested_query` | **3.10 ms** (13.10× `duckdb`) | **3.27 ms** (12.49× `duckdb`) | **4.78 ms** (10.56× `duckdb`) | **6.06 ms** |
-| `yaml_query_count` | **2.89 ms** (12.54× `yq`) | **3.08 ms** (10.45× `yq`) | **5.87 ms** (6.13× `yq`) | **6.81 ms** (9.60× `yq`) |
-| `toml_validate_1500` | **1.89 ms** | **2.01 ms** | **7.47 ms** (5.83× `taplo`) | **4.84 ms** |
-| `toml_extract_scalar` | **2.77 ms** (2,888× `yq`) | **2.78 ms** (4,110× `yq`) | **7.56 ms** (3.28× `dasel`) | **7.08 ms** (1,018× `yq`) |
-| `xml_xpath_count_6000` | **4.50 ms** (3.03× `xmllint`) | **4.34 ms** (2.98× `xmllint`) | **8.97 ms** (2.17× `xmllint`) | **6.64 ms** (2.63× `xmllint`) |
-| `html_css_titles_3000` | **6.94 ms** | **6.48 ms** | **10.82 ms** (4.07× `htmlq`) | **8.12 ms** |
-| `log_5xx_regex_count` | **2.32 ms** (1.11× `rg`) | **2.91 ms** (0.94× `rg`) | **8.46 ms** (0.75× `rg`) | **6.58 ms** (5.04× `rg`) |
-| `edit_yaml_scalar` | **2.91 ms** (7.06× `yq`) | **2.98 ms** (5.62× `yq`) | **6.80 ms** (5.66× `yq`) | **6.23 ms** (7.54× `yq`) |
-| `edit_json_scalar` | **1.35 ms** (2.73× `jq`) | **1.70 ms** (2.03× `jq`) | **5.71 ms** (2.02× `jq`) | **5.07 ms** (14.34× `jq`) |
-| `db_cli_sql_sum_5k` | **1.82 ms** (1.32× `sqlite3`) | **2.27 ms** (1.13× `sqlite3`) | **7.09 ms** (3.23× `sqlite3`) | **5.36 ms** (5.52× `sqlite3`) |
+| `json_filter_count` | **6.97 ms** (6.52× `jq`) | **5.97 ms** (6.60× `jq`) | **11.44 ms** (3.21× `jaq`) | **8.62 ms** (10.23× `jq`) |
+| `json_extract_field` | **5.70 ms** (7.09× `jq`) | **4.59 ms** (7.67× `jq`) | **11.96 ms** (2.14× `jaq`) | **8.00 ms** (9.67× `jq`) |
+| `ndjson_filter_sum` | **5.02 ms** (10.80× `jq`) | **4.12 ms** (12.43× `jq`) | **6.82 ms** (5.37× `jaq`) | **8.63 ms** (13.10× `jq`) |
+| `csv_count_50k` | **5.92 ms** (12.37× `mlr`) | **5.29 ms** (11.40× `mlr`) | **7.81 ms** (4.94× `qsv`) | **8.67 ms** |
+| `csv_groupby_sum_50k` | **6.82 ms** (12.93× `duckdb`) | **6.12 ms** (11.26× `mlr`) | **13.40 ms** (6.67× `mlr`) | **10.70 ms** |
+| `parquet_groupby_sum_50k` | **3.54 ms** (12.89× `duckdb`) | **3.32 ms** (11.69× `duckdb`) | **8.64 ms** (5.05× `duckdb`) | **6.66 ms** |
+| `parquet_join_dim` | **4.18 ms** (12.53× `duckdb`) | **4.05 ms** (11.16× `duckdb`) | **8.23 ms** (6.78× `duckdb`) | **7.98 ms** |
+| `parquet_window_top10` | **10.29 ms** (4.66× `duckdb`) | **8.19 ms** (5.06× `duckdb`) | **17.46 ms** (2.84× `duckdb`) | **11.37 ms** |
+| `tsv_filter_count_50k` | **6.01 ms** (13.11× `duckdb`) | **5.63 ms** (12.72× `duckdb`) | **10.96 ms** (7.83× `duckdb`) | **8.75 ms** |
+| `csv_groupby_sum_500k` | **19.98 ms** (7.43× `duckdb`) | **12.48 ms** (9.45× `duckdb`) | **22.10 ms** (6.55× `duckdb`) | **22.63 ms** |
+| `parquet_groupby_sum_500k` | **6.74 ms** (7.26× `duckdb`) | **5.52 ms** (7.48× `duckdb`) | **9.73 ms** (4.87× `duckdb`) | **8.02 ms** |
+| `parquet_join_500k` | **8.61 ms** (6.23× `duckdb`) | **6.86 ms** (6.56× `duckdb`) | **10.80 ms** (5.19× `duckdb`) | **9.32 ms** |
+| `parquet_nested_query` | **3.32 ms** (12.74× `duckdb`) | **3.36 ms** (11.24× `duckdb`) | **5.46 ms** (8.08× `duckdb`) | **5.61 ms** |
+| `sqlite_groupby_50k` | **7.35 ms** (2.83× `sqlite3`) | **5.02 ms** (3.48× `sqlite3`) | **12.53 ms** (3.74× `sqlite3`) | **10.46 ms** (4.36× `sqlite3`) |
+| `yaml_query_count` | **3.13 ms** (12.38× `yq`) | **3.03 ms** (10.07× `yq`) | **5.88 ms** (8.27× `yq`) | **7.06 ms** (10.40× `yq`) |
+| `toml_validate_1500` | **2.03 ms** | **1.99 ms** | **7.46 ms** (5.97× `taplo`) | **4.95 ms** |
+| `toml_extract_scalar` | **3.08 ms** (2,852× `yq`) | **2.84 ms** (3,676× `yq`) | **4.91 ms** (4.26× `dasel`) | **7.78 ms** (882× `yq`) |
+| `xml_xpath_count_6000` | **4.71 ms** (3.04× `xmllint`) | **4.27 ms** (2.89× `xmllint`) | **6.32 ms** (2.36× `xmllint`) | **7.59 ms** (2.57× `xmllint`) |
+| `html_css_titles_3000` | **6.88 ms** | **6.28 ms** | **9.59 ms** (3.50× `htmlq`) | **8.54 ms** |
+| `markdown_to_html_500` | **3.98 ms** (91.79× `pandoc`) | **3.68 ms** (96.70× `pandoc`) | **6.18 ms** (54.71× `pandoc`) | **7.23 ms** (22.44× `pandoc`) |
+| `protobuf_decode_4000` | **16.38 ms** (0.84× `protoc`) | **14.04 ms** (0.91× `protoc`) | **26.24 ms** (1.73× `protoc`) | **17.66 ms** (2.35× `protoc`) |
+| `log_5xx_regex_count` | **2.54 ms** (1.07× `rg`) | **2.70 ms** (0.92× `rg`) | **5.02 ms** (1.14× `rg`) | **7.15 ms** (4.70× `rg`) |
+| `edit_yaml_scalar` | **3.24 ms** (6.56× `yq`) | **2.93 ms** (5.44× `yq`) | **5.37 ms** (5.61× `yq`) | **6.95 ms** (7.33× `yq`) |
+| `edit_json_scalar` | **1.46 ms** (2.57× `jq`) | **1.57 ms** (2.08× `jq`) | **7.20 ms** (1.28× `jq`) | **6.01 ms** (12.10× `jq`) |
+| `db_cli_sql_sum_5k` | **2.37 ms** (1.21× `sqlite3`) | **2.29 ms** (1.04× `sqlite3`) | **4.52 ms** (4.29× `sqlite3`) | **7.18 ms** (4.96× `sqlite3`) |
