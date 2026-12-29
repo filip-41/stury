@@ -3,8 +3,9 @@
 Free-threaded (`abi3-py39`, `cp314t`) PyO3 bindings for [`stury`](https://github.com/filip-41/stury): multi-format querying, lossless config editing, schema validation, experimental `.dbsty/` storage, and zero-copy Apache Arrow PyCapsule interop.
 
 - **No runtime dependencies:** Arrow interop implements the [Arrow PyCapsule Interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html) (`__arrow_c_stream__`, `__arrow_c_array__`, `__arrow_c_schema__`), so `stury` works directly with PyArrow, Polars, DuckDB, and Pandas without requiring `pyarrow` to be installed.
-- **20+ formats:** JSON, JSONC, JSON5, NDJSON, YAML, TOML, XML, HTML, CSV/TSV, Parquet, Arrow IPC, CBOR, MessagePack, INI, `.env`, HCL2, `.properties`, Lua, XLSX, ODS, and `.sty`.
-- **7 query languages:** `sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, and `peg`.
+- **Multi-format support:** JSON, JSONC, JSON5, NDJSON, RFC 7464 JSON-seq, `logfmt`/CLF, YAML, TOML, XML, HTML5, Markdown, CSV/TSV, Parquet, Apache ORC, Avro OCF, Arrow IPC, SQLite 3 (read-only), CBOR, MessagePack, Protobuf/Textproto, INI, `.env`, HCL2, `.properties`, Lua, XLSX, ODS, and experimental `.sty`.
+- **Composable query languages:** `sq` (default in Python; the CLI defaults to `jq`), `jq`, `sql`, `jsonpath`, `xpath`, `css`, and `peg`, with inline `~lang{...}` embeds.
+- **Additional APIs:** `stury.Model` and `stury.TypeAdapter` typed codecs, `stury.HtmlRewriter` streaming HTML5 rewriter, `stury.merge` 3-way CST merge, `stury.outline`, `stury.inspect`, `stury.compress`/`stury.decompress`, and `stury.PartialJsonParser`.
 
 For a longer walkthrough covering Arrow streams, editing, schemas, and `.dbsty/`, see [Using stury in Python](https://github.com/filip-41/stury/blob/main/docs/guides/python-and-arrow.md).
 

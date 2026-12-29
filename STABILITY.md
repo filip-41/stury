@@ -1,6 +1,6 @@
 # Stability policy
 
-`stury` `0.6.x` is pre-1.0 while the Rust rewrite matures toward `1.0.0`. Starting with **`1.0.0`**, Semantic Versioning (`MAJOR.MINOR.PATCH`) will formally freeze the `stury` CLI (with `jq` as the default bare query language, configurable via `defaults.query_lang` in `stury.toml`), core parsers, query engines, lossless CST APIs, the public Rust facade (`stury::*`), and the versioned C99/C11 ABI (`STURY_ABI_VERSION`).
+`stury` `0.6.x` is pre-1.0. Starting with **`1.0.0`**, Semantic Versioning (`MAJOR.MINOR.PATCH`) will formally freeze the `stury` CLI (with `jq` as the default bare query language, configurable via `defaults.query_lang` in `stury.toml`), core parsers, query engines, lossless CST APIs, the public Rust facade (`stury::*`), and the versioned C99/C11 ABI (`STURY_ABI_VERSION`).
 
 The native `.sty` columnar container and `.dbsty/` MVCC database on-disk wire formats are **experimental** and are not covered by the initial `1.0.0` wire-format freeze until proven in external workloads. The sections below describe the compatibility contract maintained across `0.6.x` and guaranteed in `1.0.0`.
 
@@ -16,7 +16,7 @@ Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input
 
 ### 1. Command-line interface (`stury`)
 
-- **Core subcommands & flags:** Default `jq` querying (`--jq`, jq 1.8.2 parity floor and `0–5` / `130` / `141` / `halt_error(N)` exit codes), `--sq`, `--sql`, `--jsonpath`, `--xpath`, `--css`, `--peg`, and subcommands (`validate`/`check`, `fmt`, `edit`, `patch`, `rewrite`, `diff`, `merge`, `inspect`, `schema`, `db`, `config`, `repl`, `serve`, `mcp`, `completions`, `help`) maintain backward-compatible flag semantics across `1.x`.
+- **Core subcommands & flags:** Default `jq` querying (`--jq`, jq 1.8.2 parity floor and `0–5` / `130` / `141` / `halt_error(N)` exit codes), `--sq`, `--sql`, `--jsonpath`, `--xpath`, `--css`, `--peg`, and subcommands (`validate`/`check`, `fmt`, `edit`, `patch`, `rewrite`, `diff`, `merge`, `inspect`, `outline`, `anonymize`, `synth`, `schema`, `db`, `config`, `repl`, `serve`, `mcp`, `lsp`, `completions`, `help`) maintain backward-compatible flag semantics across `1.x`.
 - **Machine-readable reports:** `--report json`, `sarif` (SARIF v2.1.0), `github`, `gitlab`, and `junit` preserve top-level schemas and diagnostic codes across `1.x`; additive fields and new diagnostic codes may be introduced in minor releases.
 - **Project configuration (`stury.toml`):** `version = 1` schema remains backward-compatible across `1.x`. The published JSON Schema lives at [docs/schemas/stury.schema.json](docs/schemas/stury.schema.json) (reproducible via `stury config schema`), and editors supporting TOML schema comments can pin `#:schema https://raw.githubusercontent.com/filip-41/stury/main/docs/schemas/stury.schema.json` at the top of `stury.toml`.
 - **Human-readable stderr wording & `--explain` text:** Informational diagnostics and plan pretty-printing are not a machine-parsing contract and may improve in any release.
@@ -29,7 +29,7 @@ Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input
 
 ### 3. C99/C11 ABI (`bindings/c/include/stury.h` / `libstury_c`)
 
-- **`STURY_ABI_VERSION == 1`:** All 94 exported `stury_*` symbols, error code ordinals (`STURY_OK`..`STURY_ERR_PANIC`), format ordinals (`STURY_FORMAT_JSON`..`STURY_FORMAT_STY`), node kind ordinals, flag bit positions, and opaque handle semantics (`stury_doc_t`, `StuCursorV1`, `stury_edit_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_html_el_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) remain ABI-compatible across `1.x`.
+- **`STURY_ABI_VERSION == 1`:** Exported `stury_*` symbols in `bindings/c/stury.def`, error code ordinals (`STURY_OK`..`STURY_ERR_PANIC`), format ordinals (`STURY_FORMAT_JSON`..`STURY_FORMAT_ORC`), node kind ordinals, flag bit positions, and opaque handle semantics (`stury_doc_t`, `StuCursorV1`, `stury_edit_t`, `stury_schema_t`, `stury_query_t`, `stury_html_rewriter_t`, `stury_html_el_t`, `stury_partial_t`, `stury_db_t`, `stury_db_read_t`, `stury_db_write_t`) remain ABI-compatible across `1.x`.
 - **Apache Arrow C Data & C Stream:** `ArrowSchema`, `ArrowArray`, and `ArrowArrayStream` match the official Apache Arrow C ABI verbatim.
 - Minor releases may add new `stury_*` symbols without bumping `STURY_ABI_VERSION`; breaking ABI changes bump `STURY_ABI_VERSION` and major version together.
 

@@ -10,6 +10,7 @@ rust-version = "1.89"
 license = "MIT"
 description = "Free-threaded Python bindings for stury with zero-copy Apache Arrow PyCapsule interop"
 repository = "https://github.com/filip-41/stury"
+publish = false
 
 [lib]
 name = "_stury"

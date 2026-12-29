@@ -31,9 +31,11 @@
       "stury_convert",
       "stury_diff",
       "stury_edit",
+      "stury_edit_batch",
       "stury_patch",
       "stury_merge",
       "stury_inspect",
+      "stury_outline",
       "stury_schema_check",
       "stury_schema_infer",
       "stury_schema_impact"

@@ -33,7 +33,7 @@ VALIDATE & SCHEMA:
   validate | check  Validate syntax, --schema, or declarative --sq assertions
   schema            Infer, impact, migrate, or codegen schemas
 LOCAL DB & SERVERS:
-  db                Manage .dbsty/ DBs (init, import, export, search, get, delete, drop, compact, verify, status, index)
+  db                Manage .dbsty/ DBs (init, import, export, search, get, delete, drop, ...)
   repl              Interactive cancellable query REPL (also: stury --repl)
   serve|mcp|lsp     JSON-RPC daemon (--stdio/--socket), MCP (--mcp), and stdio LSP
 TOOLING:
@@ -175,7 +175,7 @@ FORMAT OPTIONS:
     --comment CHAR             CSV/TSV line comment prefix (e.g. '#')
     --ragged                   Allow ragged CSV/TSV rows (pad/truncate instead of error)
   Spreadsheets (XLSX / ODS):
-    --sheet NAME_OR_INDEX      Select worksheet for XLSX/ODS inputs
+    --sheet NAME_OR_INDEX      Select worksheet (XLSX/ODS) or table (SQLite)
     --all-sheets               Read all worksheets instead of only the active/selected sheet
     --header-row N             Zero-based spreadsheet header row index
     --values-only              Strip formulas, read cached sheet values
@@ -188,6 +188,9 @@ FORMAT OPTIONS:
                                XLSX writer layout and shared-string table options
   Dotenv:
     --expand-env               Expand $VAR / ${VAR} references in Dotenv inputs
+  Protobuf:
+    --proto FILE               .proto schema file for typed protobuf wire decoding/encoding
+    --proto-message NAME       Root message name inside --proto schema
 
 OUTPUT & FORMATTING:
   --table                      Aligned terminal table (--to table; SQL table name in 'schema')
@@ -212,6 +215,10 @@ EDIT, PATCH, DIFF, MERGE & REWRITE:
   --diff                       Preview unified diff without writing changes (fmt/edit/patch)
   --create / --upsert          Create missing keys/paths during edit
   --verify                     Run post-commit CST verifier (edit/patch)
+  --atomic                     Stage & verify all files before atomic commit (implies -i)
+  --verify-schema FILE         Validate every staged output against JSON Schema, DDL, or XSD
+  --verify-query EXPR          Verify every staged output via query (edit/patch)
+  --verify-lang LANG           Language for --verify-query (default: jq)
   --edit-anchors               Allow unsharing YAML anchors/aliases during edit/patch
   --merge-patch FILE           Apply RFC 7396 JSON Merge Patch losslessly (edit/patch)
   --emit-patch                 Emit RFC 6902 JSON Patch (diff)
@@ -226,6 +233,13 @@ EDIT, PATCH, DIFF, MERGE & REWRITE:
   --marker-size N              Conflict marker repeat width 1..=64 (default: 7)
   --ours / --theirs            Auto-resolve merge conflicts favoring ours or theirs
   --git                        Git merge driver mode (write OURS in place; exit 0/1)
+  --install-git / --uninstall-git
+                               Register or remove stury as a git merge driver
+  --global / --repo-attributes Target global git config or tracked .gitattributes
+  --dry-run / --enable-xml / --enable-lua
+                               Preview git driver changes; opt in to XML/Lua patterns
+  --formats LIST / --driver-name NAME / --stury-bin PATH
+                               Allowlist, driver name, and binary path for --install-git
   --html                       Enable streaming HTML5 rewriter ('rewrite')
   --remove / --remove-keep SEL Remove matching element (or strip tags only)
   --set-attr SEL K=V           Set attribute on matching elements
@@ -258,11 +272,34 @@ VALIDATION, SCHEMA & CI:
                                Quarantine bad rows as NDJSON & circuit-breaker thresholds
   --config FILE, --no-config, --explain-config
                                Project stury.toml discovery & policy tracing
-  --proto FILE                 .proto schema file for typed protobuf wire decoding/encoding
-  --proto-message NAME         Root message name inside --proto schema
+
+OUTLINE, ANONYMIZE & SYNTH:
+  --budget N / --budget-tokens N
+                               Output byte or approximate token budget (outline)
+  --path-style STYLE           Copyable path notation: jq, sq, json-pointer (outline)
+  --json                       Emit structured JSON outline (outline)
+  --key-env VAR / --key-file PATH / --secret-key VAL / --seed N
+                               Key sources (anonymize) or deterministic PRNG seed (synth)
+  --rule PATH=CLASS / --rules FILE / --detect / --detect-only
+                               Pseudonymization rules and heuristic detection (anonymize)
+  --per-field / --preserve-prefix N / --full-ip-space / --phone-full-hash
+                               IP, phone, and HMAC scoping options (anonymize)
+  --per-entity-shift COL / --salt-key TAG / --report-file PATH
+                               Date-shift column, salt rotation, and report output (anonymize)
+  --sketch FILE / --sample FILE / --emit-sketch FILE
+                               STSP sketch profile source or output (synth)
+  --include-kll / --include-categories
+                               Opt in to raw quantile/category samples in STSP (synth)
+  --rows N / --fallback-pattern STR
+                               Row count and regex fallback string (synth)
+  --max-rows N / --max-output-bytes N / --max-array-len N / --max-map-entries N
+                               Output volume and container caps (synth)
+  --max-string-len N / --max-pattern-steps N / --max-ref-expansions N
+                               String, pattern, and $ref expansion caps (synth)
 
 LOCAL DB, SERVERS & MCP:
   --budget-bytes N             Incremental maintenance byte budget (db compact)
+  --limit N / --require-all    Result cap and AND-term matching (db search)
   --cols COLS                  Indexed column(s) (db index create)
   --unique / --secondary / --search
                                Index kind (db index create; default: --unique)
@@ -1007,7 +1044,7 @@ EXIT CODES:
   5  Runtime, integrity verification failure, or resource-limit error
 
 SEE ALSO:
-  stury help db <init|import|export|compact|verify|status|index>, stury help joins, stury help sql
+  stury help db <init|import|export|search|get|delete|drop|compact|verify|status|index>, stury help joins, stury help sql
 "
         }
         Some(HelpTopic::DbInit) => {
@@ -1093,20 +1130,22 @@ SEE ALSO:
 stury db search - run ranked BM25F full-text search on a .dbsty/ table
 
 USAGE:
-  stury db search <DB_DIR> <TABLE> <QUERY> [--limit N] [--require-all] [--to FORMAT]
+  stury db search <DB_DIR> <TABLE> <INDEX> <QUERY> [--limit N] [--require-all] [--to FORMAT]
 
 OPTIONS:
   --limit N            Maximum ranked hits (default: 20)
   --require-all        Require every query term to match
   --to FORMAT          Output format (json, ndjson, csv, table, ...)
   --table              Shorthand for --to table
+  -e/--exit-status     Exit 4 if no hits are returned
 
 EXAMPLES:
-  stury db search app.dbsty docs 'fast parser' --limit 10 --table
+  stury db search app.dbsty docs idx_fts 'fast parser' --limit 10 --table
 
 EXIT CODES:
   0  Success
   2  CLI usage or invalid option error
+  4  No hits returned under -e/--exit-status
   5  Runtime or unknown table/index error
 
 SEE ALSO:
@@ -1118,19 +1157,21 @@ SEE ALSO:
 stury db get - look up a single row by primary key in a .dbsty/ table
 
 USAGE:
-  stury db get <DB_DIR> <TABLE> <KEY...> [--to FORMAT]
+  stury db get <DB_DIR> <TABLE> <PK_JSON> [--to FORMAT] [-e|--exit-status]
 
 OPTIONS:
   --to FORMAT          Output format (json, ndjson, yaml, toml, table, ...)
   --table              Shorthand for --to table
+  -e/--exit-status     Exit 4 when the row is not found
 
 EXAMPLES:
   stury db get app.dbsty users 42 --to json
+  stury db get app.dbsty comp '[1,\"y\"]' -e
 
 EXIT CODES:
-  0  Row found
-  2  CLI usage or invalid option error
-  4  Row not found
+  0  Success (or empty output when not found without -e)
+  2  CLI usage, invalid PK JSON, or invalid option error
+  4  Row not found under -e/--exit-status
   5  Runtime or unknown table error
 
 SEE ALSO:
@@ -1142,14 +1183,15 @@ SEE ALSO:
 stury db delete - delete a row by primary key from a .dbsty/ table
 
 USAGE:
-  stury db delete <DB_DIR> <TABLE> <KEY...>
+  stury db delete <DB_DIR> <TABLE> <PK_JSON>
 
 EXAMPLES:
   stury db delete app.dbsty users 42
+  stury db delete app.dbsty comp '[1,\"x\"]'
 
 EXIT CODES:
   0  Success
-  2  CLI usage or invalid option error
+  2  CLI usage, invalid PK JSON, or invalid option error
   5  Runtime or unknown table error
 
 SEE ALSO:
@@ -1177,7 +1219,7 @@ SEE ALSO:
         }
         Some(HelpTopic::DbCompact) => {
             "\
-stury db compact - compact SST segments and reclaim space in .dbsty/
+stury db compact - compact columnar segments and reclaim space in .dbsty/
 
 USAGE:
   stury db compact <DB_DIR> [--budget-bytes N]
@@ -1263,7 +1305,7 @@ OPTIONS:
   --unique             Create a unique secondary index (default)
   --secondary          Create a non-unique secondary index
   --search             Create a full-text / trigram search index
-  --weights W[,W...]   Per-column BM25F weights in [0.03125, 4095] (requires --search)
+  --weights W[,W...]   Per-column BM25F weights in [0.03125, 4095] (1/16 steps; requires --search)
 
 EXAMPLES:
   stury db index create app.dbsty users idx_email --cols email --unique
@@ -1825,12 +1867,12 @@ SOURCES:
   --emit-sketch FILE     Infer from --sample/FILE and write STSP sketch profile
 
 PRIVACY DEFAULTS (--emit-sketch):
-  Omits raw FlatKll<f64> samples and str_top_k strings by default.
-  --include-kll          Opt in to embedding raw numeric KLL samples (warns on stderr)
+  Omits raw numeric quantile samples and string category values by default.
+  --include-kll          Opt in to embedding raw numeric quantile samples (warns on stderr)
   --include-categories   Opt in to embedding raw string category counts (warns on stderr)
 
 GENERATION & GUARDRAILS:
-  --seed N               Deterministic SplitMix64 seed (identical across --threads)
+  --seed N               Deterministic PRNG seed (identical across --threads)
   --rows N               Number of rows to generate (default: 10)
   --threads N            Parallel morsel threads (order-preserving deterministic)
   --to ndjson|json|csv|tsv  Output format (default: ndjson)

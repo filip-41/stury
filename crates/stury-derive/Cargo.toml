@@ -4,8 +4,10 @@ version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Zero-dependency SturyDecode / SturyEncode derive macros for stury"
+description = "Zero-dependency SturyDecode, SturyEncode, and SturyModel (TapeDecode/TapeEncode) derive macros for stury"
 repository = "https://github.com/filip-41/stury"
+keywords = ["json", "yaml", "serde", "derive", "no-std"]
+categories = ["encoding", "parsing", "no-std"]
 
 [lib]
 proc-macro = true

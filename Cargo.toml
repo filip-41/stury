@@ -50,36 +50,7 @@ path = "examples/protobuf_typed.rs"
 required-features = ["std", "fmt-protobuf", "cst"]
 
 [features]
-default = [
-    "std",
-    "cli",
-    "cst",
-    "fmt-json",
-    "fmt-csv",
-    "fmt-parquet",
-    "fmt-orc",
-    "fmt-arrow",
-    "fmt-avro",
-    "fmt-sty",
-    "fmt-sqlite",
-    "dbsty",
-    "fmt-sheet",
-    "fmt-yaml",
-    "fmt-xml",
-    "fmt-html",
-    "fmt-markdown",
-    "fmt-config",
-    "fmt-binary",
-    "fmt-logfmt",
-    "fmt-protobuf",
-    "query-nav",
-    "query-peg",
-    "query-core",
-    "schema",
-    "io-gzip",
-    "io-zstd",
-    "io-zstd-c",
-]
+default = ["cli", "io-zstd-c"]
 std = ["memchr/std", "regex-automata?/std"]
 cli = [
     "std",

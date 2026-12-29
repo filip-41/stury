@@ -4,7 +4,7 @@ This guide covers embedding `stury` in Rust applications: the top-level `stury::
 
 ## Adding `stury` to `Cargo.toml`
 
-Default features enable `std`, all 30 format IDs, lossless editing and diffing (13 text/config/markup formats including HTML5 and Textproto, plus Excel/ODS writeback), streaming `HtmlRewriter`, all 7 query languages, the schema engine, pure-Rust compression (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`), and `.dbsty/`:
+Default features enable `std`, all built-in formats, lossless editing and diffing (text/config/markup formats including HTML5 and Textproto, plus Excel/ODS writeback), streaming `HtmlRewriter`, all query languages, the schema engine, pure-Rust compression (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`), and `.dbsty/`:
 
 ```toml
 [dependencies]

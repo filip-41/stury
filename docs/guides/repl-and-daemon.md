@@ -1,9 +1,10 @@
-# Interactive REPL and persistent `serve` daemon
+# Interactive REPL, `serve` daemon, and `lsp`
 
-Most `stury` commands parse a file, run a single query, and exit. Two long-lived modes save time when you are running many queries in a row:
+Most `stury` commands parse a file, run a single query, and exit. Three long-lived modes save time across repeated interactions:
 
 - `stury repl` opens an interactive prompt so you can explore an unfamiliar document, switch query languages on the fly, and tweak filters until the output looks right.
-- `stury serve` runs a persistent daemon over stdin/stdout or a Unix domain socket so scripts, editor plugins, and worker processes can send hundreds of requests without spawning a new process or recompiling queries and schemas every time.
+- `stury serve` runs a persistent daemon over stdin/stdout or a Unix domain socket so scripts, editor plugins, and worker processes can send requests without spawning a new process or recompiling queries and schemas (and can keep a warm `.dbsty/` database open with `--db DIR`).
+- `stury lsp` runs a synchronous stdio Language Server Protocol (LSP) server for editors with offline schema diagnostics, hover, document symbols, completion, code actions, and lossless CST formatting.
 
 ## Interactive exploration with `stury repl`
 
@@ -199,23 +200,30 @@ For example, attempting to read outside the workspace returns an error without r
 
 ### Supported operations
 
-`stury serve` supports 13 operations (16 names including aliases):
-
 | Operation | Key parameters | What it returns |
 | --- | --- | --- |
 | `ping`, `version` | *(none)* | `version` and active SIMD `isa` tier |
 | `stats` | *(none)* | Total `requests` count and `cache` stats (`entries`, `max`, `bytes`, `hits`, `misses`, `evictions`) |
-| `query` | `filter`, `lang` (`jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`; defaults to `jq`, or `defaults.query_lang` in `stury.toml`), `data` / `raw` / `path`, `format`, `to` | `results` array (or formatted `output` string when `to` is set) and `cached` flag |
+| `query` | `filter`, `lang` (`jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`; defaults to `jq`, or `defaults.query_lang` in `stury.toml`), `data` / `raw` / `path`, `format`, `xpath_ns`, `to` | `results` array (or formatted `output` string when `to` is set) and `cached` flag |
 | `validate`, `check` | `data` / `path`, `format` (delegates to `schema.check` if `schema` or `schema_path` is provided) | `valid`, `format`, and optional `error` string |
 | `convert`, `fmt` | `data` / `path`, `from`, `to`, `compact`, `sort_keys` | Formatted `output`, `from`, and `to` |
 | `diff` | `old` / `a` / `old_path`, `new` / `b` / `new_path`, `format` / `from`, `key`, `emit_patch` | `equal`, RFC 6902 `ops` array, and optional `patch` JSON string |
 | `edit` | `data` / `path`, `format`, `filter` (dot-path edit or `sq` update script) or `patch` / `merge_patch`, `sheet`, `create`, `verify`, `edit_anchors`, `dry_run`, `in_place` | `changed`, plus `output` (for inline edits), or `path`, `written`, and unified `diff` (for `dry_run` / `in_place` / spreadsheets) |
+| `edit.batch` | `files` (paths or per-file edit objects), optional shared `filter`/`patch`/`merge_patch`, `verify_schema`/`verify_schema_path`, `verify_query`/`verify_lang`, `create`, `verify`, `edit_anchors`, `dry_run`, `in_place` | Atomically verifies all staged outputs before committing; returns per-file results/diffs |
 | `patch` | `data` / `path`, `format`, `patch` (RFC 6902) or `merge_patch` (RFC 7396), `sheet`, `verify`, `edit_anchors`, `dry_run`, `in_place` | Same response shape as `edit` |
 | `merge` | `base` / `base_path`, `ours` / `ours_path`, `theirs` / `theirs_path`, `format`, `strategy` (`strict`, `ours`, `theirs`, `conflict-markers`), `diff3`, `key`, `dry_run`, `in_place` | `clean`, `conflict_count`, `conflicts`, `changed`, plus `output` or `diff` / `written` |
 | `inspect` | `data` / `raw` / `path`, `format` | `format`, `bytes`, `root_kind`, `len`, and top-level `keys` (for objects) |
+| `outline` | `data` / `input` / `path`, `format`, `table`, `budget_bytes`, `budget_tokens`, `max_depth`, `sample_values`, `path_style`, `output` | Budget-bounded structural outline (`text` or `json`) |
 | `schema.check` | `schema` / `schema_path`, `data` / `path`, `format`, `dialect` (`json-schema`, `sql-ddl`, `xsd`) | `valid`, `error_count`, `errors` list, and `cached` flag |
 | `schema.infer` | `data` / `path`, `format`, `dialect` (`json-schema`, `sql-ddl`) | Inferred `schema` (JSON object for JSON Schema, string for SQL DDL) |
 | `schema.impact` | `old_schema` / `old` / `old_path`, `new_schema` / `new` / `new_path`, `dialect` (`json-schema`, `sql-ddl`, `xsd`), `mode` (`backward`, `forward`, `full`) | `mode`, `verdict` (`compatible`, `breaking`, `review-required`), `requires_data_scan`, and `findings` with concrete `witness` values |
+| `db_status` | *(requires `--db`)* | Database UUID, generation, commit seq, tables, indexes, and segment stats |
+| `db_query` | *(requires `--db`)* `sql` (or `query`), optional `params` JSON object | `{columns, rows, row_count}` |
+| `db_get` | *(requires `--db`)* `table`, `pk` (scalar or array; alias `key`) | `{found, row}` |
+| `db_put` | *(requires `--db`)* `table`, `row` (object or array) or `rows` | `{commit_seq, written}` |
+| `db_delete` | *(requires `--db`)* `table`, `pk` (scalar or array; alias `key`) | `{commit_seq}` |
+| `db_search` | *(requires `--db`)* `table`, `index`, `query`, optional `limit` | `{hits, count}` |
+| `db_compact` | *(requires `--db`)* optional `budget_bytes` | Compaction counters |
 
 Note that `in_place: true` on `edit`, `patch`, or `merge` requires a workspace file path (`path` or `ours_path`) and writes back atomically when `dry_run` is false.
 
@@ -247,6 +255,7 @@ Tune concurrency, cache size, memory ceilings, and timeouts when running `stury 
 | `--max-conns N` | `64` | Maximum concurrent client connections (additional clients receive JSON-RPC error `-32000`, or HTTP `503` JSON if an HTTP client connects) |
 | `--max-memory BYTES` | 64 MiB file cap | Caps file reads, request size, cache memory (`BYTES / 4`), and query execution memory |
 | `--baseline-root DIR` | Current directory | Root directory for workspace-jailed file paths |
+| `--db DIR` | None | Keep a warm `.dbsty/` database open for `db_*` operations (`busy_timeout_ms = 5000`) |
 | `--max-depth`, `--max-steps`, `--max-nodes` | Engine defaults | Safety limits forwarded to query execution and schema validation |
 
 Example production daemon command:
@@ -273,6 +282,17 @@ Poll the `stats` operation periodically to check whether your cache size matches
 ```
 
 If `evictions` climbs steadily while `misses` stays high, raise `--max-cache` (or `--max-memory` if large schemas are pushing past the cache byte cap).
+
+## Editor integration with `stury lsp`
+
+`stury lsp` runs a lightweight synchronous Language Server Protocol server over stdio using strict `Content-Length` JSON-RPC 2.0 framing (no `--socket` or `--http`):
+
+```sh
+stury lsp --stdio
+stury lsp --schema config.schema.json --from yaml
+```
+
+Capabilities include syntax and offline schema diagnostics (`--schema` supporting JSON Schema, SQL DDL, XSD, and DTD with cooperative cancellation and debounce), hover, document symbols, completion, strict-JSON quick-fix/sort-keys code actions, and lossless CST formatting. Tune memory limits with `--no-formatting`, `--max-doc-bytes N` (default `8 MiB`), `--max-docs N` (default `64`), and `--max-request-bytes N` (default `16 MiB`).
 
 ## See also
 

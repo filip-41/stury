@@ -158,7 +158,7 @@ See [C API reference](capi.md#building-and-linking) for compiler and linker flag
 
 ## WebAssembly (`wasm32-unknown-unknown` and WASI)
 
-`stury` compiles for browser Wasm (`wasm32-unknown-unknown`, `no_std + alloc`) and WASI Preview 1 (`wasm32-wasip1`):
+`stury` compiles for browser Wasm (`wasm32-unknown-unknown`, `no_std + alloc`, packaged as [`@stury/wasm`](../bindings/wasm/README.md)) and WASI Preview 1 (`wasm32-wasip1`):
 
 ```sh
 rustup target add wasm32-unknown-unknown wasm32-wasip1

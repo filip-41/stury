@@ -6,7 +6,7 @@ This design keeps the core embeddable in WebAssembly, C, Python, and sandboxed R
 
 ## Module DAG
 
-The core crate (`src/`) enforces a 12-layer acyclic dependency graph verified on every build by [`tests/it/layers.rs`](../tests/it/layers.rs):
+The core crate (`src/`) enforces a strictly acyclic bottom-up dependency graph verified on every build by [`tests/it/layers.rs`](../tests/it/layers.rs):
 
 ```text
    CLI (`src/cli`, `src/main.rs`) · C ABI (`bindings/c`) · Python (`bindings/python`)
@@ -19,7 +19,7 @@ The core crate (`src/`) enforces a 12-layer acyclic dependency graph verified on
           │
           ├───────────────────────────┬───────────────────────────┐
    Query Languages (`src/lang/*`)  Execution Engine (`src/engine/*`)  Formats (`src/formats/*`)
-   (sq, jq, sql, jsonpath,         (push morsel pipeline, hash        (30 FormatIds / 23 groups,
+   (sq, jq, sql, jsonpath,         (push morsel pipeline, hash        (FormatId variants behind a
     xpath, css, peg)                agg/join, window, sort, JqVm)      single `dispatch` gateway)
           │                           │                           │
           └──────────────┬────────────┘                           │
@@ -74,8 +74,8 @@ Different workloads pay very different costs, so `stury` separates four data rep
 
 - **Streaming sink and flat tape (`model::tape`, `model::sink`, `model::facts`):** `DemandSink` walks input bytes with zero DOM allocation and supports `SkipSubtree`, `SkipRestOfContainer`, and `Abort`. When a tree is needed, `TreeTape` stores flat 16-byte nodes referencing validated input spans. Format-specific metadata (comments, YAML tags/anchors, XML attributes/namespaces/PI/CDATA/DOCTYPE, CBOR tags, MessagePack extensions, HCL templates) lives in an optional `TreeFacts` side-table so JSON and tabular scans pay zero overhead for it.
 - **Lossless CST (`model::cst`, feature `cst`):** Contiguous `CstTree` with `SourceBuf` (UTF-8, UTF-8 BOM, UTF-16 LE/BE, CRLF) and `TriviaPiece` attachments. Built only for editing, formatting, and 3-way merging, never for read-only queries.
-- **Columnar vectors (`model::columnar`, feature `__columnar`):** Arrow-compatible 2,048-row `VectorBatch` / `OwnedBatch` with `ColumnVector`, `ValidityBitmap`, 16-byte `StringView` (inlining strings up to 12 bytes), dictionary encoding, `LogicalType` (`Decimal128`, `Date32`, `Timestamp64`, `Variant`, `Struct`, `List`), Parquet `Variant` v1 framing, and sketches (`UltraLogLog`, `FlatKll`, `DdSketch`, `Sbbf256`).
-- **Capability matrix (`model::format`):** Static `FormatId` (30 variants), `FormatCaps`, `CapFlags`, `Duplicates`, and `RecordFraming`. Higher layers check capabilities rather than hardcoding format names.
+- **Columnar vectors (`model::columnar`):** Arrow-compatible 2,048-row `VectorBatch` / `OwnedBatch` with `ColumnVector`, `ValidityBitmap`, 16-byte `StringView` (inlining strings up to 12 bytes), dictionary encoding, `LogicalType` (`Decimal128`, `Date32`, `Timestamp64`, `Variant`, `Struct`, `List`), Parquet `Variant` v1 framing, and sketches (`UltraLogLog`, `FlatKll`, `DdSketch`, `Sbbf256`).
+- **Capability matrix (`model::format`):** Static `FormatId`, `FormatCaps`, `CapFlags`, `Duplicates`, and `RecordFraming`. Higher layers check capabilities rather than hardcoding format names.
 
 ### 4. Streaming I/O (`src/io`)
 
@@ -83,7 +83,7 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 
 ### 5. Formats (`src/formats`)
 
-30 `FormatId` values across 23 format groups sit behind one dispatch gateway (`formats::dispatch`) and a non-draining sniffer (`formats::detect`):
+Format modules sit behind one dispatch gateway (`formats::dispatch`) and a non-draining sniffer (`formats::detect`):
 
 | Family | `FormatId` variants | Feature | Capabilities |
 | --- | --- | --- | --- |
@@ -111,7 +111,7 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 | MessagePack | `MsgPack` | `fmt-binary` | Streaming multi-doc, ext types, timestamps |
 | Protobuf / Textproto | `Protobuf`, `Textproto` | `fmt-protobuf` | Wire binary (`.pb`), `.proto` proto2/proto3 schema, schemaless fallback, lossless TextFormat CST |
 
-*(The 23 format groups above map 1-to-1 to the 23 format directories under `src/formats/` and encompass all 30 `FormatId` discriminants.)*
+*(Each format group above maps to its own directory under `src/formats/`.)*
 
 ### 6. IR, query frontends, and execution engine (`src/ir`, `src/lang`, `src/engine`)
 
@@ -134,7 +134,7 @@ Pure-Rust chunked UTF-8/UTF-16/UTF-32/Latin-1/Windows-1252 transcoding (`io::str
 
 - **Public facade (`src/api.rs`, `src/lib.rs`):** `stury::sniff`, `validate`, `format`, `convert`, `edit`, `diff`, `diff_formats`, `patch`, `merge`, streaming `*_stream` / `*_io` helpers, and `stury::Error`.
 - **Typed Rust codecs (`crates/stury-derive`, `src/serde_bridge.rs`):** Zero-`syn` `#[derive(SturyDecode, SturyEncode, SturyModel)]` (feature `derive`) and an opt-in `serde` bridge (feature `serde`; never pulled in by default features).
-- **C99/C11 ABI (`bindings/c`):** `libstury_c` (`cdylib`/`staticlib`/`rlib`) exposing 94 versioned symbols plus Apache Arrow C Data and C Stream interfaces (see [C API reference](capi.md)).
+- **C99/C11 ABI (`bindings/c`):** `libstury_c` (`cdylib`/`staticlib`/`rlib`) exposing versioned `stury_*` symbols plus Apache Arrow C Data and C Stream interfaces (see [C API reference](capi.md)).
 - **Python bindings (`bindings/python`):** Free-threaded PyO3 extension with zero-copy Arrow PyCapsule interop for Polars, PyArrow, DuckDB, and Pandas.
 
 ## Feature matrix (`no_std + alloc` and WebAssembly)
@@ -151,13 +151,16 @@ Disable default features (`default-features = false`) for `no_std + alloc` and `
 | `fmt-parquet` | Apache Parquet reader/writer + Page Index + Bloom + VARIANT | Yes | Yes |
 | `fmt-orc` | Apache ORC v0.12 reader/writer + stripe pruning + RLEv1/v2 | Yes | Yes |
 | `fmt-arrow` | Apache Arrow IPC file & stream reader/writer | Yes | Yes |
+| `fmt-avro` | Apache Avro 1.11.1 OCF reader/writer (`null`, `deflate`, `snappy`, `zstandard`) | Yes | Yes |
 | `fmt-sty` | Native `.sty` (`STYF v1.0`) container reader/writer | Yes | Yes |
 | `fmt-sqlite` | Pure-Rust read-only SQLite 3 database reader | Yes | Yes |
 | `dbsty` | Embedded `.dbsty/` ACID/MVCC database (implies `fmt-sty`) | Yes | Yes |
 | `fmt-sheet` | Excel (`.xlsx`/`.xlsm`) and OpenDocument (`.ods`) | Yes | Yes |
-| `fmt-yaml`, `fmt-xml`, `fmt-html` | YAML, XML, HTML5 | Yes | Yes |
+| `fmt-yaml`, `fmt-xml`, `fmt-html`, `fmt-markdown` | YAML, XML, HTML5, CommonMark/GFM Markdown | Yes | Yes |
 | `fmt-config` | TOML, HCL, INI, Dotenv, Properties, Lua (implies `cst`) | Yes | Yes |
 | `fmt-binary` | CBOR (RFC 8949) and MessagePack | Yes | Yes |
+| `fmt-logfmt` | Logfmt and Apache/Nginx CLF/Combined access logs | Yes | Yes |
+| `fmt-protobuf` | Protobuf wire binary (`.pb`) + `.proto` schema + lossless TextFormat CST | Yes | Yes |
 | `query-nav`, `query-peg`, `query-core` | JSONPath/XPath/CSS, `~peg`, and full `sq`/`jq`/`SQL` engine | Yes | Yes |
 | `schema-validate`, `schema-tools`, `schema` | 3-tier validator, subsumption/impact/migrate/infer/codegen | Yes | Yes |
 | `io-gzip`, `io-zstd`, `io-zstd-c` | Pure-Rust gzip/zstd (`miniz_oxide`/`ruzstd`); `zlib-rs`/`zstd` on non-Wasm | Yes (`io-zstd-c` needs `std`) | Pure-Rust |

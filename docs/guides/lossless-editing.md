@@ -28,7 +28,7 @@ Both the header comment and the inline comment on `replicas` remain untouched, a
 
 ## Supported formats
 
-Lossless syntax-tree editing works on 13 text, config, and markup formats:
+Lossless syntax-tree editing works on text, config, and markup formats:
 
 | Category | Formats |
 | --- | --- |
@@ -270,11 +270,21 @@ stury edit --diff --verify '.replicas = 5' playground/files/deploy.yaml
 ```
 
 2. Add `--verify` to re-parse and verify the rewritten document before output is written.
-3. Write atomically with `-i` (`--in-place`), which writes to a temporary file in the same directory and renames it into place. Note three guardrails on `-i`:
+3. For multi-file edits that must satisfy a schema or query invariant before any file changes on disk, pass `--atomic` (implies `-i`) with `--verify-schema` and/or `--verify-query`:
+
+```sh
+stury edit --atomic --verify-schema deploy.schema.json \
+  --verify-query '.replicas >= 2' --verify-lang jq \
+  '.replicas = 3' deploy/*.yaml
+```
+
+If any staged file fails syntax, CST, schema, or query verification, none of the target files are replaced.
+
+4. Write atomically with `-i` (`--in-place`), which writes to a temporary file in the same directory and renames it into place. Note three guardrails on `-i`:
    - It refuses stdin (`-`).
    - It refuses compressed files (`.gz`, `.zst`, `.lz4`, `.bz2`, `.xz`); write to `-o FILE` instead.
    - On directories, it requires `-r` / `--recursive` (`stury edit -i -r '.replicas = 5' deploy/`).
-4. Enforce clean files in CI with `--check`. It exits `0` when no file would change and `1` (printing `would modify: <file>`) when any file is out of sync. Combine `--check` with `--report sarif`, `github`, `gitlab`, `json`, or `junit` for CI annotations.
+5. Enforce clean files in CI with `--check`. It exits `0` when no file would change and `1` (printing `would modify: <file>`) when any file is out of sync. Combine `--check` with `--report sarif`, `github`, `gitlab`, `json`, or `junit` for CI annotations.
 
 ```sh
 stury edit --check '.replicas = 5' playground/files/deploy.yaml
@@ -371,6 +381,16 @@ stury edit --merge-patch merge.json playground/files/old.json
 
 `--merge-patch` expects a path to a JSON file (it works with both `stury edit` and `stury patch`).
 
+### Editing Textproto configs
+
+Protocol Buffers TextFormat (`.textproto`, `.txtpb`, `.pbtxt`) uses the same span-indexed CST editor, preserving `#` comments, `{}` vs `<>` message delimiters, field ordering, and adjacent string literals:
+
+```sh
+stury edit '.server.port = 9090' service.textproto
+```
+
+To decode or encode binary protobuf wire files (`.pb`, `.binpb`), pass `--proto FILE --proto-message NAME`. Without `--proto`, binary wire decoding falls back to numeric string field keys (`"1"`, `"2"`, ...) and serializes `bytes` as base64.
+
 ## Editing Excel and OpenDocument spreadsheets
 
 `stury edit` updates `.xlsx`, `.xlsm`, and `.ods` workbooks directly from the command line using A1 cell references. It rewrites only the touched worksheet XML and shared strings inside the archive while keeping untouched sheets, cell styles, and formulas intact. Dependent cached formula values are recalculated automatically, and on Excel workbooks (`.xlsx`/`.xlsm`), stale `xl/calcChain.xml` entries and their relationship references are removed so Excel recalculates cleanly on open.
@@ -444,16 +464,6 @@ Notice that `D2` updated from `6` to `30` and `D4` updated from `26` to `50` whi
 - Writing raw binary workbook bytes directly to an interactive terminal is blocked unless you redirect stdout, pass `-o` or `-i`, or explicitly pass `--force`.
 - `stury patch` also works on spreadsheets with `add`, `replace`, and `remove` operations using `/SheetName/A1` JSON Pointers (for example, `[{"op":"replace","path":"/Sheet1/B2","value":7}]`).
 - `rename()` and `--merge-patch` are not supported on spreadsheets.
-
-### Editing Textproto configs
-
-Protocol Buffers TextFormat (`.textproto`, `.txtpb`, `.pbtxt`) uses the same span-indexed CST editor, preserving `#` comments, `{}` vs `<>` message delimiters, field ordering, and adjacent string literals:
-
-```sh
-stury edit '.server.port = 9090' service.textproto
-```
-
-To decode or encode binary protobuf wire files (`.pb`, `.binpb`), pass `--proto FILE --proto-message NAME`. Without `--proto`, binary wire decoding falls back to numeric string field keys (`"1"`, `"2"`, ...) and serializes `bytes` as base64.
 
 ## See also
 

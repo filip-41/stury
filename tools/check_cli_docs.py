@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -101,12 +102,15 @@ def main() -> int:
         "merge",
         "inspect",
         "outline",
+        "anonymize",
+        "synth",
         "schema",
         "config",
         "db",
         "repl",
         "serve",
         "mcp",
+        "lsp",
         "completions",
         "help",
     )
@@ -165,6 +169,8 @@ def main() -> int:
         "merge",
         "inspect",
         "outline",
+        "anonymize",
+        "synth",
         "db",
         "rewrite",
         "schema",
@@ -172,6 +178,7 @@ def main() -> int:
         "repl",
         "serve",
         "mcp",
+        "lsp",
         "completions",
         "follow",
     )
@@ -251,6 +258,7 @@ def main() -> int:
     doc_verbs = {
         "docs/cli.md": all_verbs,
         "docs/stury.1": all_verbs,
+        "STABILITY.md": all_verbs,
         "docs/guide.md": ("validate", "convert", "edit", "diff", "merge", "schema"),
     }
     for doc_name, verbs in doc_verbs.items():
@@ -261,6 +269,91 @@ def main() -> int:
         for verb in verbs:
             if not re.search(rf"\b{re.escape(verb)}\b", text):
                 raise AssertionError(f"{doc_name} missing documented verb {verb!r}")
+
+    # 1f. Anti-drift: C ABI symbols, MCP tools, public Cargo features, and banned leakage markers.
+    capi_md = (REPO_ROOT / "docs" / "capi.md").read_text(encoding="utf-8")
+    def_syms = [
+        line.strip()
+        for line in (REPO_ROOT / "bindings" / "c" / "stury.def").read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("stury_")
+    ]
+    if not def_syms:
+        raise AssertionError("bindings/c/stury.def: no stury_* symbols found")
+    missing_capi = [sym for sym in def_syms if not re.search(rf"\b{re.escape(sym)}\b", capi_md)]
+    if missing_capi:
+        raise AssertionError(f"docs/capi.md missing C ABI symbol(s): {missing_capi}")
+
+    serve_src = (REPO_ROOT / "src" / "cli" / "serve.rs").read_text(encoding="utf-8")
+    m_mcp = re.search(r'const\s+MCP_TOOLS_JSON:\s*&str\s*=\s*r#"(\{.*?\})"#;', serve_src, re.S)
+    if not m_mcp:
+        raise AssertionError("src/cli/serve.rs: could not locate MCP_TOOLS_JSON")
+    mcp_tools = [t["name"] for t in json.loads(m_mcp.group(1)).get("tools", [])]
+    if not mcp_tools:
+        raise AssertionError("src/cli/serve.rs: MCP_TOOLS_JSON has no tools")
+    mcp_md = (REPO_ROOT / "docs" / "guides" / "mcp.md").read_text(encoding="utf-8")
+    stury_1 = (REPO_ROOT / "docs" / "stury.1").read_text(encoding="utf-8")
+    stury_1_plain = re.sub(r"\\f(?:[A-Z]|\(..)", "", stury_1)
+    server_json_tools = set(
+        json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
+        .get("capabilities", {})
+        .get("tools", [])
+    )
+    for tool in mcp_tools:
+        tool_re = rf"\b{re.escape(tool)}\b"
+        if not re.search(tool_re, mcp_md):
+            raise AssertionError(f"docs/guides/mcp.md missing MCP tool {tool!r}")
+        if not re.search(tool_re, cli_md):
+            raise AssertionError(f"docs/cli.md missing MCP tool {tool!r}")
+        if not re.search(tool_re, stury_1_plain):
+            raise AssertionError(f"docs/stury.1 missing MCP tool {tool!r}")
+        if tool not in server_json_tools:
+            raise AssertionError(f"server.json missing MCP tool {tool!r}")
+
+    cargo_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m_feat = re.search(r"(?ms)^\[features\]\n(.*?)(?=^\[|\Z)", cargo_toml)
+    if not m_feat:
+        raise AssertionError("Cargo.toml: could not locate [features] section")
+    pub_features = [
+        name
+        for name in re.findall(r"(?m)^([A-Za-z0-9_-]+)\s*=", m_feat.group(1))
+        if name != "default" and not name.startswith("__")
+    ]
+    if not pub_features:
+        raise AssertionError("Cargo.toml: no public features found")
+    arch_md = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+    missing_feats = [f for f in pub_features if f"`{f}`" not in arch_md]
+    if missing_feats:
+        raise AssertionError(f"docs/architecture.md missing public Cargo feature(s): {missing_feats}")
+
+    banned_re = re.compile(
+        r"Before \| After|than baseline|deferred from v1|MARKUP_TREE|FlatKll<|ffi_guard!|test_wt\d+|Phase [0-9]|Tier [AB]"
+    )
+    scan_paths: list[pathlib.Path] = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "SECURITY.md",
+        REPO_ROOT / "CONTRIBUTING.md",
+        REPO_ROOT / "STABILITY.md",
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "docs" / "stury.1",
+        REPO_ROOT / "src" / "cli" / "args" / "help.rs",
+        REPO_ROOT / "src" / "cli" / "completions.rs",
+    ]
+    scan_paths.extend(sorted((REPO_ROOT / "docs").rglob("*.md")))
+    scan_paths.extend(sorted((REPO_ROOT / "bindings").glob("*/README.md")))
+    scan_paths.extend(sorted((REPO_ROOT / "crates").glob("*/README.md")))
+    leaks: list[str] = []
+    for sp in scan_paths:
+        if not sp.is_file():
+            continue
+        for lineno, line in enumerate(sp.read_text(encoding="utf-8").splitlines(), 1):
+            # Allow verbatim SQL expand/backfill/contract comments emitted by `stury schema migrate`.
+            if line.lstrip().startswith("-- Phase ") and sp.name == "schemas-and-evolution.md":
+                continue
+            hit = banned_re.search(line)
+            if hit:
+                leaks.append(f"{sp.relative_to(REPO_ROOT)}:{lineno}: {hit.group(0)!r}")
+    if leaks:
+        raise AssertionError("banned process-leakage marker(s) found:\n" + "\n".join(leaks))
 
     # 2. Run representative documented CLI workflows in an isolated temp dir.
     with tempfile.TemporaryDirectory(prefix="stury-docs-smoke-") as tmp_str:

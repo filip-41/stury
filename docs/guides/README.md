@@ -10,8 +10,8 @@ These guides walk through common tasks end to end, with runnable commands and co
 
 ## Editing and merging files safely
 
-- [Lossless config, markup, and spreadsheet editing](lossless-editing.md): Update YAML, TOML, JSONC, XML, HTML, HCL, INI, `.env`, `.properties`, Lua, and Excel/ODS files while keeping comments, indentation, key order, and untouched formulas intact.
-- [3-way structural merging and Git merge driver](merge.md): How `stury merge` combines config and data files semantically, handles keyed arrays like Kubernetes lists, and plugs into `.gitconfig` and `.gitattributes`.
+- [Lossless config, markup, and spreadsheet editing](lossless-editing.md): Update YAML, TOML, JSONC, XML, HTML, HCL, INI, `.env`, `.properties`, Lua, Textproto, and Excel/ODS files while keeping comments, indentation, key order, and untouched formulas intact.
+- [3-way structural merging and Git merge driver](merge.md): How `stury merge` combines config and data files semantically, handles keyed arrays like Kubernetes lists, and sets up Git via `--install-git`.
 - [Querying and rewriting HTML and XML](html-and-xml.md): Extract content with CSS selectors and XPath, handle XML namespaces, validate DTD/XSD, and stream-rewrite large HTML5 pages with constant memory.
 
 ## Schemas and CI pipelines
@@ -21,12 +21,14 @@ These guides walk through common tasks end to end, with runnable commands and co
 
 ## Logs, streams, and tabular analytics
 
-- [Parsing, tailing, and triaging logs](logs-and-streams.md): Work with NDJSON, compressed logs, custom log formats via `~peg`, `--quarantine` for malformed rows, and live `--follow` tailing.
-- [Querying and joining CSV, Parquet, Arrow, and spreadsheets](tabular-and-analytics.md): Run stateless SQL across formats, join YAML or JSON with CSV/Parquet, inspect headers without scanning, and work with `.xlsx` and `.ods` workbooks.
-- [Using `.dbsty/` as a local database and search store](local-database.md): Import tables, query with SQL, add secondary and full-text BM25F search indexes, and know when `.dbsty/` fits versus Parquet or SQLite. *(Experimental)*
+- [Parsing, tailing, and triaging logs](logs-and-streams.md): Native `logfmt`/CLF, NDJSON, compressed logs, `~peg` grammars, `--quarantine` for malformed rows, live `--follow` tailing, and `--every`/`--window` aggregation.
+- [Querying and joining CSV, Parquet, Arrow, SQLite, Avro, ORC, and spreadsheets](tabular-and-analytics.md): Run stateless SQL across formats, join YAML or JSON with CSV/Parquet/SQLite, inspect headers without scanning, and work with `.xlsx` and `.ods` workbooks.
+- [Using `.dbsty/` as a local database and search store](local-database.md): Import tables, query with SQL, add secondary and full-text BM25F search indexes, use `db search`/`get`/`delete`/`drop`, and know when `.dbsty/` fits versus Parquet or SQLite. *(Experimental)*
+- [Anonymizing, synthesizing, and outlining data](anonymize-and-synth.md): Keyed deterministic pseudonymization (`stury anonymize`), privacy-aware synthetic data generation (`stury synth`), and budget-bounded structural outlines (`stury outline`).
 
 ## Integrations and automation
 
-- [Using stury as an MCP server](mcp.md): Wire `stury mcp` into Claude Code, Claude Desktop, Cursor, or any MCP client, with workspace-jailed file paths and safe `dry_run` / `in_place` config editing.
-- [Interactive REPL and persistent `serve` daemon](repl-and-daemon.md): Explore unfamiliar files interactively with `stury repl`, or keep compiled queries warm over `--stdio` or a Unix socket with `stury serve`.
+- [Using stury as an MCP server](mcp.md): Wire `stury mcp` into Claude Code, Claude Desktop, Cursor, or any MCP client, with workspace-jailed file paths, `stury_edit_batch`, `stury_outline`, and safe `dry_run` / `in_place` editing.
+- [Using stury with AI Agents](../agent-skill.md): Recommended inspect/outline, read-only query, preview-diff, and schema-verify workflow for coding agents.
+- [Interactive REPL, `serve` daemon, and `lsp`](repl-and-daemon.md): Explore unfamiliar files interactively with `stury repl`, keep compiled queries or `.dbsty/` warm with `stury serve`, or run offline editor diagnostics with `stury lsp`.
 - [Using stury in Python with Polars, DuckDB, and Arrow](python-and-arrow.md): Zero-copy Arrow PyCapsule interop without requiring `pyarrow`, plus lossless config editing, schema checks, and `.dbsty/` from Python.

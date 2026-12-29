@@ -4,10 +4,8 @@ Zero-WASI WebAssembly bindings for `stury` (`no_std + alloc`, `wasm32-unknown-un
 
 ## Entrypoints
 
-- `@stury/wasm`: core text/config/markup/binary formats (`json`, `csv`, `yaml`, `xml`, `html`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `cbor`, `msgpack`), `query-core` (`jq`, `sq`, `sql`), lossless CST `diff`/`merge`, `outline`, and `schema`.
-- `@stury/wasm/all`: adds columnar and spreadsheet formats (`parquet`, `arrow`, `sty`, `xlsx`, `ods`).
-
-> `inspect` is intentionally deferred from v1 until a `no_std` `ops::inspect` helper exists.
+- `@stury/wasm`: core text/config/markup/binary formats (`json`, `csv`, `yaml`, `xml`, `html`, `markdown`, `logfmt`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `cbor`, `msgpack`, `protobuf`, `textproto`), `query-core` (`jq`, `sq`, `sql`), lossless CST `diff`/`merge`, `outline`, and `schema`.
+- `@stury/wasm/all`: adds columnar, database, and spreadsheet formats (`parquet`, `orc`, `avro`, `arrow`, `sqlite`, `sty`, `xlsx`, `ods`).
 
 ## Usage
 

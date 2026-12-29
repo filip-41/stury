@@ -67,6 +67,28 @@ def check_capi_symbol_parity(errs: list[str]) -> None:
         errs.append("bindings/c/include/stury.h: found 0 STURY_API stury_* declarations")
 
 
+def check_mcp_tool_parity(errs: list[str]) -> None:
+    serve_rs = REPO_ROOT / "src/cli/serve.rs"
+    server_json_path = REPO_ROOT / "server.json"
+    if not serve_rs.is_file() or not server_json_path.is_file():
+        errs.append("missing src/cli/serve.rs or server.json")
+        return
+    src = serve_rs.read_text(encoding="utf-8")
+    m = re.search(r'const\s+MCP_TOOLS_JSON:\s*&str\s*=\s*r#"(\{.*?\})"#;', src, re.S)
+    if not m:
+        errs.append("src/cli/serve.rs: could not locate MCP_TOOLS_JSON")
+        return
+    serve_tools = {t["name"] for t in json.loads(m.group(1)).get("tools", [])}
+    sdoc = json.loads(server_json_path.read_text(encoding="utf-8"))
+    json_tools = set(sdoc.get("capabilities", {}).get("tools", []))
+    missing = sorted(serve_tools - json_tools)
+    extra = sorted(json_tools - serve_tools)
+    if missing:
+        errs.append(f"server.json: missing MCP tool(s) from serve.rs: {missing}")
+    if extra:
+        errs.append(f"server.json: extra MCP tool(s) absent from serve.rs: {extra}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify release version & C ABI consistency.")
     ap.add_argument(
@@ -132,6 +154,34 @@ def main() -> int:
         rf'^version\s*=\s*"{esc}"',
         f'version = "{ver}"',
     )
+    check(
+        "bindings/wasm/Cargo.toml",
+        rf'^version\s*=\s*"{esc}"',
+        f'version = "{ver}"',
+    )
+    wasm_pkg_path = REPO_ROOT / "bindings/wasm/package.json"
+    if not wasm_pkg_path.is_file():
+        errs.append("missing file: bindings/wasm/package.json")
+    else:
+        wpkg = json.loads(wasm_pkg_path.read_text(encoding="utf-8"))
+        if wpkg.get("version") != ver:
+            errs.append(
+                f'bindings/wasm/package.json: expected version "{ver}", got {wpkg.get("version")!r}'
+            )
+    server_json_path = REPO_ROOT / "server.json"
+    if not server_json_path.is_file():
+        errs.append("missing file: server.json")
+    else:
+        sdoc = json.loads(server_json_path.read_text(encoding="utf-8"))
+        if sdoc.get("version") != ver:
+            errs.append(
+                f'server.json: expected version "{ver}", got {sdoc.get("version")!r}'
+            )
+        for pkg in sdoc.get("packages", []):
+            if pkg.get("version") != ver:
+                errs.append(
+                    f'server.json: package {pkg.get("identifier")!r} expected version "{ver}", got {pkg.get("version")!r}'
+                )
     check("bench/Cargo.toml", rf'^version\s*=\s*"{esc}"', f'version = "{ver}"')
 
     check(
@@ -207,6 +257,7 @@ def main() -> int:
         )
 
     check_capi_symbol_parity(errs)
+    check_mcp_tool_parity(errs)
 
     if errs:
         for e in errs:

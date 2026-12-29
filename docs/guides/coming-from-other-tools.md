@@ -173,7 +173,7 @@ stury --css 'table table{}' page.html
 
 ## Coming from `taplo`
 
-`taplo` is a great TOML toolkit, especially for its editor LSP integration. For CLI validation, formatting, querying, and comment-preserving edits alongside your YAML and JSON files, `stury` maps closely:
+`taplo` is a great TOML toolkit with a deep TOML-specific LSP ecosystem. `stury` ships its own lightweight stdio LSP server (`stury lsp`) covering offline schema diagnostics, hover, document symbols, completion, code actions, and lossless CST formatting across formats, and maps closely on CLI tasks:
 
 | Task | `taplo` | `stury` |
 | --- | --- | --- |
@@ -217,7 +217,7 @@ One multi-format binary is convenient, not a replacement for every specialized e
 - **DuckDB** when running heavy analytical queries over tens of millions of rows, wide multi-table joins, remote HTTP/S3 Parquet data lakes, or queries that rely on DuckDB extensions and full PostgreSQL-style SQL features.
 - **ripgrep (`rg`)** when searching raw source code or plain-text files across directory trees by literal string or regex without parsing document structure.
 - **SQLite or PostgreSQL** when an application needs concurrent multi-writer OLTP transactions, client/server connections, foreign-key constraints, or long-lived relational storage across processes.
-- **Tool-specific ecosystems and specs**, such as `taplo`'s editor LSP server, `jq`'s arbitrary-precision `decNumber` decimals, `xmllint`'s RelaxNG/Schematron validation, or `mlr`'s domain-specific tabular verbs when an existing pipeline already depends on them.
+- **Tool-specific ecosystems and specs**, such as `taplo`'s TOML-specific LSP features (schema catalog lookup), `jq`'s arbitrary-precision `decNumber` decimals, `xmllint`'s RelaxNG/Schematron validation, or `mlr`'s domain-specific tabular verbs when an existing pipeline already depends on them.
 
 ## Quick flag cheat sheet
 

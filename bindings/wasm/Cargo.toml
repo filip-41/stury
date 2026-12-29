@@ -19,7 +19,10 @@ crate-type = ["cdylib", "rlib"]
 default = []
 all = [
     "stury/fmt-parquet",
+    "stury/fmt-orc",
     "stury/fmt-arrow",
+    "stury/fmt-avro",
+    "stury/fmt-sqlite",
     "stury/fmt-sty",
     "stury/fmt-sheet",
 ]
@@ -32,8 +35,11 @@ stury = { path = "../..", default-features = false, features = [
     "fmt-yaml",
     "fmt-xml",
     "fmt-html",
+    "fmt-markdown",
     "fmt-config",
     "fmt-binary",
+    "fmt-logfmt",
+    "fmt-protobuf",
     "query-core",
     "schema",
     "io-gzip",

@@ -50,6 +50,8 @@ jobs:
           set -euo pipefail
           cargo fmt --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
+          cargo fmt --manifest-path bindings/wasm/Cargo.toml -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-features --all-targets -- -D warnings
           cargo clippy --lib --no-default-features -- -D warnings
@@ -127,10 +129,16 @@ jobs:
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: python-bindings
           workspaces: bindings/python
+      - name: Format and clippy Python bindings
+        run: |
+          cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
       - name: Build and test Python bindings (PyO3 + Arrow PyCapsule)
         shell: bash
         run: |
@@ -157,7 +165,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown, wasm32-wasip1
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
@@ -167,6 +175,9 @@ jobs:
       - env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: -C target-feature=+simd128
         run: cargo clippy --lib --no-default-features --features ${{ env.NO_STD_ALL }} --target wasm32-unknown-unknown -- -D warnings
+      - run: |
+          cargo fmt --manifest-path bindings/wasm/Cargo.toml -- --check
+          cargo clippy --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown --all-features -- -D warnings
       - env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
         run: cargo test --lib --target wasm32-wasip1

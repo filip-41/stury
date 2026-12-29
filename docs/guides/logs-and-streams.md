@@ -102,7 +102,35 @@ stury --encoding utf-8 --encoding-lossy --from ndjson '.' badutf8.ndjson
 
 ## Turning plain-text logs into structured data
 
-When logs are plain text rather than JSON, you have three main tools depending on how structured the lines are.
+When logs are plain text rather than JSON, start with the native `logfmt`/CLF reader for standard key-value or access logs, and reach for `-R --peg` or `--sq` regex fragments for custom line formats.
+
+### Native `logfmt` and CLF/Combined access logs
+
+For structured `logfmt` (`key=value` and bare boolean keys) or Apache/Nginx Common and Combined access logs, `stury` parses lines directly with a streaming zero-DOM reader — no `--peg` grammar or `-R` flag needed:
+
+```sh
+# Query logfmt directly with SQL
+stury --from logfmt --sql '
+SELECT level, COUNT(*) AS events
+FROM _
+GROUP BY level
+ORDER BY events DESC
+' --table app.logfmt
+
+# Parse strict Apache/Nginx CLF/Combined access logs
+stury --from clf --sql '
+SELECT status, COUNT(*) AS hits
+FROM _
+GROUP BY status
+ORDER BY hits DESC
+' --table access.log
+
+# Stream-convert logfmt logs directly to NDJSON or Parquet
+stury fmt --from logfmt --to ndjson app.logfmt -o app.ndjson
+stury fmt --from clf --to parquet access.log -o access.parquet
+```
+
+Use `--from logfmt` to auto-detect logfmt vs. CLF lines, or `--from clf` (`combined-log`, `access-log`) to enforce strict CLF/Combined parsing.
 
 ### Line-by-line extraction with `-R --peg`
 
@@ -183,9 +211,9 @@ for m in search(input, pat) {
 }
 ```
 
-### Logfmt, URLs, and IP helpers from `std/net`
+### Embedded field helpers (`parse_logfmt`, URLs, and IPs) from `std/net`
 
-`sq` ships with `std/net` (also available in the prelude without an import) for common log fields: `parse_logfmt`, `parse_url`, `parse_query`, `ip_class`, `ip_valid`, `ip_canonical`, and `ip_in_cidr`.
+When a logfmt string, URL, or IP address sits inside a JSON or CSV field rather than spanning the whole file, `sq`'s `std/net` helpers (`parse_logfmt`, `parse_url`, `parse_query`, `ip_class`, `ip_valid`, `ip_canonical`, `ip_in_cidr`) decode it inline:
 
 Parsing a logfmt line from stdin:
 
@@ -366,33 +394,29 @@ stury -F -R -r 'select(startswith("ERROR"))' /var/log/app/service.log
 - Partial lines stay in a carry buffer capped at 64 MiB by default. Lower or raise that cap with `--max-memory BYTES` (plain integer, no suffix); if a single record exceeds the limit, `stury` exits with code `5`.
 - Pressing `Ctrl-C` (SIGINT) stops the loop cleanly and exits with code `130`.
 
-## Native `logfmt` and CLF/Combined access logs
+## Tumbling and sliding windows (`--every` / `--window`)
 
-For structured `logfmt` (`key=value` and bare boolean keys) or Apache/Nginx Common and Combined access logs, `stury` parses lines directly with a streaming zero-DOM reader — no `--peg` grammar or `-R` flag needed:
+Combine `--every DUR` (and optional `--window DUR`) with `--follow` or batch streams to aggregate incoming events into time windows without an external stream processor:
 
 ```sh
-# Query logfmt directly with SQL
-stury --from logfmt --sql '
-SELECT level, COUNT(*) AS events
+# 10-second tumbling window over a live NDJSON stream
+stury -F --every 10s --sql '
+SELECT level, COUNT(*) AS n
 FROM _
 GROUP BY level
-ORDER BY events DESC
-' --table app.logfmt
+' app.ndjson
 
-# Parse strict Apache/Nginx CLF/Combined access logs
-stury --from clf --sql '
-SELECT status, COUNT(*) AS hits
-FROM _
-GROUP BY status
-ORDER BY hits DESC
-' --table access.log
-
-# Stream-convert logfmt logs directly to NDJSON or Parquet
-stury fmt --from logfmt --to ndjson app.logfmt -o app.ndjson
-stury fmt --from clf --to parquet access.log -o access.parquet
+# 1-minute sliding window emitted every 10 seconds, keeping empty ticks
+stury -F --every 10s --window 1m --emit-empty --follow-max-events 6 \
+  --sql 'SELECT COUNT(*) AS events FROM _' app.ndjson
 ```
 
-Use `--from logfmt` to auto-detect logfmt vs. CLF lines, or `--from clf` (`combined-log`, `access-log`) to enforce strict CLF/Combined parsing.
+Key flags:
+
+- `--every DUR`: tumbling window interval (e.g. `500ms`, `5s`, `1m30s`).
+- `--window DUR`: sliding window span (must be an integer multiple of `--every`, capped at 360 panes).
+- `--emit-empty`: emit empty windows on idle ticks (catch-up capped at 10 ticks).
+- `--no-window-meta`: suppress `_window_start`, `_window_end`, and `_window_count` metadata fields.
 
 ## Performance and safety knobs for large streams
 

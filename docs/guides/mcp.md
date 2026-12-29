@@ -77,9 +77,9 @@ stury mcp --baseline-root /path/to/repo --max-cache 256 --max-request-bytes 8388
 
 ## Transport and protocol details
 
-`stury mcp` runs over standard input and standard output (`--socket` is not supported for MCP; see the [REPL and `serve` daemon guide](./repl-and-daemon.md) if you need a Unix socket server).
+`stury mcp` runs over standard input and standard output by default, or over opt-in loopback-only Streamable HTTP (`stury mcp --http 127.0.0.1:PORT`, serving `POST /mcp` with strict `Origin` checks). `--socket` is not supported for MCP; see the [REPL, `serve`, and `lsp` guide](./repl-and-daemon.md) if you need a Unix socket server.
 
-The server auto-detects newline-delimited JSON-RPC 2.0 and LSP-style `Content-Length: N\r\n\r\n` framing per message over stdio, replying in whichever framing the client sent, and also supports opt-in loopback-only Streamable HTTP (`stury mcp --http 127.0.0.1:PORT`, serving `POST /mcp` with strict `Origin` checks). It negotiates MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` (negotiating to `2025-11-25` on unknown or newer versions) and implements `initialize`, `notifications/initialized` (plus any other `notifications/*`, with no reply), `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, and `prompts/get`.
+Over stdio, the server auto-detects newline-delimited JSON-RPC 2.0 and LSP-style `Content-Length: N\r\n\r\n` framing per message, replying in whichever framing the client sent. It negotiates MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` (negotiating to `2025-11-25` on unknown or newer versions) and implements `initialize`, `notifications/initialized` (plus any other `notifications/*`, with no reply), `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`, and `prompts/get`.
 
 You can test the server directly from your shell by piping newline-delimited JSON-RPC messages:
 
@@ -131,19 +131,20 @@ Errors fall into two categories:
 
 ## Available tools
 
-`stury mcp` exposes 13 tools. Every tool that reads a document accepts either inline content (`data` or `raw`) or a workspace-jailed file path (`path`, `old_path`, `new_path`, `schema_path`, `base_path`, `ours_path`, `theirs_path`). When a file path is provided and no explicit format is given, `stury` detects the format from the filename extension or content.
+`stury mcp` exposes workspace-jailed tools for reading, outlining, editing, batch-editing, patching, merging, and schema analysis. Every tool that reads a document accepts either inline content (`data` or `raw`) or a workspace-jailed file path (`path`, `old_path`, `new_path`, `schema_path`, `base_path`, `ours_path`, `theirs_path`). When a file path is provided and no explicit format is given, `stury` detects the format from the filename extension or content.
 
 ### Reading, querying, and inspecting
 
 | Tool | Required args | Optional args | What it returns |
 | --- | --- | --- | --- |
 | `stury_inspect` | `data` or `path` | `format` | `format`, `bytes`, `root_kind`, plus `len` and `keys` for containers |
-| `stury_query` | `filter` | `lang`, `data`, `raw`, `path`, `format`, `to` | `results` array (or formatted `output` string if `to` is set) and `cached` |
+| `stury_outline` | `data`, `input`, or `path` | `format`, `table`, `budget_bytes`, `budget_tokens`, `max_depth`, `sample_values`, `path_style` (`jq`, `sq`, `json-pointer`), `output` (`text`, `json`) | Budget-bounded structural outline with exact copyable paths across tree, stream, and columnar formats |
+| `stury_query` | `filter` | `lang`, `data`, `raw`, `path`, `format`, `xpath_ns`, `to` | `results` array (or formatted `output` string if `to` is set) and `cached` |
 | `stury_validate` | `data` or `path` | `format` | `valid`, `format`, and `error` when invalid |
 | `stury_convert` | `to`, plus `data` or `path` | `from`, `compact`, `sort_keys` | `output`, `from`, `to` |
 | `stury_diff` | `old`/`old_path` and `new`/`new_path` | `format`, `key`, `emit_patch` | `equal`, `ops` array, and `patch` string when `emit_patch: true` |
 
-`stury_query` accepts `lang` values `jq`, `sq`, `sql`, `jsonpath`, `xpath`, or `css`. If `lang` is omitted, it defaults to `jq` (or `defaults.query_lang` from `stury.toml`, when `stury` finds it from the server's current working directory or via `--config FILE`). Compiled non-SQL queries are cached in memory across calls.
+`stury_query` accepts `lang` values `jq`, `sq`, `sql`, `jsonpath`, `xpath`, or `css`. If `lang` is omitted, it defaults to `jq` (or `defaults.query_lang` from `stury.toml`, when `stury` finds it from the server's current working directory or via `--config FILE`). Pass `xpath_ns` (an object mapping prefix strings to namespace URIs) to bind XML namespaces for `xpath` or `css` queries. Compiled non-SQL queries without custom `xpath_ns` bindings are cached in memory across calls.
 
 Examples of `tools/call` arguments:
 
@@ -204,13 +205,15 @@ Examples of `tools/call` arguments:
 | Tool | Input args | Edit / merge args | Output control |
 | --- | --- | --- | --- |
 | `stury_edit` | `data` or `path`, `format` | `filter`, `patch`, `merge_patch`, `sheet`, `create`, `verify`, `edit_anchors` | `in_place`, `dry_run` |
+| `stury_edit_batch` | `files` (paths or per-file edit objects), `format` | `filter`, `patch`, `merge_patch`, `sheet`, `verify_schema`, `verify_schema_path`, `dialect`, `verify_query`, `verify_lang`, `create`, `verify`, `edit_anchors` | `in_place`, `dry_run` |
 | `stury_patch` | `data` or `path`, `format` | `patch`, `merge_patch`, `sheet`, `verify`, `edit_anchors` | `in_place`, `dry_run` |
 | `stury_merge` | `base`/`base_path`, `ours`/`ours_path`, `theirs`/`theirs_path`, `format` | `strategy`, `diff3`, `key` | `in_place`, `dry_run` |
 
 Format coverage:
 
-- `stury_edit` and `stury_patch` preserve comments and untouched formatting across YAML, TOML, JSON, JSONC, JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, Textproto, XLSX, and ODS. On XLSX and ODS workbooks, pass `sheet` (worksheet name or 0-based index) with `filter` or `patch` (`merge_patch` is not supported on spreadsheets).
-- `stury_merge` performs lossless 3-way merges across the 12 text config and markup formats (JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, Textproto). Valid `strategy` values are `strict` (default), `ours`, `theirs`, and `conflict-markers`.
+- `stury_edit`, `stury_edit_batch`, and `stury_patch` preserve comments and untouched formatting across YAML, TOML, JSON, JSONC, JSON5, HCL, XML, HTML, INI, Dotenv, Properties, Lua, Textproto, XLSX, and ODS. On XLSX and ODS workbooks, pass `sheet` (worksheet name or 0-based index) with `filter` or `patch` (`merge_patch` is not supported on spreadsheets).
+- `stury_edit_batch` stages every file in memory, validates each staged output against optional `verify_schema`/`verify_schema_path` and `verify_query` (`verify_lang` defaults to `jq`), and commits via atomic rename only if every file passes.
+- `stury_merge` performs lossless 3-way merges across text config and markup formats (JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, Textproto). Valid `strategy` values are `strict` (default), `ours`, `theirs`, and `conflict-markers`.
 
 Examples of `tools/call` arguments:
 

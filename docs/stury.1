@@ -44,8 +44,14 @@ lossless edit CLI
 .B stury outline
 [\fIOPTIONS\fR] [\fIFILE\fR...]
 .br
+.B stury anonymize
+[\fIOPTIONS\fR] [\fIFILE\fR]
+.br
+.B stury synth
+[\fIOPTIONS\fR]
+.br
 .B stury db
-\fIinit\fR|\fIimport\fR|\fIexport\fR|\fIcompact\fR|\fIverify\fR|\fIstatus\fR|\fIindex\fR
+\fIinit\fR|\fIimport\fR|\fIexport\fR|\fIsearch\fR|\fIget\fR|\fIdelete\fR|\fIdrop\fR|\fIcompact\fR|\fIverify\fR|\fIstatus\fR|\fIindex\fR
 [\fIOPTIONS\fR] ...
 .br
 .B stury config
@@ -60,19 +66,22 @@ lossless edit CLI
 .B stury mcp
 [\fIOPTIONS\fR]
 .br
+.B stury lsp
+[\fB\-\-stdio\fR] [\fB\-\-schema\fR \fIPATH\fR] [\fIOPTIONS\fR]
+.br
 .B stury completions
 \fIbash\fR|\fIzsh\fR|\fIfish\fR|\fIpowershell\fR|\fIelvish\fR [\-o \fIFILE\fR]
 .br
 .B stury help
-[\fISUBCOMMAND\fR|\fIformats\fR|\fIlanguages\fR|\fIconfig\fR|\fIfollow\fR|\fIexit\-codes\fR|\fIall\fR]
+[\fISUBCOMMAND\fR|\fIformats\fR|\fIlanguages\fR|\fIci\fR|\fIstreaming\fR|\fIjoins\fR|\fIfollow\fR|\fIexit\-codes\fR|\fIall\fR]
 .br
 .B stury
 \-h | \-\-help | \-V | \-\-version
 .SH DESCRIPTION
 .B stury
-queries, validates, formats, converts, diffs, merges, inspects, and losslessly
-edits structured
-data across 30 formats using 7 mutually exclusive query languages: jq 1.8.2
+queries, validates, formats, converts, diffs, merges, inspects, outlines,
+anonymizes, synthesizes, and losslessly edits structured data using mutually
+exclusive query languages: jq 1.8.2
 (\fB\-\-jq\fR,
 default), Stury Query (\fB\-\-sq\fR), stateless SQL (\fB\-\-sql\fR), RFC 9535
 JSONPath
@@ -111,7 +120,7 @@ Evaluate as Stury Query. Supports pipelines, joins, grouping/windows,
 declarative \fBshape\fR/\fBcheck\fR validation, and lossless
 \fBupdate { ... }\fR edits.
 .PP
-All 7 query languages support inline cross\-language embeds
+All query languages support inline cross\-language embeds
 \fB~lang[(target)][:mode][#...]{...}[#...]\fR for
 \fB~sq\fR, \fB~jq\fR, \fB~sql\fR, \fB~jsonpath\fR, \fB~xpath\fR, \fB~css\fR,
 and \fB~peg\fR (including per\-row \fBSQL\fR targets, \fBjq\fR pipes and
@@ -353,7 +362,7 @@ Binary scalar text encoding: \fBbase64\fR (default) or \fBhex\fR.
 Emit CBOR, YAML, or MessagePack tags as JSON wrapper objects.
 .TP
 .BI \-\-sheet " NAME_OR_INDEX"
-Select worksheet for XLSX/ODS inputs.
+Select worksheet for XLSX/ODS inputs, or table for SQLite inputs.
 .TP
 .B \-\-eval\-formulas
 Re\-evaluate spreadsheet formulas instead of reading cached values.
@@ -559,7 +568,8 @@ Rename matching element tags to \fITAG\fR.
 .TP
 .BI \-\-schema " PATH"
 Validate inputs against a JSON Schema (Draft\-04/06/07/2019\-09/2020\-12), SQL
-DDL, XSD 1.0, or XML DTD schema (\fBcheck\fR/\fBvalidate\fR only).
+DDL, XSD 1.0, or XML DTD schema (\fBcheck\fR/\fBvalidate\fR, \fBlsp\fR,
+\fBsynth\fR, and \fBanonymize\fR).
 .TP
 .BI \-\-schema\-draft " VER"
 Override JSON Schema draft dialect: \fB4\fR, \fB6\fR, \fB7\fR, \fB2019\-09\fR,
@@ -619,8 +629,13 @@ Mutually exclusive index kind for \fBdb index create\fR (default
 \fB\-\-unique\fR).
 .TP
 .BI \-\-weights " W[,W...]"
-Per\-column positive finite BM25F weights in \fB(0, 4095]\fR for \fBdb index
-create \-\-search\fR.
+Per\-column positive finite BM25F weights in \fB[0.03125, 4095]\fR (1/16 fixed\-point steps) for \fBdb index create \-\-search\fR.
+.TP
+.BI \-\-limit " N"
+Maximum number of hits returned by \fBdb search\fR.
+.TP
+.B \-\-require\-all
+Require every query term to match in \fBdb search\fR.
 .SS Resource Budgets & Concurrency
 .TP
 .BI \-\-threads " N"
@@ -652,11 +667,15 @@ Format or transcode between structured formats with optional \fB\-i\fR,
 \fB\-\-check\fR, or \fB\-\-diff\fR.
 .TP
 .B edit
-Apply lossless CST edits across 13 formats (including HTML5 and Textproto) using
+Apply lossless CST edits across text, config, and markup formats (including
+HTML5 and Textproto, plus \fB.xlsx\fR/\fB.ods\fR spreadsheets) using
 \fB\-\-jq\fR edit syntax (\fB.a.b =
 v\fR, \fBadd\fR,
 \fBdel\fR, \fBrename\fR, JSON Patch arrays, \fB|\fR pipelines) or \fB\-\-sq\fR
 update blocks.
+Supports \fB\-\-atomic\fR, \fB\-\-verify\fR, \fB\-\-verify\-schema\fR,
+\fB\-\-verify\-query\fR, and \fB\-\-verify\-lang\fR for staged multi\-file
+verification before atomic rename commit.
 When neither \fB\-\-sq\fR nor \fB\-\-jq\fR is given, \fB\-f\fR with a
 \fB.sq\fR extension selects \fBsq\fR; otherwise trimmed scripts starting with
 \fB.\fR, \fB[\fR, \fBdel(\fR, \fBadd(\fR, or \fBrename(\fR (or empty) use the
@@ -676,6 +695,10 @@ keyed columnar diffs.
 .TP
 .B merge
 Perform guarded 3\-way semantic CST merge of \fIBASE OURS THEIRS\fR.
+Use \fB\-\-install\-git\fR / \fB\-\-uninstall\-git\fR (with \fB\-\-global\fR,
+\fB\-\-repo\-attributes\fR, \fB\-\-dry\-run\fR, \fB\-\-enable\-xml\fR,
+\fB\-\-enable\-lua\fR, \fB\-\-formats\fR, \fB\-\-driver\-name\fR,
+\fB\-\-stury\-bin\fR) to manage Git merge driver configuration.
 .TP
 .B inspect
 Zero\-scan O(1) metadata and schema inspection of footers/headers.
@@ -684,9 +707,18 @@ Zero\-scan O(1) metadata and schema inspection of footers/headers.
 Budget\-bounded structural outline with exact copyable paths across tree,
 stream, and columnar formats.
 .TP
+.B anonymize
+Keyed deterministic pseudonymization and heuristic sanitization across CST
+formats, NDJSON, RFC 7464 JSON\-seq, CSV, and TSV (zero ambient entropy).
+.TP
+.B synth
+Deterministic synthetic data generation from JSON Schema, privacy\-aware
+\fBSTSP\fR sketch profiles, or sampled data (parallel order\-preserving
+morsels).
+.TP
 .B db
 Manage embedded ACID/MVCC \fB.dbsty/\fR databases: \fBinit\fR, \fBimport\fR,
-\fBexport\fR,
+\fBexport\fR, \fBsearch\fR, \fBget\fR, \fBdelete\fR, \fBdrop\fR,
 \fBcompact\fR, \fBverify\fR, \fBstatus\fR, and \fBindex\fR (\fBcreate\fR,
 \fBlist\fR, \fBdrop\fR).
 .TP
@@ -701,18 +733,29 @@ Interactive cancellable multi\-language query REPL (also \fB\-\-repl\fR).
 .TP
 .B serve
 Persistent NDJSON / JSON\-RPC 2.0 daemon over \fB\-\-stdio\fR or
-\fB\-\-socket\fR.
+\fB\-\-socket\fR (optional \fB\-\-db DIR\fR for warm \fB.dbsty/\fR queries).
 .TP
 .B mcp
-Model Context Protocol (MCP) JSON\-RPC 2.0 stdio server (also \fB\-\-mcp\fR).
+Model Context Protocol (MCP) JSON\-RPC 2.0 server over stdio or opt\-in
+loopback\-only \fB\-\-http ADDR\fR (also \fB\-\-mcp\fR).
+.TP
+.B lsp
+Lightweight synchronous stdio Language Server Protocol (LSP) server with
+offline schema diagnostics, hover, document symbols, completion, code actions,
+and lossless CST formatting.
 .TP
 .B completions
 Generate shell completions for \fBbash\fR, \fBzsh\fR, \fBfish\fR,
 \fBpowershell\fR, or \fBelvish\fR.
 .TP
 .B help
-Show focused help for any subcommand or topic (\fBformats\fR, \fBlanguages\fR,
-\fBconfig\fR, \fBfollow\fR, \fBexit\-codes\fR, \fBall\fR).
+Show focused help for any subcommand or topic (\fBvalidate\fR, \fBcheck\fR,
+\fBedit\fR, \fBpatch\fR, \fBrewrite\fR, \fBfmt\fR, \fBdiff\fR, \fBmerge\fR,
+\fBinspect\fR, \fBoutline\fR, \fBanonymize\fR, \fBsynth\fR, \fBconfig\fR,
+\fBdb\fR, \fBschema\fR, \fBrepl\fR, \fBfollow\fR, \fBserve\fR, \fBmcp\fR,
+\fBlsp\fR, \fBcompletions\fR, \fBformats\fR, \fBlanguages\fR, \fBjq\fR,
+\fBsq\fR, \fBsql\fR, \fBjsonpath\fR, \fBxpath\fR, \fBcss\fR, \fBpeg\fR,
+\fBci\fR, \fBstreaming\fR, \fBjoins\fR, \fBexit\-codes\fR, \fBall\fR).
 .SH DIRECTORY WALK AND IGNORE RULES
 Multi\-file commands (\fBquery\fR, \fBvalidate\fR/\fBcheck\fR, \fBfmt\fR,
 \fBedit\fR,
@@ -839,15 +882,47 @@ Idle poll interval in milliseconds for \fB\-\-follow\fR (default 25).
 Read followed files from byte 0 instead of tailing from EOF.
 .TP
 .BI \-\-follow\-max\-events " N"
-Stop \fB\-\-follow\fR cleanly with exit 0 after emitting \fIN\fR events.
+Stop \fB\-\-follow\fR/\fB\-\-every\fR cleanly with exit 0 after emitting
+\fIN\fR events or windows.
+.TP
+.BI \-\-every " DUR"
+Aggregate streaming records into tumbling windows (e.g. \fB500ms\fR, \fB5s\fR,
+\fB1m30s\fR).
+.TP
+.BI \-\-window " DUR"
+Sliding window span (integer multiple of \fB\-\-every\fR, max 360 panes).
+.TP
+.B \-\-emit\-empty
+Emit empty windows on idle ticks (catch\-up capped at 10).
+.TP
+.B \-\-no\-window\-meta
+Suppress \fB_window_start\fR, \fB_window_end\fR, and \fB_window_count\fR.
+.TP
+.BI \-\-proto " FILE"
+\fB.proto\fR schema file for typed protobuf wire decoding/encoding.
+.TP
+.BI \-\-proto\-message " NAME"
+Root message name inside \fB\-\-proto\fR schema.
+.TP
+.BI \-\-partition\-by " COL[,COL...]"
+Write Hive\-partitioned Parquet or Arrow output under \fB\-o DIR\fR.
 .SH DAEMON AND MCP SERVER
 .TP
 .B \-\-stdio
-Serve NDJSON / JSON\-RPC 2.0 requests over stdin/stdout (\fBstury serve\fR).
+Serve NDJSON / JSON\-RPC 2.0 requests over stdin/stdout (\fBstury serve\fR,
+\fBstury lsp\fR).
 .TP
 .BI \-\-socket " PATH"
 Listen on a Unix domain socket (mode 0600, cleaned up on exit; Unix \fBstury
 serve\fR only).
+.TP
+.BI \-\-db " DIR"
+Keep a warm \fB.dbsty/\fR database open in \fBstury serve\fR for
+\fBdb_*\fR operations.
+.TP
+.BI \-\-http " ADDR"
+Opt\-in loopback\-only Streamable HTTP transport for \fBstury mcp\fR
+(\fBPOST /mcp\fR with strict \fBOrigin\fR validation).
 .TP
 .BI \-\-max\-cache " N"
 Maximum cached compiled queries and schemas in \fBserve\fR/\fBmcp\fR (default
@@ -869,19 +944,24 @@ Per\-request execution timeout in seconds for \fBserve\fR (>= 1).
 Maximum concurrent socket connections for \fBserve\fR (>= 1).
 .TP
 .B \-\-mcp
-Run the Model Context Protocol JSON\-RPC 2.0 stdio server (same as \fBstury
+Run the Model Context Protocol JSON\-RPC 2.0 server (same as \fBstury
 mcp\fR).
-Supports newline and \fBContent\-Length\fR framing, methods \fBinitialize\fR,
-\fBnotifications/initialized\fR, \fBping\fR, \fBtools/list\fR,
-\fBtools/call\fR, and tools
-\fBstury_query\fR, \fBstury_validate\fR, \fBstury_convert\fR, \fBstury_diff\fR,
-\fBstury_inspect\fR, \fBstury_schema_check\fR, and \fBstury_schema_infer\fR.
+Supports newline and \fBContent\-Length\fR framing over stdio (or loopback
+\fB\-\-http\fR), methods \fBinitialize\fR, \fBnotifications/initialized\fR,
+\fBping\fR, \fBtools/list\fR, \fBtools/call\fR, \fBresources/list\fR,
+\fBresources/templates/list\fR, \fBresources/read\fR, \fBprompts/list\fR,
+\fBprompts/get\fR, and tools \fBstury_query\fR, \fBstury_validate\fR,
+\fBstury_convert\fR, \fBstury_diff\fR, \fBstury_edit\fR,
+\fBstury_edit_batch\fR, \fBstury_patch\fR, \fBstury_merge\fR,
+\fBstury_inspect\fR, \fBstury_outline\fR, \fBstury_schema_check\fR,
+\fBstury_schema_infer\fR, and \fBstury_schema_impact\fR.
 .PP
 \fBstury serve\fR operations: \fBping\fR, \fBversion\fR, \fBstats\fR,
-\fBquery\fR,
-\fBvalidate\fR/\fBcheck\fR, \fBconvert\fR/\fBfmt\fR, \fBdiff\fR, \fBedit\fR,
-\fBinspect\fR,
-\fBschema.check\fR, and \fBschema.infer\fR.
+\fBquery\fR, \fBvalidate\fR/\fBcheck\fR, \fBconvert\fR/\fBfmt\fR,
+\fBdiff\fR, \fBedit\fR, \fBedit.batch\fR, \fBpatch\fR, \fBmerge\fR,
+\fBinspect\fR, \fBoutline\fR, \fBschema.check\fR, \fBschema.infer\fR,
+\fBschema.impact\fR, \fBdb_status\fR, \fBdb_query\fR, \fBdb_get\fR,
+\fBdb_put\fR, \fBdb_delete\fR, \fBdb_search\fR, and \fBdb_compact\fR.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -945,7 +1025,7 @@ Checked for \fBUTF\-8\fR to choose Unicode vs.\& ASCII borders in
 Query JSON with Stury Query (\fBsq\fR):
 .RS
 .EX
-stury 'for x in input.items where x.n > 5 { yield x.name }' data.json
+stury \-\-sq 'for x in input.items where x.n > 5 { yield x.name }' data.json
 .EE
 .RE
 .PP

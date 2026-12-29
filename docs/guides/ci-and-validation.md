@@ -165,7 +165,7 @@ deploy/worker.yaml: /replicas: [minimum] minimum
 
 When you pass one or more directories to `validate`, `check`, `fmt`, `edit`, `inspect`, `schema infer`, or query mode, `stury` walks them recursively in deterministic sorted order. Inside a Git work tree, it honors hierarchical `.gitignore` files (including `.git/info/exclude`, linked worktrees, and `core.ignorecase`), along with `.ignore` and `.sturyignore` in every directory.
 
-VCS directories (`.git`, `.hg`, `.svn`, `.jj`) and embedded `.dbsty/` databases are always skipped, and compressed files (`.gz`, `.zst`, `.lz4`) are skipped automatically during `--in-place` walks. Walks inspect entries with `lstat` and never follow file or directory symlinks, stopping at a maximum depth of 256. Without positive globs, `stury` picks files whose extensions match a known format or a `[[rules]]` entry in `stury.toml`.
+VCS directories (`.git`, `.hg`, `.svn`, `.jj`) and embedded `.dbsty/` databases are always skipped, and compressed files (`.gz`, `.gzip`, `.zst`, `.zstd`, `.lz4`, `.bz2`, `.bzip2`, `.xz`) are skipped automatically during `--in-place` walks. Walks inspect entries with `lstat` and never follow file or directory symlinks, stopping at a maximum depth of 256. Without positive globs, `stury` picks files whose extensions match a known format or a `[[rules]]` entry in `stury.toml`.
 
 | Flag | Purpose |
 | --- | --- |

@@ -219,7 +219,7 @@ stury db index create app.dbsty articles idx_articles_fts \
 }
 ```
 
-When passing `--weights` with `--search`, provide one positive number per column in `--cols` (each in the range `(0, 4095]`, quantized in 1/16 steps).
+When passing `--weights` with `--search`, provide one positive number per column in `--cols` (each in `[0.03125, 4095]`, quantized in 1/16 fixed-point steps).
 
 List all indexes in the database, or filter to a single table:
 
@@ -305,7 +305,7 @@ stury --sql "SELECT doc_id, title
              WHERE contains(body, 'superblocks')" --table app.dbsty
 ```
 
-In SQL, `search(col, 'terms')` is a boolean filter predicate. Ranked BM25F scoring using your configured `--weights` is available through the Rust and C APIs (`ReadTx::search` and `stury_db_search_json`).
+In SQL, `search(col, 'terms')` is a boolean filter predicate. For ranked BM25F scoring using your configured `--weights`, use `stury db search` on the CLI (see below) or the Rust/C APIs (`ReadTx::search` and `stury_db_search_json`).
 
 ## Exporting tables and maintaining the store
 

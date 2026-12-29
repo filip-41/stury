@@ -3,6 +3,7 @@
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
+SHLIB_EXT := $(if $(filter Darwin,$(shell uname -s)),dylib,so)
 NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-orc,fmt-arrow,fmt-avro,fmt-sty,dbsty,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-markdown,fmt-config,fmt-binary,fmt-logfmt,fmt-protobuf,fmt-sqlite,query-nav,query-peg,query-core,schema,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
 ASAN_TESTS := --lib --test it --test dbsty_dst
@@ -36,7 +37,7 @@ test-capi:
 		-o target/release/stury_c_smoke_shared
 	./target/release/stury_c_smoke_shared /tmp/stury_make_smoke_db_shared
 	rm -rf /tmp/stury_make_smoke_db_shared
-	python3 tools/check_capi_abi.py --lib target/release/libstury_c.so
+	python3 tools/check_capi_abi.py --lib target/release/libstury_c.$(SHLIB_EXT)
 
 check-docs:
 	cargo build --bin stury
@@ -56,6 +57,8 @@ msrv:
 fmt:
 	cargo fmt --all -- --check
 	cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+	cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
+	cargo fmt --manifest-path bindings/wasm/Cargo.toml -- --check
 
 test:
 	cargo test --workspace
@@ -83,6 +86,7 @@ lint:
 	@if cargo tree -e normal | grep -iq serde; then echo "error: serde must stay opt-in (not in default features)" >&2; exit 1; fi
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
 	cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
+	cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
 
 wasm:
 	cargo check --lib --no-default-features --target wasm32-unknown-unknown
@@ -99,6 +103,7 @@ wasm:
 	cargo check --target wasm32-wasip1
 	cargo check --target wasm32-wasip1 --no-default-features --features $(NO_STD_ALL)
 	cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+	cargo clippy --manifest-path bindings/wasm/Cargo.toml --target wasm32-unknown-unknown --all-features -- -D warnings
 	@if command -v wasmtime >/dev/null 2>&1; then \
 		CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1 && \
 		CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1; \

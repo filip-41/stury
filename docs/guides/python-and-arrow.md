@@ -1,6 +1,6 @@
 # Using stury in Python with Polars, DuckDB, and Arrow
 
-The `stury` Python package exposes `stury`'s multi-format parsers, 7 query languages, lossless config editor, schema validator, and embedded `.dbsty/` database directly in Python. Columnar query results move between `stury`, Polars, DuckDB, PyArrow, and Pandas over the Apache Arrow PyCapsule Interface without copying buffers and without requiring `pyarrow` as a dependency.
+The `stury` Python package exposes `stury`'s multi-format parsers, query languages, lossless config editor, schema validator, and embedded `.dbsty/` database directly in Python. Columnar query results move between `stury`, Polars, DuckDB, PyArrow, and Pandas over the Apache Arrow PyCapsule Interface without copying buffers and without requiring `pyarrow` as a dependency.
 
 ## Installation
 
@@ -63,7 +63,7 @@ stury.query(b'{"x": 42}', ".x", lang="jq", as_json=True)
 # b'[42]'
 ```
 
-`stury.query(data, expr, lang="sq", format=None, *, as_arrow=False, as_json=False)` accepts `bytes`, `bytearray`, `memoryview`, or `str` for `data`, auto-detects the input format when `format=None`, and supports all 7 query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`). Passing both `as_arrow=True` and `as_json=True` raises `ValueError`.
+`stury.query(data, expr, lang="sq", format=None, *, as_arrow=False, as_json=False)` accepts `bytes`, `bytearray`, `memoryview`, or `str` for `data`, auto-detects the input format when `format=None`, and supports every query language (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`). Passing both `as_arrow=True` and `as_json=True` raises `ValueError`.
 
 ### `stury.query_arrow()` with Polars, DuckDB, PyArrow, and Pandas
 
@@ -115,7 +115,7 @@ Call `stream.read_all()` if you want to materialize every batch into a `stury.Ta
 
 ### Reading Avro, ORC, SQLite, and logfmt straight into Polars or DuckDB
 
-`stury.query_arrow()` supports the same 30 formats as the CLI, so you can stream Avro OCF, Apache ORC v0.12, SQLite 3 tables, and structured `logfmt`/CLF logs directly into Polars or DuckDB over Arrow PyCapsule with zero intermediate files:
+`stury.query_arrow()` supports the same formats as the CLI, so you can stream Avro OCF, Apache ORC v0.12, SQLite 3 tables, and structured `logfmt`/CLF logs directly into Polars or DuckDB over Arrow PyCapsule with zero intermediate files:
 
 ```python
 import duckdb
@@ -186,7 +186,7 @@ st_from_pd = stury.from_arrow(arrow_src)
 
 ## Lossless config editing from Python
 
-Open a lossless edit session with `stury.open_edit(data, format=None)` to modify any of the 11 CST-backed formats (JSON, JSONC, JSON5, YAML, TOML, XML, HCL2, INI, `.env`, `.properties`, or Lua) while keeping comments, key order, and untouched formatting intact. Paths use RFC 6901 JSON Pointers (`""` for the document root, `"/a/b"` for nested keys):
+Open a lossless edit session with `stury.open_edit(data, format=None)` to modify any CST-backed format (JSON, JSONC, JSON5, YAML, TOML, XML, HTML5, HCL2, INI, `.env`, `.properties`, Lua, or Textproto) while keeping comments, key order, and untouched formatting intact. Paths use RFC 6901 JSON Pointers (`""` for the document root, `"/a/b"` for nested keys):
 
 ```python
 import stury

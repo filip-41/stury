@@ -1,6 +1,6 @@
-# Querying and joining CSV, Parquet, Arrow, and spreadsheets
+# Querying and joining CSV, Parquet, Arrow, SQLite, Avro, ORC, and spreadsheets
 
-When you need to aggregate a CSV export, join a YAML config with an owners sheet, inspect a Parquet file's columns without scanning it, or pull clean rows out of an Excel workbook, you usually do not want to spin up a database or write a throwaway Python script. `stury` runs stateless SQL and `sq` queries directly over CSV, TSV, NDJSON, Parquet, Arrow IPC, `.sty`, YAML, JSON, `.xlsx`, and `.ods` files.
+When you need to aggregate a CSV export, join a YAML config with an owners sheet, inspect a Parquet or ORC file's columns without scanning it, query an existing SQLite database, or pull clean rows out of an Excel workbook, you usually do not want to spin up a database server or write a throwaway Python script. `stury` runs stateless SQL and `sq` queries directly over CSV, TSV, NDJSON, Parquet, ORC, Avro OCF, Arrow IPC, SQLite 3, `.sty`, YAML, JSON, `.xlsx`, and `.ods` files.
 
 Dedicated tools still have their place: DuckDB is hard to beat for heavy analytical SQL over remote data lakes and rich SQL extensions, while `mlr` (Miller) and `qsv` are great CSV-focused toolkits. `stury` fits best when your work crosses between config formats, logs, spreadsheets, and columnar files in one CLI.
 
@@ -27,7 +27,7 @@ ORDER BY total_pop DESC
 
 ## Running stateless SQL across formats
 
-Pass `--sql` to run a query against any tabular input (CSV, TSV, NDJSON, Parquet, Arrow, `.sty`, Excel, ODS, or flat JSON/YAML arrays). The primary input is bound as both `_` and `input`, so you do not have to repeat the filename inside your SQL.
+Pass `--sql` to run a query against any tabular input (CSV, TSV, NDJSON, Parquet, ORC, Avro OCF, Arrow, SQLite 3, `.sty`, Excel, ODS, or flat JSON/YAML arrays). The primary input is bound as both `_` and `input`, so you do not have to repeat the filename inside your SQL.
 
 For terminal reading and docs, three formatting flags pair well with `--sql`:
 
@@ -480,12 +480,14 @@ stury diff --key id --stat old_cities.csv new_cities.csv
 
 `stury diff` exits with `0` when the tables match and `1` when differences are found, which fits directly into CI checks.
 
-### Converting between CSV, NDJSON, Parquet, Arrow IPC, and `.sty`
+### Converting between CSV, NDJSON, Parquet, ORC, Avro, Arrow IPC, and `.sty`
 
 Use `stury fmt --to FORMAT` for single-file conversions between any tabular or columnar format:
 
 ```sh
 stury fmt --to parquet      -o cities.parquet playground/files/cities.csv
+stury fmt --to orc          -o cities.orc     playground/files/cities.csv
+stury fmt --to avro         -o cities.avro    playground/files/cities.csv
 stury fmt --to arrow        -o cities.arrow   playground/files/cities.csv
 stury fmt --to arrow:stream -o cities.arrows  playground/files/cities.csv
 stury fmt --to sty          -o cities.sty     playground/files/cities.csv
@@ -494,7 +496,7 @@ stury fmt --to ndjson       -o cities.ndjson  playground/files/cities.csv
 
 Use `--to arrow` for random-access Arrow IPC files (`ARROW1` magic and footer) and `--to arrow:stream` when piping streaming Arrow IPC batches into another tool.
 
-`fmt --to parquet|arrow|xlsx|ods|sty` takes a single input file. To combine several CSV or NDJSON files into one columnar file, run `--sql 'SELECT * FROM _'` instead:
+`fmt --to parquet|orc|avro|arrow|xlsx|ods|sty` takes a single input file. To combine several CSV or NDJSON files into one columnar file, run `--sql 'SELECT * FROM _'` instead:
 
 ```sh
 stury --sql --null-missing-columns --to parquet -o all_cities.parquet \

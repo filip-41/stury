@@ -454,9 +454,9 @@ Because XInclude can otherwise become an SSRF or file-read vector, `stury` sandb
 - Only regular UTF-8 files are read, with hard caps of nesting depth `32`, `256` total includes, and `16 MiB` combined live/output bytes (or `--max-memory` if lower).
 - `--xinclude` works on query, `fmt`, `validate`/`check`, and `diff`, and is disallowed on `edit`, `patch`, `inspect`, and `config`.
 
-## Querying and converting Markdown (`MARKUP_TREE`)
+## Querying and converting Markdown
 
-`stury` parses CommonMark and GitHub-Flavored Markdown (`.md`, `.markdown`) into the same ordered `MARKUP_TREE` model used for HTML and XML, preserving raw YAML/TOML frontmatter (`<frontmatter lang="...">`), headings, links, code fences, and tables:
+`stury` parses CommonMark and GitHub-Flavored Markdown (`.md`, `.markdown`) into the same ordered markup tree model used for HTML and XML, preserving raw YAML/TOML frontmatter (`<frontmatter lang="...">`), headings, links, code fences, and tables:
 
 ```sh
 # Query Markdown headings and links with CSS selectors or XPath 1.0

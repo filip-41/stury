@@ -3,7 +3,6 @@
 //! Exposes core operations (`sniff`, `validate`, `format`, `convert`, `query`, `diff`, `merge`,
 //! `outline`, `schema`) and compiled handles (`CompiledQuery`, `CompiledSchema`) with explicit
 //! buffer caps and JSON-string responses (no `serde` or `serde-wasm-bindgen`).
-//! `inspect` is intentionally deferred until a `no_std` `ops::inspect` helper exists.
 
 #![no_std]
 #![deny(unsafe_code)]

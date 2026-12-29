@@ -247,7 +247,31 @@ retries: 5
 2. Writes the merged result (or conflict-marked file) atomically in-place to `OURS` (`%A`).
 3. Exits `0` on a clean merge and `1` when conflicts remain, which tells Git to stop and mark the file conflicted for manual resolution.
 
-### 1. Define the driver in `.gitconfig`
+### Recommended: `stury merge --install-git`
+
+Use `--install-git` to configure the Git merge driver and attributes block automatically (writes to local `.git/info/attributes` by default; pass `--dry-run` first to preview):
+
+```sh
+# Preview planned git config and attributes changes
+stury merge --install-git --dry-run
+
+# Install locally for this repository
+stury merge --install-git
+
+# Or install globally / write tracked .gitattributes / opt in to XML or Lua
+stury merge --install-git --global
+stury merge --install-git --repo-attributes --enable-xml --enable-lua
+stury merge --install-git --formats yaml,toml,json --driver-name stury-cfg
+
+# Remove the managed configuration later
+stury merge --uninstall-git
+```
+
+### Manual setup
+
+If you prefer editing Git configuration directly:
+
+#### 1. Define the driver in `.gitconfig`
 
 Add a `[merge "..."]` section to `~/.gitconfig` (or `.git/config` for a single repository):
 
@@ -273,7 +297,7 @@ You can also register a dedicated driver with `--key` for files containing keyed
   driver = stury merge --git --from yaml --key name --marker-size %L %O %A %B
 ```
 
-### 2. Assign file patterns in `.gitattributes`
+#### 2. Assign file patterns in `.gitattributes`
 
 Commit a `.gitattributes` file at the root of your repository mapping extensions or paths to your drivers:
 
@@ -319,7 +343,7 @@ stury: YAML anchor guard refused merge at "/defaults/retries": concurrent edit t
 
 ### Format support, compression, and limits
 
-Formatting-preserving merges and `--strategy conflict-markers` work on the 12 text config and markup formats: JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, and Textproto. Formats without formatting-preserving merging (CBOR, MessagePack, NDJSON, RFC 7464, and HTML) fall back to semantic value merging, supporting `strict`, `--ours`, and `--theirs`, while rejecting `--strategy conflict-markers` with exit code `2`. Tabular and columnar formats (CSV, TSV, Parquet, Arrow, `.sty`, XLSX, ODS) are not supported by `stury merge`.
+Formatting-preserving merges and `--strategy conflict-markers` work on text config and markup formats: JSON, JSONC, JSON5, YAML, TOML, HCL, XML, INI, Dotenv, Properties, Lua, and Textproto. Formats without formatting-preserving merging (CBOR, MessagePack, NDJSON, RFC 7464, and HTML) fall back to semantic value merging, supporting `strict`, `--ours`, and `--theirs`, while rejecting `--strategy conflict-markers` with exit code `2`. Tabular and columnar formats (CSV, TSV, Parquet, Arrow, `.sty`, XLSX, ODS) are not supported by `stury merge`.
 
 In-place `-i` refuses compressed inputs (such as `.yaml.gz` or `.json.zst`) with exit code `2` so a compressed file is not overwritten with uncompressed bytes; write to a new file with `-o FILE` instead (and avoid registering compressed patterns like `*.gz` in `.gitattributes` for a Git merge driver). You can also bound nesting and input sizes with `--max-depth N` and `--max-memory BYTES`.
 

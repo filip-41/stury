@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "Versioned C99/C11 ABI and zero-copy Apache Arrow C Data/Stream bindings for stury"
+repository = "https://github.com/filip-41/stury"
+publish = false
 
 [lib]
 name = "stury_c"
