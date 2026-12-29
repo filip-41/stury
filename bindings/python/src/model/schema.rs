@@ -6,25 +6,13 @@ use std::sync::Arc;
 use super::plan::{ModelPlan, PlanNode, PlanNodeId, StructPlan, StructPlanId};
 use super::spec::{DefaultKind, ExtraMode, LiteralValue};
 
-/// Escapes and quotes a UTF-8 string as an RFC 8259 JSON string literal.
-pub fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+/// Escapes and quotes a UTF-8 string as an RFC 8259 JSON string literal via core's SIMD escaper.
+fn write_json_str(s: &str, out: &mut String) {
+    let mut buf = Vec::with_capacity(s.len() + 2);
+    stury::model::write::write_json_escaped_str(s.as_bytes(), false, &mut buf);
+    // `s` is valid UTF-8 and `write_json_escaped_str` only inserts ASCII escapes/quotes.
+    let escaped = std::str::from_utf8(&buf).unwrap_or("\"\"");
+    out.push_str(escaped);
 }
 
 /// Returns the cached Draft 2020-12 JSON Schema string for `plan`.
@@ -398,6 +386,8 @@ impl<'a> SchemaEmitter<'a> {
                     if let Some(n) = constraints.max_len {
                         out.push_str(&format!(",\"maxItems\":{n}"));
                     }
+                } else if items.is_empty() {
+                    out.push_str(",\"minItems\":0,\"maxItems\":0");
                 } else {
                     out.push_str(",\"prefixItems\":[");
                     for (i, &it) in items.iter().enumerate() {
@@ -406,9 +396,8 @@ impl<'a> SchemaEmitter<'a> {
                         }
                         self.emit_node(it, out);
                     }
-                    let min_i = constraints.min_len.unwrap_or(items.len());
-                    let max_i = constraints.max_len.unwrap_or(items.len());
-                    out.push_str(&format!("],\"minItems\":{min_i},\"maxItems\":{max_i}"));
+                    let n = items.len();
+                    out.push_str(&format!("],\"minItems\":{n},\"maxItems\":{n}"));
                 }
                 out.push('}');
             }
@@ -438,6 +427,7 @@ impl<'a> SchemaEmitter<'a> {
             PlanNode::DiscriminatedUnion {
                 discriminator,
                 variants,
+                ..
             } => {
                 out.push_str("{\"oneOf\":[");
                 for (i, (_, arm)) in variants.iter().enumerate() {

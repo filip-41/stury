@@ -1,13 +1,15 @@
-//! Pure-Rust model specification extracted from Python type annotations, `Field(...)`,
-//! `ConfigDict(...)`, and validator/serializer/computed-field decorators.
+//! Pure-Rust model configuration, constraint, and hook-table types extracted from Python
+//! type annotations, `Field(...)`, `ConfigDict(...)`, and validator/serializer/computed-field
+//! decorators.
 //!
-//! Zero `Py<PyAny>` references survive inside [`NodeSpec`]; all Python callables, enum classes,
-//! default values, and model classes are collected into flat [`HookTables`] owned by the
-//! immutable `_CompiledModel` generation bundle.
+//! All Python callables, enum classes, default values, model classes, and interned field keys
+//! are collected into flat [`HookTables`] owned by the immutable `_CompiledModel` generation
+//! bundle, keeping `ModelPlan` 100% pure Rust (`Send + Sync + 'static`).
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyList, PyString};
 
+use super::input::CompiledField;
 use crate::error::SturyInvalidOptionError;
 
 /// Duplicate object-key handling policy.
@@ -164,134 +166,7 @@ pub enum LiteralValue {
     Bytes(Vec<u8>),
 }
 
-/// Specification of one struct/model/TypedDict/dataclass field.
-#[derive(Debug, Clone)]
-pub struct FieldSpec {
-    pub name: String,
-    pub node: NodeSpec,
-    pub default: DefaultKind,
-    pub aliases: Vec<AliasSpec>,
-    pub serialization_alias: Option<String>,
-    pub validators: Vec<ValidatorHook>,
-    pub serializer: Option<SerializerHook>,
-    pub exclude: bool,
-    pub title: Option<String>,
-    pub description: Option<String>,
-}
-
-/// Specification of a `@computed_field`.
-#[derive(Debug, Clone)]
-pub struct ComputedFieldSpec {
-    pub name: String,
-    pub alias: Option<String>,
-    pub hook_id: u32,
-}
-
-/// Recursive specification of a struct-like type.
-#[derive(Debug, Clone)]
-pub struct StructSpec {
-    pub name: String,
-    pub config: PlanConfig,
-    pub fields: Vec<FieldSpec>,
-    pub model_validators: Vec<ValidatorHook>,
-    pub model_serializers: Vec<SerializerHook>,
-    pub computed_fields: Vec<ComputedFieldSpec>,
-    /// Index into `_CompiledModel::model_classes` (`None` for TypedDict / plain dict).
-    pub class_id: Option<u32>,
-    /// If `true`, instantiate via `dataclass` constructor / class; if `false`, via `_ModelBase`.
-    pub is_dataclass: bool,
-    /// If `true`, return a plain Python `dict` (`TypedDict`).
-    pub is_typed_dict: bool,
-}
-
-/// Recursive type specification extracted from Python typing annotations.
-#[derive(Debug, Clone)]
-pub enum NodeSpec {
-    Any,
-    None,
-    Bool {
-        strict: Option<bool>,
-    },
-    Int {
-        constraints: NumConstraints,
-        strict: Option<bool>,
-    },
-    Float {
-        constraints: NumConstraints,
-        strict: Option<bool>,
-        allow_inf_nan: Option<bool>,
-    },
-    Str {
-        constraints: StrConstraints,
-        strict: Option<bool>,
-    },
-    Bytes {
-        constraints: SeqConstraints,
-        strict: Option<bool>,
-    },
-    Decimal {
-        constraints: NumConstraints,
-        max_digits: Option<u32>,
-        decimal_places: Option<u32>,
-        allow_inf_nan: Option<bool>,
-        strict: Option<bool>,
-    },
-    Date {
-        strict: Option<bool>,
-    },
-    DateTime {
-        strict: Option<bool>,
-    },
-    Time {
-        strict: Option<bool>,
-    },
-    TimeDelta {
-        strict: Option<bool>,
-    },
-    Uuid {
-        strict: Option<bool>,
-    },
-    Path {
-        strict: Option<bool>,
-    },
-    Literal(Vec<LiteralValue>),
-    Enum {
-        enum_id: u32,
-        values: Vec<LiteralValue>,
-    },
-    List {
-        item: Box<NodeSpec>,
-        constraints: SeqConstraints,
-    },
-    Set {
-        item: Box<NodeSpec>,
-        constraints: SeqConstraints,
-    },
-    FrozenSet {
-        item: Box<NodeSpec>,
-        constraints: SeqConstraints,
-    },
-    Tuple {
-        items: Vec<NodeSpec>,
-        variadic: bool,
-        constraints: SeqConstraints,
-    },
-    Dict {
-        key: Box<NodeSpec>,
-        value: Box<NodeSpec>,
-        constraints: SeqConstraints,
-    },
-    Union(Vec<NodeSpec>),
-    DiscriminatedUnion {
-        discriminator: String,
-        variants: Vec<(String, NodeSpec)>,
-    },
-    Struct(Box<StructSpec>),
-    /// Recursive back-reference to an enclosing struct by stack depth index (resolved during compilation).
-    SelfRef(u32),
-}
-
-/// Extracted Python callback/class tables paired 1:1 with one [`NodeSpec`] generation.
+/// Extracted Python callback/class tables paired 1:1 with one compiled `ModelPlan` generation.
 #[derive(Default)]
 pub struct HookTables {
     pub validators: Vec<Py<PyAny>>,
@@ -301,54 +176,60 @@ pub struct HookTables {
     pub default_values: Vec<Py<PyAny>>,
     pub default_factories: Vec<Py<PyAny>>,
     pub model_classes: Vec<Py<PyAny>>,
+    pub field_keys: Vec<CompiledField>,
 }
 
 impl HookTables {
-    fn push_validator(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_validator(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.validators.len() as u32;
         self.validators.push(obj.unbind());
         id
     }
-    fn push_serializer(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_serializer(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.serializers.len() as u32;
         self.serializers.push(obj.unbind());
         id
     }
-    fn push_computed(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_computed(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.computed.len() as u32;
         self.computed.push(obj.unbind());
         id
     }
-    fn push_enum(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_enum(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.enum_classes.len() as u32;
         self.enum_classes.push(obj.unbind());
         id
     }
-    fn push_default_value(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_default_value(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.default_values.len() as u32;
         self.default_values.push(obj.unbind());
         id
     }
-    fn push_default_factory(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_default_factory(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.default_factories.len() as u32;
         self.default_factories.push(obj.unbind());
         id
     }
-    fn push_model_class(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+    pub(super) fn push_model_class(&mut self, obj: Bound<'_, PyAny>) -> u32 {
         let id = self.model_classes.len() as u32;
         self.model_classes.push(obj.unbind());
         id
     }
+    pub(super) fn push_field_key(&mut self, py: Python<'_>, name: &str) -> u32 {
+        let id = self.field_keys.len() as u32;
+        self.field_keys.push(CompiledField::new(py, name));
+        id
+    }
 }
 
-fn opt_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+pub(super) fn opt_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.extract::<String>()?)),
         _ => Ok(None),
     }
 }
 
-fn opt_bool(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<bool>> {
+pub(super) fn opt_bool(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<bool>> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.cast::<PyBool>()?.is_true())),
         _ => Ok(None),
@@ -362,7 +243,7 @@ fn opt_usize(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<usize>> {
     }
 }
 
-fn opt_u32(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u32>> {
+pub(super) fn opt_u32(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u32>> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.extract::<u32>()?)),
         _ => Ok(None),
@@ -388,7 +269,7 @@ fn parse_when_used(s: Option<&str>) -> PyResult<WhenUsed> {
     }
 }
 
-fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
+pub(super) fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
     let mut cfg = PlanConfig::default();
     if let Some(name) = opt_str(d, "name")? {
         cfg.name = name;
@@ -440,7 +321,7 @@ fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
     Ok(cfg)
 }
 
-fn parse_str_constraints(d: &Bound<'_, PyDict>) -> PyResult<StrConstraints> {
+pub(super) fn parse_str_constraints(d: &Bound<'_, PyDict>) -> PyResult<StrConstraints> {
     Ok(StrConstraints {
         min_len: opt_usize(d, "min_length")?,
         max_len: opt_usize(d, "max_length")?,
@@ -450,7 +331,7 @@ fn parse_str_constraints(d: &Bound<'_, PyDict>) -> PyResult<StrConstraints> {
     })
 }
 
-fn parse_num_constraints(d: &Bound<'_, PyDict>) -> PyResult<NumConstraints> {
+pub(super) fn parse_num_constraints(d: &Bound<'_, PyDict>) -> PyResult<NumConstraints> {
     Ok(NumConstraints {
         gt: opt_f64(d, "gt")?,
         ge: opt_f64(d, "ge")?,
@@ -460,14 +341,14 @@ fn parse_num_constraints(d: &Bound<'_, PyDict>) -> PyResult<NumConstraints> {
     })
 }
 
-fn parse_seq_constraints(d: &Bound<'_, PyDict>) -> PyResult<SeqConstraints> {
+pub(super) fn parse_seq_constraints(d: &Bound<'_, PyDict>) -> PyResult<SeqConstraints> {
     Ok(SeqConstraints {
         min_len: opt_usize(d, "min_length")?,
         max_len: opt_usize(d, "max_length")?,
     })
 }
 
-fn parse_literal(obj: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
+pub(super) fn parse_literal(obj: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
     if obj.is_none() {
         return Ok(LiteralValue::Null);
     }
@@ -489,7 +370,7 @@ fn parse_literal(obj: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
     )))
 }
 
-fn parse_validator_hooks(
+pub(super) fn parse_validator_hooks(
     d: &Bound<'_, PyDict>,
     key: &str,
     hooks: &mut HookTables,
@@ -533,18 +414,11 @@ fn parse_validator_hooks(
     Ok(out)
 }
 
-fn parse_serializer_hook(
-    d: &Bound<'_, PyDict>,
-    key: &str,
+fn parse_one_serializer_hook(
+    hd: &Bound<'_, PyDict>,
     hooks: &mut HookTables,
-) -> PyResult<Option<SerializerHook>> {
-    let Some(obj) = d.get_item(key)? else {
-        return Ok(None);
-    };
-    if obj.is_none() {
-        return Ok(None);
-    }
-    let hd = obj.cast::<PyDict>()?;
+    force_takes_self: Option<bool>,
+) -> PyResult<SerializerHook> {
     let mode = opt_str(hd, "mode")?.unwrap_or_else(|| String::from("plain"));
     let kind = match mode.as_str() {
         "plain" => SerializerKind::Plain,
@@ -556,20 +430,41 @@ fn parse_serializer_hook(
         }
     };
     let when_used = parse_when_used(opt_str(hd, "when_used")?.as_deref())?;
-    let takes_self = opt_bool(hd, "takes_self")?.unwrap_or(true);
+    let takes_self = match force_takes_self {
+        Some(v) => v,
+        None => opt_bool(hd, "takes_self")?.unwrap_or(true),
+    };
     let fn_obj = hd
         .get_item("fn")?
         .ok_or_else(|| SturyInvalidOptionError::new_err("serializer hook missing 'fn'"))?;
     let hook_id = hooks.push_serializer(fn_obj);
-    Ok(Some(SerializerHook {
+    Ok(SerializerHook {
         kind,
         hook_id,
         when_used,
         takes_self,
-    }))
+    })
 }
 
-fn parse_serializer_hooks(
+pub(super) fn parse_serializer_hook(
+    d: &Bound<'_, PyDict>,
+    key: &str,
+    hooks: &mut HookTables,
+) -> PyResult<Option<SerializerHook>> {
+    let Some(obj) = d.get_item(key)? else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(parse_one_serializer_hook(
+        obj.cast::<PyDict>()?,
+        hooks,
+        None,
+    )?))
+}
+
+pub(super) fn parse_serializer_hooks(
     d: &Bound<'_, PyDict>,
     key: &str,
     hooks: &mut HookTables,
@@ -583,33 +478,16 @@ fn parse_serializer_hooks(
     let list = list_any.cast::<PyList>()?;
     let mut out = Vec::with_capacity(list.len());
     for item in list.iter() {
-        let hd = item.cast::<PyDict>()?;
-        let mode = opt_str(hd, "mode")?.unwrap_or_else(|| String::from("plain"));
-        let kind = match mode.as_str() {
-            "plain" => SerializerKind::Plain,
-            "wrap" => SerializerKind::Wrap,
-            other => {
-                return Err(SturyInvalidOptionError::new_err(format!(
-                    "invalid serializer mode `{other}`"
-                )));
-            }
-        };
-        let when_used = parse_when_used(opt_str(hd, "when_used")?.as_deref())?;
-        let fn_obj = hd
-            .get_item("fn")?
-            .ok_or_else(|| SturyInvalidOptionError::new_err("serializer hook missing 'fn'"))?;
-        let hook_id = hooks.push_serializer(fn_obj);
-        out.push(SerializerHook {
-            kind,
-            hook_id,
-            when_used,
-            takes_self: true,
-        });
+        out.push(parse_one_serializer_hook(
+            item.cast::<PyDict>()?,
+            hooks,
+            Some(true),
+        )?);
     }
     Ok(out)
 }
 
-fn parse_aliases(d: &Bound<'_, PyDict>) -> PyResult<Vec<AliasSpec>> {
+pub(super) fn parse_aliases(d: &Bound<'_, PyDict>) -> PyResult<Vec<AliasSpec>> {
     let Some(any) = d.get_item("aliases")? else {
         return Ok(Vec::new());
     };
@@ -641,307 +519,4 @@ fn parse_aliases(d: &Bound<'_, PyDict>) -> PyResult<Vec<AliasSpec>> {
         }
     }
     Ok(out)
-}
-
-fn parse_struct_spec(d: &Bound<'_, PyDict>, hooks: &mut HookTables) -> PyResult<StructSpec> {
-    let name = opt_str(d, "name")?.unwrap_or_else(|| String::from("Model"));
-    let mut config = if let Some(cfg_obj) = d.get_item("config")? {
-        if cfg_obj.is_none() {
-            PlanConfig::default()
-        } else {
-            parse_config(cfg_obj.cast::<PyDict>()?)?
-        }
-    } else {
-        PlanConfig::default()
-    };
-    config.name = name.clone();
-
-    let class_id = match d.get_item("cls")? {
-        Some(c) if !c.is_none() => Some(hooks.push_model_class(c)),
-        _ => None,
-    };
-    let is_dataclass = opt_bool(d, "is_dataclass")?.unwrap_or(false);
-    let is_typed_dict = opt_bool(d, "is_typed_dict")?.unwrap_or(false);
-
-    let mut fields = Vec::new();
-    if let Some(fields_obj) = d.get_item("fields")?
-        && !fields_obj.is_none()
-    {
-        for item in fields_obj.cast::<PyList>()?.iter() {
-            let fd = item.cast::<PyDict>()?;
-            let fname: String = fd
-                .get_item("name")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("field missing 'name'"))?
-                .extract()?;
-            let node_obj = fd
-                .get_item("type")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("field missing 'type'"))?;
-            let node = parse_node_spec(&node_obj, hooks)?;
-
-            let default = match opt_str(fd, "default_kind")?
-                .as_deref()
-                .unwrap_or("required")
-            {
-                "required" => DefaultKind::Required,
-                "omit" => DefaultKind::Omit,
-                "value" => {
-                    let val = fd.get_item("default_value")?.ok_or_else(|| {
-                        SturyInvalidOptionError::new_err("field missing 'default_value'")
-                    })?;
-                    DefaultKind::Value(hooks.push_default_value(val))
-                }
-                "factory" => {
-                    let fac = fd.get_item("default_factory")?.ok_or_else(|| {
-                        SturyInvalidOptionError::new_err("field missing 'default_factory'")
-                    })?;
-                    DefaultKind::Factory(hooks.push_default_factory(fac))
-                }
-                other => {
-                    return Err(SturyInvalidOptionError::new_err(format!(
-                        "invalid default_kind `{other}`"
-                    )));
-                }
-            };
-
-            let aliases = parse_aliases(fd)?;
-            let serialization_alias = opt_str(fd, "serialization_alias")?;
-            let validators = parse_validator_hooks(fd, "validators", hooks)?;
-            let serializer = parse_serializer_hook(fd, "serializer", hooks)?;
-            let exclude = opt_bool(fd, "exclude")?.unwrap_or(false);
-            let title = opt_str(fd, "title")?;
-            let description = opt_str(fd, "description")?;
-
-            fields.push(FieldSpec {
-                name: fname,
-                node,
-                default,
-                aliases,
-                serialization_alias,
-                validators,
-                serializer,
-                exclude,
-                title,
-                description,
-            });
-        }
-    }
-
-    let model_validators = parse_validator_hooks(d, "model_validators", hooks)?;
-    let model_serializers = parse_serializer_hooks(d, "model_serializers", hooks)?;
-
-    let mut computed_fields = Vec::new();
-    if let Some(cf_obj) = d.get_item("computed_fields")?
-        && !cf_obj.is_none()
-    {
-        for item in cf_obj.cast::<PyList>()?.iter() {
-            let cd = item.cast::<PyDict>()?;
-            let cname: String = cd
-                .get_item("name")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("computed_field missing 'name'"))?
-                .extract()?;
-            let alias = opt_str(cd, "alias")?;
-            let fn_obj = cd
-                .get_item("fn")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("computed_field missing 'fn'"))?;
-            let hook_id = hooks.push_computed(fn_obj);
-            computed_fields.push(ComputedFieldSpec {
-                name: cname,
-                alias,
-                hook_id,
-            });
-        }
-    }
-
-    Ok(StructSpec {
-        name,
-        config,
-        fields,
-        model_validators,
-        model_serializers,
-        computed_fields,
-        class_id,
-        is_dataclass,
-        is_typed_dict,
-    })
-}
-
-/// Parses a Python dict-encoded type specification into a pure-Rust [`NodeSpec`] and flat [`HookTables`].
-pub fn parse_node_spec(obj: &Bound<'_, PyAny>, hooks: &mut HookTables) -> PyResult<NodeSpec> {
-    let d = obj.cast::<PyDict>()?;
-    let kind: String = d
-        .get_item("kind")?
-        .ok_or_else(|| SturyInvalidOptionError::new_err("type spec missing 'kind'"))?
-        .extract()?;
-    match kind.as_str() {
-        "any" => Ok(NodeSpec::Any),
-        "none" => Ok(NodeSpec::None),
-        "bool" => Ok(NodeSpec::Bool {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "int" => Ok(NodeSpec::Int {
-            constraints: parse_num_constraints(d)?,
-            strict: opt_bool(d, "strict")?,
-        }),
-        "float" => Ok(NodeSpec::Float {
-            constraints: parse_num_constraints(d)?,
-            strict: opt_bool(d, "strict")?,
-            allow_inf_nan: opt_bool(d, "allow_inf_nan")?,
-        }),
-        "str" => Ok(NodeSpec::Str {
-            constraints: parse_str_constraints(d)?,
-            strict: opt_bool(d, "strict")?,
-        }),
-        "bytes" => Ok(NodeSpec::Bytes {
-            constraints: parse_seq_constraints(d)?,
-            strict: opt_bool(d, "strict")?,
-        }),
-        "decimal" => Ok(NodeSpec::Decimal {
-            constraints: parse_num_constraints(d)?,
-            max_digits: opt_u32(d, "max_digits")?,
-            decimal_places: opt_u32(d, "decimal_places")?,
-            allow_inf_nan: opt_bool(d, "allow_inf_nan")?,
-            strict: opt_bool(d, "strict")?,
-        }),
-        "date" => Ok(NodeSpec::Date {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "datetime" => Ok(NodeSpec::DateTime {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "time" => Ok(NodeSpec::Time {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "timedelta" => Ok(NodeSpec::TimeDelta {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "uuid" => Ok(NodeSpec::Uuid {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "path" => Ok(NodeSpec::Path {
-            strict: opt_bool(d, "strict")?,
-        }),
-        "literal" => {
-            let vals_obj = d
-                .get_item("values")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("literal spec missing 'values'"))?;
-            let list = vals_obj.cast::<PyList>()?;
-            let mut vals = Vec::with_capacity(list.len());
-            for v in list.iter() {
-                vals.push(parse_literal(&v)?);
-            }
-            Ok(NodeSpec::Literal(vals))
-        }
-        "enum" => {
-            let cls_obj = d
-                .get_item("enum_cls")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("enum spec missing 'enum_cls'"))?;
-            let enum_id = hooks.push_enum(cls_obj);
-            let mut values = Vec::new();
-            if let Some(vals_obj) = d.get_item("values")? {
-                for v in vals_obj.cast::<PyList>()?.iter() {
-                    if let Ok(lit) = parse_literal(&v) {
-                        values.push(lit);
-                    }
-                }
-            }
-            Ok(NodeSpec::Enum { enum_id, values })
-        }
-        "list" => {
-            let item = d
-                .get_item("item")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("list spec missing 'item'"))?;
-            Ok(NodeSpec::List {
-                item: Box::new(parse_node_spec(&item, hooks)?),
-                constraints: parse_seq_constraints(d)?,
-            })
-        }
-        "set" => {
-            let item = d
-                .get_item("item")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("set spec missing 'item'"))?;
-            Ok(NodeSpec::Set {
-                item: Box::new(parse_node_spec(&item, hooks)?),
-                constraints: parse_seq_constraints(d)?,
-            })
-        }
-        "frozenset" => {
-            let item = d
-                .get_item("item")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("frozenset spec missing 'item'"))?;
-            Ok(NodeSpec::FrozenSet {
-                item: Box::new(parse_node_spec(&item, hooks)?),
-                constraints: parse_seq_constraints(d)?,
-            })
-        }
-        "tuple" => {
-            let items_obj = d
-                .get_item("items")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("tuple spec missing 'items'"))?;
-            let list = items_obj.cast::<PyList>()?;
-            let mut items = Vec::with_capacity(list.len());
-            for it in list.iter() {
-                items.push(parse_node_spec(&it, hooks)?);
-            }
-            Ok(NodeSpec::Tuple {
-                items,
-                variadic: opt_bool(d, "variadic")?.unwrap_or(false),
-                constraints: parse_seq_constraints(d)?,
-            })
-        }
-        "dict" => {
-            let key = d
-                .get_item("key")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("dict spec missing 'key'"))?;
-            let value = d
-                .get_item("value")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("dict spec missing 'value'"))?;
-            Ok(NodeSpec::Dict {
-                key: Box::new(parse_node_spec(&key, hooks)?),
-                value: Box::new(parse_node_spec(&value, hooks)?),
-                constraints: parse_seq_constraints(d)?,
-            })
-        }
-        "union" => {
-            let arms_obj = d
-                .get_item("variants")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("union spec missing 'variants'"))?;
-            let list = arms_obj.cast::<PyList>()?;
-            let mut arms = Vec::with_capacity(list.len());
-            for a in list.iter() {
-                arms.push(parse_node_spec(&a, hooks)?);
-            }
-            Ok(NodeSpec::Union(arms))
-        }
-        "discriminated_union" => {
-            let disc = opt_str(d, "discriminator")?.ok_or_else(|| {
-                SturyInvalidOptionError::new_err("discriminated_union spec missing 'discriminator'")
-            })?;
-            let map_obj = d.get_item("variants")?.ok_or_else(|| {
-                SturyInvalidOptionError::new_err("discriminated_union spec missing 'variants'")
-            })?;
-            let list = map_obj.cast::<PyList>()?;
-            let mut variants = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                let tup = item.cast::<PyTuple>()?;
-                let tag: String = tup.get_item(0)?.extract()?;
-                let node = parse_node_spec(&tup.get_item(1)?, hooks)?;
-                variants.push((tag, node));
-            }
-            Ok(NodeSpec::DiscriminatedUnion {
-                discriminator: disc,
-                variants,
-            })
-        }
-        "struct" => Ok(NodeSpec::Struct(Box::new(parse_struct_spec(d, hooks)?))),
-        "self_ref" => {
-            let id = d
-                .get_item("ref_id")?
-                .ok_or_else(|| SturyInvalidOptionError::new_err("self_ref spec missing 'ref_id'"))?
-                .extract::<u32>()?;
-            Ok(NodeSpec::SelfRef(id))
-        }
-        other => Err(SturyInvalidOptionError::new_err(format!(
-            "unknown type spec kind `{other}`"
-        ))),
-    }
 }

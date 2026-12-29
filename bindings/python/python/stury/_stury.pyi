@@ -733,7 +733,6 @@ def _dump_model_py(
     exclude_none: bool = False,
     exclude_defaults: bool = False,
     json_mode: bool = False,
-    skip_wrap: bool = False,
     allow_inf_nan: bool = True,
     include: Optional[Any] = None,
     exclude: Optional[Any] = None,

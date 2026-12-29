@@ -7,6 +7,7 @@ pub mod batch;
 pub mod dump;
 pub mod errors;
 pub mod hooks;
+pub mod input;
 pub mod plan;
 pub mod schema;
 pub mod sink;
@@ -22,7 +23,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use stury::FormatId;
 use stury::formats::dispatch::ReadOptions;
 
-use crate::arrow::{RecordBatch, RecordBatchStream, Table};
+use crate::arrow::try_extract_table_parts;
 use crate::convert::{extract_input_bytes, parse_read_options, resolve_format};
 
 pub use hooks::{_CompiledModel, _ModelBase};
@@ -32,9 +33,10 @@ pub use hooks::{_CompiledModel, _ModelBase};
 #[pyfunction]
 pub fn _compile_model(spec_obj: &Bound<'_, PyAny>) -> PyResult<_CompiledModel> {
     let mut hooks = spec::HookTables::default();
-    let root_spec = spec::parse_node_spec(spec_obj, &mut hooks)?;
     let root_cfg = spec::PlanConfig::default();
-    let compiled_plan = Arc::new(plan::ModelPlan::compile(&root_spec, root_cfg)?);
+    let compiled_plan = Arc::new(plan::ModelPlan::compile_from_py(
+        spec_obj, &mut hooks, root_cfg,
+    )?);
     Ok(_CompiledModel::new(compiled_plan, hooks))
 }
 
@@ -58,7 +60,7 @@ pub fn _validate_python(
     Ok(res.map(Bound::unbind).unwrap_or_else(|| py.None()))
 }
 
-/// Validates strict RFC 8259 JSON bytes/str directly via Path 1 (`DemandSink`).
+/// Validates strict RFC 8259 JSON bytes/str directly via the `DemandSink` JSON path.
 ///
 /// Immutable `bytes` are borrowed zero-copy; mutable `bytearray`/`memoryview` are copied upfront.
 #[pyfunction]
@@ -76,7 +78,8 @@ pub fn _validate_json(
 #[pyfunction]
 #[pyo3(signature = (options=None))]
 pub fn _check_read_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
-    let _ = parse_read_options(options)?;
+    let ro = parse_read_options(options)?;
+    let _ = ro_dup_override(&ro)?;
     Ok(())
 }
 
@@ -96,9 +99,9 @@ fn ro_dup_override(ro: &ReadOptions) -> PyResult<Option<spec::DuplicateMode>> {
 }
 
 /// Validates encoded bytes in any supported format:
-/// - `json` -> Path 1 (`DemandSink`)
-/// - `ndjson` / `rfc7464` -> Path 1 stream decoder (`rec[lo..]`)
-/// - all other formats -> Path 2 (`TreeTape` via `with_doc_tape`)
+/// - `json` -> `DemandSink` JSON path
+/// - `ndjson` / `rfc7464` -> `DemandSink` JSON stream decoder (`rec[lo..]`)
+/// - all other formats -> `TreeTape`/`CapturedVal` path (`with_doc_tape`)
 #[pyfunction]
 #[pyo3(signature = (compiled, data, format=None, *, options=None))]
 pub fn _validate_bytes(
@@ -128,7 +131,8 @@ pub fn _validate_bytes(
 }
 
 /// Validates a batch of records from bytes (`ndjson`/`rfc7464`/multi-doc/JSON array) or Arrow
-/// objects (`RecordBatch`, `Table`, `RecordBatchStream`) via Paths 1, 2, or 3.
+/// objects (`RecordBatch`, `Table`, `RecordBatchStream`) via the `DemandSink` JSON,
+/// `TreeTape`/`CapturedVal`, or `VectorBatch`/Arrow path.
 #[pyfunction]
 #[pyo3(signature = (compiled, source, format=None, *, options=None))]
 pub fn _validate_many(
@@ -140,29 +144,18 @@ pub fn _validate_many(
 ) -> PyResult<Py<PyAny>> {
     let ro = parse_read_options(options)?;
     let dup_override = ro_dup_override(&ro)?;
-    // Path 3: `RecordBatch` / `Table` / `RecordBatchStream`.
-    if let Ok(rb) = source.cast::<RecordBatch>() {
-        let g = rb.get();
-        let items =
-            batch::validate_batch(py, compiled, &g.names, &g.batch, &g.tz_table, dup_override)?;
-        return Ok(PyList::new(py, items)?.into_any().unbind());
-    }
-    if let Ok(tbl) = source.cast::<Table>() {
-        let g = tbl.get();
+    // VectorBatch/Arrow path: `RecordBatch` / `Table` / `RecordBatchStream` / Arrow PyCapsule objects.
+    if let Some(parts) = try_extract_table_parts(py, source)? {
         let mut out = Vec::new();
-        for b in g.batches.iter() {
-            let mut items =
-                batch::validate_batch(py, compiled, &g.names, b, &g.tz_table, dup_override)?;
-            out.append(&mut items);
-        }
-        return Ok(PyList::new(py, out)?.into_any().unbind());
-    }
-    if let Ok(stream) = source.cast::<RecordBatchStream>() {
-        let tbl = stream.get().read_all(py)?;
-        let mut out = Vec::new();
-        for b in tbl.batches.iter() {
-            let mut items =
-                batch::validate_batch(py, compiled, &tbl.names, b, &tbl.tz_table, dup_override)?;
+        for b in parts.batches.iter() {
+            let mut items = batch::validate_batch(
+                py,
+                compiled,
+                &parts.names,
+                b,
+                &parts.tz_table,
+                dup_override,
+            )?;
             out.append(&mut items);
         }
         return Ok(PyList::new(py, out)?.into_any().unbind());
@@ -227,7 +220,6 @@ fn parse_str_set(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HashSet<Stri
     exclude_none=false,
     exclude_defaults=false,
     json_mode=false,
-    skip_wrap=false,
     allow_inf_nan=true,
     include=None,
     exclude=None
@@ -241,23 +233,20 @@ pub fn _dump_model_py(
     exclude_none: bool,
     exclude_defaults: bool,
     json_mode: bool,
-    skip_wrap: bool,
     allow_inf_nan: bool,
     include: Option<&Bound<'_, PyAny>>,
     exclude: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let opts = dump::DumpOptions {
-        by_alias,
-        exclude_unset,
-        exclude_none,
-        exclude_defaults,
-        json_mode,
-        skip_wrap,
-        compact: true,
-        allow_inf_nan,
-        include: parse_str_set(include)?,
-        exclude: parse_str_set(exclude)?,
-    };
+    let mut opts = dump::DumpOptions::default();
+    opts.by_alias = by_alias;
+    opts.exclude_unset = exclude_unset;
+    opts.exclude_none = exclude_none;
+    opts.exclude_defaults = exclude_defaults;
+    opts.json_mode = json_mode;
+    opts.compact = true;
+    opts.allow_inf_nan = allow_inf_nan;
+    opts.include = parse_str_set(include)?;
+    opts.exclude = parse_str_set(exclude)?;
     if model.is_instance_of::<_ModelBase>() {
         Ok(dump::dump_model_to_py(py, model, &opts)?.unbind())
     } else {
@@ -298,23 +287,21 @@ pub fn _dump_model_bytes(
         FormatId::from_name(format),
         Some(FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464)
     );
-    let opts = dump::DumpOptions {
-        by_alias,
-        exclude_unset,
-        exclude_none,
-        exclude_defaults,
-        json_mode: is_json,
-        skip_wrap: false,
-        compact,
-        allow_inf_nan,
-        include: parse_str_set(include)?,
-        exclude: parse_str_set(exclude)?,
-    };
+    let mut opts = dump::DumpOptions::default();
+    opts.by_alias = by_alias;
+    opts.exclude_unset = exclude_unset;
+    opts.exclude_none = exclude_none;
+    opts.exclude_defaults = exclude_defaults;
+    opts.json_mode = is_json;
+    opts.compact = compact;
+    opts.allow_inf_nan = allow_inf_nan;
+    opts.include = parse_str_set(include)?;
+    opts.exclude = parse_str_set(exclude)?;
     let bytes = dump::dump_to_bytes(py, obj, format, &opts)?;
     Ok(PyBytes::new(py, &bytes).unbind())
 }
 
-/// Registers Tier B model classes and compiler/validator/dumper functions on `stury._stury`.
+/// Registers compiled model classes and compiler/validator/dumper functions on `stury._stury`.
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<_CompiledModel>()?;
     m.add_class::<_ModelBase>()?;

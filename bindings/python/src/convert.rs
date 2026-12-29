@@ -389,29 +389,87 @@ pub fn make_write_options(
     }
 }
 
-/// Formats an unscaled `Decimal128` as a decimal string for `decimal.Decimal`.
+/// Shared cached Python stdlib imports used across `convert`, `validators`, `input`, and `dump`.
+pub(crate) static DATETIME_MOD: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+pub(crate) static DECIMAL_CLS: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+pub(crate) static UUID_CLS: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+pub(crate) static PURE_PATH_CLS: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+pub(crate) static ENUM_CLS: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
+
+pub(crate) fn cached_import<'py>(
+    py: Python<'py>,
+    cell: &pyo3::sync::PyOnceLock<Py<PyAny>>,
+    module: &str,
+    attr: Option<&str>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let obj = cell.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
+        let m = py.import(module)?;
+        match attr {
+            Some(a) => Ok(m.getattr(a)?.unbind()),
+            None => Ok(m.unbind().into_any()),
+        }
+    })?;
+    Ok(obj.bind(py).clone())
+}
+
+/// Formats an unscaled `Decimal128` as a decimal string via core's `format_decimal128`.
 pub(crate) fn format_decimal(value: i128, scale: i8) -> String {
-    if scale == 0 {
-        return value.to_string();
-    }
-    let neg = value < 0;
-    let abs = value.unsigned_abs().to_string();
-    if scale < 0 {
-        let zeros = "0".repeat(scale.unsigned_abs() as usize);
-        return if neg {
-            format!("-{abs}{zeros}")
-        } else {
-            format!("{abs}{zeros}")
-        };
-    }
-    let s = scale as usize;
-    let body = if abs.len() <= s {
-        format!("0.{}{abs}", "0".repeat(s - abs.len()))
-    } else {
-        let split = abs.len() - s;
-        format!("{}.{}", &abs[..split], &abs[split..])
+    let mut out = String::new();
+    stury::model::write::format_decimal128(value, scale, &mut out);
+    out
+}
+
+/// Converts a `Date32` (days since 1970-01-01) into `datetime.date`.
+pub(crate) fn date32_to_py<'py>(py: Python<'py>, days: i32) -> PyResult<Bound<'py, PyAny>> {
+    let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
+    let epoch = dt.getattr("date")?.call1((1970, 1, 1))?;
+    let delta = dt.getattr("timedelta")?.call1((days,))?;
+    epoch.call_method1("__add__", (delta,))
+}
+
+/// Converts a `Timestamp64` into `datetime.datetime` (naive if `tz_id == 0`, UTC if `1`,
+/// fixed-offset `datetime.timezone` or `zoneinfo.ZoneInfo` when `tz_id >= 2` and `tz_name` is supplied).
+pub(crate) fn ts64_to_py<'py>(
+    py: Python<'py>,
+    ticks: i64,
+    tz_id: u16,
+    unit: u8,
+    tz_name: Option<&str>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
+    let us: i128 = match unit {
+        0 => i128::from(ticks) * 1_000_000,
+        1 => i128::from(ticks) * 1_000,
+        2 => i128::from(ticks),
+        _ => i128::from(ticks).div_euclid(1_000),
     };
-    if neg { format!("-{body}") } else { body }
+    let days = us.div_euclid(86_400_000_000);
+    let rem_us = us.rem_euclid(86_400_000_000);
+    let secs = rem_us / 1_000_000;
+    let micros = rem_us % 1_000_000;
+    let delta = dt.getattr("timedelta")?.call1((days, secs, micros))?;
+    let epoch_tz = if tz_id == TimezoneTable::NAIVE {
+        py.None().into_bound(py)
+    } else {
+        dt.getattr("timezone")?.getattr("utc")?
+    };
+    let epoch = dt
+        .getattr("datetime")?
+        .call1((1970, 1, 1, 0, 0, 0, 0, epoch_tz))?;
+    let base = epoch.call_method1("__add__", (delta,))?;
+    if tz_id >= 2
+        && let Some(name) = tz_name
+        && name != "UTC"
+    {
+        if let Some(offset_secs) = parse_fixed_offset_secs(name) {
+            let off_td = dt.getattr("timedelta")?.call1((0, offset_secs))?;
+            let tz_obj = dt.getattr("timezone")?.call1((off_td,))?;
+            return base.call_method1("astimezone", (tz_obj,));
+        }
+        let zi = py.import("zoneinfo")?.getattr("ZoneInfo")?.call1((name,))?;
+        return base.call_method1("astimezone", (zi,));
+    }
+    Ok(base)
 }
 
 /// Converts a [`ScalarValue`] into a native Python object, resolving named non-UTC timestamp
@@ -432,55 +490,14 @@ pub fn scalar_to_py_with_tz(
         ScalarValue::Utf8(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
         ScalarValue::Binary(b) => Ok(PyBytes::new(py, b).into_any().unbind()),
         ScalarValue::Decimal128 { value, scale, .. } => {
-            let dec_cls = py.import("decimal")?.getattr("Decimal")?;
+            let dec_cls = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))?;
             let dec = dec_cls.call1((format_decimal(*value, *scale),))?;
             Ok(dec.unbind())
         }
-        ScalarValue::Date32(days) => {
-            let dt = py.import("datetime")?;
-            let epoch = dt.getattr("date")?.call1((1970, 1, 1))?;
-            let delta = dt.getattr("timedelta")?.call1((*days,))?;
-            Ok(epoch.call_method1("__add__", (delta,))?.unbind())
-        }
+        ScalarValue::Date32(days) => Ok(date32_to_py(py, *days)?.unbind()),
         ScalarValue::Timestamp64 { ticks, unit, tz_id } => {
-            let dt = py.import("datetime")?;
-            let utc = dt.getattr("timezone")?.getattr("utc")?;
-            let us: i128 = match unit {
-                TimeUnit::Second => i128::from(*ticks) * 1_000_000,
-                TimeUnit::Millisecond => i128::from(*ticks) * 1_000,
-                TimeUnit::Microsecond => i128::from(*ticks),
-                TimeUnit::Nanosecond => i128::from(*ticks).div_euclid(1_000),
-            };
-            let days = us.div_euclid(86_400_000_000);
-            let rem_us = us.rem_euclid(86_400_000_000);
-            let secs = rem_us / 1_000_000;
-            let micros = rem_us % 1_000_000;
-            let delta = dt.getattr("timedelta")?.call1((days, secs, micros))?;
-            let epoch_tz = if *tz_id == TimezoneTable::NAIVE {
-                py.None().into_bound(py)
-            } else {
-                utc.clone()
-            };
-            let epoch = dt
-                .getattr("datetime")?
-                .call1((1970, 1, 1, 0, 0, 0, 0, epoch_tz))?;
-            let base = epoch.call_method1("__add__", (delta,))?;
-            if *tz_id >= 2
-                && let Some(tz_name) = tz_table.and_then(|t| t.resolve(*tz_id))
-                && tz_name != "UTC"
-            {
-                if let Some(offset_secs) = parse_fixed_offset_secs(tz_name) {
-                    let off_td = dt.getattr("timedelta")?.call1((0, offset_secs))?;
-                    let tz_obj = dt.getattr("timezone")?.call1((off_td,))?;
-                    return Ok(base.call_method1("astimezone", (tz_obj,))?.unbind());
-                }
-                let zi = py
-                    .import("zoneinfo")?
-                    .getattr("ZoneInfo")?
-                    .call1((tz_name,))?;
-                return Ok(base.call_method1("astimezone", (zi,))?.unbind());
-            }
-            Ok(base.unbind())
+            let tz_name = tz_table.and_then(|t| t.resolve(*tz_id));
+            Ok(ts64_to_py(py, *ticks, *tz_id, *unit as u8, tz_name)?.unbind())
         }
         ScalarValue::Variant(_) => {
             let json_bytes = scalar_to_json_bytes(val).map_err(ffi_err)?;
@@ -507,32 +524,14 @@ pub fn scalar_to_py_with_tz(
     }
 }
 
-/// Parses fixed-offset Arrow timezone strings (`+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`) into seconds.
-pub(crate) fn parse_fixed_offset_secs(tz: &str) -> Option<i32> {
-    if !tz.is_ascii() {
+/// Parses fixed-offset Arrow timezone strings (`+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`) into seconds
+/// via core's `stury::model::datetime::parse_tz_offset`.
+fn parse_fixed_offset_secs(tz: &str) -> Option<i32> {
+    if !matches!(tz.as_bytes().first(), Some(b'+' | b'-')) {
         return None;
     }
-    let bytes = tz.as_bytes();
-    let sign = match *bytes.first()? {
-        b'+' => 1i32,
-        b'-' => -1i32,
-        _ => return None,
-    };
-    let rest = &tz[1..];
-    let (hh, mm) = match rest.len() {
-        5 if rest.as_bytes()[2] == b':' => (&rest[..2], &rest[3..5]),
-        4 => (&rest[..2], &rest[2..4]),
-        _ => return None,
-    };
-    if !hh.bytes().all(|b| b.is_ascii_digit()) || !mm.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let h: i32 = hh.parse().ok()?;
-    let m: i32 = mm.parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(sign * (h * 3600 + m * 60))
+    let (secs, used) = stury::model::datetime::parse_tz_offset(tz, false)?;
+    (used == tz.len()).then_some(secs as i32)
 }
 
 /// Converts a [`ScalarValue`] into a native Python object (using UTC for timezone-aware values).
@@ -540,22 +539,18 @@ pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
     scalar_to_py_with_tz(py, val, None)
 }
 
-fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
-    if !obj.call_method0("is_finite")?.extract::<bool>()? {
-        return Err(SturyError::new_err(
-            "non-finite decimal.Decimal cannot be converted to Decimal128",
-        ));
-    }
-    let s: String = obj.str()?.extract()?;
+/// Parses a decimal string (possibly in scientific notation) into `ScalarValue::Decimal128`,
+/// returning `SturyTypeError` if precision exceeds 38 digits or scale overflows `[-38, 38]`.
+pub(crate) fn parse_decimal_to_scalar128(s: &str) -> PyResult<ScalarValue> {
     let (neg, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s.as_str())),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     let (mant, exp) = match rest.find(['e', 'E']) {
         Some(idx) => {
-            let e: i64 = rest[idx + 1..]
-                .parse()
-                .map_err(|_| SturyError::new_err("decimal.Decimal exponent out of range"))?;
+            let e: i64 = rest[idx + 1..].parse().map_err(|_| {
+                crate::error::SturyTypeError::new_err("Decimal exponent out of range")
+            })?;
             (&rest[..idx], e)
         }
         None => (rest, 0i64),
@@ -570,21 +565,23 @@ fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
     let trimmed = digits.trim_start_matches('0');
     let sig_digits = trimmed.len();
     if sig_digits > 38 {
-        return Err(SturyError::new_err(
-            "decimal.Decimal exceeds 38-digit precision",
+        return Err(crate::error::SturyTypeError::new_err(
+            "Decimal exceeds 38-digit precision",
         ));
     }
     let scale_i64 = (frac_part.len() as i64)
         .checked_sub(exp)
         .filter(|&sc| (-38..=38).contains(&sc))
-        .ok_or_else(|| SturyError::new_err("decimal.Decimal scale exceeds [-38, 38] range"))?;
+        .ok_or_else(|| {
+            crate::error::SturyTypeError::new_err("Decimal scale exceeds [-38, 38] range")
+        })?;
     let scale = scale_i64 as i8;
     let abs_val: i128 = if trimmed.is_empty() {
         0
     } else {
         trimmed
             .parse()
-            .map_err(|_| SturyError::new_err("decimal.Decimal exceeds 128-bit integer range"))?
+            .map_err(|_| crate::error::SturyTypeError::new_err("Decimal exceeds 128-bit range"))?
     };
     let value = if neg { -abs_val } else { abs_val };
     let precision = sig_digits.max(1).max(scale.max(0) as usize).min(38) as u8;
@@ -593,6 +590,16 @@ fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
         precision,
         scale,
     })
+}
+
+fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
+    if !obj.call_method0("is_finite")?.extract::<bool>()? {
+        return Err(crate::error::SturyTypeError::new_err(
+            "non-finite Decimal cannot be converted for non-JSON writer",
+        ));
+    }
+    let s = obj.str()?.to_cow()?.into_owned();
+    parse_decimal_to_scalar128(&s)
 }
 
 /// Converts a Python object (`None`, `bool`, `int`, `float`, `str`, `bytes`, `bytearray`,
@@ -654,7 +661,7 @@ pub fn py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
     }
 
     let py = obj.py();
-    let dt_mod = py.import("datetime")?;
+    let dt_mod = cached_import(py, &DATETIME_MOD, "datetime", None)?;
     let datetime_cls = dt_mod.getattr("datetime")?;
     // Check `datetime.datetime` BEFORE `datetime.date` because `datetime` subclasses `date`.
     if obj.is_instance(&datetime_cls)? {
@@ -685,7 +692,7 @@ pub fn py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
         let days: i32 = delta.getattr("days")?.extract()?;
         return Ok(ScalarValue::Date32(days));
     }
-    let dec_cls = py.import("decimal")?.getattr("Decimal")?;
+    let dec_cls = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))?;
     if obj.is_instance(&dec_cls)? {
         return decimal_py_to_scalar(obj);
     }

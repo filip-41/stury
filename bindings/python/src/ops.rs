@@ -25,8 +25,6 @@ use stury::ops::diff::{
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes, outline_table_source};
 use stury::ops::query::{BatchTableSource, QueryEngine, TableSource};
 use stury::{CapFlags, DiffOptions, EditOptions, FormatId};
-use stury_c::bytes::{SturyBytes, stury_bytes_free};
-use stury_c::extra::stury_inspect;
 use stury_c::ops::{
     parse_lang_name, query_scalars_cancel, query_stream_with_cancel, scalar_to_json_bytes,
     serialize_batches_to_format,
@@ -34,7 +32,7 @@ use stury_c::ops::{
 
 use crate::arrow::{
     ArrowStreamTableSource, RecordBatch, RecordBatchStream, Table, extract_arrow_stream,
-    is_arrow_obj,
+    try_extract_table_parts,
 };
 use crate::convert::{
     ThreadPool, as_executor, extract_bytes, extract_input_bytes, make_write_options, opt_executor,
@@ -682,35 +680,10 @@ pub fn outline(
         ..OutlineOptions::default()
     };
     let ro = parse_read_options(options)?;
-    if let Ok(tbl) = data.extract::<PyRef<'_, Table>>() {
-        let cols: Vec<ColumnDef> = tbl
-            .names
-            .iter()
-            .zip(tbl.schema.iter())
-            .map(|(n, ty)| ColumnDef::new(n.clone(), ty.clone()))
-            .collect();
-        let src = BatchTableSource::new(TableSchema { columns: cols }, tbl.batches.to_vec());
-        return py.detach(move || {
-            let rep = outline_table_source("arrow", &src, &opts)
-                .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
-            Ok(rep.render(&opts))
-        });
-    }
-    if let Ok(rb) = data.extract::<PyRef<'_, RecordBatch>>() {
-        let cols: Vec<ColumnDef> = rb
-            .names
-            .iter()
-            .zip(rb.schema.iter())
-            .map(|(n, ty)| ColumnDef::new(n.clone(), ty.clone()))
-            .collect();
-        let src = BatchTableSource::new(TableSchema { columns: cols }, vec![rb.batch.clone()]);
-        return py.detach(move || {
-            let rep = outline_table_source("arrow", &src, &opts)
-                .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
-            Ok(rep.render(&opts))
-        });
-    }
-    if data.hasattr("__arrow_c_stream__")? {
+    if data.hasattr("__arrow_c_stream__")?
+        && !data.is_instance_of::<Table>()
+        && !data.is_instance_of::<RecordBatch>()
+    {
         let stream = extract_arrow_stream(data)?;
         let src = ArrowStreamTableSource::from_stream(py, stream)?;
         return py.detach(move || {
@@ -719,15 +692,14 @@ pub fn outline(
             Ok(rep.render(&opts))
         });
     }
-    if data.hasattr("__arrow_c_array__")? {
-        let tbl = crate::arrow::from_arrow(py, data)?;
-        let cols: Vec<ColumnDef> = tbl
+    if let Some(parts) = try_extract_table_parts(py, data)? {
+        let cols: Vec<ColumnDef> = parts
             .names
             .iter()
-            .zip(tbl.schema.iter())
+            .zip(parts.schema.iter())
             .map(|(n, ty)| ColumnDef::new(n.clone(), ty.clone()))
             .collect();
-        let src = BatchTableSource::new(TableSchema { columns: cols }, tbl.batches.to_vec());
+        let src = BatchTableSource::new(TableSchema { columns: cols }, parts.batches.to_vec());
         return py.detach(move || {
             let rep = outline_table_source("arrow", &src, &opts)
                 .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
@@ -746,7 +718,23 @@ pub fn outline(
     })
 }
 
-/// Inspects format metadata and columnar/workbook/SQLite statistics via `stury_c::extra::stury_inspect`.
+fn col_list_scalar<I: IntoIterator<Item = (String, LogicalType)>>(it: I) -> ScalarValue {
+    let v = it.into_iter().map(|(n, t)| {
+        ScalarValue::Struct(vec![
+            ("name".into(), ScalarValue::Utf8(n)),
+            ("type".into(), ScalarValue::Utf8(format!("{t:?}"))),
+        ])
+    });
+    ScalarValue::List(v.collect())
+}
+
+fn push_u64_fields(fs: &mut Vec<(Box<str>, ScalarValue)>, pairs: &[(&'static str, u64)]) {
+    for &(k, v) in pairs {
+        fs.push((k.into(), ScalarValue::UInt64(v)));
+    }
+}
+
+/// Inspects format metadata and columnar/workbook/SQLite statistics in pure safe Rust.
 #[pyfunction]
 #[pyo3(signature = (data, format=None))]
 pub fn inspect(
@@ -754,49 +742,328 @@ pub fn inspect(
     data: &Bound<'_, PyAny>,
     format: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
-    let input = extract_input_bytes(data)?;
-    let fmt_opt = format.map(str::to_owned);
-    let json_bytes = py.detach(|| -> PyResult<Vec<u8>> {
-        let bytes = input.as_slice();
-        let fmt_id = match fmt_opt.as_deref() {
-            Some(name) => stury_c::format_to_c(parse_format(name)?),
-            None => stury_c::STURY_FORMAT_UNKNOWN,
-        };
-        let mut out = SturyBytes::empty();
-        // SAFETY: `bytes` is readable for `bytes.len()` and `out` is a valid writable `SturyBytes`.
-        let rc = unsafe { stury_inspect(bytes.as_ptr(), bytes.len(), fmt_id, &mut out) };
-        if rc != stury_c::error::STURY_OK {
-            let err_ptr = stury_c::error::stury_last_error();
-            let msg = if err_ptr.is_null() {
-                String::new()
-            } else {
-                // SAFETY: `stury_last_error` returns a valid NUL-terminated thread-local C string.
-                unsafe { std::ffi::CStr::from_ptr(err_ptr) }
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            return Err(ffi_err(stury_c::error::FfiError::new(
-                rc,
-                if msg.is_empty() {
-                    format!("inspect failed with code {rc}")
-                } else {
-                    msg
-                },
-            )));
+    use stury::formats::arrow::{ArrowFileSource, ArrowReadOptions, ArrowStreamReader};
+    use stury::formats::avro::{AvroReadOptions, AvroStreamReader};
+    use stury::formats::csv::{CsvOptions, sniff_csv_read_at};
+    use stury::formats::orc::OrcSource;
+    use stury::formats::parquet::ParquetSource;
+    use stury::formats::sheet::SheetReader;
+    use stury::formats::sty::{StyReadOptions, StyReader};
+    use stury::host::{IoError, ReadAt, ReadAtByteRead};
+
+    struct InputBytesReadAt(Arc<crate::convert::InputBytes>);
+
+    impl ReadAt for InputBytesReadAt {
+        #[inline]
+        fn len(&self) -> u64 {
+            self.0.as_slice().len() as u64
         }
-        // SAFETY: `out` was initialized by `stury_inspect` with `STURY_OK`.
-        let owned = if out.ptr.is_null() || out.len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: `stury_inspect` succeeded and guarantees `out.ptr` is readable for `out.len` bytes.
-            unsafe { std::slice::from_raw_parts(out.ptr, out.len) }.to_vec()
-        };
-        // SAFETY: `out` was allocated by `stury_inspect` and is freed exactly once here.
-        unsafe { stury_bytes_free(out) };
-        Ok(owned)
+
+        #[inline]
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let bytes = self.0.as_slice();
+            let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            let slice = bytes.get(start..end).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(slice);
+            Ok(())
+        }
+
+        #[inline]
+        fn as_slice(&self) -> Option<&[u8]> {
+            Some(self.0.as_slice())
+        }
+    }
+
+    let input = Arc::new(extract_input_bytes(data)?);
+    let fmt_opt = format.map(str::to_owned);
+    let summary = py.detach(|| -> PyResult<ScalarValue> {
+        let bytes = input.as_slice();
+        let sn = stury::sniff(bytes);
+        let fmt = resolve_format(bytes, fmt_opt.as_deref())?;
+        let mut fs: Vec<(Box<str>, ScalarValue)> = vec![
+            ("format".into(), ScalarValue::Utf8(fmt.name().to_owned())),
+            ("bytes".into(), ScalarValue::UInt64(bytes.len() as u64)),
+            (
+                "compression".into(),
+                ScalarValue::Utf8(format!("{:?}", sn.compression).to_ascii_lowercase()),
+            ),
+            (
+                "encoding".into(),
+                ScalarValue::Utf8(format!("{:?}", sn.encoding).to_ascii_lowercase()),
+            ),
+            (
+                "confidence".into(),
+                ScalarValue::Utf8(format!("{:?}", sn.confidence).to_ascii_lowercase()),
+            ),
+            ("score".into(), ScalarValue::Int64(i64::from(sn.score))),
+            (
+                "caps".into(),
+                ScalarValue::UInt64(u64::from(fmt.caps().flags.bits())),
+            ),
+        ];
+        let ra = || Arc::new(InputBytesReadAt(Arc::clone(&input)));
+        match fmt {
+            FormatId::Orc => {
+                if let Ok(orc) = OrcSource::new(ra(), None, Vec::new(), None) {
+                    push_u64_fields(
+                        &mut fs,
+                        &[
+                            ("rows", orc.num_rows()),
+                            ("stripes", orc.num_stripes() as u64),
+                        ],
+                    );
+                    fs.push((
+                        "columns".into(),
+                        col_list_scalar(
+                            orc.file_schema()
+                                .iter()
+                                .map(|c| (c.name.clone(), c.logical_type.clone())),
+                        ),
+                    ));
+                }
+            }
+            FormatId::Parquet => {
+                if let Ok(pq) = ParquetSource::new(ra(), None, Vec::new(), None) {
+                    push_u64_fields(
+                        &mut fs,
+                        &[
+                            ("rows", pq.num_rows()),
+                            ("row_groups", pq.num_row_groups() as u64),
+                        ],
+                    );
+                    fs.push((
+                        "columns".into(),
+                        col_list_scalar(
+                            pq.file_schema()
+                                .iter()
+                                .map(|c| (c.name.clone(), c.logical_type.clone())),
+                        ),
+                    ));
+                }
+            }
+            FormatId::ArrowIpc => {
+                let r = ra();
+                if bytes.starts_with(b"ARROW1") {
+                    if let Ok(af) = ArrowFileSource::new(r, ArrowReadOptions::default()) {
+                        fs.push((
+                            "batches".into(),
+                            ScalarValue::UInt64(af.num_batches() as u64),
+                        ));
+                        fs.push((
+                            "columns".into(),
+                            col_list_scalar(
+                                af.arrow_schema()
+                                    .fields
+                                    .iter()
+                                    .map(|f| (f.name.clone(), f.logical_type())),
+                            ),
+                        ));
+                    }
+                } else if let Ok(sr) =
+                    ArrowStreamReader::try_new(ReadAtByteRead::new(r), ArrowReadOptions::default())
+                {
+                    fs.push((
+                        "columns".into(),
+                        col_list_scalar(
+                            sr.schema()
+                                .fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.logical_type())),
+                        ),
+                    ));
+                }
+            }
+            FormatId::Avro => {
+                if let Ok(mut ar) =
+                    AvroStreamReader::try_new(ReadAtByteRead::new(ra()), AvroReadOptions::default())
+                {
+                    if let Ok((blocks, rows)) = ar.count_blocks_and_rows(&stury::host::NeverCancel)
+                    {
+                        push_u64_fields(&mut fs, &[("blocks", blocks), ("rows", rows)]);
+                    }
+                    let m = ar.meta();
+                    fs.push((
+                        "codec".into(),
+                        ScalarValue::Utf8(m.codec.as_str().to_owned()),
+                    ));
+                    fs.push((
+                        "columns".into(),
+                        col_list_scalar(
+                            m.schema
+                                .columns()
+                                .into_iter()
+                                .map(|(n, ty)| (n, ty.logical_type())),
+                        ),
+                    ));
+                }
+            }
+            FormatId::Sty => {
+                if let Ok(s) = StyReader::open(ra(), &StyReadOptions::default()) {
+                    let m = s.meta();
+                    push_u64_fields(
+                        &mut fs,
+                        &[
+                            ("rows", m.row_count()),
+                            ("stripes", m.stripe_count() as u64),
+                        ],
+                    );
+                    fs.push((
+                        "columns".into(),
+                        col_list_scalar(m.column_names().into_iter().zip(m.logical_types())),
+                    ));
+                }
+            }
+            FormatId::Sqlite => {
+                if let Ok(db) = stury::formats::sqlite::SqliteReader::open(ra()) {
+                    let h = db.header();
+                    push_u64_fields(
+                        &mut fs,
+                        &[
+                            ("page_size", u64::from(h.page_size)),
+                            ("page_count", u64::from(db.page_count())),
+                        ],
+                    );
+                    fs.push((
+                        "text_encoding".into(),
+                        ScalarValue::Utf8(h.text_encoding.name().to_owned()),
+                    ));
+                    fs.push(("wal_mode".into(), ScalarValue::Bool(h.is_wal_mode)));
+                    let tbls = db
+                        .tables()
+                        .iter()
+                        .filter(|t| !t.is_internal)
+                        .map(|t| {
+                            let cols = col_list_scalar(t.columns.iter().map(|c| {
+                                (
+                                    c.name.clone(),
+                                    stury::formats::sqlite::affinity_default_type(c.affinity),
+                                )
+                            }));
+                            ScalarValue::Struct(vec![
+                                ("name".into(), ScalarValue::Utf8(t.name.clone())),
+                                ("without_rowid".into(), ScalarValue::Bool(t.without_rowid)),
+                                ("columns".into(), cols),
+                            ])
+                        })
+                        .collect();
+                    fs.push(("tables".into(), ScalarValue::List(tbls)));
+                }
+            }
+            FormatId::Xlsx | FormatId::Ods => {
+                if let Ok(r) = SheetReader::open(bytes) {
+                    let sh = r
+                        .sheets()
+                        .iter()
+                        .map(|s| {
+                            ScalarValue::Struct(vec![
+                                ("index".into(), ScalarValue::UInt64(s.index as u64)),
+                                ("name".into(), ScalarValue::Utf8(s.name.clone())),
+                                ("hidden".into(), ScalarValue::Bool(s.hidden)),
+                            ])
+                        })
+                        .collect();
+                    fs.push(("sheets".into(), ScalarValue::List(sh)));
+                }
+            }
+            FormatId::Csv | FormatId::Tsv => {
+                let co = CsvOptions {
+                    delimiter: (fmt == FormatId::Tsv).then_some(b'\t'),
+                    ..Default::default()
+                };
+                if let Ok(sh) = sniff_csv_read_at(ra().as_ref(), &co) {
+                    fs.push(("has_header".into(), ScalarValue::Bool(sh.has_header)));
+                    fs.push((
+                        "columns".into(),
+                        col_list_scalar(sh.columns.into_iter().map(|c| (c.name, c.logical_type))),
+                    ));
+                }
+            }
+            FormatId::Logfmt => {
+                if let Ok(sum) = stury::formats::logfmt::inspect_logfmt(
+                    bytes,
+                    stury::formats::logfmt::LogfmtOptions::default(),
+                ) {
+                    let dialect = if sum.clf_records > 0 && sum.logfmt_records == 0 {
+                        "clf"
+                    } else if sum.logfmt_records > 0 && sum.clf_records == 0 {
+                        "logfmt"
+                    } else if sum.records == 0 {
+                        "empty"
+                    } else {
+                        "mixed"
+                    };
+                    fs.push(("dialect".into(), ScalarValue::Utf8(dialect.to_owned())));
+                    push_u64_fields(
+                        &mut fs,
+                        &[
+                            ("records", sum.records),
+                            ("clf_records", sum.clf_records),
+                            ("logfmt_records", sum.logfmt_records),
+                            ("comments", sum.comments),
+                        ],
+                    );
+                    let cols = sum
+                        .columns
+                        .into_iter()
+                        .map(|(n, ty)| {
+                            ScalarValue::Struct(vec![
+                                ("name".into(), ScalarValue::Utf8(n)),
+                                ("type".into(), ScalarValue::Utf8(ty.to_owned())),
+                            ])
+                        })
+                        .collect();
+                    fs.push(("columns".into(), ScalarValue::List(cols)));
+                }
+            }
+            FormatId::Markdown => {
+                if let Ok(sum) = stury::formats::markdown::inspect_markdown(bytes) {
+                    if let Some(lang) = sum.frontmatter_lang {
+                        fs.push(("frontmatter".into(), ScalarValue::Utf8(lang)));
+                    }
+                    let headings = sum
+                        .headings
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            (
+                                format!("h{}", i + 1).into_boxed_str(),
+                                ScalarValue::UInt64(c as u64),
+                            )
+                        })
+                        .collect();
+                    fs.push(("headings".into(), ScalarValue::Struct(headings)));
+                    push_u64_fields(
+                        &mut fs,
+                        &[
+                            ("tables", sum.tables as u64),
+                            ("code_blocks", sum.code_blocks as u64),
+                        ],
+                    );
+                    let langs = sum.code_langs.into_iter().map(ScalarValue::Utf8).collect();
+                    fs.push(("code_languages".into(), ScalarValue::List(langs)));
+                    if sum.tasks_checked > 0 || sum.tasks_unchecked > 0 {
+                        fs.push((
+                            "tasks".into(),
+                            ScalarValue::Struct(vec![
+                                (
+                                    "checked".into(),
+                                    ScalarValue::UInt64(sum.tasks_checked as u64),
+                                ),
+                                (
+                                    "unchecked".into(),
+                                    ScalarValue::UInt64(sum.tasks_unchecked as u64),
+                                ),
+                            ]),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(ScalarValue::Struct(fs))
     })?;
-    let s = std::str::from_utf8(&json_bytes).map_err(|e| SturyError::new_err(e.to_string()))?;
-    Ok(py.import("json")?.getattr("loads")?.call1((s,))?.unbind())
+    scalar_to_py(py, &summary)
 }
 
 fn parse_codec(name: &str) -> PyResult<OutputCodec> {
@@ -1151,67 +1418,15 @@ pub fn write<'py>(
     let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
     let mut ro = parse_read_options(options)?;
 
-    let out_bytes: Vec<u8> = if let Ok(tbl) = source.extract::<PyRef<'_, Table>>() {
-        let (names, schema, batches, tz) = (
-            Arc::clone(&tbl.names),
-            Arc::clone(&tbl.schema),
-            Arc::clone(&tbl.batches),
-            Arc::clone(&tbl.tz_table),
-        );
+    let out_bytes: Vec<u8> = if let Some(parts) = try_extract_table_parts(py, source)? {
         py.detach(|| {
             serialize_batches_to_format(
-                &names,
-                &schema,
-                &batches,
+                &parts.names,
+                &parts.schema,
+                &parts.batches,
                 to_fmt,
                 opts,
-                Some((*tz).clone()),
-            )
-            .map_err(ffi_err)
-        })?
-    } else if let Ok(rb) = source.extract::<PyRef<'_, RecordBatch>>() {
-        let (names, schema, batch, tz) = (
-            Arc::clone(&rb.names),
-            Arc::clone(&rb.schema),
-            rb.batch.clone(),
-            Arc::clone(&rb.tz_table),
-        );
-        py.detach(|| {
-            serialize_batches_to_format(
-                &names,
-                &schema,
-                std::slice::from_ref(&batch),
-                to_fmt,
-                opts,
-                Some((*tz).clone()),
-            )
-            .map_err(ffi_err)
-        })?
-    } else if let Ok(rbs) = source.extract::<PyRef<'_, RecordBatchStream>>() {
-        let tbl = rbs.read_all(py)?;
-        let (names, schema, batches, tz) = (tbl.names, tbl.schema, tbl.batches, tbl.tz_table);
-        py.detach(|| {
-            serialize_batches_to_format(
-                &names,
-                &schema,
-                &batches,
-                to_fmt,
-                opts,
-                Some((*tz).clone()),
-            )
-            .map_err(ffi_err)
-        })?
-    } else if is_arrow_obj(source) {
-        let tbl = crate::arrow::from_arrow(py, source)?;
-        let (names, schema, batches, tz) = (tbl.names, tbl.schema, tbl.batches, tbl.tz_table);
-        py.detach(|| {
-            serialize_batches_to_format(
-                &names,
-                &schema,
-                &batches,
-                to_fmt,
-                opts,
-                Some((*tz).clone()),
+                Some((*parts.tz_table).clone()),
             )
             .map_err(ffi_err)
         })?
@@ -1318,48 +1533,13 @@ pub fn query_arrow(
     if lang.eq_ignore_ascii_case("sq") || lang.eq_ignore_ascii_case("jq") {
         let lang_owned = lang.to_ascii_lowercase();
         let expr_owned = expr.to_owned();
-        if let Ok(tbl) = data.extract::<PyRef<'_, Table>>() {
+        if let Some(parts) = try_extract_table_parts(py, data)? {
             return crate::arrow::query_batches_arrow(
                 py,
-                Arc::clone(&tbl.names),
-                Arc::clone(&tbl.schema),
-                Arc::clone(&tbl.batches),
-                Arc::clone(&tbl.tz_table),
-                &expr_owned,
-                &lang_owned,
-            );
-        }
-        if let Ok(rb) = data.extract::<PyRef<'_, RecordBatch>>() {
-            return crate::arrow::query_batches_arrow(
-                py,
-                Arc::clone(&rb.names),
-                Arc::clone(&rb.schema),
-                Arc::from([rb.batch.clone()]),
-                Arc::clone(&rb.tz_table),
-                &expr_owned,
-                &lang_owned,
-            );
-        }
-        if let Ok(rbs) = data.extract::<PyRef<'_, RecordBatchStream>>() {
-            let tbl = rbs.read_all(py)?;
-            return crate::arrow::query_batches_arrow(
-                py,
-                tbl.names,
-                tbl.schema,
-                tbl.batches,
-                tbl.tz_table,
-                &expr_owned,
-                &lang_owned,
-            );
-        }
-        if is_arrow_obj(data) {
-            let tbl = crate::arrow::from_arrow(py, data)?;
-            return crate::arrow::query_batches_arrow(
-                py,
-                tbl.names,
-                tbl.schema,
-                tbl.batches,
-                tbl.tz_table,
+                parts.names,
+                parts.schema,
+                parts.batches,
+                parts.tz_table,
                 &expr_owned,
                 &lang_owned,
             );

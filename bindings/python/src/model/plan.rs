@@ -12,12 +12,16 @@ use std::sync::OnceLock;
 use stury::engine::auto::{CompiledRegex, RegexOptions};
 use stury::model::format_validate::is_known_format_name;
 
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyTuple};
+
 use super::spec::{
-    AliasStep, DefaultKind, LiteralValue, NodeSpec, NumConstraints, PlanConfig, SeqConstraints,
-    SerializerHook, StrConstraints, StructSpec, ValidatorHook, ValidatorKind,
+    AliasStep, DefaultKind, HookTables, LiteralValue, NumConstraints, PlanConfig, SeqConstraints,
+    SerializerHook, StrConstraints, ValidatorHook, ValidatorKind, opt_bool, opt_str, opt_u32,
+    parse_aliases, parse_config, parse_literal, parse_num_constraints, parse_seq_constraints,
+    parse_serializer_hook, parse_serializer_hooks, parse_str_constraints, parse_validator_hooks,
 };
 use crate::error::SturyInvalidOptionError;
-use pyo3::PyResult;
 
 pub type PlanNodeId = u32;
 pub type StructPlanId = u32;
@@ -33,7 +37,7 @@ pub struct KeyMatch {
     pub priority: u8,
     /// `true` if one or more `AliasPath` targets start with this top-level key.
     pub is_alias_path_prefix: bool,
-    /// Index into `StructPlan::alias_paths` when `is_alias_path_prefix` is true.
+    /// Index into `StructPlan::alias_groups` when `is_alias_path_prefix` is true.
     pub alias_group_idx: u32,
 }
 
@@ -172,9 +176,11 @@ pub struct FieldPlan {
     pub exclude: bool,
     pub title: Option<Box<str>>,
     pub description: Option<Box<str>>,
-    /// True if this field has any `before`, `wrap`, `plain`, or `after` validator hook.
+    /// True if this field has any `before`, `wrap`, `plain`, or `after` validator hook
+    /// (requires `CaptureMode` in `PyModelSink`).
     pub has_validators: bool,
-    /// True if this field has a `before`, `wrap`, or `plain` validator (requires CaptureMode in sink).
+    /// True if this field has a `before`, `wrap`, or `plain` validator (requires converting raw
+    /// `CapturedVal` input to Python before core validation).
     pub has_pre_or_wrap_validator: bool,
     /// Primary validation key alias (used for JSON Schema / error display).
     pub alias_display: Option<Box<str>>,
@@ -288,6 +294,7 @@ pub enum PlanNode {
     Union(Box<[PlanNodeId]>),
     DiscriminatedUnion {
         discriminator: Box<str>,
+        discriminator_key_id: u32,
         variants: Box<[(Box<str>, PlanNodeId)]>,
     },
     Struct(StructPlanId),
@@ -303,6 +310,14 @@ pub struct ModelPlan {
     pub key_tables: Box<[KeyMatcher]>,
     pub regexes: Box<[CompiledRegex]>,
     pub config: PlanConfig,
+    /// Precomputed per-node reachability: `true` if validating `nodes[i]` can produce
+    /// `fields_set_count > 0` (direct `Struct`/`DiscriminatedUnion` or container/union reaching one).
+    can_have_fields_set: Box<[bool]>,
+    /// Precomputed per-node reachability: `true` if validating `nodes[i]` can invoke any Python
+    /// hook — field/model validators, dataclass constructors (`is_dataclass`), enum constructors /
+    /// `_missing_` (`PlanNode::Enum`), or `default_factory` (`DefaultKind::Factory`) — directly or
+    /// transitively through containers, unions, or struct fields.
+    can_have_hooks: Box<[bool]>,
     pub json_schema: OnceLock<std::sync::Arc<str>>,
 }
 
@@ -312,10 +327,13 @@ const _: () = {
 };
 
 impl ModelPlan {
-    /// Compiles a [`NodeSpec`] tree into an immutable [`ModelPlan`], validating format names
-    /// (via `stury::model::format_validate::is_known_format_name`) and compiling regex patterns
-    /// (via `stury::engine::auto::CompiledRegex`).
-    pub fn compile(root_spec: &NodeSpec, root_config: PlanConfig) -> PyResult<Self> {
+    /// Compiles a Python dict-encoded model/type specification directly into an immutable
+    /// [`ModelPlan`] and flat [`HookTables`] (zero throwaway intermediate AST).
+    pub fn compile_from_py(
+        root_obj: &Bound<'_, PyAny>,
+        hooks: &mut HookTables,
+        root_config: PlanConfig,
+    ) -> PyResult<Self> {
         let mut compiler = PlanCompiler {
             nodes: Vec::new(),
             struct_plans: Vec::new(),
@@ -324,20 +342,40 @@ impl ModelPlan {
             regex_cache: HashMap::new(),
             struct_stack: Vec::new(),
         };
-        let root = compiler.compile_node(root_spec)?;
+        let root = compiler.compile_node_py(root_obj, hooks)?;
         let config = match &compiler.nodes[root as usize] {
             PlanNode::Struct(sid) => compiler.struct_plans[*sid as usize].config.clone(),
             _ => root_config,
         };
+        let nodes = compiler.nodes.into_boxed_slice();
+        let struct_plans = compiler.struct_plans.into_boxed_slice();
+        let can_have_fields_set = compute_can_have_fields_set(&nodes);
+        let can_have_hooks = compute_can_have_hooks(&nodes, &struct_plans);
         Ok(Self {
             root,
-            nodes: compiler.nodes.into_boxed_slice(),
-            struct_plans: compiler.struct_plans.into_boxed_slice(),
+            nodes,
+            struct_plans,
             key_tables: compiler.key_tables.into_boxed_slice(),
             regexes: compiler.regexes.into_boxed_slice(),
             config,
+            can_have_fields_set,
+            can_have_hooks,
             json_schema: OnceLock::new(),
         })
+    }
+
+    /// Returns `true` if validating `id` can produce `fields_set_count > 0`.
+    #[inline]
+    pub fn can_have_fields_set(&self, id: PlanNodeId) -> bool {
+        self.can_have_fields_set[id as usize]
+    }
+
+    /// Returns `true` if validating `id` can invoke any field/model validator hook, dataclass
+    /// constructor (`is_dataclass`), enum constructor / `_missing_` (`PlanNode::Enum`), or
+    /// `default_factory` (`DefaultKind::Factory`).
+    #[inline]
+    pub fn can_have_hooks(&self, id: PlanNodeId) -> bool {
+        self.can_have_hooks[id as usize]
     }
 
     #[inline]
@@ -368,6 +406,120 @@ impl ModelPlan {
             _ => None,
         }
     }
+}
+
+fn compute_can_have_fields_set(nodes: &[PlanNode]) -> Box<[bool]> {
+    let n = nodes.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut flags = vec![false; n];
+    let mut queue = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        match node {
+            PlanNode::Struct(_) | PlanNode::DiscriminatedUnion { .. } => {
+                flags[idx] = true;
+                queue.push(idx);
+            }
+            PlanNode::Union(arms) => {
+                for &child in arms {
+                    preds[child as usize].push(idx);
+                }
+            }
+            PlanNode::List { item, .. }
+            | PlanNode::Set { item, .. }
+            | PlanNode::FrozenSet { item, .. } => {
+                preds[*item as usize].push(idx);
+            }
+            PlanNode::Tuple { items, .. } => {
+                for &child in items {
+                    preds[child as usize].push(idx);
+                }
+            }
+            PlanNode::Dict { key, value, .. } => {
+                preds[*key as usize].push(idx);
+                preds[*value as usize].push(idx);
+            }
+            _ => {}
+        }
+    }
+    let mut head = 0;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        for &p in &preds[cur] {
+            if !flags[p] {
+                flags[p] = true;
+                queue.push(p);
+            }
+        }
+    }
+    flags.into_boxed_slice()
+}
+
+fn compute_can_have_hooks(nodes: &[PlanNode], struct_plans: &[StructPlan]) -> Box<[bool]> {
+    let n = nodes.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut flags = vec![false; n];
+    let mut queue = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        match node {
+            PlanNode::Struct(sid) => {
+                let sp = &struct_plans[*sid as usize];
+                if !sp.model_validators.is_empty()
+                    || sp.is_dataclass
+                    || sp.fields.iter().any(|fp| {
+                        fp.has_validators || matches!(fp.default, DefaultKind::Factory(_))
+                    })
+                {
+                    flags[idx] = true;
+                    queue.push(idx);
+                }
+                for fp in sp.fields.iter() {
+                    preds[fp.node as usize].push(idx);
+                }
+            }
+            PlanNode::Enum { .. } => {
+                flags[idx] = true;
+                queue.push(idx);
+            }
+            PlanNode::Union(arms) => {
+                for &child in arms {
+                    preds[child as usize].push(idx);
+                }
+            }
+            PlanNode::DiscriminatedUnion { variants, .. } => {
+                for &(_, child) in variants {
+                    preds[child as usize].push(idx);
+                }
+            }
+            PlanNode::List { item, .. }
+            | PlanNode::Set { item, .. }
+            | PlanNode::FrozenSet { item, .. } => {
+                preds[*item as usize].push(idx);
+            }
+            PlanNode::Tuple { items, .. } => {
+                for &child in items {
+                    preds[child as usize].push(idx);
+                }
+            }
+            PlanNode::Dict { key, value, .. } => {
+                preds[*key as usize].push(idx);
+                preds[*value as usize].push(idx);
+            }
+            _ => {}
+        }
+    }
+    let mut head = 0;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        for &p in &preds[cur] {
+            if !flags[p] {
+                flags[p] = true;
+                queue.push(p);
+            }
+        }
+    }
+    flags.into_boxed_slice()
 }
 
 struct PlanCompiler {
@@ -415,120 +567,211 @@ impl PlanCompiler {
         })
     }
 
-    fn compile_struct(&mut self, spec: &StructSpec) -> PyResult<StructPlanId> {
+    fn compile_struct_dict(
+        &mut self,
+        d: &Bound<'_, PyDict>,
+        hooks: &mut HookTables,
+    ) -> PyResult<StructPlanId> {
+        let name = opt_str(d, "name")?.unwrap_or_else(|| String::from("Model"));
+        let mut config = match d.get_item("config")? {
+            Some(cfg_obj) if !cfg_obj.is_none() => parse_config(cfg_obj.cast::<PyDict>()?)?,
+            _ => PlanConfig::default(),
+        };
+        config.name = name.clone();
+
+        let class_id = match d.get_item("cls")? {
+            Some(c) if !c.is_none() => Some(hooks.push_model_class(c)),
+            _ => None,
+        };
+        let is_dataclass = opt_bool(d, "is_dataclass")?.unwrap_or(false);
+        let is_typed_dict = opt_bool(d, "is_typed_dict")?.unwrap_or(false);
+
         let sid = self.struct_plans.len() as StructPlanId;
-        // Reserve slot so recursive `SelfRef` nodes can point directly to `sid`.
+        // Reserve slot so recursive `self_ref` nodes can point directly to `sid`.
         self.struct_plans.push(StructPlan {
-            name: spec.name.clone().into_boxed_str(),
-            config: spec.config.clone(),
+            name: name.clone().into_boxed_str(),
+            config: config.clone(),
             fields: Box::new([]),
             key_table_id: 0,
             alias_groups: Box::new([]),
             model_validators: Box::new([]),
             model_serializers: Box::new([]),
             computed_fields: Box::new([]),
-            class_id: spec.class_id,
-            is_dataclass: spec.is_dataclass,
-            is_typed_dict: spec.is_typed_dict,
+            class_id,
+            is_dataclass,
+            is_typed_dict,
             has_pre_or_wrap_model_validator: false,
             has_after_model_validator: false,
         });
         self.struct_stack.push(sid);
 
-        let mut fields = Vec::with_capacity(spec.fields.len());
+        let mut fields = Vec::new();
         let mut key_map: HashMap<Box<[u8]>, KeyMatch> = HashMap::new();
         let mut alias_prefix_map: HashMap<String, Vec<AliasPathTarget>> = HashMap::new();
 
-        for (fi, fs) in spec.fields.iter().enumerate() {
-            let fnode = self.compile_node(&fs.node)?;
-            let fi_u32 = fi as u32;
+        if let Some(fields_obj) = d.get_item("fields")?
+            && !fields_obj.is_none()
+        {
+            for item in fields_obj.cast::<PyList>()?.iter() {
+                let fd = item.cast::<PyDict>()?;
+                let fname: String = fd
+                    .get_item("name")?
+                    .ok_or_else(|| SturyInvalidOptionError::new_err("field missing 'name'"))?
+                    .extract()?;
+                let node_obj = fd
+                    .get_item("type")?
+                    .ok_or_else(|| SturyInvalidOptionError::new_err("field missing 'type'"))?;
+                let fnode = self.compile_node_py(&node_obj, hooks)?;
+                let fi_u32 = fields.len() as u32;
 
-            let has_validators = !fs.validators.is_empty();
-            let has_pre_or_wrap = fs.validators.iter().any(|v| {
-                matches!(
-                    v.kind,
-                    ValidatorKind::Before | ValidatorKind::Wrap | ValidatorKind::Plain
-                )
-            });
+                let default = match opt_str(fd, "default_kind")?
+                    .as_deref()
+                    .unwrap_or("required")
+                {
+                    "required" => DefaultKind::Required,
+                    "omit" => DefaultKind::Omit,
+                    "value" => {
+                        let val = fd.get_item("default_value")?.ok_or_else(|| {
+                            SturyInvalidOptionError::new_err("field missing 'default_value'")
+                        })?;
+                        DefaultKind::Value(hooks.push_default_value(val))
+                    }
+                    "factory" => {
+                        let fac = fd.get_item("default_factory")?.ok_or_else(|| {
+                            SturyInvalidOptionError::new_err("field missing 'default_factory'")
+                        })?;
+                        DefaultKind::Factory(hooks.push_default_factory(fac))
+                    }
+                    other => {
+                        return Err(SturyInvalidOptionError::new_err(format!(
+                            "invalid default_kind `{other}`"
+                        )));
+                    }
+                };
 
-            let mut alias_display: Option<Box<str>> = None;
-            if fs.aliases.is_empty() {
-                let key_bytes: Box<[u8]> = fs.name.as_bytes().into();
-                key_map.entry(key_bytes).or_insert(KeyMatch {
-                    field_idx: fi_u32,
-                    priority: 0,
-                    is_alias_path_prefix: false,
-                    alias_group_idx: u32::MAX,
+                let aliases = parse_aliases(fd)?;
+                let serialization_alias = opt_str(fd, "serialization_alias")?;
+                let validators = parse_validator_hooks(fd, "validators", hooks)?;
+                let serializer = parse_serializer_hook(fd, "serializer", hooks)?;
+                let exclude = opt_bool(fd, "exclude")?.unwrap_or(false);
+                let title = opt_str(fd, "title")?;
+                let description = opt_str(fd, "description")?;
+
+                let has_validators = !validators.is_empty();
+                let has_pre_or_wrap = validators.iter().any(|v| {
+                    matches!(
+                        v.kind,
+                        ValidatorKind::Before | ValidatorKind::Wrap | ValidatorKind::Plain
+                    )
                 });
-            } else {
-                const MAX_ALIAS_PRIO: usize = (u8::MAX - 1) as usize;
-                for (prio, alias) in fs.aliases.iter().enumerate() {
-                    let prio_u8 = prio.min(MAX_ALIAS_PRIO) as u8;
-                    if alias.path.len() == 1
-                        && let AliasStep::Key(ref k) = alias.path[0]
-                    {
-                        if alias_display.is_none() {
-                            alias_display = Some(k.clone().into_boxed_str());
+
+                let mut alias_display: Option<Box<str>> = None;
+                if aliases.is_empty() {
+                    let key_bytes: Box<[u8]> = fname.as_bytes().into();
+                    key_map.entry(key_bytes).or_insert(KeyMatch {
+                        field_idx: fi_u32,
+                        priority: 0,
+                        is_alias_path_prefix: false,
+                        alias_group_idx: u32::MAX,
+                    });
+                } else {
+                    const MAX_ALIAS_PRIO: usize = (u8::MAX - 1) as usize;
+                    for (prio, alias) in aliases.iter().enumerate() {
+                        let prio_u8 = prio.min(MAX_ALIAS_PRIO) as u8;
+                        if alias.path.len() == 1
+                            && let AliasStep::Key(ref k) = alias.path[0]
+                        {
+                            if alias_display.is_none() {
+                                alias_display = Some(k.clone().into_boxed_str());
+                            }
+                            let key_bytes: Box<[u8]> = k.as_bytes().into();
+                            key_map
+                                .entry(key_bytes)
+                                .and_modify(|km| {
+                                    if !km.has_direct_field() || prio_u8 < km.priority {
+                                        km.field_idx = fi_u32;
+                                        km.priority = prio_u8;
+                                    }
+                                })
+                                .or_insert(KeyMatch {
+                                    field_idx: fi_u32,
+                                    priority: prio_u8,
+                                    is_alias_path_prefix: false,
+                                    alias_group_idx: u32::MAX,
+                                });
+                        } else if let Some(AliasStep::Key(first_k)) = alias.path.first() {
+                            alias_prefix_map.entry(first_k.clone()).or_default().push(
+                                AliasPathTarget {
+                                    rest: alias.path[1..].to_vec().into_boxed_slice(),
+                                    field_idx: fi_u32,
+                                    priority: prio_u8,
+                                },
+                            );
                         }
-                        let key_bytes: Box<[u8]> = k.as_bytes().into();
+                    }
+                    if config.populate_by_name {
+                        let fallback_prio = aliases.len().min(MAX_ALIAS_PRIO) as u8;
+                        let key_bytes: Box<[u8]> = fname.as_bytes().into();
                         key_map
                             .entry(key_bytes)
                             .and_modify(|km| {
-                                if !km.has_direct_field() || prio_u8 < km.priority {
+                                if !km.has_direct_field() {
                                     km.field_idx = fi_u32;
-                                    km.priority = prio_u8;
+                                    km.priority = fallback_prio;
                                 }
                             })
                             .or_insert(KeyMatch {
                                 field_idx: fi_u32,
-                                priority: prio_u8,
+                                priority: fallback_prio,
                                 is_alias_path_prefix: false,
                                 alias_group_idx: u32::MAX,
                             });
-                    } else if let Some(AliasStep::Key(first_k)) = alias.path.first() {
-                        alias_prefix_map.entry(first_k.clone()).or_default().push(
-                            AliasPathTarget {
-                                rest: alias.path[1..].to_vec().into_boxed_slice(),
-                                field_idx: fi_u32,
-                                priority: prio_u8,
-                            },
-                        );
                     }
                 }
-                if spec.config.populate_by_name {
-                    let fallback_prio = fs.aliases.len().min(MAX_ALIAS_PRIO) as u8;
-                    let key_bytes: Box<[u8]> = fs.name.as_bytes().into();
-                    key_map
-                        .entry(key_bytes)
-                        .and_modify(|km| {
-                            if !km.has_direct_field() {
-                                km.field_idx = fi_u32;
-                                km.priority = fallback_prio;
-                            }
-                        })
-                        .or_insert(KeyMatch {
-                            field_idx: fi_u32,
-                            priority: fallback_prio,
-                            is_alias_path_prefix: false,
-                            alias_group_idx: u32::MAX,
-                        });
-                }
-            }
 
-            fields.push(FieldPlan {
-                name: fs.name.clone().into_boxed_str(),
-                node: fnode,
-                default: fs.default,
-                serialization_alias: fs.serialization_alias.clone().map(String::into_boxed_str),
-                validators: fs.validators.clone().into_boxed_slice(),
-                serializer: fs.serializer,
-                exclude: fs.exclude,
-                title: fs.title.clone().map(String::into_boxed_str),
-                description: fs.description.clone().map(String::into_boxed_str),
-                has_validators,
-                has_pre_or_wrap_validator: has_pre_or_wrap,
-                alias_display,
-            });
+                fields.push(FieldPlan {
+                    name: fname.into_boxed_str(),
+                    node: fnode,
+                    default,
+                    serialization_alias: serialization_alias.map(String::into_boxed_str),
+                    validators: validators.into_boxed_slice(),
+                    serializer,
+                    exclude,
+                    title: title.map(String::into_boxed_str),
+                    description: description.map(String::into_boxed_str),
+                    has_validators,
+                    has_pre_or_wrap_validator: has_pre_or_wrap,
+                    alias_display,
+                });
+            }
+        }
+
+        let model_validators = parse_validator_hooks(d, "model_validators", hooks)?;
+        let model_serializers = parse_serializer_hooks(d, "model_serializers", hooks)?;
+
+        let mut computed_fields = Vec::new();
+        if let Some(cf_obj) = d.get_item("computed_fields")?
+            && !cf_obj.is_none()
+        {
+            for item in cf_obj.cast::<PyList>()?.iter() {
+                let cd = item.cast::<PyDict>()?;
+                let cname: String = cd
+                    .get_item("name")?
+                    .ok_or_else(|| {
+                        SturyInvalidOptionError::new_err("computed_field missing 'name'")
+                    })?
+                    .extract()?;
+                let alias = opt_str(cd, "alias")?;
+                let fn_obj = cd.get_item("fn")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("computed_field missing 'fn'")
+                })?;
+                let hook_id = hooks.push_computed(fn_obj);
+                computed_fields.push(ComputedFieldPlan {
+                    name: cname.into_boxed_str(),
+                    alias: alias.map(String::into_boxed_str),
+                    hook_id,
+                });
+            }
         }
 
         // Attach shared-prefix `AliasPath` groups into `key_map`.
@@ -560,170 +803,223 @@ impl PlanCompiler {
         let key_table_id = self.key_tables.len() as KeyTableId;
         self.key_tables.push(KeyMatcher::build(pairs));
 
-        let computed_fields: Vec<ComputedFieldPlan> = spec
-            .computed_fields
-            .iter()
-            .map(|c| ComputedFieldPlan {
-                name: c.name.clone().into_boxed_str(),
-                alias: c.alias.clone().map(String::into_boxed_str),
-                hook_id: c.hook_id,
-            })
-            .collect();
-
-        let has_pre_or_wrap_model_validator = spec.model_validators.iter().any(|v| {
+        let has_pre_or_wrap_model_validator = model_validators.iter().any(|v| {
             matches!(
                 v.kind,
                 ValidatorKind::Before | ValidatorKind::Wrap | ValidatorKind::Plain
             )
         });
-        let has_after_model_validator = spec
-            .model_validators
+        let has_after_model_validator = model_validators
             .iter()
             .any(|v| matches!(v.kind, ValidatorKind::After));
 
         self.struct_stack.pop();
         self.struct_plans[sid as usize] = StructPlan {
-            name: spec.name.clone().into_boxed_str(),
-            config: spec.config.clone(),
+            name: name.into_boxed_str(),
+            config,
             fields: fields.into_boxed_slice(),
             key_table_id,
             alias_groups: alias_groups.into_boxed_slice(),
-            model_validators: spec.model_validators.clone().into_boxed_slice(),
-            model_serializers: spec.model_serializers.clone().into_boxed_slice(),
+            model_validators: model_validators.into_boxed_slice(),
+            model_serializers: model_serializers.into_boxed_slice(),
             computed_fields: computed_fields.into_boxed_slice(),
-            class_id: spec.class_id,
-            is_dataclass: spec.is_dataclass,
-            is_typed_dict: spec.is_typed_dict,
+            class_id,
+            is_dataclass,
+            is_typed_dict,
             has_pre_or_wrap_model_validator,
             has_after_model_validator,
         };
         Ok(sid)
     }
 
-    fn compile_node(&mut self, spec: &NodeSpec) -> PyResult<PlanNodeId> {
-        let node = match spec {
-            NodeSpec::Any => PlanNode::Any,
-            NodeSpec::None => PlanNode::None,
-            NodeSpec::Bool { strict } => PlanNode::Bool { strict: *strict },
-            NodeSpec::Int {
-                constraints,
-                strict,
-            } => PlanNode::Int {
-                constraints: constraints.clone(),
-                strict: *strict,
+    fn compile_node_py(
+        &mut self,
+        obj: &Bound<'_, PyAny>,
+        hooks: &mut HookTables,
+    ) -> PyResult<PlanNodeId> {
+        let d = obj.cast::<PyDict>()?;
+        let kind: String = d
+            .get_item("kind")?
+            .ok_or_else(|| SturyInvalidOptionError::new_err("type spec missing 'kind'"))?
+            .extract()?;
+        let node = match kind.as_str() {
+            "any" => PlanNode::Any,
+            "none" => PlanNode::None,
+            "bool" => PlanNode::Bool {
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::Float {
-                constraints,
-                strict,
-                allow_inf_nan,
-            } => PlanNode::Float {
-                constraints: constraints.clone(),
-                strict: *strict,
-                allow_inf_nan: *allow_inf_nan,
+            "int" => PlanNode::Int {
+                constraints: parse_num_constraints(d)?,
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::Str {
-                constraints,
-                strict,
-            } => PlanNode::Str {
-                constraints: self.compile_str_constraints(constraints)?,
-                strict: *strict,
+            "float" => PlanNode::Float {
+                constraints: parse_num_constraints(d)?,
+                strict: opt_bool(d, "strict")?,
+                allow_inf_nan: opt_bool(d, "allow_inf_nan")?,
             },
-            NodeSpec::Bytes {
-                constraints,
-                strict,
-            } => PlanNode::Bytes {
-                constraints: constraints.clone(),
-                strict: *strict,
+            "str" => {
+                let sc = parse_str_constraints(d)?;
+                PlanNode::Str {
+                    constraints: self.compile_str_constraints(&sc)?,
+                    strict: opt_bool(d, "strict")?,
+                }
+            }
+            "bytes" => PlanNode::Bytes {
+                constraints: parse_seq_constraints(d)?,
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::Decimal {
-                constraints,
-                max_digits,
-                decimal_places,
-                allow_inf_nan,
-                strict,
-            } => PlanNode::Decimal {
-                constraints: constraints.clone(),
-                max_digits: *max_digits,
-                decimal_places: *decimal_places,
-                allow_inf_nan: *allow_inf_nan,
-                strict: *strict,
+            "decimal" => PlanNode::Decimal {
+                constraints: parse_num_constraints(d)?,
+                max_digits: opt_u32(d, "max_digits")?,
+                decimal_places: opt_u32(d, "decimal_places")?,
+                allow_inf_nan: opt_bool(d, "allow_inf_nan")?,
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::Date { strict } => PlanNode::Date { strict: *strict },
-            NodeSpec::DateTime { strict } => PlanNode::DateTime { strict: *strict },
-            NodeSpec::Time { strict } => PlanNode::Time { strict: *strict },
-            NodeSpec::TimeDelta { strict } => PlanNode::TimeDelta { strict: *strict },
-            NodeSpec::Uuid { strict } => PlanNode::Uuid { strict: *strict },
-            NodeSpec::Path { strict } => PlanNode::Path { strict: *strict },
-            NodeSpec::Literal(v) => PlanNode::Literal(v.clone().into_boxed_slice()),
-            NodeSpec::Enum { enum_id, values } => PlanNode::Enum {
-                enum_id: *enum_id,
-                values: values.clone().into_boxed_slice(),
+            "date" => PlanNode::Date {
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::List { item, constraints } => PlanNode::List {
-                item: self.compile_node(item)?,
-                constraints: constraints.clone(),
+            "datetime" => PlanNode::DateTime {
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::Set { item, constraints } => PlanNode::Set {
-                item: self.compile_node(item)?,
-                constraints: constraints.clone(),
+            "time" => PlanNode::Time {
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::FrozenSet { item, constraints } => PlanNode::FrozenSet {
-                item: self.compile_node(item)?,
-                constraints: constraints.clone(),
+            "timedelta" => PlanNode::TimeDelta {
+                strict: opt_bool(d, "strict")?,
             },
-            NodeSpec::Tuple {
-                items,
-                variadic,
-                constraints,
-            } => {
-                let mut ids = Vec::with_capacity(items.len());
-                for it in items {
-                    ids.push(self.compile_node(it)?);
+            "uuid" => PlanNode::Uuid {
+                strict: opt_bool(d, "strict")?,
+            },
+            "path" => PlanNode::Path {
+                strict: opt_bool(d, "strict")?,
+            },
+            "literal" => {
+                let vals_obj = d.get_item("values")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("literal spec missing 'values'")
+                })?;
+                let list = vals_obj.cast::<PyList>()?;
+                let mut vals = Vec::with_capacity(list.len());
+                for v in list.iter() {
+                    vals.push(parse_literal(&v)?);
+                }
+                PlanNode::Literal(vals.into_boxed_slice())
+            }
+            "enum" => {
+                let cls_obj = d.get_item("enum_cls")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("enum spec missing 'enum_cls'")
+                })?;
+                let enum_id = hooks.push_enum(cls_obj);
+                let mut values = Vec::new();
+                if let Some(vals_obj) = d.get_item("values")? {
+                    for v in vals_obj.cast::<PyList>()?.iter() {
+                        if let Ok(lit) = parse_literal(&v) {
+                            values.push(lit);
+                        }
+                    }
+                }
+                PlanNode::Enum {
+                    enum_id,
+                    values: values.into_boxed_slice(),
+                }
+            }
+            "list" | "set" | "frozenset" => {
+                let item_obj = d.get_item("item")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("collection spec missing 'item'")
+                })?;
+                let item = self.compile_node_py(&item_obj, hooks)?;
+                let constraints = parse_seq_constraints(d)?;
+                match kind.as_str() {
+                    "list" => PlanNode::List { item, constraints },
+                    "set" => PlanNode::Set { item, constraints },
+                    _ => PlanNode::FrozenSet { item, constraints },
+                }
+            }
+            "tuple" => {
+                let items_obj = d.get_item("items")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("tuple spec missing 'items'")
+                })?;
+                let list = items_obj.cast::<PyList>()?;
+                let mut ids = Vec::with_capacity(list.len());
+                for it in list.iter() {
+                    ids.push(self.compile_node_py(&it, hooks)?);
                 }
                 PlanNode::Tuple {
                     items: ids.into_boxed_slice(),
-                    variadic: *variadic,
-                    constraints: constraints.clone(),
+                    variadic: opt_bool(d, "variadic")?.unwrap_or(false),
+                    constraints: parse_seq_constraints(d)?,
                 }
             }
-            NodeSpec::Dict {
-                key,
-                value,
-                constraints,
-            } => PlanNode::Dict {
-                key: self.compile_node(key)?,
-                value: self.compile_node(value)?,
-                constraints: constraints.clone(),
-            },
-            NodeSpec::Union(arms) => {
-                let mut ids = Vec::with_capacity(arms.len());
-                for a in arms {
-                    ids.push(self.compile_node(a)?);
+            "dict" => {
+                let key_obj = d
+                    .get_item("key")?
+                    .ok_or_else(|| SturyInvalidOptionError::new_err("dict spec missing 'key'"))?;
+                let val_obj = d
+                    .get_item("value")?
+                    .ok_or_else(|| SturyInvalidOptionError::new_err("dict spec missing 'value'"))?;
+                PlanNode::Dict {
+                    key: self.compile_node_py(&key_obj, hooks)?,
+                    value: self.compile_node_py(&val_obj, hooks)?,
+                    constraints: parse_seq_constraints(d)?,
+                }
+            }
+            "union" => {
+                let arms_obj = d.get_item("variants")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("union spec missing 'variants'")
+                })?;
+                let list = arms_obj.cast::<PyList>()?;
+                let mut ids = Vec::with_capacity(list.len());
+                for a in list.iter() {
+                    ids.push(self.compile_node_py(&a, hooks)?);
                 }
                 PlanNode::Union(ids.into_boxed_slice())
             }
-            NodeSpec::DiscriminatedUnion {
-                discriminator,
-                variants,
-            } => {
-                let mut out = Vec::with_capacity(variants.len());
-                for (tag, arm) in variants {
-                    out.push((tag.clone().into_boxed_str(), self.compile_node(arm)?));
+            "discriminated_union" => {
+                let disc = opt_str(d, "discriminator")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err(
+                        "discriminated_union spec missing 'discriminator'",
+                    )
+                })?;
+                let map_obj = d.get_item("variants")?.ok_or_else(|| {
+                    SturyInvalidOptionError::new_err("discriminated_union spec missing 'variants'")
+                })?;
+                let list = map_obj.cast::<PyList>()?;
+                let mut out = Vec::with_capacity(list.len());
+                for item in list.iter() {
+                    let tup = item.cast::<PyTuple>()?;
+                    let tag: String = tup.get_item(0)?.extract()?;
+                    let nid = self.compile_node_py(&tup.get_item(1)?, hooks)?;
+                    out.push((tag.into_boxed_str(), nid));
                 }
+                let discriminator_key_id = hooks.push_field_key(obj.py(), &disc);
                 PlanNode::DiscriminatedUnion {
-                    discriminator: discriminator.clone().into_boxed_str(),
+                    discriminator: disc.into_boxed_str(),
+                    discriminator_key_id,
                     variants: out.into_boxed_slice(),
                 }
             }
-            NodeSpec::Struct(s) => PlanNode::Struct(self.compile_struct(s)?),
-            NodeSpec::SelfRef(depth_idx) => {
-                let idx = *depth_idx as usize;
-                let sid = self.struct_stack.get(idx).copied().ok_or_else(|| {
-                    SturyInvalidOptionError::new_err(format!(
-                        "invalid recursive self_ref index {depth_idx}"
-                    ))
-                })?;
+            "struct" => PlanNode::Struct(self.compile_struct_dict(d, hooks)?),
+            "self_ref" => {
+                let depth_idx = d
+                    .get_item("ref_id")?
+                    .ok_or_else(|| {
+                        SturyInvalidOptionError::new_err("self_ref spec missing 'ref_id'")
+                    })?
+                    .extract::<u32>()?;
+                let sid = self
+                    .struct_stack
+                    .get(depth_idx as usize)
+                    .copied()
+                    .ok_or_else(|| {
+                        SturyInvalidOptionError::new_err(format!(
+                            "invalid recursive self_ref index {depth_idx}"
+                        ))
+                    })?;
                 PlanNode::Struct(sid)
+            }
+            other => {
+                return Err(SturyInvalidOptionError::new_err(format!(
+                    "unknown type spec kind `{other}`"
+                )));
             }
         };
         let id = self.nodes.len() as PlanNodeId;

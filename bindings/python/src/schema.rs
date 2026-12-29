@@ -52,6 +52,55 @@ pub struct Schema {
     doc: Arc<SchemaDoc>,
 }
 
+fn skip_leading_bom_ws_and_comments(mut s: &[u8]) -> &[u8] {
+    if let Some(rest) = s.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        s = rest;
+    }
+    loop {
+        s = s.trim_ascii_start();
+        if let Some(rest) = s.strip_prefix(b"<!--") {
+            match rest.windows(3).position(|w| w == b"-->") {
+                Some(pos) => s = &rest[pos + 3..],
+                None => break,
+            }
+        } else if let Some(rest) = s.strip_prefix(b"<?") {
+            match rest.windows(2).position(|w| w == b"?>") {
+                Some(pos) => s = &rest[pos + 2..],
+                None => break,
+            }
+        } else if let Some(mut rest) = s.strip_prefix(b"/*") {
+            let mut depth = 1usize;
+            while depth > 0 {
+                let Some(next) = rest.windows(2).position(|w| w == b"/*" || w == b"*/") else {
+                    rest = b"";
+                    break;
+                };
+                if &rest[next..next + 2] == b"/*" {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                }
+                rest = &rest[next + 2..];
+            }
+            if depth > 0 {
+                break;
+            }
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix(b"--") {
+            match rest.iter().position(|&b| matches!(b, b'\n' | b'\r')) {
+                Some(pos) => s = &rest[pos + 1..],
+                None => {
+                    s = b"";
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 fn resolve_dialect(src: &[u8], format: Option<&str>) -> PyResult<SchemaDialect> {
     if let Some(name) = format {
         return match name.to_ascii_lowercase().as_str() {
@@ -64,16 +113,28 @@ fn resolve_dialect(src: &[u8], format: Option<&str>) -> PyResult<SchemaDialect> 
             ))),
         };
     }
-    let clean = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
-    let head: Vec<u8> = clean
-        .iter()
-        .copied()
-        .skip_while(u8::is_ascii_whitespace)
-        .take(8)
-        .collect();
-    if head.starts_with(b"<") {
+    let trimmed = skip_leading_bom_ws_and_comments(src);
+    if trimmed.starts_with(b"<!") {
+        let upper_prefix: Vec<u8> = trimmed
+            .iter()
+            .take(10)
+            .map(u8::to_ascii_uppercase)
+            .collect();
+        if upper_prefix.starts_with(b"<!DOCTYPE")
+            || upper_prefix.starts_with(b"<!ELEMENT")
+            || upper_prefix.starts_with(b"<!ATTLIST")
+            || upper_prefix.starts_with(b"<!ENTITY")
+            || upper_prefix.starts_with(b"<!NOTATION")
+        {
+            return Ok(SchemaDialect::XmlDtd);
+        }
+    }
+    if trimmed.starts_with(b"<") {
         Ok(SchemaDialect::Xsd10)
-    } else if head.starts_with(b"{") || head.starts_with(b"true") || head.starts_with(b"false") {
+    } else if trimmed.starts_with(b"{")
+        || trimmed.starts_with(b"true")
+        || trimmed.starts_with(b"false")
+    {
         Ok(SchemaDialect::JsonDraft202012)
     } else {
         Ok(SchemaDialect::SqlDdl)
@@ -151,4 +212,46 @@ pub fn infer_schema(
         let fmt = resolve_format(&bytes, fmt_opt.as_deref())?;
         infer_schema_doc(&bytes, fmt, &*cancel).map_err(ffi_err)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_dialect_autodetects_xml_dtd_after_prolog_and_comments() {
+        let dtd_decl =
+            b"\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- header -->\n<!ELEMENT root (#PCDATA)>";
+        assert_eq!(
+            resolve_dialect(dtd_decl, None).unwrap(),
+            SchemaDialect::XmlDtd
+        );
+
+        let doctype = b"<!-- leading -->\n<!DOCTYPE note [<!ELEMENT note (#PCDATA)>]>";
+        assert_eq!(
+            resolve_dialect(doctype, None).unwrap(),
+            SchemaDialect::XmlDtd
+        );
+
+        let sql_and_nested_comments =
+            b"-- line comment\n/* outer /* inner */ still outer */\n<!ELEMENT a EMPTY>";
+        assert_eq!(
+            resolve_dialect(sql_and_nested_comments, None).unwrap(),
+            SchemaDialect::XmlDtd
+        );
+
+        let nested_before_sql =
+            b"/* a /* b */ c */ -- trailing\n<?xml version=\"1.0\"?><!doctype x SYSTEM \"x.dtd\">";
+        assert_eq!(
+            resolve_dialect(nested_before_sql, None).unwrap(),
+            SchemaDialect::XmlDtd
+        );
+
+        let xsd_after_nested =
+            b"/* outer /* inner */ */ -- note\n<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"/>";
+        assert_eq!(
+            resolve_dialect(xsd_after_nested, None).unwrap(),
+            SchemaDialect::Xsd10
+        );
+    }
 }

@@ -1,53 +1,35 @@
-//! Shared scalar parsers, constraint checkers, captured value AST (`CapturedVal`), and
-//! validation evaluators for Python objects (`validate_py_value`) and raw/captured inputs
-//! (`validate_captured`).
+//! Shared scalar parsers, constraint checkers, captured value AST (`CapturedVal`), and unified
+//! validation engine over sealed `ValInput<'py>` (`Bound<'py, PyAny>` and `CapturedVal`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{
-    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
-};
+use pyo3::types::{PyDict, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
 use stury::engine::auto::RegexScratch;
 use stury::model::columnar::TimezoneTable;
 use stury::model::format_validate::valid_format_name;
 
-use super::errors::{ErrorCollector, LocSegment, py_preview};
+use super::errors::{ErrorCollector, LocSegment, py_preview, validation_error_cls};
 use super::hooks::{_CompiledModel, _ModelBase};
+use super::input::{AliasLookup, EitherStr, Exactness, InputKind, SeqTarget, ValInput};
 use super::plan::{
-    CompiledStrConstraints, ModelPlan, PlanNode, PlanNodeId, StructPlan, StructPlanId,
+    CompiledStrConstraints, FieldPlan, ModelPlan, PlanNode, PlanNodeId, StructPlan, StructPlanId,
 };
 use super::spec::{
-    AliasStep, DefaultKind, DuplicateMode, ExtraMode, LiteralValue, NumConstraints, PlanConfig,
-    SeqConstraints, ValidatorHook, ValidatorKind,
+    AliasStep, DefaultKind, DuplicateMode, ExtraMode, NumConstraints, PlanConfig, SeqConstraints,
+    ValidatorHook, ValidatorKind,
 };
-
-static DATETIME_MOD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static PATH_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static PURE_PATH_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-
-pub fn cached_import<'py>(
-    py: Python<'py>,
-    cell: &PyOnceLock<Py<PyAny>>,
-    module: &str,
-    attr: Option<&str>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let obj = cell.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
-        let m = py.import(module)?;
-        match attr {
-            Some(a) => Ok(m.getattr(a)?.unbind()),
-            None => Ok(m.unbind().into_any()),
-        }
-    })?;
-    Ok(obj.bind(py).clone())
-}
+use crate::convert::{
+    DATETIME_MOD, DECIMAL_CLS, UUID_CLS, cached_import, date32_to_py, ts64_to_py,
+};
 
 /// Owned, format-agnostic captured value used by `DemandSink` `CaptureMode`, `TreeTape`,
 /// `VectorBatch` complex columns, `AliasPath`, `SmartUnion`, and `DiscriminatedUnion`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum CapturedVal {
     Null,
     Bool(bool),
@@ -67,6 +49,146 @@ pub enum CapturedVal {
     Array(Vec<CapturedVal>),
     /// Preserves insertion order AND duplicate entries so `last`/`first`/`refuse` work identically.
     Object(Vec<(String, CapturedVal)>),
+}
+
+impl Clone for CapturedVal {
+    fn clone(&self) -> Self {
+        fn clone_leaf(v: &CapturedVal) -> Option<CapturedVal> {
+            Some(match v {
+                CapturedVal::Null => CapturedVal::Null,
+                CapturedVal::Bool(b) => CapturedVal::Bool(*b),
+                CapturedVal::Int(n) => CapturedVal::Int(*n),
+                CapturedVal::Uint(n) => CapturedVal::Uint(*n),
+                CapturedVal::Float(f) => CapturedVal::Float(*f),
+                CapturedVal::NumText(s) => CapturedVal::NumText(s.clone()),
+                CapturedVal::Str(s) => CapturedVal::Str(s.clone()),
+                CapturedVal::Bytes(b) => CapturedVal::Bytes(b.clone()),
+                CapturedVal::Date32(d) => CapturedVal::Date32(*d),
+                CapturedVal::Timestamp64 { ticks, tz_id, unit } => CapturedVal::Timestamp64 {
+                    ticks: *ticks,
+                    tz_id: *tz_id,
+                    unit: *unit,
+                },
+                CapturedVal::Array(items) if items.is_empty() => CapturedVal::Array(Vec::new()),
+                CapturedVal::Object(entries) if entries.is_empty() => {
+                    CapturedVal::Object(Vec::new())
+                }
+                CapturedVal::Array(_) | CapturedVal::Object(_) => return None,
+            })
+        }
+
+        if let Some(leaf) = clone_leaf(self) {
+            return leaf;
+        }
+
+        enum CloneFrame<'a> {
+            Array {
+                src: &'a [CapturedVal],
+                idx: usize,
+                out: Vec<CapturedVal>,
+            },
+            Object {
+                src: &'a [(String, CapturedVal)],
+                idx: usize,
+                out: Vec<(String, CapturedVal)>,
+            },
+        }
+
+        fn make_frame(v: &CapturedVal) -> CloneFrame<'_> {
+            match v {
+                CapturedVal::Array(items) => CloneFrame::Array {
+                    src: items.as_slice(),
+                    idx: 0,
+                    out: Vec::with_capacity(items.len()),
+                },
+                CapturedVal::Object(entries) => CloneFrame::Object {
+                    src: entries.as_slice(),
+                    idx: 0,
+                    out: Vec::with_capacity(entries.len()),
+                },
+                _ => unreachable!("make_frame only called for non-empty containers"),
+            }
+        }
+
+        let mut stack = vec![make_frame(self)];
+        loop {
+            let next_child: Option<&CapturedVal> = match stack.last_mut().unwrap() {
+                CloneFrame::Array { src, idx, out } => {
+                    let mut child = None;
+                    while *idx < src.len() {
+                        let item = &src[*idx];
+                        *idx += 1;
+                        if let Some(leaf) = clone_leaf(item) {
+                            out.push(leaf);
+                        } else {
+                            child = Some(item);
+                            break;
+                        }
+                    }
+                    child
+                }
+                CloneFrame::Object { src, idx, out } => {
+                    let mut child = None;
+                    while *idx < src.len() {
+                        let (k, v) = &src[*idx];
+                        *idx += 1;
+                        if let Some(leaf) = clone_leaf(v) {
+                            out.push((k.clone(), leaf));
+                        } else {
+                            child = Some(v);
+                            break;
+                        }
+                    }
+                    child
+                }
+            };
+
+            if let Some(child) = next_child {
+                stack.push(make_frame(child));
+            } else {
+                let finished = match stack.pop().unwrap() {
+                    CloneFrame::Array { out, .. } => Self::Array(out),
+                    CloneFrame::Object { out, .. } => Self::Object(out),
+                };
+                if let Some(parent) = stack.last_mut() {
+                    match parent {
+                        CloneFrame::Array { out, .. } => out.push(finished),
+                        CloneFrame::Object { src, idx, out } => {
+                            out.push((src[*idx - 1].0.clone(), finished));
+                        }
+                    }
+                } else {
+                    return finished;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CapturedVal {
+    fn drop(&mut self) {
+        let mut stack = match self {
+            Self::Array(items) if !items.is_empty() => core::mem::take(items),
+            Self::Object(entries) if !entries.is_empty() => core::mem::take(entries)
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect(),
+            _ => return,
+        };
+        while let Some(mut val) = stack.pop() {
+            match &mut val {
+                Self::Array(items) if !items.is_empty() => {
+                    stack.extend(core::mem::take(items));
+                }
+                Self::Object(entries) if !entries.is_empty() => {
+                    for (_, v) in core::mem::take(entries) {
+                        stack.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl CapturedVal {
@@ -134,25 +256,61 @@ impl CapturedVal {
         Ok(Some(cur))
     }
 
-    /// Converts a [`CapturedVal`] into a native Python object (used before invoking `before`/`wrap`/`plain` hooks).
-    pub fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.to_py_depth(py, 0, None)
+    /// Enforces [`MAX_MODEL_DEPTH`] across this subtree without building Python objects.
+    fn check_depth(&self, depth: usize) -> PyResult<()> {
+        if depth > MAX_MODEL_DEPTH {
+            return Err(crate::error::SturyLimitError::new_err(
+                "maximum validation nesting depth exceeded",
+            ));
+        }
+        match self {
+            Self::Array(items) => {
+                for it in items {
+                    it.check_depth(depth + 1)?;
+                }
+            }
+            Self::Object(entries) => {
+                for (_, v) in entries {
+                    v.check_depth(depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
-    /// Converts a [`CapturedVal`] into a native Python object using `tz_table` for named/offset timezones.
-    pub fn to_py_with_tz<'py>(
-        &self,
-        py: Python<'py>,
-        tz_table: Option<&TimezoneTable>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.to_py_depth(py, 0, tz_table)
-    }
-
-    fn to_py_depth<'py>(
+    /// Converts a [`CapturedVal`] into a native Python object starting at container nesting
+    /// `depth`, enforcing [`MAX_MODEL_DEPTH`] and resolving named/offset timezones via `tz_table`.
+    pub(super) fn to_py_depth<'py>(
         &self,
         py: Python<'py>,
         depth: usize,
         tz_table: Option<&TimezoneTable>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.to_py_depth_inner(py, depth, tz_table, DuplicateMode::Last, None)
+    }
+
+    /// Converts a [`CapturedVal`] into a native Python object while honoring `dup_mode`
+    /// (`Last`/`First`/`Refuse`) on nested objects and collecting `duplicate_key` errors in `ec`.
+    pub(super) fn to_py_depth_with_dup<'py>(
+        &self,
+        py: Python<'py>,
+        depth: usize,
+        tz_table: Option<&TimezoneTable>,
+        dup_mode: DuplicateMode,
+        ec: &mut ErrorCollector,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let err_col = (dup_mode == DuplicateMode::Refuse).then_some(ec);
+        self.to_py_depth_inner(py, depth, tz_table, dup_mode, err_col)
+    }
+
+    fn to_py_depth_inner<'py>(
+        &self,
+        py: Python<'py>,
+        depth: usize,
+        tz_table: Option<&TimezoneTable>,
+        dup_mode: DuplicateMode,
+        mut ec: Option<&mut ErrorCollector>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if depth > MAX_MODEL_DEPTH {
             return Err(crate::error::SturyLimitError::new_err(
@@ -161,21 +319,20 @@ impl CapturedVal {
         }
         match self {
             Self::Null => Ok(py.None().into_bound(py)),
-            Self::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
+            Self::Bool(b) => Ok(pyo3::types::PyBool::new(py, *b).to_owned().into_any()),
             Self::Int(n) => Ok(n.into_pyobject(py)?.into_any()),
             Self::Uint(n) => Ok(n.into_pyobject(py)?.into_any()),
             Self::Float(f) => Ok(f.into_pyobject(py)?.into_any()),
             Self::NumText(s) => {
                 if !s.contains(['.', 'e', 'E']) {
-                    let int_cls = py.get_type::<PyInt>();
-                    int_cls.call1((s.as_str(),))
+                    py.get_type::<PyInt>().call1((s.as_str(),))
                 } else {
                     let f: f64 = s.parse().unwrap_or(f64::NAN);
                     Ok(f.into_pyobject(py)?.into_any())
                 }
             }
             Self::Str(s) => Ok(PyString::new(py, s).into_any()),
-            Self::Bytes(b) => Ok(PyBytes::new(py, b).into_any()),
+            Self::Bytes(b) => Ok(pyo3::types::PyBytes::new(py, b).into_any()),
             Self::Date32(days) => date32_to_py(py, *days),
             Self::Timestamp64 { ticks, tz_id, unit } => {
                 let tz_name = tz_table.and_then(|t| t.resolve(*tz_id));
@@ -183,15 +340,75 @@ impl CapturedVal {
             }
             Self::Array(items) => {
                 let list = PyList::empty(py);
-                for it in items {
-                    list.append(it.to_py_depth(py, depth + 1, tz_table)?)?;
+                for (idx, it) in items.iter().enumerate() {
+                    let py_it = if let Some(ec) = ec.as_deref_mut() {
+                        ec.push_index(idx);
+                        let res = it.to_py_depth_inner(py, depth + 1, tz_table, dup_mode, Some(ec));
+                        ec.pop();
+                        res?
+                    } else {
+                        it.to_py_depth_inner(py, depth + 1, tz_table, dup_mode, None)?
+                    };
+                    list.append(py_it)?;
                 }
                 Ok(list.into_any())
             }
             Self::Object(entries) => {
                 let dict = PyDict::new(py);
                 for (k, v) in entries {
-                    dict.set_item(k.as_str(), v.to_py_depth(py, depth + 1, tz_table)?)?;
+                    let ks = k.as_str();
+                    match dup_mode {
+                        DuplicateMode::Last => {
+                            let py_v = v.to_py_depth_inner(
+                                py,
+                                depth + 1,
+                                tz_table,
+                                dup_mode,
+                                ec.as_deref_mut(),
+                            )?;
+                            dict.set_item(ks, py_v)?;
+                        }
+                        DuplicateMode::First => {
+                            if dict.contains(ks)? {
+                                v.check_depth(depth + 1)?;
+                                continue;
+                            }
+                            let py_v = v.to_py_depth_inner(
+                                py,
+                                depth + 1,
+                                tz_table,
+                                dup_mode,
+                                ec.as_deref_mut(),
+                            )?;
+                            dict.set_item(ks, py_v)?;
+                        }
+                        DuplicateMode::Refuse => {
+                            if dict.contains(ks)? {
+                                if let Some(ec) = ec.as_deref_mut() {
+                                    ec.push_field(ks);
+                                    ec.push("duplicate_key", format!("Duplicate key '{ks}'"), ks);
+                                    ec.pop();
+                                }
+                                v.check_depth(depth + 1)?;
+                                continue;
+                            }
+                            let py_v = if let Some(ec) = ec.as_deref_mut() {
+                                ec.push_field(ks);
+                                let res = v.to_py_depth_inner(
+                                    py,
+                                    depth + 1,
+                                    tz_table,
+                                    dup_mode,
+                                    Some(ec),
+                                );
+                                ec.pop();
+                                res?
+                            } else {
+                                v.to_py_depth_inner(py, depth + 1, tz_table, dup_mode, None)?
+                            };
+                            dict.set_item(ks, py_v)?;
+                        }
+                    }
                 }
                 Ok(dict.into_any())
             }
@@ -199,57 +416,44 @@ impl CapturedVal {
     }
 }
 
-/// Converts a `Date32` (days since 1970-01-01) into `datetime.date`.
-pub fn date32_to_py<'py>(py: Python<'py>, days: i32) -> PyResult<Bound<'py, PyAny>> {
-    let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-    let epoch = dt.getattr("date")?.call1((1970, 1, 1))?;
-    let delta = dt.getattr("timedelta")?.call1((days,))?;
-    epoch.call_method1("__add__", (delta,))
+/// Shared priority comparison for `DuplicateMode` (`Last` / `First` / `Refuse`).
+/// Returns `(accept, is_refuse_dup)`.
+#[inline(always)]
+pub(super) fn accept_priority(eff_dup: DuplicateMode, prio: u8, best: u8) -> (bool, bool) {
+    match eff_dup {
+        DuplicateMode::Last => (best == u8::MAX || prio <= best, false),
+        DuplicateMode::First => (best == u8::MAX || prio < best, false),
+        DuplicateMode::Refuse => {
+            if best != u8::MAX && prio == best {
+                (false, true)
+            } else {
+                (best == u8::MAX || prio <= best, false)
+            }
+        }
+    }
 }
 
-/// Converts a `Timestamp64` into `datetime.datetime` (naive if `tz_id == 0`, UTC if `1`,
-/// fixed-offset `datetime.timezone` or `zoneinfo.ZoneInfo` when `tz_id >= 2` and `tz_name` is supplied).
-pub fn ts64_to_py<'py>(
-    py: Python<'py>,
-    ticks: i64,
-    tz_id: u16,
-    unit: u8,
-    tz_name: Option<&str>,
-) -> PyResult<Bound<'py, PyAny>> {
-    let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-    let us: i128 = match unit {
-        0 => i128::from(ticks) * 1_000_000,
-        1 => i128::from(ticks) * 1_000,
-        2 => i128::from(ticks),
-        _ => i128::from(ticks).div_euclid(1_000),
-    };
-    let days = us.div_euclid(86_400_000_000);
-    let rem_us = us.rem_euclid(86_400_000_000);
-    let secs = rem_us / 1_000_000;
-    let micros = rem_us % 1_000_000;
-    let delta = dt.getattr("timedelta")?.call1((days, secs, micros))?;
-    let epoch_tz = if tz_id == 0 {
-        py.None().into_bound(py)
-    } else {
-        dt.getattr("timezone")?.getattr("utc")?
-    };
-    let epoch = dt
-        .getattr("datetime")?
-        .call1((1970, 1, 1, 0, 0, 0, 0, epoch_tz))?;
-    let base = epoch.call_method1("__add__", (delta,))?;
-    if tz_id >= 2
-        && let Some(name) = tz_name
-        && name != "UTC"
-    {
-        if let Some(offset_secs) = crate::convert::parse_fixed_offset_secs(name) {
-            let off_td = dt.getattr("timedelta")?.call1((0, offset_secs))?;
-            let tz_obj = dt.getattr("timezone")?.call1((off_td,))?;
-            return base.call_method1("astimezone", (tz_obj,));
-        }
-        let zi = py.import("zoneinfo")?.getattr("ZoneInfo")?.call1((name,))?;
-        return base.call_method1("astimezone", (zi,));
+/// Handles a Python error raised by a validator hook: propagates fatal errors (`KeyboardInterrupt`,
+/// `SystemExit`), absorbs `SturyValidationError` preserving structured locations, or pushes a
+/// `value_error` into `ec`.
+fn handle_hook_err(
+    py: Python<'_>,
+    err: PyErr,
+    preview: &str,
+    ec: &mut ErrorCollector,
+) -> PyResult<()> {
+    if is_fatal_py_err(py, &err) {
+        return Err(err);
     }
-    Ok(base)
+    if !absorb_validation_err(py, &err, ec) {
+        let msg = err
+            .value(py)
+            .str()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        ec.push("value_error", msg, preview);
+    }
+    Ok(())
 }
 
 /// Constructs `decimal.Decimal(text)` strictly from decimal text (never via `f64`).
@@ -390,15 +594,17 @@ pub fn parse_path_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>,
     cls.call1((s,)).map_err(|_| "Input should be a valid path")
 }
 
+static PATH_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
 /// Validates string constraints (`strip_whitespace`, `min_len`, `max_len`, `pattern`, `format`).
-pub fn check_str_constraints(
+pub fn check_str_constraints<'a>(
     plan: &ModelPlan,
     c: &CompiledStrConstraints,
-    raw: &str,
+    raw: &'a str,
     default_strip: bool,
     scratch: &mut RegexScratch,
     ec: &mut ErrorCollector,
-) -> String {
+) -> &'a str {
     let do_strip = c.strip_whitespace.unwrap_or(default_strip);
     let s = if do_strip { raw.trim() } else { raw };
     let char_len = if c.min_len.is_some() || c.max_len.is_some() {
@@ -443,7 +649,7 @@ pub fn check_str_constraints(
             s,
         );
     }
-    s.to_owned()
+    s
 }
 
 /// Validates numeric constraints (`gt`, `ge`, `lt`, `le`, `multiple_of`) against an `f64` value.
@@ -767,54 +973,22 @@ pub fn check_decimal_constraints<'py>(
         || c.multiple_of.is_some()
     {
         let py = obj.py();
-        if let Some(gt) = c.gt {
-            let ok = decimal_from_text(py, &gt.to_string())
-                .and_then(|bound| obj.gt(bound))
-                .unwrap_or(false);
-            if !ok {
-                ec.push(
-                    "greater_than",
-                    format!("Input should be greater than {gt}"),
-                    &preview,
-                );
-            }
+        macro_rules! check_dec_cmp {
+            ($bound:expr, $method:ident, $code:literal, $label:literal) => {
+                if let Some(b) = $bound {
+                    let ok = decimal_from_text(py, &b.to_string())
+                        .and_then(|bound| obj.$method(bound))
+                        .unwrap_or(false);
+                    if !ok {
+                        ec.push($code, format!("Input should be {} {b}", $label), &preview);
+                    }
+                }
+            };
         }
-        if let Some(ge) = c.ge {
-            let ok = decimal_from_text(py, &ge.to_string())
-                .and_then(|bound| obj.ge(bound))
-                .unwrap_or(false);
-            if !ok {
-                ec.push(
-                    "greater_than_equal",
-                    format!("Input should be greater than or equal to {ge}"),
-                    &preview,
-                );
-            }
-        }
-        if let Some(lt) = c.lt {
-            let ok = decimal_from_text(py, &lt.to_string())
-                .and_then(|bound| obj.lt(bound))
-                .unwrap_or(false);
-            if !ok {
-                ec.push(
-                    "less_than",
-                    format!("Input should be less than {lt}"),
-                    &preview,
-                );
-            }
-        }
-        if let Some(le) = c.le {
-            let ok = decimal_from_text(py, &le.to_string())
-                .and_then(|bound| obj.le(bound))
-                .unwrap_or(false);
-            if !ok {
-                ec.push(
-                    "less_than_equal",
-                    format!("Input should be less than or equal to {le}"),
-                    &preview,
-                );
-            }
-        }
+        check_dec_cmp!(c.gt, gt, "greater_than", "greater than");
+        check_dec_cmp!(c.ge, ge, "greater_than_equal", "greater than or equal to");
+        check_dec_cmp!(c.lt, lt, "less_than", "less than");
+        check_dec_cmp!(c.le, le, "less_than_equal", "less than or equal to");
         if let Some(m) = c.multiple_of
             && m != 0.0
         {
@@ -835,11 +1009,47 @@ pub fn check_decimal_constraints<'py>(
     }
 }
 
+#[inline(always)]
+fn exactness_to_u8(ex: Exactness) -> u8 {
+    match ex {
+        Exactness::Lax => 0,
+        Exactness::Strict => 1,
+        Exactness::Exact => 2,
+    }
+}
+
+#[inline(always)]
+fn u8_to_exactness(v: u8) -> Exactness {
+    match v {
+        0 => Exactness::Lax,
+        1 => Exactness::Strict,
+        _ => Exactness::Exact,
+    }
+}
+
+struct WrapScore {
+    fields_set_count: AtomicUsize,
+    exactness: AtomicU8,
+}
+
+impl WrapScore {
+    fn new() -> Self {
+        Self {
+            fields_set_count: AtomicUsize::new(0),
+            exactness: AtomicU8::new(exactness_to_u8(Exactness::Exact)),
+        }
+    }
+}
+
+enum WrapTarget {
+    Struct(StructPlanId),
+    Node(PlanNodeId),
+}
+
 enum WrapStep {
     Base {
         compiled: Py<_CompiledModel>,
-        node_id: Option<PlanNodeId>,
-        struct_plan_id: Option<StructPlanId>,
+        target: WrapTarget,
         cfg_strict: bool,
         strict_override: Option<bool>,
         ro_dup_override: Option<DuplicateMode>,
@@ -848,6 +1058,7 @@ enum WrapStep {
         depth: usize,
         active_py_ids: HashSet<usize>,
         model_name: String,
+        score_out: Arc<WrapScore>,
     },
     Hook {
         compiled: Py<_CompiledModel>,
@@ -860,19 +1071,26 @@ enum WrapStep {
 
 /// Real inner validation callable passed to `@field_validator(mode="wrap")` and
 /// `@model_validator(mode="wrap")` wrap validators.
-#[pyclass(frozen)]
+#[pyclass(frozen, module = "stury")]
 struct _NodeValidatorHandler {
-    step: WrapStep,
+    step: Mutex<Option<Arc<WrapStep>>>,
 }
 
 #[pymethods]
 impl _NodeValidatorHandler {
     fn __call__(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        match &self.step {
+        let step = self
+            .step
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                crate::error::SturyError::new_err("validator handler has been cleared")
+            })?;
+        match &*step {
             WrapStep::Base {
                 compiled,
-                node_id,
-                struct_plan_id,
+                target,
                 cfg_strict,
                 strict_override,
                 ro_dup_override,
@@ -881,6 +1099,7 @@ impl _NodeValidatorHandler {
                 depth,
                 active_py_ids,
                 model_name,
+                score_out,
             } => {
                 if *depth > MAX_MODEL_DEPTH {
                     return Err(crate::error::SturyLimitError::new_err(
@@ -897,20 +1116,27 @@ impl _NodeValidatorHandler {
                 ctx.depth = *depth;
                 ctx.active_py_ids = active_py_ids.clone();
                 let mut ec = ErrorCollector::new();
-                let res = if let Some(sid) = *struct_plan_id {
-                    ctx.depth += 1;
-                    let sp = plan.struct_plan(sid);
-                    let r = validate_struct_py_body(&mut ctx, sid, sp, value, &mut ec);
-                    ctx.depth -= 1;
-                    r?
-                } else if let Some(nid) = *node_id {
-                    validate_py_value(&mut ctx, nid, value, *cfg_strict, &mut ec)?
-                } else {
-                    Some(value.clone())
+                let res = match *target {
+                    WrapTarget::Struct(sid) => {
+                        ctx.depth += 1;
+                        let sp = plan.struct_plan(sid);
+                        let r = validate_struct_body(&mut ctx, sid, sp, value, &mut ec);
+                        ctx.depth -= 1;
+                        r?
+                    }
+                    WrapTarget::Node(nid) => {
+                        validate_py_value(&mut ctx, nid, value, *cfg_strict, &mut ec)?
+                    }
                 };
                 if !ec.is_empty() {
                     return Err(ec.into_py_err(py, model_name));
                 }
+                score_out
+                    .exactness
+                    .store(exactness_to_u8(ctx.exactness), Ordering::Release);
+                score_out
+                    .fields_set_count
+                    .store(ctx.fields_set_count, Ordering::Release);
                 Ok(res.map(Bound::unbind).unwrap_or_else(|| py.None()))
             }
             WrapStep::Hook {
@@ -924,11 +1150,47 @@ impl _NodeValidatorHandler {
                 let Some(func) = comp.get().validator(py, *hook_id) else {
                     return next.call1(py, (value,));
                 };
-                let cls_b = model_cls.as_ref().map(|c| c.bind(py));
-                let handler = next.bind(py);
-                call_wrap_hook(py, &func, *takes_cls, cls_b, value, handler).map(Bound::unbind)
+                call_wrap_hook(
+                    py,
+                    &func,
+                    *takes_cls,
+                    model_cls.as_ref().map(|c| c.bind(py)),
+                    value,
+                    next.bind(py),
+                )
+                .map(Bound::unbind)
             }
         }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.step.try_lock()
+            && let Some(ref step) = *guard
+        {
+            match &**step {
+                WrapStep::Base { compiled, .. } => {
+                    visit.call(compiled)?;
+                }
+                WrapStep::Hook {
+                    compiled,
+                    model_cls,
+                    next,
+                    ..
+                } => {
+                    visit.call(compiled)?;
+                    if let Some(cls) = model_cls {
+                        visit.call(cls)?;
+                    }
+                    visit.call(next)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let old = self.step.lock().ok().and_then(|mut g| g.take());
+        drop(old);
     }
 }
 
@@ -964,18 +1226,23 @@ fn run_wrap_validator_hooks<'py>(
     if wrap_hooks.is_empty() {
         return Ok(input);
     }
-    let mut next = Py::new(py, _NodeValidatorHandler { step: base })?;
+    let mut next = Py::new(
+        py,
+        _NodeValidatorHandler {
+            step: Mutex::new(Some(Arc::new(base))),
+        },
+    )?;
     for &(hook_id, takes_cls) in wrap_hooks[1..].iter().rev() {
         next = Py::new(
             py,
             _NodeValidatorHandler {
-                step: WrapStep::Hook {
+                step: Mutex::new(Some(Arc::new(WrapStep::Hook {
                     compiled: ctx.compiled.clone().unbind(),
                     hook_id,
                     takes_cls,
                     model_cls: model_cls.map(|c| c.clone().unbind()),
                     next,
-                },
+                }))),
             },
         )?;
     }
@@ -988,14 +1255,8 @@ fn run_wrap_validator_hooks<'py>(
 
 /// Extracts structured errors from a `SturyValidationError` into `ec` (inheriting `ec`'s current
 /// `loc` prefix) and returns `true` if `err` was a `SturyValidationError`.
-pub(super) fn absorb_validation_err(py: Python<'_>, err: &PyErr, ec: &mut ErrorCollector) -> bool {
-    static VAL_ERR_CLS: PyOnceLock<Py<pyo3::types::PyType>> = PyOnceLock::new();
-    let cls_res = VAL_ERR_CLS.get_or_try_init(py, || -> PyResult<Py<pyo3::types::PyType>> {
-        let mod_obj = py.import("stury._errors")?;
-        let cls = mod_obj.getattr("SturyValidationError")?;
-        Ok(cls.cast::<pyo3::types::PyType>()?.clone().unbind())
-    });
-    let Ok(cls) = cls_res else {
+fn absorb_validation_err(py: Python<'_>, err: &PyErr, ec: &mut ErrorCollector) -> bool {
+    let Ok(cls) = validation_error_cls(py) else {
         return false;
     };
     if !err.is_instance(py, cls.bind(py)) {
@@ -1058,7 +1319,7 @@ pub(super) fn absorb_validation_err(py: Python<'_>, err: &PyErr, ec: &mut ErrorC
 }
 
 /// Runs a slice of validator hooks (`before`, `after`, or `plain`) around a value.
-pub fn run_validator_hooks<'py>(
+fn run_validator_hooks<'py>(
     py: Python<'py>,
     compiled: &Bound<'py, _CompiledModel>,
     hooks: &[ValidatorHook],
@@ -1074,7 +1335,7 @@ pub fn run_validator_hooks<'py>(
         let Some(func) = compiled.get().validator(py, h.hook_id) else {
             continue;
         };
-        let res = match kind_filter {
+        cur = match kind_filter {
             ValidatorKind::Before | ValidatorKind::After | ValidatorKind::Plain => {
                 if h.takes_cls
                     && let Some(cls) = model_cls
@@ -1090,19 +1351,39 @@ pub fn run_validator_hooks<'py>(
                 ));
             }
         }?;
-        cur = res;
     }
     Ok(cur)
+}
+
+/// Runs validator hooks of `kind_filter` and routes non-fatal errors into `ec`.
+fn run_hooks_collecting<'py>(
+    compiled: &Bound<'py, _CompiledModel>,
+    hooks: &[ValidatorHook],
+    kind_filter: ValidatorKind,
+    input: Bound<'py, PyAny>,
+    model_cls: Option<&Bound<'py, PyAny>>,
+    err_preview: &str,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = compiled.py();
+    match run_validator_hooks(py, compiled, hooks, kind_filter, input, model_cls) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            handle_hook_err(py, e, err_preview, ec)?;
+            Ok(None)
+        }
+    }
 }
 
 /// Maximum container/object recursion depth across model validation & conversion.
 pub const MAX_MODEL_DEPTH: usize = 512;
 
-/// Returns `true` for fatal interpreter exceptions that validators MUST propagate verbatim.
+/// Returns `true` for fatal interpreter or resource-limit exceptions that validators MUST propagate verbatim.
 #[inline]
-pub fn is_fatal_py_err(py: Python<'_>, err: &PyErr) -> bool {
+fn is_fatal_py_err(py: Python<'_>, err: &PyErr) -> bool {
     err.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py)
         || err.is_instance_of::<pyo3::exceptions::PySystemExit>(py)
+        || err.is_instance_of::<crate::error::SturyLimitError>(py)
 }
 
 /// Converts a finite integral `f64` into an exact Python `int` without saturating `1e30 -> i64::MAX`.
@@ -1118,7 +1399,8 @@ pub fn float_to_exact_py_int<'py>(py: Python<'py>, f: f64) -> Option<Bound<'py, 
     }
 }
 
-/// Shared execution context for one validation call (carries reusable `RegexScratch`).
+/// Shared execution context for one validation call (carries reusable `RegexScratch` and
+/// SmartUnion `(fields_set_count, exactness)` tracking).
 pub struct ValCtx<'a, 'py> {
     pub py: Python<'py>,
     pub compiled: &'a Bound<'py, _CompiledModel>,
@@ -1132,6 +1414,8 @@ pub struct ValCtx<'a, 'py> {
     pub tz_table: Option<&'a TimezoneTable>,
     pub depth: usize,
     pub active_py_ids: HashSet<usize>,
+    pub fields_set_count: usize,
+    pub exactness: Exactness,
 }
 
 impl<'a, 'py> ValCtx<'a, 'py> {
@@ -1151,6 +1435,15 @@ impl<'a, 'py> ValCtx<'a, 'py> {
             tz_table: None,
             depth: 0,
             active_py_ids: HashSet::new(),
+            fields_set_count: 0,
+            exactness: Exactness::Exact,
+        }
+    }
+
+    #[inline(always)]
+    pub fn floor_exactness(&mut self, ex: Exactness) {
+        if ex < self.exactness {
+            self.exactness = ex;
         }
     }
 
@@ -1191,16 +1484,7 @@ pub fn instantiate_struct<'py>(
     if sp.is_typed_dict {
         let d = PyDict::new(py);
         for (idx, fp) in sp.fields.iter().enumerate() {
-            let is_set = if idx < 64 {
-                (fields_set_lo & (1u64 << idx)) != 0
-            } else {
-                let word = (idx - 64) / 64;
-                let bit = (idx - 64) % 64;
-                fields_set_ovf
-                    .as_deref()
-                    .and_then(|w| w.get(word).copied())
-                    .is_some_and(|v| (v & (1u64 << bit)) != 0)
-            };
+            let is_set = is_bit_set(fields_set_lo, fields_set_ovf.as_deref(), idx);
             if !is_set && matches!(fp.default, DefaultKind::Omit) {
                 continue;
             }
@@ -1225,8 +1509,13 @@ pub fn instantiate_struct<'py>(
                 kwargs.set_item(fp.name.as_ref(), v)?;
             }
         }
-        let inst = cls.bind(py).call((), Some(&kwargs))?;
-        return Ok(Some(inst));
+        return match cls.bind(py).call((), Some(&kwargs)) {
+            Ok(inst) => Ok(Some(inst)),
+            Err(e) => {
+                handle_hook_err(py, e, &sp.name, ec)?;
+                Ok(None)
+            }
+        };
     }
 
     let Some(cid) = sp.class_id else {
@@ -1258,32 +1547,30 @@ pub fn instantiate_struct<'py>(
             .populate(slots, fields_set_lo, fields_set_ovf, extra, own_compiled);
     }
     if sp.has_after_model_validator {
-        let mut cur = inst;
-        for h in sp.model_validators.iter() {
-            if h.kind != ValidatorKind::After {
-                continue;
-            }
-            if let Some(func) = ctx.compiled.get().validator(py, h.hook_id) {
-                let res = if h.takes_cls {
-                    func.bind(py).call1((cls, cur.clone()))
-                } else {
-                    func.bind(py).call1((cur.clone(),))
-                };
-                match res {
-                    Ok(v) => cur = v,
-                    Err(e) if is_fatal_py_err(py, &e) => return Err(e),
-                    Err(e) if absorb_validation_err(py, &e, ec) => return Ok(None),
-                    Err(e) => {
-                        let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                        ec.push("value_error", msg, &py_preview(&cur));
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-        return Ok(Some(cur));
+        let preview = py_preview(&inst);
+        return run_hooks_collecting(
+            ctx.compiled,
+            &sp.model_validators,
+            ValidatorKind::After,
+            inst,
+            Some(cls),
+            &preview,
+            ec,
+        );
     }
     Ok(Some(inst))
+}
+
+#[inline]
+fn is_bit_set(lo: u64, ovf: Option<&[u64]>, idx: usize) -> bool {
+    if idx < 64 {
+        (lo & (1u64 << idx)) != 0
+    } else {
+        let word = (idx - 64) / 64;
+        let bit = (idx - 64) % 64;
+        ovf.and_then(|w| w.get(word).copied())
+            .is_some_and(|v| (v & (1u64 << bit)) != 0)
+    }
 }
 
 /// Fills defaults/factories for unset fields and emits `missing` errors for required fields
@@ -1294,33 +1581,29 @@ pub fn fill_struct_defaults<'py>(
     sp: &StructPlan,
     slots: &mut [Option<Py<PyAny>>],
     seen_bits: Option<(u64, Option<&[u64]>)>,
+    errs_before: usize,
     ec: &mut ErrorCollector,
 ) -> PyResult<()> {
     let py = ctx.py;
     for (idx, fp) in sp.fields.iter().enumerate() {
-        if slots[idx].is_some() {
+        if slots[idx].is_some() || seen_bits.is_some_and(|(lo, ovf)| is_bit_set(lo, ovf, idx)) {
             continue;
         }
-        let was_seen = seen_bits.is_some_and(|(lo, ovf)| {
-            if idx < 64 {
-                (lo & (1u64 << idx)) != 0
-            } else {
-                let word = (idx - 64) / 64;
-                let bit = (idx - 64) % 64;
-                ovf.and_then(|w| w.get(word).copied())
-                    .is_some_and(|v| (v & (1u64 << bit)) != 0)
-            }
-        });
-        if was_seen {
+        if matches!(fp.default, DefaultKind::Required) {
+            ec.push_field(&fp.name);
+            ec.push("missing", "Field required", &sp.name);
+            ec.pop();
+        }
+    }
+    if ec.error_count() > errs_before {
+        return Ok(());
+    }
+    for (idx, fp) in sp.fields.iter().enumerate() {
+        if slots[idx].is_some() || seen_bits.is_some_and(|(lo, ovf)| is_bit_set(lo, ovf, idx)) {
             continue;
         }
         match fp.default {
-            DefaultKind::Required => {
-                ec.push_field(&fp.name);
-                ec.push("missing", "Field required", &sp.name);
-                ec.pop();
-            }
-            DefaultKind::Omit => {}
+            DefaultKind::Required | DefaultKind::Omit => {}
             DefaultKind::Value(dv_id) => {
                 if let Some(dv) = ctx.compiled.get().default_value(py, dv_id) {
                     slots[idx] = Some(dv);
@@ -1337,11 +1620,129 @@ pub fn fill_struct_defaults<'py>(
     Ok(())
 }
 
+fn validate_field_input<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    sp: &StructPlan,
+    fp: &FieldPlan,
+    raw: &I,
+    model_cls: Option<&Bound<'py, PyAny>>,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let errs_before = ec.error_count();
+    if fp.has_pre_or_wrap_validator {
+        let eff_dup = ctx.effective_dup_mode(sp.config.duplicate_keys);
+        let py_v = raw.to_py_child_output_with_dup(ctx, eff_dup, ec)?;
+        if ec.error_count() > errs_before {
+            return Ok(None);
+        }
+        validate_field(ctx, sp, fp, &py_v, model_cls, ec)
+    } else {
+        match validate_value(ctx, fp.node, raw, sp.config.strict, ec)? {
+            Some(v) if fp.has_validators && ec.error_count() == errs_before => {
+                let preview = if I::KIND == InputKind::Python {
+                    py_preview(&v)
+                } else {
+                    raw.preview()
+                };
+                run_hooks_collecting(
+                    ctx.compiled,
+                    &fp.validators,
+                    ValidatorKind::After,
+                    v,
+                    model_cls,
+                    &preview,
+                    ec,
+                )
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+/// Shared deferred field validation helper used by `sink.rs` (`PendingSlot::Deferred`).
+pub(super) fn validate_deferred_field<'py>(
+    ctx: &mut ValCtx<'_, 'py>,
+    sid: StructPlanId,
+    sp: &StructPlan,
+    fp: &FieldPlan,
+    cap: &CapturedVal,
+    model_cls: Option<&Bound<'py, PyAny>>,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let prev_active = ctx.active_struct;
+    ctx.active_struct = Some(sid);
+    let res = validate_field_input(ctx, sp, fp, cap, model_cls, ec);
+    ctx.active_struct = prev_active;
+    res
+}
+
 /// Validates a native Python object against `node_id`.
+#[inline]
 pub fn validate_py_value<'py>(
     ctx: &mut ValCtx<'_, 'py>,
     node_id: PlanNodeId,
     obj: &Bound<'py, PyAny>,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    validate_value(ctx, node_id, obj, cfg_strict, ec)
+}
+
+/// Validates a [`CapturedVal`] against `node_id` (used by `CaptureMode`, `TreeTape`, and
+/// `VectorBatch` complex/outlier paths).
+#[inline]
+pub fn validate_captured<'py>(
+    ctx: &mut ValCtx<'_, 'py>,
+    node_id: PlanNodeId,
+    val: &CapturedVal,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    validate_value(ctx, node_id, val, cfg_strict, ec)
+}
+
+/// Validates a borrowed wire/object string key against `key_node`, avoiding a `CapturedVal::Str`
+/// allocation on the common `Str` and `Any` key fast paths.
+#[inline]
+pub(super) fn validate_captured_str_key<'py>(
+    ctx: &mut ValCtx<'_, 'py>,
+    key_node: PlanNodeId,
+    key: &str,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if ctx.depth > MAX_MODEL_DEPTH {
+        return Err(crate::error::SturyLimitError::new_err(
+            "maximum validation nesting depth exceeded",
+        ));
+    }
+    match ctx.plan.node(key_node) {
+        PlanNode::Any => Ok(Some(PyString::new(ctx.py, key).into_any())),
+        PlanNode::Str { constraints, .. } => {
+            let cleaned = check_str_constraints(
+                ctx.plan,
+                constraints,
+                key,
+                ctx.active_config().str_strip_whitespace,
+                &mut ctx.scratch,
+                ec,
+            );
+            Ok(Some(PyString::new(ctx.py, cleaned).into_any()))
+        }
+        _ => validate_captured(
+            ctx,
+            key_node,
+            &CapturedVal::Str(key.to_owned()),
+            cfg_strict,
+            ec,
+        ),
+    }
+}
+
+fn validate_value<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    node_id: PlanNodeId,
+    input: &I,
     cfg_strict: bool,
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -1351,97 +1752,120 @@ pub fn validate_py_value<'py>(
         ));
     }
     ctx.depth += 1;
-    let res = validate_py_value_inner(ctx, node_id, obj, cfg_strict, ec);
+    let res = validate_value_inner(ctx, node_id, input, cfg_strict, ec);
     ctx.depth -= 1;
     res
 }
 
-fn validate_py_value_inner<'py>(
+fn validate_value_inner<'py, I: ValInput<'py>>(
     ctx: &mut ValCtx<'_, 'py>,
     node_id: PlanNodeId,
-    obj: &Bound<'py, PyAny>,
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match ctx.plan.node(node_id) {
+        PlanNode::List { item, constraints } => {
+            validate_list(ctx, *item, constraints, input, cfg_strict, ec)
+        }
+        PlanNode::Set { item, constraints } => {
+            validate_set(ctx, *item, constraints, input, cfg_strict, ec)
+        }
+        PlanNode::FrozenSet { item, constraints } => {
+            validate_frozenset(ctx, *item, constraints, input, cfg_strict, ec)
+        }
+        PlanNode::Tuple {
+            items,
+            variadic,
+            constraints,
+        } => validate_tuple(ctx, items, *variadic, constraints, input, cfg_strict, ec),
+        PlanNode::Dict {
+            key,
+            value,
+            constraints,
+        } => validate_dict(ctx, *key, *value, constraints, input, cfg_strict, ec),
+        PlanNode::Union(arms) => validate_union(ctx, arms, input, cfg_strict, ec),
+        PlanNode::DiscriminatedUnion {
+            discriminator,
+            discriminator_key_id,
+            variants,
+        } => validate_discriminated_union(
+            ctx,
+            discriminator,
+            *discriminator_key_id,
+            variants,
+            input,
+            cfg_strict,
+            ec,
+        ),
+        &PlanNode::Struct(sid) => {
+            let sp = ctx.plan.struct_plan(sid);
+            validate_struct(ctx, sid, sp, input, ec)
+        }
+        _ => validate_scalar_node(ctx, node_id, input, cfg_strict, ec),
+    }
+}
+
+#[inline(never)]
+fn validate_scalar_node<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    node_id: PlanNodeId,
+    input: &I,
     cfg_strict: bool,
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = ctx.py;
-    let node = ctx.plan.node(node_id).clone();
-    match node {
-        PlanNode::Any => Ok(Some(obj.clone())),
-        PlanNode::None => {
-            if obj.is_none() {
-                Ok(Some(obj.clone()))
+    let plan = ctx.plan;
+    match plan.node(node_id) {
+        PlanNode::Any => {
+            let dup_mode = ctx.container_dup_mode();
+            let errs_before = ec.error_count();
+            let py_v = input.to_py_output_with_dup(ctx, dup_mode, ec)?;
+            if ec.error_count() > errs_before {
+                Ok(None)
             } else {
-                ec.push("none_required", "Input should be None", &py_preview(obj));
+                Ok(Some(py_v))
+            }
+        }
+        PlanNode::None => {
+            if input.is_none() {
+                Ok(Some(py.None().into_bound(py)))
+            } else {
+                ec.push("none_required", "Input should be None", &input.preview());
                 Ok(None)
             }
         }
-        PlanNode::Bool { strict } => {
+        &PlanNode::Bool { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            if obj.is_instance_of::<PyBool>() {
-                return Ok(Some(obj.clone()));
+            if let Some(m) = input.validate_bool(is_strict) {
+                ctx.floor_exactness(m.exactness);
+                Ok(Some(
+                    pyo3::types::PyBool::new(py, m.value).to_owned().into_any(),
+                ))
+            } else {
+                ec.push(
+                    "bool_type",
+                    "Input should be a valid boolean",
+                    &input.preview(),
+                );
+                Ok(None)
             }
-            if !is_strict {
-                if let Ok(i) = obj.cast::<PyInt>()
-                    && let Ok(v) = i.extract::<i64>()
-                    && (v == 0 || v == 1)
-                {
-                    return Ok(Some(PyBool::new(py, v == 1).to_owned().into_any()));
-                }
-                if let Ok(s) = obj.cast::<PyString>() {
-                    let cow = s.to_cow()?;
-                    match cow.to_ascii_lowercase().as_str() {
-                        "true" | "1" | "yes" | "on" | "t" | "y" => {
-                            return Ok(Some(PyBool::new(py, true).to_owned().into_any()));
-                        }
-                        "false" | "0" | "no" | "off" | "f" | "n" => {
-                            return Ok(Some(PyBool::new(py, false).to_owned().into_any()));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ec.push(
-                "bool_type",
-                "Input should be a valid boolean",
-                &py_preview(obj),
-            );
-            Ok(None)
         }
         PlanNode::Int {
             constraints,
             strict,
         } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            // Reject `bool` when expecting `int` in strict mode (and check `bool` BEFORE `int`!).
-            let res: Option<Bound<'py, PyAny>> = if obj.is_instance_of::<PyBool>() {
-                if is_strict {
-                    None
-                } else {
-                    let b = obj.cast::<PyBool>()?.is_true();
-                    Some((if b { 1i64 } else { 0i64 }).into_pyobject(py)?.into_any())
-                }
-            } else if obj.is_instance_of::<PyInt>() {
-                Some(obj.clone())
-            } else if !is_strict {
-                if let Ok(f) = obj.cast::<PyFloat>() {
-                    float_to_exact_py_int(py, f.value())
-                } else if let Ok(s) = obj.cast::<PyString>() {
-                    let t = s.to_cow()?;
-                    py.get_type::<PyInt>().call1((t.trim(),)).ok()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let Some(val_obj) = res else {
+            let is_strict = ctx.is_strict(*strict, cfg_strict);
+            let Some(m) = input.validate_int(py, is_strict)? else {
                 ec.push(
                     "int_type",
                     "Input should be a valid integer",
-                    &py_preview(obj),
+                    &input.preview(),
                 );
                 return Ok(None);
             };
+            ctx.floor_exactness(m.exactness);
+            let val_obj = m.value;
             if constraints.gt.is_some()
                 || constraints.ge.is_some()
                 || constraints.lt.is_some()
@@ -1455,7 +1879,12 @@ fn validate_py_value_inner<'py>(
                         f64::INFINITY
                     }
                 });
-                check_num_constraints(&constraints, f, &py_preview(&val_obj), ec);
+                let preview = if I::KIND == InputKind::Python {
+                    py_preview(&val_obj)
+                } else {
+                    input.preview()
+                };
+                check_num_constraints(constraints, f, &preview, ec);
             }
             Ok(Some(val_obj))
         }
@@ -1464,114 +1893,70 @@ fn validate_py_value_inner<'py>(
             strict,
             allow_inf_nan,
         } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
+            let is_strict = ctx.is_strict(*strict, cfg_strict);
             let allow_nonfin = allow_inf_nan.unwrap_or(ctx.active_config().allow_inf_nan);
-            let val: Option<f64> = if obj.is_instance_of::<PyBool>() {
-                if is_strict {
-                    None
-                } else {
-                    Some(if obj.cast::<PyBool>()?.is_true() {
-                        1.0
-                    } else {
-                        0.0
-                    })
-                }
-            } else if let Ok(f) = obj.cast::<PyFloat>() {
-                Some(f.value())
-            } else if obj.is_instance_of::<PyInt>() {
-                obj.extract::<f64>().ok()
-            } else if !is_strict {
-                if let Ok(s) = obj.cast::<PyString>() {
-                    s.to_cow()?.trim().parse::<f64>().ok()
-                } else {
-                    obj.extract::<f64>().ok()
-                }
-            } else {
-                None
-            };
-            let Some(v) = val else {
+            let Some(m) = input.validate_float(is_strict) else {
                 ec.push(
                     "float_type",
                     "Input should be a valid number",
-                    &py_preview(obj),
+                    &input.preview(),
                 );
                 return Ok(None);
             };
+            ctx.floor_exactness(m.exactness);
+            let v = m.value;
             if !v.is_finite() && !allow_nonfin {
                 ec.push(
                     "finite_number",
                     "Input should be a finite number",
-                    &py_preview(obj),
+                    &input.preview(),
                 );
                 return Ok(None);
             }
-            check_num_constraints(&constraints, v, &py_preview(obj), ec);
+            check_num_constraints(constraints, v, &input.preview(), ec);
             Ok(Some(v.into_pyobject(py)?.into_any()))
         }
         PlanNode::Str {
             constraints,
             strict,
         } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let raw: Option<String> = if let Ok(s) = obj.cast::<PyString>() {
-                Some(s.to_cow()?.into_owned())
-            } else if !is_strict
-                && ctx.active_config().coerce_numbers_to_str
-                && (obj.is_instance_of::<PyInt>() && !obj.is_instance_of::<PyBool>()
-                    || obj.is_instance_of::<PyFloat>())
-            {
-                Some(obj.str()?.to_cow()?.into_owned())
-            } else if !is_strict && let Ok(b) = obj.cast::<PyBytes>() {
-                std::str::from_utf8(b.as_bytes()).ok().map(str::to_owned)
-            } else {
-                None
-            };
-            let Some(r) = raw else {
+            let is_strict = ctx.is_strict(*strict, cfg_strict);
+            let coerce_nums = ctx.active_config().coerce_numbers_to_str;
+            let Some(m) = input.validate_str(is_strict, coerce_nums)? else {
                 ec.push(
                     "string_type",
                     "Input should be a valid string",
-                    &py_preview(obj),
+                    &input.preview(),
                 );
                 return Ok(None);
             };
+            ctx.floor_exactness(m.exactness);
             let cleaned = check_str_constraints(
-                ctx.plan,
-                &constraints,
-                &r,
+                plan,
+                constraints,
+                &m.value,
                 ctx.active_config().str_strip_whitespace,
                 &mut ctx.scratch,
                 ec,
             );
-            Ok(Some(PyString::new(py, &cleaned).into_any()))
+            Ok(Some(PyString::new(py, cleaned).into_any()))
         }
         PlanNode::Bytes {
             constraints,
             strict,
         } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let out: Option<Bound<'py, PyBytes>> = if let Ok(b) = obj.cast::<PyBytes>() {
-                Some(b.clone())
-            } else if !is_strict {
-                if let Ok(s) = obj.cast::<PyString>() {
-                    Some(PyBytes::new(py, s.to_cow()?.as_bytes()))
-                } else if let Ok(ba) = obj.cast::<pyo3::types::PyByteArray>() {
-                    Some(PyBytes::new(py, &ba.to_vec()))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let Some(b) = out else {
+            let is_strict = ctx.is_strict(*strict, cfg_strict);
+            let Some(m) = input.validate_bytes(py, is_strict)? else {
                 ec.push(
                     "bytes_type",
                     "Input should be a valid bytes",
-                    &py_preview(obj),
+                    &input.preview(),
                 );
                 return Ok(None);
             };
-            check_seq_constraints(&constraints, b.len()?, &py_preview(obj), ec);
-            Ok(Some(b.into_any()))
+            ctx.floor_exactness(m.exactness);
+            check_seq_constraints(constraints, m.value.len()?, &input.preview(), ec);
+            Ok(Some(m.value.into_any()))
         }
         PlanNode::Decimal {
             constraints,
@@ -1580,559 +1965,738 @@ fn validate_py_value_inner<'py>(
             allow_inf_nan,
             strict,
         } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
+            let is_strict = ctx.is_strict(*strict, cfg_strict);
             let allow_nonfin = allow_inf_nan.unwrap_or(ctx.active_config().allow_inf_nan);
-            let dec_cls = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))?;
-            let dec_obj = if obj.is_instance(&dec_cls)? {
-                obj.clone()
-            } else if !is_strict && !obj.is_instance_of::<PyBool>() {
-                if obj.is_instance_of::<PyInt>()
-                    || obj.is_instance_of::<PyString>()
-                    || obj.is_instance_of::<PyFloat>()
-                {
-                    let s = obj.str()?;
-                    match dec_cls.call1((s,)) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            ec.push(
-                                "decimal_parsing",
-                                "Input should be a valid decimal",
-                                &py_preview(obj),
-                            );
-                            return Ok(None);
-                        }
-                    }
-                } else {
+            let dec_obj = match input.validate_decimal(py, is_strict)? {
+                Ok(Some(m)) => {
+                    ctx.floor_exactness(m.exactness);
+                    m.value
+                }
+                Ok(None) => {
                     ec.push(
                         "decimal_type",
                         "Input should be a valid decimal",
-                        &py_preview(obj),
+                        &input.preview(),
                     );
                     return Ok(None);
                 }
-            } else {
-                ec.push(
-                    "decimal_type",
-                    "Input should be a valid decimal",
-                    &py_preview(obj),
-                );
-                return Ok(None);
+                Err(code) => {
+                    ec.push(code, "Input should be a valid decimal", &input.preview());
+                    return Ok(None);
+                }
             };
             check_decimal_constraints(
                 &dec_obj,
-                &constraints,
-                max_digits,
-                decimal_places,
+                constraints,
+                *max_digits,
+                *decimal_places,
                 allow_nonfin,
                 ec,
             );
             Ok(Some(dec_obj))
         }
-        PlanNode::Date { strict } => {
+        &PlanNode::Date { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-            let dt_cls = dt.getattr("datetime")?;
-            let date_cls = dt.getattr("date")?;
-            // Check `datetime` BEFORE `date`!
-            if obj.is_instance(&dt_cls)? {
-                if is_strict {
-                    ec.push(
-                        "date_type",
-                        "Input should be a valid date",
-                        &py_preview(obj),
-                    );
-                    return Ok(None);
-                }
-                return Ok(Some(obj.call_method0("date")?));
-            }
-            if obj.is_instance(&date_cls)? {
-                return Ok(Some(obj.clone()));
-            }
-            if !is_strict && let Ok(s) = obj.cast::<PyString>() {
-                match parse_date_py(py, &s.to_cow()?) {
-                    Ok(d) => return Ok(Some(d)),
-                    Err(m) => {
-                        ec.push("date_from_datetime_parsing", m, &py_preview(obj));
-                        return Ok(None);
-                    }
-                }
-            }
-            ec.push(
+            unwrap_temporal_match(
+                ctx,
+                input.validate_date(py, is_strict)?,
                 "date_type",
                 "Input should be a valid date",
-                &py_preview(obj),
-            );
-            Ok(None)
+                input,
+                ec,
+            )
         }
-        PlanNode::DateTime { strict } => {
+        &PlanNode::DateTime { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-            let dt_cls = dt.getattr("datetime")?;
-            if obj.is_instance(&dt_cls)? {
-                return Ok(Some(obj.clone()));
-            }
-            if !is_strict && let Ok(s) = obj.cast::<PyString>() {
-                match parse_datetime_py(py, &s.to_cow()?) {
-                    Ok(d) => return Ok(Some(d)),
-                    Err(m) => {
-                        ec.push("datetime_from_date_parsing", m, &py_preview(obj));
-                        return Ok(None);
-                    }
-                }
-            }
-            ec.push(
+            let res = input.validate_datetime(ctx, is_strict)?;
+            unwrap_temporal_match(
+                ctx,
+                res,
                 "datetime_type",
                 "Input should be a valid datetime",
-                &py_preview(obj),
-            );
-            Ok(None)
+                input,
+                ec,
+            )
         }
-        PlanNode::Time { strict } => {
+        &PlanNode::Time { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-            let time_cls = dt.getattr("time")?;
-            if obj.is_instance(&time_cls)? {
-                return Ok(Some(obj.clone()));
-            }
-            if !is_strict && let Ok(s) = obj.cast::<PyString>() {
-                match parse_time_py(py, &s.to_cow()?) {
-                    Ok(t) => return Ok(Some(t)),
-                    Err(m) => {
-                        ec.push("time_parsing", m, &py_preview(obj));
-                        return Ok(None);
-                    }
-                }
-            }
-            ec.push(
+            unwrap_temporal_match(
+                ctx,
+                input.validate_time(py, is_strict)?,
                 "time_type",
                 "Input should be a valid time",
-                &py_preview(obj),
-            );
-            Ok(None)
+                input,
+                ec,
+            )
         }
-        PlanNode::TimeDelta { strict } => {
+        &PlanNode::TimeDelta { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-            let td_cls = dt.getattr("timedelta")?;
-            if obj.is_instance(&td_cls)? {
-                return Ok(Some(obj.clone()));
-            }
-            if !is_strict {
-                if let Ok(s) = obj.cast::<PyString>() {
-                    match parse_timedelta_str(py, &s.to_cow()?) {
-                        Ok(td) => return Ok(Some(td)),
-                        Err(m) => {
-                            ec.push("time_delta_parsing", m, &py_preview(obj));
-                            return Ok(None);
-                        }
-                    }
-                }
-                if !obj.is_instance_of::<PyBool>()
-                    && (obj.is_instance_of::<PyInt>() || obj.is_instance_of::<PyFloat>())
-                {
-                    let td = obj
-                        .extract::<f64>()
-                        .ok()
-                        .filter(|secs| secs.is_finite())
-                        .and_then(|secs| td_cls.call1((0, secs)).ok());
-                    return match td {
-                        Some(td) => Ok(Some(td)),
-                        None => {
-                            ec.push(
-                                "time_delta_parsing",
-                                "Input should be a valid duration",
-                                &py_preview(obj),
-                            );
-                            Ok(None)
-                        }
-                    };
-                }
-            }
-            ec.push(
+            unwrap_temporal_match(
+                ctx,
+                input.validate_timedelta(py, is_strict)?,
                 "time_delta_type",
                 "Input should be a valid timedelta",
-                &py_preview(obj),
-            );
-            Ok(None)
+                input,
+                ec,
+            )
         }
-        PlanNode::Uuid { strict } => {
+        &PlanNode::Uuid { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            let cls = cached_import(py, &UUID_CLS, "uuid", Some("UUID"))?;
-            if obj.is_instance(&cls)? {
-                return Ok(Some(obj.clone()));
-            }
-            if !is_strict && let Ok(s) = obj.cast::<PyString>() {
-                match parse_uuid_py(py, &s.to_cow()?) {
-                    Ok(u) => return Ok(Some(u)),
-                    Err(m) => {
-                        ec.push("uuid_parsing", m, &py_preview(obj));
-                        return Ok(None);
-                    }
-                }
-            }
-            ec.push(
+            unwrap_temporal_match(
+                ctx,
+                input.validate_uuid(py, is_strict)?,
                 "uuid_type",
                 "Input should be a valid UUID",
-                &py_preview(obj),
-            );
-            Ok(None)
+                input,
+                ec,
+            )
         }
-        PlanNode::Path { strict } => {
+        &PlanNode::Path { strict } => {
             let is_strict = ctx.is_strict(strict, cfg_strict);
-            let pure = cached_import(py, &PURE_PATH_CLS, "pathlib", Some("PurePath"))?;
-            if obj.is_instance(&pure)? {
-                return Ok(Some(obj.clone()));
-            }
-            if !is_strict && let Ok(s) = obj.cast::<PyString>() {
-                match parse_path_py(py, &s.to_cow()?) {
-                    Ok(p) => return Ok(Some(p)),
-                    Err(m) => {
-                        ec.push("path_type", m, &py_preview(obj));
-                        return Ok(None);
-                    }
-                }
-            }
-            ec.push(
+            unwrap_temporal_match(
+                ctx,
+                input.validate_path(py, is_strict)?,
                 "path_type",
                 "Input should be a valid path",
-                &py_preview(obj),
-            );
-            Ok(None)
+                input,
+                ec,
+            )
         }
         PlanNode::Literal(values) => {
             for lv in values.iter() {
-                if py_matches_literal(obj, lv) {
-                    return Ok(Some(obj.clone()));
+                if input.matches_literal(lv) {
+                    return Ok(Some(input.to_py_output(ctx)?));
                 }
             }
             ec.push(
                 "literal_error",
                 "Input does not match allowed literal values",
-                &py_preview(obj),
+                &input.preview(),
             );
             Ok(None)
         }
-        PlanNode::Enum { enum_id, .. } => {
+        &PlanNode::Enum { enum_id, .. } => {
             let Some(enum_cls) = ctx.compiled.get().enum_class(py, enum_id) else {
-                ec.push("enum", "Missing enum class", &py_preview(obj));
+                ec.push("enum", "Missing enum class", &input.preview());
                 return Ok(None);
             };
             let ec_b = enum_cls.bind(py);
-            if obj.is_instance(ec_b)? {
-                return Ok(Some(obj.clone()));
+            let errs_before = ec.error_count();
+            let py_v = input.to_py_output_with_dup(ctx, ctx.container_dup_mode(), ec)?;
+            if ec.error_count() > errs_before {
+                return Ok(None);
             }
-            match ec_b.call1((obj,)) {
+            if I::KIND == InputKind::Python && py_v.is_instance(ec_b)? {
+                return Ok(Some(py_v));
+            }
+            match ec_b.call1((py_v,)) {
                 Ok(v) => Ok(Some(v)),
-                Err(_) => {
+                Err(e) => {
+                    if is_fatal_py_err(py, &e) {
+                        return Err(e);
+                    }
                     ec.push(
                         "enum",
                         "Input should be a valid enum member",
-                        &py_preview(obj),
+                        &input.preview(),
                     );
                     Ok(None)
                 }
             }
         }
-        PlanNode::List { item, constraints } => {
-            let Some(seq_iter) = try_py_seq(obj) else {
-                ec.push(
-                    "list_type",
-                    "Input should be a valid list",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            };
-            let ptr_id = obj.as_ptr() as usize;
-            if !ctx.active_py_ids.insert(ptr_id) {
-                ec.push(
-                    "recursion_loop",
-                    "Circular reference detected",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            }
-            let seen_len = seq_iter.len();
-            let out = PyList::empty(py);
-            let res = (|| -> PyResult<()> {
-                for (i, elem) in seq_iter.into_iter().enumerate() {
-                    ec.push_index(i);
-                    let item_res = validate_py_value(ctx, item, &elem, cfg_strict, ec);
-                    ec.pop();
-                    if let Some(v) = item_res? {
-                        out.append(v)?;
-                    }
+        _ => unreachable!("container and union nodes handled in validate_value_inner"),
+    }
+}
+
+#[inline(never)]
+fn validate_list<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    item: PlanNodeId,
+    constraints: &SeqConstraints,
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some((items, seq_ex)) = input.as_seq_items(SeqTarget::List) else {
+        ec.push(
+            "list_type",
+            "Input should be a valid list",
+            &input.preview(),
+        );
+        return Ok(None);
+    };
+    ctx.floor_exactness(seq_ex);
+    let Some(cid) = enter_cycle(ctx, input, ec)? else {
+        return Ok(None);
+    };
+    let seen_len = items.len();
+    let out = PyList::empty(ctx.py);
+    let mut loop_err = Ok(());
+    for (i, el) in items.iter().enumerate() {
+        ec.push_index(i);
+        let item_res = validate_value(ctx, item, &**el, cfg_strict, ec);
+        ec.pop();
+        match item_res {
+            Ok(Some(v)) => {
+                if let Err(e) = out.append(v) {
+                    loop_err = Err(e);
+                    break;
                 }
-                Ok(())
-            })();
-            ctx.active_py_ids.remove(&ptr_id);
-            res?;
-            check_seq_constraints(&constraints, seen_len, &py_preview(obj), ec);
-            Ok(Some(out.into_any()))
+            }
+            Ok(None) => {}
+            Err(e) => {
+                loop_err = Err(e);
+                break;
+            }
         }
-        PlanNode::Set { item, constraints } => {
-            let Some(seq_iter) = try_py_seq_or_set(obj) else {
-                ec.push("set_type", "Input should be a valid set", &py_preview(obj));
-                return Ok(None);
-            };
-            let ptr_id = obj.as_ptr() as usize;
-            if !ctx.active_py_ids.insert(ptr_id) {
-                ec.push(
-                    "recursion_loop",
-                    "Circular reference detected",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            }
-            let out = PySet::empty(py)?;
-            let res = (|| -> PyResult<()> {
-                for (i, elem) in seq_iter.into_iter().enumerate() {
-                    ec.push_index(i);
-                    let item_res = validate_py_value(ctx, item, &elem, cfg_strict, ec);
-                    ec.pop();
-                    if let Some(v) = item_res? {
-                        out.add(v)?;
-                    }
+    }
+    exit_cycle(ctx, cid);
+    loop_err?;
+    check_seq_constraints(constraints, seen_len, &input.preview(), ec);
+    Ok(Some(out.into_any()))
+}
+
+#[inline(never)]
+fn validate_set<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    item: PlanNodeId,
+    constraints: &SeqConstraints,
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some((items, seq_ex)) = input.as_seq_items(SeqTarget::Set) else {
+        ec.push("set_type", "Input should be a valid set", &input.preview());
+        return Ok(None);
+    };
+    ctx.floor_exactness(seq_ex);
+    let Some(cid) = enter_cycle(ctx, input, ec)? else {
+        return Ok(None);
+    };
+    let errs_before = ec.error_count();
+    let out = PySet::empty(ctx.py)?;
+    let mut loop_err = Ok(());
+    for (i, el) in items.iter().enumerate() {
+        ec.push_index(i);
+        let item_res = validate_value(ctx, item, &**el, cfg_strict, ec);
+        ec.pop();
+        match item_res {
+            Ok(Some(v)) => {
+                if let Err(e) = out.add(v) {
+                    loop_err = Err(e);
+                    break;
                 }
-                Ok(())
-            })();
-            ctx.active_py_ids.remove(&ptr_id);
-            res?;
-            check_seq_constraints(&constraints, out.len(), &py_preview(obj), ec);
-            Ok(Some(out.into_any()))
+            }
+            Ok(None) => {}
+            Err(e) => {
+                loop_err = Err(e);
+                break;
+            }
         }
-        PlanNode::FrozenSet { item, constraints } => {
-            let Some(seq_iter) = try_py_seq_or_set(obj) else {
-                ec.push(
-                    "frozen_set_type",
-                    "Input should be a valid frozenset",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            };
-            let ptr_id = obj.as_ptr() as usize;
-            if !ctx.active_py_ids.insert(ptr_id) {
-                ec.push(
-                    "recursion_loop",
-                    "Circular reference detected",
-                    &py_preview(obj),
-                );
-                return Ok(None);
+    }
+    exit_cycle(ctx, cid);
+    loop_err?;
+    let check_len = if ec.error_count() == errs_before {
+        out.len()
+    } else {
+        items.len()
+    };
+    check_seq_constraints(constraints, check_len, &input.preview(), ec);
+    Ok(Some(out.into_any()))
+}
+
+#[inline(never)]
+fn validate_frozenset<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    item: PlanNodeId,
+    constraints: &SeqConstraints,
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some((items, seq_ex)) = input.as_seq_items(SeqTarget::FrozenSet) else {
+        ec.push(
+            "frozen_set_type",
+            "Input should be a valid frozenset",
+            &input.preview(),
+        );
+        return Ok(None);
+    };
+    ctx.floor_exactness(seq_ex);
+    let Some(cid) = enter_cycle(ctx, input, ec)? else {
+        return Ok(None);
+    };
+    let errs_before = ec.error_count();
+    let mut elems = Vec::with_capacity(items.len());
+    let mut loop_err = Ok(());
+    for (i, el) in items.iter().enumerate() {
+        ec.push_index(i);
+        let item_res = validate_value(ctx, item, &**el, cfg_strict, ec);
+        ec.pop();
+        match item_res {
+            Ok(Some(v)) => elems.push(v),
+            Ok(None) => {}
+            Err(e) => {
+                loop_err = Err(e);
+                break;
             }
-            let mut elems = Vec::new();
-            let res = (|| -> PyResult<()> {
-                for (i, elem) in seq_iter.into_iter().enumerate() {
-                    ec.push_index(i);
-                    let item_res = validate_py_value(ctx, item, &elem, cfg_strict, ec);
-                    ec.pop();
-                    if let Some(v) = item_res? {
-                        elems.push(v);
-                    }
-                }
-                Ok(())
-            })();
-            ctx.active_py_ids.remove(&ptr_id);
-            res?;
-            let out = PyFrozenSet::new(py, &elems)?;
-            check_seq_constraints(&constraints, out.len(), &py_preview(obj), ec);
-            Ok(Some(out.into_any()))
         }
-        PlanNode::Tuple {
-            items,
-            variadic,
-            constraints,
-        } => {
-            let Some(seq_elems) = try_py_seq(obj) else {
-                ec.push(
-                    "tuple_type",
-                    "Input should be a valid tuple",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            };
-            let ptr_id = obj.as_ptr() as usize;
-            if !ctx.active_py_ids.insert(ptr_id) {
-                ec.push(
-                    "recursion_loop",
-                    "Circular reference detected",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            }
-            let mut out = Vec::with_capacity(seq_elems.len());
-            let res = (|| -> PyResult<()> {
-                if variadic {
-                    let elem_node = items.first().copied().unwrap_or(0);
-                    for (i, el) in seq_elems.iter().enumerate() {
-                        ec.push_index(i);
-                        let item_res = validate_py_value(ctx, elem_node, el, cfg_strict, ec);
-                        ec.pop();
-                        if let Some(v) = item_res? {
-                            out.push(v);
-                        }
-                    }
-                    check_seq_constraints(&constraints, seq_elems.len(), &py_preview(obj), ec);
-                } else {
-                    if seq_elems.len() != items.len() {
-                        ec.push(
-                            "tuple_length",
-                            format!(
-                                "Tuple should have {} items, got {}",
-                                items.len(),
-                                seq_elems.len()
-                            ),
-                            &py_preview(obj),
-                        );
-                    }
-                    for (i, &arm) in items.iter().enumerate() {
-                        if let Some(el) = seq_elems.get(i) {
-                            ec.push_index(i);
-                            let item_res = validate_py_value(ctx, arm, el, cfg_strict, ec);
-                            ec.pop();
-                            if let Some(v) = item_res? {
-                                out.push(v);
-                            }
-                        }
-                    }
+    }
+    exit_cycle(ctx, cid);
+    loop_err?;
+    let out = PyFrozenSet::new(ctx.py, &elems)?;
+    let check_len = if ec.error_count() == errs_before {
+        out.len()
+    } else {
+        items.len()
+    };
+    check_seq_constraints(constraints, check_len, &input.preview(), ec);
+    Ok(Some(out.into_any()))
+}
+
+#[inline(never)]
+fn validate_tuple<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    items: &[PlanNodeId],
+    variadic: bool,
+    constraints: &SeqConstraints,
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some((seq_elems, seq_ex)) = input.as_seq_items(SeqTarget::Tuple) else {
+        ec.push(
+            "tuple_type",
+            "Input should be a valid tuple",
+            &input.preview(),
+        );
+        return Ok(None);
+    };
+    ctx.floor_exactness(seq_ex);
+    let Some(cid) = enter_cycle(ctx, input, ec)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(seq_elems.len());
+    let mut loop_err = Ok(());
+    if variadic {
+        let elem_node = items.first().copied().unwrap_or(0);
+        for (i, el) in seq_elems.iter().enumerate() {
+            ec.push_index(i);
+            let item_res = validate_value(ctx, elem_node, &**el, cfg_strict, ec);
+            ec.pop();
+            match item_res {
+                Ok(Some(v)) => out.push(v),
+                Ok(None) => {}
+                Err(e) => {
+                    loop_err = Err(e);
+                    break;
                 }
-                Ok(())
-            })();
-            ctx.active_py_ids.remove(&ptr_id);
-            res?;
-            Ok(Some(PyTuple::new(py, &out)?.into_any()))
+            }
         }
-        PlanNode::Dict {
-            key,
-            value,
-            constraints,
-        } => {
-            let Ok(dict) = obj.cast::<PyDict>() else {
-                ec.push(
-                    "dict_type",
-                    "Input should be a valid dictionary",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            };
-            let ptr_id = dict.as_ptr() as usize;
-            if !ctx.active_py_ids.insert(ptr_id) {
-                ec.push(
-                    "recursion_loop",
-                    "Circular reference detected",
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            }
-            let out = PyDict::new(py);
-            let res = (|| -> PyResult<()> {
-                for (k, v) in dict.iter() {
-                    let k_str = k.str().map(|s| s.to_string()).unwrap_or_default();
-                    ec.push_field(&k_str);
-                    let kv = validate_py_value(ctx, key, &k, cfg_strict, ec);
-                    let vv = match kv {
-                        Ok(ko) => {
-                            validate_py_value(ctx, value, &v, cfg_strict, ec).map(|vo| (ko, vo))
-                        }
-                        Err(e) => Err(e),
-                    };
-                    ec.pop();
-                    if let (Some(ko), Some(vo)) = vv? {
-                        out.set_item(ko, vo)?;
-                    }
-                }
-                Ok(())
-            })();
-            ctx.active_py_ids.remove(&ptr_id);
-            res?;
-            check_seq_constraints(&constraints, out.len(), &py_preview(obj), ec);
-            Ok(Some(out.into_any()))
+        if loop_err.is_ok() {
+            check_seq_constraints(constraints, seq_elems.len(), &input.preview(), ec);
         }
-        PlanNode::Union(arms) => {
-            // SmartUnion: run exact/strict match first; only run lax coercion when effective mode is not strict.
-            let prev_strict = ctx.strict_override;
-            let eff_strict = prev_strict.unwrap_or(cfg_strict);
-            ctx.strict_override = Some(true);
-            for &arm in arms.iter() {
-                let mut arm_ec = ErrorCollector::new();
-                if let Some(v) = validate_py_value(ctx, arm, obj, cfg_strict, &mut arm_ec)?
-                    && arm_ec.is_empty()
-                {
-                    ctx.strict_override = prev_strict;
-                    return Ok(Some(v));
-                }
-            }
-            if !eff_strict {
-                ctx.strict_override = prev_strict;
-                for &arm in arms.iter() {
-                    let mut arm_ec = ErrorCollector::new();
-                    if let Some(v) = validate_py_value(ctx, arm, obj, false, &mut arm_ec)?
-                        && arm_ec.is_empty()
-                    {
-                        ctx.strict_override = prev_strict;
-                        return Ok(Some(v));
-                    }
-                }
-            }
-            ctx.strict_override = prev_strict;
+    } else {
+        if seq_elems.len() != items.len() {
             ec.push(
-                "union_tag_invalid",
-                "Input did not match any union variant",
-                &py_preview(obj),
+                "tuple_length",
+                format!(
+                    "Tuple should have {} items, got {}",
+                    items.len(),
+                    seq_elems.len()
+                ),
+                &input.preview(),
             );
+        }
+        for (i, &arm) in items.iter().enumerate() {
+            if let Some(el) = seq_elems.get(i) {
+                ec.push_index(i);
+                let item_res = validate_value(ctx, arm, &**el, cfg_strict, ec);
+                ec.pop();
+                match item_res {
+                    Ok(Some(v)) => out.push(v),
+                    Ok(None) => {}
+                    Err(e) => {
+                        loop_err = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    exit_cycle(ctx, cid);
+    loop_err?;
+    Ok(Some(PyTuple::new(ctx.py, &out)?.into_any()))
+}
+
+#[inline(never)]
+fn validate_union<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    arms: &[PlanNodeId],
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let prev_strict = ctx.strict_override;
+    let eff_strict = prev_strict.unwrap_or(cfg_strict);
+    let mut best: Option<((usize, Exactness), Bound<'py, PyAny>)> = None;
+    let res = (|| -> PyResult<()> {
+        let short_circuited = try_union_pass(ctx, arms, input, Some(true), cfg_strict, &mut best)?;
+        if !short_circuited && best.is_none() && !eff_strict {
+            let _ = try_union_pass(ctx, arms, input, prev_strict, false, &mut best)?;
+        }
+        Ok(())
+    })();
+    ctx.strict_override = prev_strict;
+    res?;
+    if let Some((score, v)) = best {
+        ctx.fields_set_count += score.0;
+        ctx.floor_exactness(score.1);
+        return Ok(Some(v));
+    }
+    ec.push(
+        "union_tag_invalid",
+        "Input did not match any union variant",
+        &input.preview(),
+    );
+    Ok(None)
+}
+
+#[inline(never)]
+fn validate_discriminated_union<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    discriminator: &str,
+    discriminator_key_id: u32,
+    variants: &[(Box<str>, PlanNodeId)],
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Some(field) = ctx.compiled.get().compiled_field(discriminator_key_id) else {
+        ec.push(
+            "union_tag_not_found",
+            format!("Missing compiled discriminator '{discriminator}'"),
+            &input.preview(),
+        );
+        return Ok(None);
+    };
+    let dup_mode = ctx.container_dup_mode();
+    let errs_before = ec.error_count();
+    let tag = input.extract_discriminator_tag(ctx.py, field, dup_mode, ec)?;
+    if ec.error_count() != errs_before {
+        return Ok(None);
+    }
+    let Some(tag_s) = tag else {
+        ec.push(
+            "union_tag_not_found",
+            format!("Unable to extract discriminator '{discriminator}'"),
+            &input.preview(),
+        );
+        return Ok(None);
+    };
+    for (k, arm) in variants.iter() {
+        if k.as_ref() == tag_s {
+            return validate_value(ctx, *arm, input, cfg_strict, ec);
+        }
+    }
+    ec.push(
+        "union_tag_invalid",
+        format!("Input tag '{tag_s}' does not match any discriminated union variant"),
+        &input.preview(),
+    );
+    Ok(None)
+}
+
+#[inline]
+fn unwrap_temporal_match<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    res: Result<
+        Option<super::input::ValidationMatch<Bound<'py, PyAny>>>,
+        (&'static str, &'static str),
+    >,
+    type_code: &'static str,
+    type_msg: &'static str,
+    input: &I,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match res {
+        Ok(Some(m)) => {
+            ctx.floor_exactness(m.exactness);
+            Ok(Some(m.value))
+        }
+        Ok(None) => {
+            ec.push(type_code, type_msg, &input.preview());
             Ok(None)
         }
-        PlanNode::DiscriminatedUnion {
-            discriminator,
-            variants,
-        } => {
-            let tag_obj: Option<Bound<'py, PyAny>> = if let Ok(d) = obj.cast::<PyDict>() {
-                d.get_item(discriminator.as_ref())?
-            } else if obj.is_instance_of::<_ModelBase>() {
-                obj.getattr(discriminator.as_ref()).ok()
-            } else {
-                None
-            };
-            let tag: Option<String> = match tag_obj {
-                Some(v) => {
-                    if let Ok(b) = v.cast::<PyBool>() {
-                        Some(if b.is_true() { "true" } else { "false" }.to_owned())
-                    } else {
-                        Some(v.str()?.to_string())
-                    }
-                }
-                None => None,
-            };
-            let Some(tag_s) = tag else {
-                ec.push(
-                    "union_tag_not_found",
-                    format!("Unable to extract discriminator '{discriminator}'"),
-                    &py_preview(obj),
-                );
-                return Ok(None);
-            };
-            for (k, arm) in variants.iter() {
-                if k.as_ref() == tag_s {
-                    return validate_py_value(ctx, *arm, obj, cfg_strict, ec);
-                }
-            }
-            ec.push(
-                "union_tag_invalid",
-                format!("Input tag '{tag_s}' does not match any discriminated union variant"),
-                &py_preview(obj),
-            );
+        Err((code, msg)) => {
+            ec.push(code, msg, &input.preview());
             Ok(None)
-        }
-        PlanNode::Struct(sid) => {
-            let sp = ctx.plan.struct_plan(sid).clone();
-            validate_struct_py(ctx, sid, &sp, obj, ec)
         }
     }
 }
 
-fn validate_struct_py<'py>(
+#[inline]
+fn enter_cycle<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    input: &I,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Option<usize>>> {
+    if let Some(pid) = input.cycle_id() {
+        if !ctx.active_py_ids.insert(pid) {
+            ec.push(
+                "recursion_loop",
+                "Circular reference detected",
+                &input.preview(),
+            );
+            return Ok(None);
+        }
+        Ok(Some(Some(pid)))
+    } else {
+        Ok(Some(None))
+    }
+}
+
+#[inline]
+fn exit_cycle(ctx: &mut ValCtx<'_, '_>, cid: Option<usize>) {
+    if let Some(pid) = cid {
+        ctx.active_py_ids.remove(&pid);
+    }
+}
+
+fn try_union_pass<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    arms: &[PlanNodeId],
+    input: &I,
+    strict_flag: Option<bool>,
+    pass_cfg_strict: bool,
+    best: &mut Option<((usize, Exactness), Bound<'py, PyAny>)>,
+) -> PyResult<bool> {
+    ctx.strict_override = strict_flag;
+    for (i, &arm) in arms.iter().enumerate() {
+        let mut arm_ec = ErrorCollector::new();
+        let prev_score = (ctx.fields_set_count, ctx.exactness);
+        ctx.fields_set_count = 0;
+        ctx.exactness = Exactness::Exact;
+        let res = validate_value(ctx, arm, input, pass_cfg_strict, &mut arm_ec);
+        let score = (ctx.fields_set_count, ctx.exactness);
+        ctx.fields_set_count = prev_score.0;
+        ctx.exactness = prev_score.1;
+        if let Some(v) = res?
+            && arm_ec.is_empty()
+        {
+            let was_none = best.is_none();
+            if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                *best = Some((score, v));
+            }
+            if was_none
+                && score.1 == Exactness::Exact
+                && !ctx.plan.can_have_fields_set(arm)
+                && !arms[i + 1..]
+                    .iter()
+                    .any(|&later| ctx.plan.can_have_fields_set(later))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[inline(never)]
+fn validate_dict<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    key_node: PlanNodeId,
+    val_node: PlanNodeId,
+    constraints: &SeqConstraints,
+    input: &I,
+    cfg_strict: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if !input.is_object() {
+        ec.push(
+            "dict_type",
+            "Input should be a valid dictionary",
+            &input.preview(),
+        );
+        return Ok(None);
+    }
+    let py = ctx.py;
+    let Some(cid) = enter_cycle(ctx, input, ec)? else {
+        return Ok(None);
+    };
+    let errs_before = ec.error_count();
+    let res: PyResult<(Bound<'py, PyDict>, usize)> = if let Some(dict) = input.as_py_dict() {
+        let seen_len = dict.len();
+        let out = PyDict::new(py);
+        let mut loop_err = Ok(());
+        for (k, v) in dict.iter() {
+            let k_str = k.str().map(|s| s.to_string()).unwrap_or_default();
+            ec.push_field(&k_str);
+            let kv = validate_py_value(ctx, key_node, &k, cfg_strict, ec);
+            let vv = match kv {
+                Ok(ko) => validate_py_value(ctx, val_node, &v, cfg_strict, ec).map(|vo| (ko, vo)),
+                Err(e) => Err(e),
+            };
+            ec.pop();
+            match vv {
+                Ok((Some(ko), Some(vo))) => {
+                    if let Err(e) = out.set_item(ko, vo) {
+                        loop_err = Err(e);
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    loop_err = Err(e);
+                    break;
+                }
+            }
+        }
+        loop_err.map(|()| (out, seen_len))
+    } else if let Some(entries) = input.as_captured_object() {
+        let dup_mode = ctx.container_dup_mode();
+        let mut key_index: HashMap<&str, usize> = HashMap::new();
+        let mut winners: Vec<(&str, &CapturedVal)> = Vec::new();
+        for (k, v) in entries {
+            let k_str = k.as_str();
+            if let Some(&existing_idx) = key_index.get(k_str) {
+                match dup_mode {
+                    DuplicateMode::First => continue,
+                    DuplicateMode::Refuse => {
+                        ec.push_field(k_str);
+                        ec.push("duplicate_key", format!("Duplicate key '{k_str}'"), k_str);
+                        ec.pop();
+                        continue;
+                    }
+                    DuplicateMode::Last => {
+                        winners[existing_idx] = (k_str, v);
+                        continue;
+                    }
+                }
+            }
+            let idx = winners.len();
+            key_index.insert(k_str, idx);
+            winners.push((k_str, v));
+        }
+        let seen_len = winners.len();
+        let out = PyDict::new(py);
+        let mut loop_err = Ok(());
+        for (k_str, v) in winners {
+            ec.push_field(k_str);
+            let kv = validate_captured_str_key(ctx, key_node, k_str, cfg_strict, ec);
+            let vv = match kv {
+                Ok(ko) => validate_captured(ctx, val_node, v, cfg_strict, ec).map(|vo| (ko, vo)),
+                Err(e) => Err(e),
+            };
+            ec.pop();
+            match vv {
+                Ok((Some(ko), Some(vo))) => {
+                    if let Err(e) = out.set_item(ko, vo) {
+                        loop_err = Err(e);
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    loop_err = Err(e);
+                    break;
+                }
+            }
+        }
+        loop_err.map(|()| (out, seen_len))
+    } else {
+        debug_assert!(
+            false,
+            "ValInput::is_object() implies as_py_dict() or as_captured_object()"
+        );
+        ec.push(
+            "dict_type",
+            "Input should be a valid dictionary",
+            &input.preview(),
+        );
+        exit_cycle(ctx, cid);
+        return Ok(None);
+    };
+    exit_cycle(ctx, cid);
+    let (out, seen_len) = res?;
+    let check_len = if ec.error_count() == errs_before {
+        out.len()
+    } else {
+        seen_len
+    };
+    check_seq_constraints(constraints, check_len, &input.preview(), ec);
+    Ok(Some(out.into_any()))
+}
+
+/// Reuses an already-validated Python instance of `sp`'s target class when `I::KIND == Python`,
+/// updating `ctx.fields_set_count` / `ctx.exactness` and optionally running `after` validators.
+/// Returns `Ok(Some(result))` when `input` was an instance of `sp`'s class, or `Ok(None)` otherwise.
+fn try_reuse_model_instance<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    sp: &StructPlan,
+    input: &I,
+    run_after: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Option<Bound<'py, PyAny>>>> {
+    if I::KIND == InputKind::Python
+        && let Some(cid) = sp.class_id
+        && let Some(cls_py) = ctx.compiled.get().model_class(ctx.py, cid)
+    {
+        let cls = cls_py.bind(ctx.py);
+        if input.is_exact_model_instance(cls)? {
+            let inst = input.to_py_output(ctx)?;
+            if let Ok(base) = inst.cast::<_ModelBase>() {
+                ctx.fields_set_count += base.get().fields_set_count();
+            } else {
+                ctx.fields_set_count += sp.fields.len();
+            }
+            if !inst.get_type().as_any().is(cls) {
+                ctx.floor_exactness(Exactness::Strict);
+            }
+            if run_after && sp.has_after_model_validator {
+                let preview = py_preview(&inst);
+                return Ok(Some(run_hooks_collecting(
+                    ctx.compiled,
+                    &sp.model_validators,
+                    ValidatorKind::After,
+                    inst,
+                    Some(cls),
+                    &preview,
+                    ec,
+                )?));
+            }
+            return Ok(Some(Some(inst)));
+        }
+    }
+    Ok(None)
+}
+
+#[inline(never)]
+fn validate_struct<'py, I: ValInput<'py>>(
     ctx: &mut ValCtx<'_, 'py>,
     sid: StructPlanId,
     sp: &StructPlan,
-    obj: &Bound<'py, PyAny>,
+    input: &I,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if sp.has_pre_or_wrap_model_validator {
+        return validate_struct_with_hooks(ctx, sid, sp, input, ec);
+    }
+
+    // Reuse already-validated `_ModelBase` instance of the exact target class when no pre-validators.
+    if let Some(res) = try_reuse_model_instance(ctx, sp, input, false, ec)? {
+        return Ok(res);
+    }
+
+    validate_struct_body(ctx, sid, sp, input, ec)
+}
+
+#[inline(never)]
+fn validate_struct_with_hooks<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    sid: StructPlanId,
+    sp: &StructPlan,
+    input: &I,
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let py = ctx.py;
@@ -2140,289 +2704,332 @@ fn validate_struct_py<'py>(
         .class_id
         .and_then(|cid| ctx.compiled.get().model_class(py, cid));
     let model_cls_b = model_cls.as_ref().map(|c| c.bind(py));
-
-    // Reuse already-validated `_ModelBase` instance of the exact target class when no pre-validators.
-    if let Some(cls_b) = model_cls_b
-        && !sp.has_pre_or_wrap_model_validator
-        && obj.is_instance(cls_b)?
-    {
-        return Ok(Some(obj.clone()));
+    let errs_before = ec.error_count();
+    let eff_dup = ctx.effective_dup_mode(sp.config.duplicate_keys);
+    let mut cur = input.to_py_output_with_dup(ctx, eff_dup, ec)?;
+    if ec.error_count() > errs_before {
+        return Ok(None);
     }
-
-    let mut cur = obj.clone();
     if sp
         .model_validators
         .iter()
         .any(|h| h.kind == ValidatorKind::Plain)
     {
-        return match run_validator_hooks(
-            py,
+        return run_hooks_collecting(
             ctx.compiled,
             &sp.model_validators,
             ValidatorKind::Plain,
             cur,
             model_cls_b,
-        ) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if is_fatal_py_err(py, &e) => Err(e),
-            Err(e) if absorb_validation_err(py, &e, ec) => Ok(None),
+            &input.preview(),
+            ec,
+        );
+    }
+    if sp
+        .model_validators
+        .iter()
+        .any(|h| h.kind == ValidatorKind::Before)
+    {
+        let Some(next) = run_hooks_collecting(
+            ctx.compiled,
+            &sp.model_validators,
+            ValidatorKind::Before,
+            cur,
+            model_cls_b,
+            &input.preview(),
+            ec,
+        )?
+        else {
+            return Ok(None);
+        };
+        cur = next;
+    }
+    if sp
+        .model_validators
+        .iter()
+        .any(|h| h.kind == ValidatorKind::Wrap)
+    {
+        let score_out = Arc::new(WrapScore::new());
+        let base = WrapStep::Base {
+            compiled: ctx.compiled.clone().unbind(),
+            target: WrapTarget::Struct(sid),
+            cfg_strict: sp.config.strict,
+            strict_override: ctx.strict_override,
+            ro_dup_override: ctx.ro_dup_override,
+            active_struct: Some(sid),
+            tz_table: ctx.tz_table.cloned(),
+            depth: ctx.depth.saturating_sub(1),
+            active_py_ids: ctx.active_py_ids.clone(),
+            model_name: sp.name.as_ref().to_owned(),
+            score_out: Arc::clone(&score_out),
+        };
+        return match run_wrap_validator_hooks(ctx, &sp.model_validators, cur, model_cls_b, base) {
+            Ok(v) => {
+                ctx.fields_set_count += score_out.fields_set_count.load(Ordering::Acquire);
+                ctx.floor_exactness(u8_to_exactness(score_out.exactness.load(Ordering::Acquire)));
+                Ok(Some(v))
+            }
             Err(e) => {
-                let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                ec.push("value_error", msg, &py_preview(obj));
+                handle_hook_err(py, e, &input.preview(), ec)?;
                 Ok(None)
             }
         };
     }
-    if sp.has_pre_or_wrap_model_validator {
-        if sp
-            .model_validators
-            .iter()
-            .any(|h| h.kind == ValidatorKind::Before)
-        {
-            cur = match run_validator_hooks(
-                py,
-                ctx.compiled,
-                &sp.model_validators,
-                ValidatorKind::Before,
-                cur,
-                model_cls_b,
-            ) {
-                Ok(v) => v,
-                Err(e) if is_fatal_py_err(py, &e) => return Err(e),
-                Err(e) if absorb_validation_err(py, &e, ec) => return Ok(None),
-                Err(e) => {
-                    let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                    ec.push("value_error", msg, &py_preview(obj));
-                    return Ok(None);
-                }
-            };
-        }
-        if sp
-            .model_validators
-            .iter()
-            .any(|h| h.kind == ValidatorKind::Wrap)
-        {
-            let base = WrapStep::Base {
-                compiled: ctx.compiled.clone().unbind(),
-                node_id: None,
-                struct_plan_id: Some(sid),
-                cfg_strict: sp.config.strict,
-                strict_override: ctx.strict_override,
-                ro_dup_override: ctx.ro_dup_override,
-                active_struct: Some(sid),
-                tz_table: ctx.tz_table.cloned(),
-                depth: ctx.depth,
-                active_py_ids: ctx.active_py_ids.clone(),
-                model_name: sp.name.as_ref().to_owned(),
-            };
-            return match run_wrap_validator_hooks(ctx, &sp.model_validators, cur, model_cls_b, base)
-            {
-                Ok(v) => Ok(Some(v)),
-                Err(e) if is_fatal_py_err(py, &e) => Err(e),
-                Err(e) if absorb_validation_err(py, &e, ec) => Ok(None),
-                Err(e) => {
-                    let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                    ec.push("value_error", msg, &py_preview(obj));
-                    Ok(None)
-                }
-            };
-        }
-    }
-
-    validate_struct_py_body(ctx, sid, sp, &cur, ec)
+    validate_struct_body(ctx, sid, sp, &cur, ec)
 }
 
-fn validate_struct_py_body<'py>(
+struct CollectedStructFields<'a, 'py, I: ValInput<'py> + 'a> {
+    deferred: Vec<Option<I::Item<'a>>>,
+    fields_set_lo: u64,
+    fields_set_ovf: Option<Vec<u64>>,
+    fields_set_count: usize,
+    extra_dict: Option<Bound<'py, PyDict>>,
+}
+
+#[inline(never)]
+fn collect_struct_fields<'a, 'py, I: ValInput<'py>>(
     ctx: &mut ValCtx<'_, 'py>,
-    sid: StructPlanId,
     sp: &StructPlan,
-    obj: &Bound<'py, PyAny>,
+    input: &'a I,
     ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
+) -> PyResult<CollectedStructFields<'a, 'py, I>> {
     let py = ctx.py;
-    let model_cls = sp
-        .class_id
-        .and_then(|cid| ctx.compiled.get().model_class(py, cid));
-    let model_cls_b = model_cls.as_ref().map(|c| c.bind(py));
-    let cur = obj;
-
-    let Ok(dict) = cur.cast::<PyDict>() else {
-        ec.push(
-            "model_type",
-            format!(
-                "Input should be a valid dictionary or instance of {}",
-                sp.name
-            ),
-            &py_preview(cur),
-        );
-        return Ok(None);
-    };
-
-    let ptr_id = dict.as_ptr() as usize;
-    if !ctx.active_py_ids.insert(ptr_id) {
-        ec.push(
-            "recursion_loop",
-            "Circular reference detected",
-            &py_preview(cur),
-        );
-        return Ok(None);
-    }
-
     let nfields = sp.fields.len();
-    let mut slots: Vec<Option<Py<PyAny>>> = (0..nfields).map(|_| None).collect();
-    let mut field_errs: Vec<Option<ErrorCollector>> = (0..nfields).map(|_| None).collect();
+    let mut deferred: Vec<Option<I::Item<'a>>> = vec![None; nfields];
     let mut best_prio: Vec<u8> = vec![u8::MAX; nfields];
+    let mut alias_winners: Vec<Option<I::Item<'a>>> = if sp.alias_groups.is_empty() {
+        Vec::new()
+    } else {
+        vec![None; sp.alias_groups.len()]
+    };
     let mut fields_set_lo = 0u64;
     let mut fields_set_ovf: Option<Vec<u64>> = None;
     let mut extra_dict: Option<Bound<'py, PyDict>> = None;
     let kt = ctx.plan.key_table(sp.key_table_id);
     let eff_dup = ctx.effective_dup_mode(sp.config.duplicate_keys);
-    let prev_active_struct = ctx.active_struct;
-    ctx.active_struct = Some(sid);
+    let mut all_keys_seen: Option<HashSet<&'a str>> =
+        (I::KIND == InputKind::Captured && eff_dup == DuplicateMode::Refuse).then(HashSet::new);
+    let mut fields_set_count = 0usize;
 
-    let loop_res = (|| -> PyResult<()> {
-        for (k_any, v) in dict.iter() {
-            let Ok(ks) = k_any.cast::<PyString>() else {
-                ec.push(
-                    "string_type",
-                    "Object keys must be strings",
-                    &py_preview(&k_any),
-                );
-                continue;
-            };
-            let key_cow = ks.to_cow()?;
-            if let Some(km) = kt.lookup(key_cow.as_bytes()) {
-                if km.has_direct_field() {
-                    let fi = km.field_idx as usize;
-                    let should_take = match eff_dup {
-                        DuplicateMode::Last => km.priority <= best_prio[fi],
-                        DuplicateMode::First => {
-                            best_prio[fi] == u8::MAX || km.priority < best_prio[fi]
-                        }
-                        DuplicateMode::Refuse => {
-                            if best_prio[fi] != u8::MAX && km.priority == best_prio[fi] {
-                                ec.push_field(&sp.fields[fi].name);
-                                ec.push(
-                                    "duplicate_key",
-                                    format!("Duplicate key '{key_cow}'"),
-                                    &key_cow,
-                                );
-                                ec.pop();
-                                false
-                            } else {
-                                km.priority <= best_prio[fi]
-                            }
-                        }
+    input.for_each_object_entry(|k_res, v| {
+        let key_cow = match k_res {
+            Ok(ref es) => es.as_str()?,
+            Err(preview) => {
+                ec.push("string_type", "Object keys must be strings", &preview);
+                return Ok(());
+            }
+        };
+        let key_str = key_cow.as_ref();
+        if let Some(all_seen) = all_keys_seen.as_mut()
+            && let Ok(EitherStr::Borrowed(borrowed_k)) = k_res
+            && !all_seen.insert(borrowed_k)
+        {
+            let loc_name = kt
+                .lookup(key_str.as_bytes())
+                .filter(|km| km.has_direct_field())
+                .map(|km| sp.fields[km.field_idx as usize].name.as_ref())
+                .unwrap_or(key_str);
+            ec.push_field(loc_name);
+            ec.push(
+                "duplicate_key",
+                format!("Duplicate key '{key_str}'"),
+                key_str,
+            );
+            ec.pop();
+            return Ok(());
+        }
+        if let Some(km) = kt.lookup(key_str.as_bytes()) {
+            let mut v_opt = Some(v);
+            if km.has_direct_field() {
+                let fi = km.field_idx as usize;
+                let (accept, is_dup) = accept_priority(eff_dup, km.priority, best_prio[fi]);
+                if is_dup {
+                    ec.push_field(&sp.fields[fi].name);
+                    ec.push(
+                        "duplicate_key",
+                        format!("Duplicate key '{key_str}'"),
+                        key_str,
+                    );
+                    ec.pop();
+                } else if accept {
+                    if best_prio[fi] == u8::MAX {
+                        fields_set_count += 1;
+                    }
+                    set_bit(&mut fields_set_lo, &mut fields_set_ovf, fi);
+                    best_prio[fi] = km.priority;
+                    deferred[fi] = if km.is_alias_path_prefix {
+                        v_opt.clone()
+                    } else {
+                        v_opt.take()
                     };
-                    if should_take {
-                        set_bit(&mut fields_set_lo, &mut fields_set_ovf, fi);
-                        let fp = &sp.fields[fi];
-                        let mut f_ec = ErrorCollector::new();
-                        if let Some(validated) =
-                            validate_field_py(ctx, sp, fp, &v, model_cls_b, &mut f_ec)?
-                        {
-                            slots[fi] = Some(validated.unbind());
-                            best_prio[fi] = km.priority;
-                            field_errs[fi] = (!f_ec.is_empty()).then_some(f_ec);
-                        } else {
-                            slots[fi] = None;
-                            best_prio[fi] = km.priority;
-                            field_errs[fi] = (!f_ec.is_empty()).then_some(f_ec);
-                        }
-                    }
                 }
-                if km.is_alias_path_prefix {
-                    let grp = &sp.alias_groups[km.alias_group_idx as usize];
-                    for tgt in grp.targets.iter() {
-                        if let Some(extracted) = follow_py_alias_path(&v, &tgt.rest) {
-                            let fi = tgt.field_idx as usize;
-                            let should_take = match eff_dup {
-                                DuplicateMode::Last => tgt.priority <= best_prio[fi],
-                                DuplicateMode::First => {
-                                    best_prio[fi] == u8::MAX || tgt.priority < best_prio[fi]
-                                }
-                                DuplicateMode::Refuse => {
-                                    if best_prio[fi] != u8::MAX && tgt.priority == best_prio[fi] {
-                                        ec.push_field(&sp.fields[fi].name);
-                                        ec.push(
-                                            "duplicate_key",
-                                            format!("Duplicate key '{key_cow}'"),
-                                            &key_cow,
-                                        );
-                                        ec.pop();
-                                        false
-                                    } else {
-                                        tgt.priority <= best_prio[fi]
-                                    }
-                                }
-                            };
-                            if should_take {
-                                set_bit(&mut fields_set_lo, &mut fields_set_ovf, fi);
-                                let fp = &sp.fields[fi];
-                                let mut f_ec = ErrorCollector::new();
-                                if let Some(validated) = validate_field_py(
-                                    ctx,
-                                    sp,
-                                    fp,
-                                    &extracted,
-                                    model_cls_b,
-                                    &mut f_ec,
-                                )? {
-                                    slots[fi] = Some(validated.unbind());
-                                    best_prio[fi] = tgt.priority;
-                                    field_errs[fi] = (!f_ec.is_empty()).then_some(f_ec);
-                                } else {
-                                    slots[fi] = None;
-                                    best_prio[fi] = tgt.priority;
-                                    field_errs[fi] = (!f_ec.is_empty()).then_some(f_ec);
-                                }
-                            }
-                        }
-                    }
+            }
+            if km.is_alias_path_prefix {
+                let ag_idx = km.alias_group_idx as usize;
+                if eff_dup != DuplicateMode::First || alias_winners[ag_idx].is_none() {
+                    alias_winners[ag_idx] = v_opt;
                 }
-            } else {
-                match sp.config.extra {
-                    ExtraMode::Ignore => {}
-                    ExtraMode::Forbid => {
-                        ec.push_field(&key_cow);
-                        ec.push(
-                            "extra_forbidden",
-                            "Extra inputs are not permitted",
-                            &py_preview(&v),
-                        );
+            }
+        } else {
+            match sp.config.extra {
+                ExtraMode::Ignore => {}
+                ExtraMode::Forbid => {
+                    ec.push_field(key_str);
+                    ec.push(
+                        "extra_forbidden",
+                        "Extra inputs are not permitted",
+                        &v.preview(),
+                    );
+                    ec.pop();
+                }
+                ExtraMode::Allow => {
+                    let ed = extra_dict.get_or_insert_with(|| PyDict::new(py));
+                    if eff_dup != DuplicateMode::First || !ed.contains(key_str)? {
+                        ec.push_field(key_str);
+                        let py_v = v.to_py_child_output_with_dup(ctx, eff_dup, ec);
                         ec.pop();
-                    }
-                    ExtraMode::Allow => {
-                        let ed = extra_dict.get_or_insert_with(|| PyDict::new(py));
-                        ed.set_item(key_cow.as_ref(), v)?;
+                        ed.set_item(key_str, py_v?)?;
                     }
                 }
             }
         }
         Ok(())
-    })();
-    ctx.active_struct = prev_active_struct;
-    ctx.active_py_ids.remove(&ptr_id);
-    loop_res?;
+    })?;
 
-    for (fi, fe_opt) in field_errs.into_iter().enumerate() {
-        if let Some(fe) = fe_opt {
-            ec.push_field(&sp.fields[fi].name);
-            ec.extend_prefixed(fe);
-            ec.pop();
+    for (ag_idx, winner_opt) in alias_winners.into_iter().enumerate() {
+        let Some(winner) = winner_opt else {
+            continue;
+        };
+        let grp = &sp.alias_groups[ag_idx];
+        for tgt in grp.targets.iter() {
+            let extracted = match I::follow_alias_suffix_item(&winner, &tgt.rest, eff_dup) {
+                AliasLookup::Found(ex) => ex,
+                AliasLookup::Missing => continue,
+                AliasLookup::DuplicateKey(dup_k) => {
+                    ec.push_field(&sp.fields[tgt.field_idx as usize].name);
+                    ec.push("duplicate_key", format!("Duplicate key '{dup_k}'"), &dup_k);
+                    ec.pop();
+                    continue;
+                }
+            };
+            let fi = tgt.field_idx as usize;
+            let (accept, is_dup) = accept_priority(eff_dup, tgt.priority, best_prio[fi]);
+            if is_dup {
+                ec.push_field(&sp.fields[fi].name);
+                ec.push(
+                    "duplicate_key",
+                    format!("Duplicate key for field '{}'", sp.fields[fi].name),
+                    sp.fields[fi].name.as_ref(),
+                );
+                ec.pop();
+            } else if accept {
+                if best_prio[fi] == u8::MAX {
+                    fields_set_count += 1;
+                }
+                set_bit(&mut fields_set_lo, &mut fields_set_ovf, fi);
+                best_prio[fi] = tgt.priority;
+                deferred[fi] = Some(extracted);
+            }
         }
     }
+
+    Ok(CollectedStructFields {
+        deferred,
+        fields_set_lo,
+        fields_set_ovf,
+        fields_set_count,
+        extra_dict,
+    })
+}
+
+#[inline(never)]
+fn validate_struct_body<'py, I: ValInput<'py>>(
+    ctx: &mut ValCtx<'_, 'py>,
+    sid: StructPlanId,
+    sp: &StructPlan,
+    input: &I,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Some(res) = try_reuse_model_instance(ctx, sp, input, true, ec)? {
+        return Ok(res);
+    }
+    let errs_before = ec.error_count();
+    if !input.is_object() {
+        let msg = if I::KIND == InputKind::Python {
+            format!(
+                "Input should be a valid dictionary or instance of {}",
+                sp.name
+            )
+        } else {
+            format!("Input should be a valid object for {}", sp.name)
+        };
+        ec.push("model_type", msg, &input.preview());
+        return Ok(None);
+    }
+    let py = ctx.py;
+    let model_cls = sp
+        .class_id
+        .and_then(|cid| ctx.compiled.get().model_class(py, cid));
+    let model_cls_b = model_cls.as_ref().map(|c| c.bind(py));
+
+    let Some(cid) = enter_cycle(ctx, input, ec)? else {
+        return Ok(None);
+    };
+
+    let prev_active_struct = ctx.active_struct;
+    ctx.active_struct = Some(sid);
+    let collected = collect_struct_fields(ctx, sp, input, ec);
+    let collected = match collected {
+        Ok(c) => c,
+        Err(e) => {
+            exit_cycle(ctx, cid);
+            ctx.active_struct = prev_active_struct;
+            return Err(e);
+        }
+    };
+    let CollectedStructFields {
+        deferred,
+        fields_set_lo,
+        fields_set_ovf,
+        fields_set_count,
+        extra_dict,
+    } = collected;
+
+    let mut slots: Vec<Option<Py<PyAny>>> = (0..sp.fields.len()).map(|_| None).collect();
+    let mut loop_err = Ok(());
+    for (fi, item_opt) in deferred.into_iter().enumerate() {
+        let Some(item) = item_opt else {
+            continue;
+        };
+        let fp = &sp.fields[fi];
+        ec.push_field(&fp.name);
+        let field_res = validate_field_input(ctx, sp, fp, &*item, model_cls_b, ec);
+        ec.pop();
+        match field_res {
+            Ok(Some(vo)) => slots[fi] = Some(vo.unbind()),
+            Ok(None) => {}
+            Err(e) => {
+                loop_err = Err(e);
+                break;
+            }
+        }
+    }
+    exit_cycle(ctx, cid);
+    ctx.active_struct = prev_active_struct;
+    loop_err?;
 
     fill_struct_defaults(
         ctx,
         sp,
         &mut slots,
         Some((fields_set_lo, fields_set_ovf.as_deref())),
+        errs_before,
         ec,
     )?;
-    if !ec.is_empty() {
+    if ec.error_count() > errs_before {
         return Ok(None);
     }
+    ctx.fields_set_count += fields_set_count;
     let finalized_slots: Vec<Py<PyAny>> = slots
         .into_iter()
         .map(|o| o.unwrap_or_else(|| py.None()))
@@ -2438,76 +3045,57 @@ fn validate_struct_py_body<'py>(
     )
 }
 
-pub fn validate_field_val_py_helper<'py>(
+#[inline(never)]
+fn validate_field<'py>(
     ctx: &mut ValCtx<'_, 'py>,
     sp: &StructPlan,
-    fp: &super::plan::FieldPlan,
+    fp: &FieldPlan,
     raw: &Bound<'py, PyAny>,
     model_cls: Option<&Bound<'py, PyAny>>,
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    validate_field_py(ctx, sp, fp, raw, model_cls, ec)
-}
-
-fn validate_field_py<'py>(
-    ctx: &mut ValCtx<'_, 'py>,
-    sp: &StructPlan,
-    fp: &super::plan::FieldPlan,
-    raw: &Bound<'py, PyAny>,
-    model_cls: Option<&Bound<'py, PyAny>>,
-    ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
+    debug_assert!(fp.has_pre_or_wrap_validator && fp.has_validators);
     let py = ctx.py;
     if fp.validators.iter().any(|h| h.kind == ValidatorKind::Plain) {
-        return match run_validator_hooks(
-            py,
+        let preview = py_preview(raw);
+        return run_hooks_collecting(
             ctx.compiled,
             &fp.validators,
             ValidatorKind::Plain,
             raw.clone(),
             model_cls,
-        ) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if is_fatal_py_err(py, &e) => Err(e),
-            Err(e) if absorb_validation_err(py, &e, ec) => Ok(None),
-            Err(e) => {
-                let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                ec.push("value_error", msg, &py_preview(raw));
-                Ok(None)
-            }
-        };
+            &preview,
+            ec,
+        );
     }
-    let mut cur = raw.clone();
-    if fp.has_pre_or_wrap_validator
-        && fp
-            .validators
-            .iter()
-            .any(|h| h.kind == ValidatorKind::Before)
+    let mut cur_owned: Option<Bound<'py, PyAny>> = None;
+    if fp
+        .validators
+        .iter()
+        .any(|h| h.kind == ValidatorKind::Before)
     {
-        cur = match run_validator_hooks(
-            py,
+        let preview = py_preview(raw);
+        let Some(next) = run_hooks_collecting(
             ctx.compiled,
             &fp.validators,
             ValidatorKind::Before,
-            cur,
+            raw.clone(),
             model_cls,
-        ) {
-            Ok(v) => v,
-            Err(e) if is_fatal_py_err(py, &e) => return Err(e),
-            Err(e) if absorb_validation_err(py, &e, ec) => return Ok(None),
-            Err(e) => {
-                let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                ec.push("value_error", msg, &py_preview(raw));
-                return Ok(None);
-            }
+            &preview,
+            ec,
+        )?
+        else {
+            return Ok(None);
         };
+        cur_owned = Some(next);
     }
+    let cur = cur_owned.as_ref().unwrap_or(raw);
     let errs_before = ec.error_count();
     let mut validated = if fp.validators.iter().any(|h| h.kind == ValidatorKind::Wrap) {
+        let score_out = Arc::new(WrapScore::new());
         let base = WrapStep::Base {
             compiled: ctx.compiled.clone().unbind(),
-            node_id: Some(fp.node),
-            struct_plan_id: None,
+            target: WrapTarget::Node(fp.node),
             cfg_strict: sp.config.strict,
             strict_override: ctx.strict_override,
             ro_dup_override: ctx.ro_dup_override,
@@ -2516,1035 +3104,45 @@ fn validate_field_py<'py>(
             depth: ctx.depth,
             active_py_ids: ctx.active_py_ids.clone(),
             model_name: sp.name.as_ref().to_owned(),
+            score_out: Arc::clone(&score_out),
         };
-        match run_wrap_validator_hooks(ctx, &fp.validators, cur, model_cls, base) {
-            Ok(v) => v,
-            Err(e) if is_fatal_py_err(py, &e) => return Err(e),
-            Err(e) if absorb_validation_err(py, &e, ec) => return Ok(None),
+        match run_wrap_validator_hooks(ctx, &fp.validators, cur.clone(), model_cls, base) {
+            Ok(v) => {
+                ctx.fields_set_count += score_out.fields_set_count.load(Ordering::Acquire);
+                ctx.floor_exactness(u8_to_exactness(score_out.exactness.load(Ordering::Acquire)));
+                v
+            }
             Err(e) => {
-                let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                ec.push("value_error", msg, &py_preview(raw));
+                let preview = py_preview(raw);
+                handle_hook_err(py, e, &preview, ec)?;
                 return Ok(None);
             }
         }
     } else {
-        let Some(v) = validate_py_value(ctx, fp.node, &cur, sp.config.strict, ec)? else {
+        let Some(v) = validate_py_value(ctx, fp.node, cur, sp.config.strict, ec)? else {
             return Ok(None);
         };
         v
     };
     if ec.error_count() == errs_before
-        && fp.has_validators
         && fp.validators.iter().any(|h| h.kind == ValidatorKind::After)
     {
-        let preview = py_preview(&validated);
-        validated = match run_validator_hooks(
-            py,
+        let v_preview = py_preview(&validated);
+        let Some(after) = run_hooks_collecting(
             ctx.compiled,
             &fp.validators,
             ValidatorKind::After,
             validated,
             model_cls,
-        ) {
-            Ok(v) => v,
-            Err(e) if is_fatal_py_err(py, &e) => return Err(e),
-            Err(e) if absorb_validation_err(py, &e, ec) => return Ok(None),
-            Err(e) => {
-                let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                ec.push("value_error", msg, &preview);
-                return Ok(None);
-            }
+            &v_preview,
+            ec,
+        )?
+        else {
+            return Ok(None);
         };
+        validated = after;
     }
     Ok(Some(validated))
-}
-
-fn follow_py_alias_path<'py>(
-    root: &Bound<'py, PyAny>,
-    rest: &[AliasStep],
-) -> Option<Bound<'py, PyAny>> {
-    let mut cur = root.clone();
-    for step in rest {
-        match step {
-            AliasStep::Key(k) => {
-                let d = cur.cast::<PyDict>().ok()?;
-                cur = d.get_item(k.as_str()).ok()??;
-            }
-            AliasStep::Index(i) => {
-                if let Ok(list) = cur.cast::<PyList>() {
-                    cur = list.get_item(*i).ok()?;
-                } else if let Ok(tup) = cur.cast::<PyTuple>() {
-                    cur = tup.get_item(*i).ok()?;
-                } else {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(cur)
-}
-
-/// Validates a [`CapturedVal`] against `node_id` (used by `CaptureMode`, `TreeTape`, and
-/// `VectorBatch` complex/outlier paths).
-pub fn validate_captured<'py>(
-    ctx: &mut ValCtx<'_, 'py>,
-    node_id: PlanNodeId,
-    val: &CapturedVal,
-    cfg_strict: bool,
-    ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if ctx.depth > MAX_MODEL_DEPTH {
-        return Err(crate::error::SturyLimitError::new_err(
-            "maximum validation nesting depth exceeded",
-        ));
-    }
-    ctx.depth += 1;
-    let res = validate_captured_inner(ctx, node_id, val, cfg_strict, ec);
-    ctx.depth -= 1;
-    res
-}
-
-fn validate_captured_inner<'py>(
-    ctx: &mut ValCtx<'_, 'py>,
-    node_id: PlanNodeId,
-    val: &CapturedVal,
-    cfg_strict: bool,
-    ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let py = ctx.py;
-    let node = ctx.plan.node(node_id).clone();
-    match node {
-        PlanNode::Any => Ok(Some(val.to_py_with_tz(py, ctx.tz_table)?)),
-        PlanNode::None => {
-            if matches!(val, CapturedVal::Null) {
-                Ok(Some(py.None().into_bound(py)))
-            } else {
-                ec.push("none_required", "Input should be None", &val.preview());
-                Ok(None)
-            }
-        }
-        PlanNode::Bool { strict } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            match val {
-                CapturedVal::Bool(b) => Ok(Some(PyBool::new(py, *b).to_owned().into_any())),
-                CapturedVal::Int(n) if !is_strict && (*n == 0 || *n == 1) => {
-                    Ok(Some(PyBool::new(py, *n == 1).to_owned().into_any()))
-                }
-                CapturedVal::Str(s) if !is_strict => match s.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" | "on" | "t" | "y" => {
-                        Ok(Some(PyBool::new(py, true).to_owned().into_any()))
-                    }
-                    "false" | "0" | "no" | "off" | "f" | "n" => {
-                        Ok(Some(PyBool::new(py, false).to_owned().into_any()))
-                    }
-                    _ => {
-                        ec.push(
-                            "bool_type",
-                            "Input should be a valid boolean",
-                            &val.preview(),
-                        );
-                        Ok(None)
-                    }
-                },
-                _ => {
-                    ec.push(
-                        "bool_type",
-                        "Input should be a valid boolean",
-                        &val.preview(),
-                    );
-                    Ok(None)
-                }
-            }
-        }
-        PlanNode::Int {
-            constraints,
-            strict,
-        } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let out = match val {
-                CapturedVal::Int(n) => Some((*n).into_pyobject(py)?.into_any()),
-                CapturedVal::Uint(n) => Some((*n).into_pyobject(py)?.into_any()),
-                CapturedVal::NumText(s) if !s.contains(['.', 'e', 'E']) => {
-                    py.get_type::<PyInt>().call1((s.as_str(),)).ok()
-                }
-                CapturedVal::NumText(s) if !is_strict => s
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(|f| float_to_exact_py_int(py, f)),
-                CapturedVal::Float(f) if !is_strict => float_to_exact_py_int(py, *f),
-                CapturedVal::Bool(b) if !is_strict => {
-                    Some((if *b { 1i64 } else { 0i64 }).into_pyobject(py)?.into_any())
-                }
-                CapturedVal::Str(s) if !is_strict => py.get_type::<PyInt>().call1((s.trim(),)).ok(),
-                _ => None,
-            };
-            let Some(v) = out else {
-                ec.push(
-                    "int_type",
-                    "Input should be a valid integer",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            if constraints.gt.is_some()
-                || constraints.ge.is_some()
-                || constraints.lt.is_some()
-                || constraints.le.is_some()
-                || constraints.multiple_of.is_some()
-            {
-                let f = v.extract::<f64>().unwrap_or_else(|_| {
-                    if v.lt(0).unwrap_or(false) {
-                        f64::NEG_INFINITY
-                    } else {
-                        f64::INFINITY
-                    }
-                });
-                check_num_constraints(&constraints, f, &val.preview(), ec);
-            }
-            Ok(Some(v))
-        }
-        PlanNode::Float {
-            constraints,
-            strict,
-            allow_inf_nan,
-        } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let allow_nonfin = allow_inf_nan.unwrap_or(ctx.active_config().allow_inf_nan);
-            let out = match val {
-                CapturedVal::Float(f) => Some(*f),
-                CapturedVal::Int(n) => Some(*n as f64),
-                CapturedVal::Uint(n) => Some(*n as f64),
-                CapturedVal::NumText(s) => s.parse::<f64>().ok(),
-                CapturedVal::Bool(b) if !is_strict => Some(if *b { 1.0 } else { 0.0 }),
-                CapturedVal::Str(s) if !is_strict => s.trim().parse::<f64>().ok(),
-                _ => None,
-            };
-            let Some(f) = out else {
-                ec.push(
-                    "float_type",
-                    "Input should be a valid number",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            if !f.is_finite() && !allow_nonfin {
-                ec.push(
-                    "finite_number",
-                    "Input should be a finite number",
-                    &val.preview(),
-                );
-                return Ok(None);
-            }
-            check_num_constraints(&constraints, f, &val.preview(), ec);
-            Ok(Some(f.into_pyobject(py)?.into_any()))
-        }
-        PlanNode::Str {
-            constraints,
-            strict,
-        } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let raw = match val {
-                CapturedVal::Str(s) => Some(s.clone()),
-                CapturedVal::Int(n) if !is_strict && ctx.active_config().coerce_numbers_to_str => {
-                    Some(n.to_string())
-                }
-                CapturedVal::Uint(n) if !is_strict && ctx.active_config().coerce_numbers_to_str => {
-                    Some(n.to_string())
-                }
-                CapturedVal::Float(f)
-                    if !is_strict && ctx.active_config().coerce_numbers_to_str =>
-                {
-                    Some(f.to_string())
-                }
-                CapturedVal::NumText(s)
-                    if !is_strict && ctx.active_config().coerce_numbers_to_str =>
-                {
-                    Some(s.clone())
-                }
-                CapturedVal::Bytes(b) if !is_strict => {
-                    std::str::from_utf8(b).ok().map(str::to_owned)
-                }
-                _ => None,
-            };
-            let Some(r) = raw else {
-                ec.push(
-                    "string_type",
-                    "Input should be a valid string",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            let cleaned = check_str_constraints(
-                ctx.plan,
-                &constraints,
-                &r,
-                ctx.active_config().str_strip_whitespace,
-                &mut ctx.scratch,
-                ec,
-            );
-            Ok(Some(PyString::new(py, &cleaned).into_any()))
-        }
-        PlanNode::Bytes {
-            constraints,
-            strict,
-        } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let out = match val {
-                CapturedVal::Bytes(b) => Some(PyBytes::new(py, b)),
-                CapturedVal::Str(s) if !is_strict => Some(PyBytes::new(py, s.as_bytes())),
-                _ => None,
-            };
-            let Some(b) = out else {
-                ec.push(
-                    "bytes_type",
-                    "Input should be a valid bytes",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            check_seq_constraints(&constraints, b.len()?, &val.preview(), ec);
-            Ok(Some(b.into_any()))
-        }
-        PlanNode::Decimal {
-            constraints,
-            max_digits,
-            decimal_places,
-            allow_inf_nan,
-            strict,
-        } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            let allow_nonfin = allow_inf_nan.unwrap_or(ctx.active_config().allow_inf_nan);
-            let txt = match val {
-                CapturedVal::NumText(s) => Some(s.clone()),
-                CapturedVal::Int(n) => Some(n.to_string()),
-                CapturedVal::Uint(n) => Some(n.to_string()),
-                CapturedVal::Float(f) if !is_strict => Some(f.to_string()),
-                CapturedVal::Str(s) if !is_strict => Some(s.trim().to_owned()),
-                _ => None,
-            };
-            let Some(t) = txt else {
-                ec.push(
-                    "decimal_type",
-                    "Input should be a valid decimal",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            let Ok(dec) = decimal_from_text(py, &t) else {
-                ec.push(
-                    "decimal_parsing",
-                    "Input should be a valid decimal",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            check_decimal_constraints(
-                &dec,
-                &constraints,
-                max_digits,
-                decimal_places,
-                allow_nonfin,
-                ec,
-            );
-            Ok(Some(dec))
-        }
-        PlanNode::Date { .. } => match val {
-            CapturedVal::Date32(d) => Ok(Some(date32_to_py(py, *d)?)),
-            CapturedVal::Str(s) => match parse_date_py(py, s) {
-                Ok(d) => Ok(Some(d)),
-                Err(m) => {
-                    ec.push("date_from_datetime_parsing", m, &val.preview());
-                    Ok(None)
-                }
-            },
-            _ => {
-                ec.push("date_type", "Input should be a valid date", &val.preview());
-                Ok(None)
-            }
-        },
-        PlanNode::DateTime { .. } => match val {
-            CapturedVal::Timestamp64 { ticks, tz_id, unit } => {
-                let tz_name = ctx.tz_table.and_then(|t| t.resolve(*tz_id));
-                Ok(Some(ts64_to_py(py, *ticks, *tz_id, *unit, tz_name)?))
-            }
-            CapturedVal::Str(s) => match parse_datetime_py(py, s) {
-                Ok(d) => Ok(Some(d)),
-                Err(m) => {
-                    ec.push("datetime_from_date_parsing", m, &val.preview());
-                    Ok(None)
-                }
-            },
-            _ => {
-                ec.push(
-                    "datetime_type",
-                    "Input should be a valid datetime",
-                    &val.preview(),
-                );
-                Ok(None)
-            }
-        },
-        PlanNode::Time { .. } => match val {
-            CapturedVal::Str(s) => match parse_time_py(py, s) {
-                Ok(t) => Ok(Some(t)),
-                Err(m) => {
-                    ec.push("time_parsing", m, &val.preview());
-                    Ok(None)
-                }
-            },
-            _ => {
-                ec.push("time_type", "Input should be a valid time", &val.preview());
-                Ok(None)
-            }
-        },
-        PlanNode::TimeDelta { strict } => {
-            let is_strict = ctx.is_strict(strict, cfg_strict);
-            match val {
-                CapturedVal::Str(s) => match parse_timedelta_str(py, s) {
-                    Ok(td) => Ok(Some(td)),
-                    Err(m) => {
-                        ec.push("time_delta_parsing", m, &val.preview());
-                        Ok(None)
-                    }
-                },
-                CapturedVal::Int(n) if !is_strict => {
-                    let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-                    match dt.getattr("timedelta")?.call1((0, *n)) {
-                        Ok(td) => Ok(Some(td)),
-                        Err(_) => {
-                            ec.push(
-                                "time_delta_parsing",
-                                "Input should be a valid duration",
-                                &val.preview(),
-                            );
-                            Ok(None)
-                        }
-                    }
-                }
-                CapturedVal::Uint(n) if !is_strict => {
-                    let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-                    match dt.getattr("timedelta")?.call1((0, *n)) {
-                        Ok(td) => Ok(Some(td)),
-                        Err(_) => {
-                            ec.push(
-                                "time_delta_parsing",
-                                "Input should be a valid duration",
-                                &val.preview(),
-                            );
-                            Ok(None)
-                        }
-                    }
-                }
-                CapturedVal::Float(f) if !is_strict => {
-                    let td = if f.is_finite() {
-                        let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-                        dt.getattr("timedelta")?.call1((0, *f)).ok()
-                    } else {
-                        None
-                    };
-                    match td {
-                        Some(td) => Ok(Some(td)),
-                        None => {
-                            ec.push(
-                                "time_delta_parsing",
-                                "Input should be a valid duration",
-                                &val.preview(),
-                            );
-                            Ok(None)
-                        }
-                    }
-                }
-                CapturedVal::NumText(s) if !is_strict => {
-                    let td = match s.parse::<f64>().ok().filter(|f| f.is_finite()) {
-                        Some(f) => {
-                            let dt = cached_import(py, &DATETIME_MOD, "datetime", None)?;
-                            dt.getattr("timedelta")?.call1((0, f)).ok()
-                        }
-                        None => None,
-                    };
-                    match td {
-                        Some(td) => Ok(Some(td)),
-                        None => {
-                            ec.push(
-                                "time_delta_parsing",
-                                "Input should be a valid duration",
-                                &val.preview(),
-                            );
-                            Ok(None)
-                        }
-                    }
-                }
-                _ => {
-                    ec.push(
-                        "time_delta_type",
-                        "Input should be a valid timedelta",
-                        &val.preview(),
-                    );
-                    Ok(None)
-                }
-            }
-        }
-        PlanNode::Uuid { .. } => match val {
-            CapturedVal::Str(s) => match parse_uuid_py(py, s) {
-                Ok(u) => Ok(Some(u)),
-                Err(m) => {
-                    ec.push("uuid_parsing", m, &val.preview());
-                    Ok(None)
-                }
-            },
-            _ => {
-                ec.push("uuid_type", "Input should be a valid UUID", &val.preview());
-                Ok(None)
-            }
-        },
-        PlanNode::Path { .. } => match val {
-            CapturedVal::Str(s) => match parse_path_py(py, s) {
-                Ok(p) => Ok(Some(p)),
-                Err(m) => {
-                    ec.push("path_type", m, &val.preview());
-                    Ok(None)
-                }
-            },
-            _ => {
-                ec.push("path_type", "Input should be a valid path", &val.preview());
-                Ok(None)
-            }
-        },
-        PlanNode::Literal(values) => {
-            for lv in values.iter() {
-                if captured_matches_literal(val, lv) {
-                    return Ok(Some(val.to_py(py)?));
-                }
-            }
-            ec.push(
-                "literal_error",
-                "Input does not match allowed literal values",
-                &val.preview(),
-            );
-            Ok(None)
-        }
-        PlanNode::Enum { enum_id, .. } => {
-            let py_v = val.to_py_with_tz(py, ctx.tz_table)?;
-            let Some(enum_cls) = ctx.compiled.get().enum_class(py, enum_id) else {
-                ec.push("enum", "Missing enum class", &val.preview());
-                return Ok(None);
-            };
-            match enum_cls.bind(py).call1((py_v,)) {
-                Ok(v) => Ok(Some(v)),
-                Err(_) => {
-                    ec.push(
-                        "enum",
-                        "Input should be a valid enum member",
-                        &val.preview(),
-                    );
-                    Ok(None)
-                }
-            }
-        }
-        PlanNode::List { item, constraints } => {
-            let CapturedVal::Array(items) = val else {
-                ec.push("list_type", "Input should be a valid list", &val.preview());
-                return Ok(None);
-            };
-            let out = PyList::empty(py);
-            for (i, el) in items.iter().enumerate() {
-                ec.push_index(i);
-                if let Some(v) = validate_captured(ctx, item, el, cfg_strict, ec)? {
-                    out.append(v)?;
-                }
-                ec.pop();
-            }
-            check_seq_constraints(&constraints, items.len(), &val.preview(), ec);
-            Ok(Some(out.into_any()))
-        }
-        PlanNode::Set { item, constraints } => {
-            let CapturedVal::Array(items) = val else {
-                ec.push("set_type", "Input should be a valid set", &val.preview());
-                return Ok(None);
-            };
-            let out = PySet::empty(py)?;
-            for (i, el) in items.iter().enumerate() {
-                ec.push_index(i);
-                if let Some(v) = validate_captured(ctx, item, el, cfg_strict, ec)? {
-                    out.add(v)?;
-                }
-                ec.pop();
-            }
-            check_seq_constraints(&constraints, out.len(), &val.preview(), ec);
-            Ok(Some(out.into_any()))
-        }
-        PlanNode::FrozenSet { item, constraints } => {
-            let CapturedVal::Array(items) = val else {
-                ec.push(
-                    "frozen_set_type",
-                    "Input should be a valid frozenset",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            let mut elems = Vec::with_capacity(items.len());
-            for (i, el) in items.iter().enumerate() {
-                ec.push_index(i);
-                if let Some(v) = validate_captured(ctx, item, el, cfg_strict, ec)? {
-                    elems.push(v);
-                }
-                ec.pop();
-            }
-            let out = PyFrozenSet::new(py, &elems)?;
-            check_seq_constraints(&constraints, out.len(), &val.preview(), ec);
-            Ok(Some(out.into_any()))
-        }
-        PlanNode::Tuple {
-            items,
-            variadic,
-            constraints,
-        } => {
-            let CapturedVal::Array(elems) = val else {
-                ec.push(
-                    "tuple_type",
-                    "Input should be a valid tuple",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            let mut out = Vec::with_capacity(elems.len());
-            if variadic {
-                let elem_node = items.first().copied().unwrap_or(0);
-                for (i, el) in elems.iter().enumerate() {
-                    ec.push_index(i);
-                    if let Some(v) = validate_captured(ctx, elem_node, el, cfg_strict, ec)? {
-                        out.push(v);
-                    }
-                    ec.pop();
-                }
-                check_seq_constraints(&constraints, elems.len(), &val.preview(), ec);
-            } else {
-                if elems.len() != items.len() {
-                    ec.push(
-                        "tuple_length",
-                        format!(
-                            "Tuple should have {} items, got {}",
-                            items.len(),
-                            elems.len()
-                        ),
-                        &val.preview(),
-                    );
-                }
-                for (i, &arm) in items.iter().enumerate() {
-                    if let Some(el) = elems.get(i) {
-                        ec.push_index(i);
-                        if let Some(v) = validate_captured(ctx, arm, el, cfg_strict, ec)? {
-                            out.push(v);
-                        }
-                        ec.pop();
-                    }
-                }
-            }
-            Ok(Some(PyTuple::new(py, &out)?.into_any()))
-        }
-        PlanNode::Dict {
-            key,
-            value,
-            constraints,
-        } => {
-            let CapturedVal::Object(entries) = val else {
-                ec.push(
-                    "dict_type",
-                    "Input should be a valid dictionary",
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            let dup_mode = ctx.container_dup_mode();
-            type ResolvedDictEntry<'a, 'b> = (
-                &'a str,
-                Option<(Bound<'b, PyAny>, Bound<'b, PyAny>)>,
-                Option<ErrorCollector>,
-            );
-            let mut key_index: HashMap<&str, usize> = HashMap::new();
-            let mut resolved: Vec<ResolvedDictEntry<'_, 'py>> = Vec::new();
-            for (k, v) in entries {
-                if let Some(&existing_idx) = key_index.get(k.as_str()) {
-                    match dup_mode {
-                        DuplicateMode::First => continue,
-                        DuplicateMode::Refuse => {
-                            ec.push_field(k);
-                            ec.push("duplicate_key", format!("Duplicate key '{k}'"), k);
-                            ec.pop();
-                            continue;
-                        }
-                        DuplicateMode::Last => {
-                            let mut local_ec = ErrorCollector::new();
-                            let kv = validate_captured(
-                                ctx,
-                                key,
-                                &CapturedVal::Str(k.clone()),
-                                cfg_strict,
-                                &mut local_ec,
-                            )?;
-                            let vv = validate_captured(ctx, value, v, cfg_strict, &mut local_ec)?;
-                            let pair = match (kv, vv) {
-                                (Some(ko), Some(vo)) if local_ec.is_empty() => Some((ko, vo)),
-                                _ => None,
-                            };
-                            resolved[existing_idx] =
-                                (k.as_str(), pair, (!local_ec.is_empty()).then_some(local_ec));
-                            continue;
-                        }
-                    }
-                }
-                let mut local_ec = ErrorCollector::new();
-                let kv = validate_captured(
-                    ctx,
-                    key,
-                    &CapturedVal::Str(k.clone()),
-                    cfg_strict,
-                    &mut local_ec,
-                )?;
-                let vv = validate_captured(ctx, value, v, cfg_strict, &mut local_ec)?;
-                let pair = match (kv, vv) {
-                    (Some(ko), Some(vo)) if local_ec.is_empty() => Some((ko, vo)),
-                    _ => None,
-                };
-                let idx = resolved.len();
-                resolved.push((k.as_str(), pair, (!local_ec.is_empty()).then_some(local_ec)));
-                key_index.insert(k.as_str(), idx);
-            }
-            let out = PyDict::new(py);
-            for (k, pair, err_opt) in resolved {
-                if let Some(e) = err_opt {
-                    ec.push_field(k);
-                    ec.extend_prefixed(e);
-                    ec.pop();
-                }
-                if let Some((ko, vo)) = pair {
-                    out.set_item(ko, vo)?;
-                }
-            }
-            check_seq_constraints(&constraints, out.len(), &val.preview(), ec);
-            Ok(Some(out.into_any()))
-        }
-        PlanNode::Union(arms) => {
-            let prev_strict = ctx.strict_override;
-            let eff_strict = prev_strict.unwrap_or(cfg_strict);
-            ctx.strict_override = Some(true);
-            for &arm in arms.iter() {
-                let mut arm_ec = ErrorCollector::new();
-                if let Some(v) = validate_captured(ctx, arm, val, cfg_strict, &mut arm_ec)?
-                    && arm_ec.is_empty()
-                {
-                    ctx.strict_override = prev_strict;
-                    return Ok(Some(v));
-                }
-            }
-            if !eff_strict {
-                ctx.strict_override = prev_strict;
-                for &arm in arms.iter() {
-                    let mut arm_ec = ErrorCollector::new();
-                    if let Some(v) = validate_captured(ctx, arm, val, false, &mut arm_ec)?
-                        && arm_ec.is_empty()
-                    {
-                        ctx.strict_override = prev_strict;
-                        return Ok(Some(v));
-                    }
-                }
-            }
-            ctx.strict_override = prev_strict;
-            ec.push(
-                "union_tag_invalid",
-                "Input did not match any union variant",
-                &val.preview(),
-            );
-            Ok(None)
-        }
-        PlanNode::DiscriminatedUnion {
-            discriminator,
-            variants,
-        } => {
-            let CapturedVal::Object(entries) = val else {
-                ec.push(
-                    "union_tag_not_found",
-                    format!("Unable to extract discriminator '{discriminator}'"),
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            let dup_mode = ctx.container_dup_mode();
-            let tag_entry = match dup_mode {
-                DuplicateMode::Last => entries
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == discriminator.as_ref()),
-                DuplicateMode::First => entries.iter().find(|(k, _)| k == discriminator.as_ref()),
-                DuplicateMode::Refuse => {
-                    let mut found: Option<&(String, CapturedVal)> = None;
-                    for e in entries.iter() {
-                        if e.0 == discriminator.as_ref() {
-                            if found.is_some() {
-                                ec.push_field(discriminator.as_ref());
-                                ec.push(
-                                    "duplicate_key",
-                                    format!("Duplicate key '{discriminator}'"),
-                                    discriminator.as_ref(),
-                                );
-                                ec.pop();
-                                return Ok(None);
-                            }
-                            found = Some(e);
-                        }
-                    }
-                    found
-                }
-            };
-            let tag = tag_entry.and_then(|(_, v)| match v {
-                CapturedVal::Str(s) => Some(s.clone()),
-                CapturedVal::Int(n) => Some(n.to_string()),
-                CapturedVal::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
-                _ => None,
-            });
-            let Some(tag_s) = tag else {
-                ec.push(
-                    "union_tag_not_found",
-                    format!("Unable to extract discriminator '{discriminator}'"),
-                    &val.preview(),
-                );
-                return Ok(None);
-            };
-            for (k, arm) in variants.iter() {
-                if k.as_ref() == tag_s {
-                    return validate_captured(ctx, *arm, val, cfg_strict, ec);
-                }
-            }
-            ec.push(
-                "union_tag_invalid",
-                format!("Input tag '{tag_s}' does not match any discriminated union variant"),
-                &val.preview(),
-            );
-            Ok(None)
-        }
-        PlanNode::Struct(sid) => {
-            let sp = ctx.plan.struct_plan(sid).clone();
-            validate_struct_captured(ctx, sid, &sp, val, ec)
-        }
-    }
-}
-
-/// Validates a [`CapturedVal::Object`] against a [`StructPlan`], honoring `duplicate_keys`,
-/// `extra`, `AliasChoices` `best_priority`, `AliasPath`, and deferred `"last"` validation.
-fn validate_struct_captured<'py>(
-    ctx: &mut ValCtx<'_, 'py>,
-    sid: StructPlanId,
-    sp: &StructPlan,
-    val: &CapturedVal,
-    ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let py = ctx.py;
-    let model_cls = sp
-        .class_id
-        .and_then(|cid| ctx.compiled.get().model_class(py, cid));
-    let model_cls_b = model_cls.as_ref().map(|c| c.bind(py));
-
-    if sp.has_pre_or_wrap_model_validator {
-        let py_v = val.to_py_with_tz(py, ctx.tz_table)?;
-        return validate_struct_py(ctx, sid, sp, &py_v, ec);
-    }
-
-    let CapturedVal::Object(entries) = val else {
-        ec.push(
-            "model_type",
-            format!("Input should be a valid object for {}", sp.name),
-            &val.preview(),
-        );
-        return Ok(None);
-    };
-
-    let nfields = sp.fields.len();
-    let mut pending_vals: Vec<Option<&CapturedVal>> = vec![None; nfields];
-    let mut best_prio: Vec<u8> = vec![u8::MAX; nfields];
-    let mut fields_set_lo = 0u64;
-    let mut fields_set_ovf: Option<Vec<u64>> = None;
-    let eff_dup = ctx.effective_dup_mode(sp.config.duplicate_keys);
-    let mut all_keys_seen: Option<HashSet<Box<str>>> =
-        (eff_dup == DuplicateMode::Refuse).then(HashSet::new);
-    let mut extra_dict: Option<Bound<'py, PyDict>> = None;
-    let kt = ctx.plan.key_table(sp.key_table_id);
-    let prev_active_struct = ctx.active_struct;
-    ctx.active_struct = Some(sid);
-
-    let mut slots: Vec<Option<Py<PyAny>>> = (0..nfields).map(|_| None).collect();
-    let body_res = (|| -> PyResult<()> {
-        for (k, v) in entries {
-            if let Some(all_seen) = all_keys_seen.as_mut()
-                && !all_seen.insert(k.as_str().into())
-            {
-                let loc_name = kt
-                    .lookup(k.as_bytes())
-                    .filter(|km| km.has_direct_field())
-                    .map(|km| sp.fields[km.field_idx as usize].name.as_ref().to_owned())
-                    .unwrap_or_else(|| k.clone());
-                ec.push_field(&loc_name);
-                ec.push("duplicate_key", format!("Duplicate key '{k}'"), k);
-                ec.pop();
-                continue;
-            }
-            if let Some(km) = kt.lookup(k.as_bytes()) {
-                if km.has_direct_field() {
-                    let fi = km.field_idx as usize;
-                    let accept = match eff_dup {
-                        DuplicateMode::Last => km.priority <= best_prio[fi],
-                        DuplicateMode::First => {
-                            best_prio[fi] == u8::MAX || km.priority < best_prio[fi]
-                        }
-                        DuplicateMode::Refuse => {
-                            if best_prio[fi] != u8::MAX && km.priority == best_prio[fi] {
-                                ec.push_field(&sp.fields[fi].name);
-                                ec.push("duplicate_key", format!("Duplicate key '{k}'"), k);
-                                ec.pop();
-                                false
-                            } else {
-                                km.priority <= best_prio[fi]
-                            }
-                        }
-                    };
-                    if accept {
-                        pending_vals[fi] = Some(v);
-                        best_prio[fi] = km.priority;
-                        set_bit(&mut fields_set_lo, &mut fields_set_ovf, fi);
-                    }
-                }
-                if km.is_alias_path_prefix {
-                    let grp = &sp.alias_groups[km.alias_group_idx as usize];
-                    for tgt in grp.targets.iter() {
-                        let extracted = match v.follow_alias_path(&tgt.rest, eff_dup) {
-                            Ok(Some(ex)) => ex,
-                            Ok(None) => continue,
-                            Err(dup_k) => {
-                                ec.push_field(&sp.fields[tgt.field_idx as usize].name);
-                                ec.push(
-                                    "duplicate_key",
-                                    format!("Duplicate key '{dup_k}'"),
-                                    &dup_k,
-                                );
-                                ec.pop();
-                                continue;
-                            }
-                        };
-                        let fi = tgt.field_idx as usize;
-                        let accept = match eff_dup {
-                            DuplicateMode::Last => {
-                                best_prio[fi] == u8::MAX || tgt.priority <= best_prio[fi]
-                            }
-                            DuplicateMode::First => {
-                                best_prio[fi] == u8::MAX || tgt.priority < best_prio[fi]
-                            }
-                            DuplicateMode::Refuse => {
-                                if best_prio[fi] != u8::MAX && tgt.priority == best_prio[fi] {
-                                    ec.push_field(&sp.fields[fi].name);
-                                    ec.push("duplicate_key", format!("Duplicate key '{k}'"), k);
-                                    ec.pop();
-                                    false
-                                } else {
-                                    best_prio[fi] == u8::MAX || tgt.priority <= best_prio[fi]
-                                }
-                            }
-                        };
-                        if accept {
-                            pending_vals[fi] = Some(extracted);
-                            best_prio[fi] = tgt.priority;
-                            set_bit(&mut fields_set_lo, &mut fields_set_ovf, fi);
-                        }
-                    }
-                }
-            } else {
-                match sp.config.extra {
-                    ExtraMode::Ignore => {}
-                    ExtraMode::Forbid => {
-                        ec.push_field(k);
-                        ec.push(
-                            "extra_forbidden",
-                            "Extra inputs are not permitted",
-                            &v.preview(),
-                        );
-                        ec.pop();
-                    }
-                    ExtraMode::Allow => {
-                        let ed = extra_dict.get_or_insert_with(|| PyDict::new(py));
-                        if eff_dup != DuplicateMode::First || !ed.contains(k.as_str())? {
-                            ed.set_item(k.as_str(), v.to_py_with_tz(py, ctx.tz_table)?)?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Validate winning field values ONCE at object close (deferred `"last"` validator & error semantics).
-        for (fi, pv_opt) in pending_vals.into_iter().enumerate() {
-            let Some(pv) = pv_opt else {
-                continue;
-            };
-            let fp = &sp.fields[fi];
-            ec.push_field(&fp.name);
-            let errs_before = ec.error_count();
-            let validated = if fp.has_pre_or_wrap_validator {
-                let py_v = pv.to_py_with_tz(py, ctx.tz_table)?;
-                validate_field_py(ctx, sp, fp, &py_v, model_cls_b, ec)?
-            } else if let Some(v) = validate_captured(ctx, fp.node, pv, sp.config.strict, ec)? {
-                if fp.has_validators && ec.error_count() == errs_before {
-                    match run_validator_hooks(
-                        py,
-                        ctx.compiled,
-                        &fp.validators,
-                        ValidatorKind::After,
-                        v,
-                        model_cls_b,
-                    ) {
-                        Ok(after_v) => Some(after_v),
-                        Err(e) if is_fatal_py_err(py, &e) => return Err(e),
-                        Err(e) if absorb_validation_err(py, &e, ec) => None,
-                        Err(e) => {
-                            let msg = e.value(py).str().map(|s| s.to_string()).unwrap_or_default();
-                            ec.push("value_error", msg, &pv.preview());
-                            None
-                        }
-                    }
-                } else {
-                    Some(v)
-                }
-            } else {
-                None
-            };
-            if let Some(vo) = validated {
-                slots[fi] = Some(vo.unbind());
-            }
-            ec.pop();
-        }
-        Ok(())
-    })();
-    ctx.active_struct = prev_active_struct;
-    body_res?;
-
-    fill_struct_defaults(
-        ctx,
-        sp,
-        &mut slots,
-        Some((fields_set_lo, fields_set_ovf.as_deref())),
-        ec,
-    )?;
-    if !ec.is_empty() {
-        return Ok(None);
-    }
-    let finalized_slots: Vec<Py<PyAny>> = slots
-        .into_iter()
-        .map(|o| o.unwrap_or_else(|| py.None()))
-        .collect();
-    instantiate_struct(
-        ctx,
-        sp,
-        finalized_slots,
-        fields_set_lo,
-        fields_set_ovf,
-        extra_dict.map(Bound::unbind),
-        ec,
-    )
 }
 
 #[inline]
@@ -3562,55 +3160,193 @@ pub fn set_bit(lo: &mut u64, ovf: &mut Option<Vec<u64>>, idx: usize) {
     }
 }
 
-fn py_matches_literal(obj: &Bound<'_, PyAny>, lv: &LiteralValue) -> bool {
-    match lv {
-        LiteralValue::Null => obj.is_none(),
-        LiteralValue::Bool(b) => obj.cast::<PyBool>().is_ok_and(|x| x.is_true() == *b),
-        LiteralValue::Int(i) => {
-            !obj.is_instance_of::<PyBool>() && obj.extract::<i64>().is_ok_and(|x| x == *i)
+#[cfg(test)]
+mod tests {
+    use super::CapturedVal;
+
+    #[test]
+    fn captured_val_iterative_drop_handles_deep_nesting() {
+        let mut arr = CapturedVal::Int(1);
+        for _ in 0..100_000 {
+            arr = CapturedVal::Array(vec![arr]);
         }
-        LiteralValue::Str(s) => obj
-            .cast::<PyString>()
-            .ok()
-            .and_then(|x| x.to_cow().ok())
-            .is_some_and(|c| c.as_ref() == s.as_str()),
-        LiteralValue::Bytes(b) => obj
-            .cast::<PyBytes>()
-            .is_ok_and(|x| x.as_bytes() == b.as_slice()),
-    }
-}
+        drop(arr);
 
-fn captured_matches_literal(val: &CapturedVal, lv: &LiteralValue) -> bool {
-    match (val, lv) {
-        (CapturedVal::Null, LiteralValue::Null) => true,
-        (CapturedVal::Bool(a), LiteralValue::Bool(b)) => a == b,
-        (CapturedVal::Int(a), LiteralValue::Int(b)) => a == b,
-        (CapturedVal::Uint(a), LiteralValue::Int(b)) => *b >= 0 && *a == *b as u64,
-        (CapturedVal::Str(a), LiteralValue::Str(b)) => a == b,
-        (CapturedVal::Bytes(a), LiteralValue::Bytes(b)) => a == b,
-        _ => false,
+        let mut obj = CapturedVal::Str(String::from("leaf"));
+        for _ in 0..100_000 {
+            obj = CapturedVal::Object(vec![(String::from("k"), obj)]);
+        }
+        drop(obj);
     }
-}
 
-fn try_py_seq<'py>(obj: &Bound<'py, PyAny>) -> Option<Vec<Bound<'py, PyAny>>> {
-    if let Ok(list) = obj.cast::<PyList>() {
-        return Some(list.iter().collect());
+    fn assert_captured_eq(lhs: &CapturedVal, rhs: &CapturedVal) {
+        let mut stack = vec![(lhs, rhs)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (CapturedVal::Null, CapturedVal::Null) => {}
+                (CapturedVal::Bool(x), CapturedVal::Bool(y)) => assert_eq!(x, y),
+                (CapturedVal::Int(x), CapturedVal::Int(y)) => assert_eq!(x, y),
+                (CapturedVal::Uint(x), CapturedVal::Uint(y)) => assert_eq!(x, y),
+                (CapturedVal::Float(x), CapturedVal::Float(y)) => {
+                    assert_eq!(x.to_bits(), y.to_bits());
+                }
+                (CapturedVal::NumText(x), CapturedVal::NumText(y)) => assert_eq!(x, y),
+                (CapturedVal::Str(x), CapturedVal::Str(y)) => assert_eq!(x, y),
+                (CapturedVal::Bytes(x), CapturedVal::Bytes(y)) => assert_eq!(x, y),
+                (CapturedVal::Date32(x), CapturedVal::Date32(y)) => assert_eq!(x, y),
+                (
+                    CapturedVal::Timestamp64 {
+                        ticks: t1,
+                        tz_id: z1,
+                        unit: u1,
+                    },
+                    CapturedVal::Timestamp64 {
+                        ticks: t2,
+                        tz_id: z2,
+                        unit: u2,
+                    },
+                ) => {
+                    assert_eq!((t1, z1, u1), (t2, z2, u2));
+                }
+                (CapturedVal::Array(xs), CapturedVal::Array(ys)) => {
+                    assert_eq!(xs.len(), ys.len());
+                    for (x, y) in xs.iter().zip(ys.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                (CapturedVal::Object(xs), CapturedVal::Object(ys)) => {
+                    assert_eq!(xs.len(), ys.len());
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()).rev() {
+                        assert_eq!(kx, ky);
+                        stack.push((vx, vy));
+                    }
+                }
+                _ => panic!("mismatched CapturedVal variants: {a:?} != {b:?}"),
+            }
+        }
     }
-    if let Ok(tup) = obj.cast::<PyTuple>() {
-        return Some(tup.iter().collect());
-    }
-    None
-}
 
-fn try_py_seq_or_set<'py>(obj: &Bound<'py, PyAny>) -> Option<Vec<Bound<'py, PyAny>>> {
-    if let Some(s) = try_py_seq(obj) {
-        return Some(s);
+    #[test]
+    fn captured_val_iterative_clone_handles_deep_nesting() {
+        // Empty containers at root.
+        let empty_arr = CapturedVal::Array(Vec::new());
+        assert_captured_eq(&empty_arr, &empty_arr.clone());
+        let empty_obj = CapturedVal::Object(Vec::new());
+        assert_captured_eq(&empty_obj, &empty_obj.clone());
+
+        // All leaf variants at root.
+        let all_leaves = vec![
+            CapturedVal::Null,
+            CapturedVal::Bool(false),
+            CapturedVal::Bool(true),
+            CapturedVal::Int(-42),
+            CapturedVal::Uint(u64::MAX),
+            CapturedVal::Float(3.25),
+            CapturedVal::Float(-0.0),
+            CapturedVal::Float(f64::NAN),
+            CapturedVal::NumText(String::from("123456789012345678901234567890.5")),
+            CapturedVal::Str(String::from("hello")),
+            CapturedVal::Bytes(vec![0, 1, 2, 255]),
+            CapturedVal::Date32(19_723),
+            CapturedVal::Timestamp64 {
+                ticks: 1_700_000_000_123_456_789,
+                tz_id: 2,
+                unit: 3,
+            },
+        ];
+        for leaf in &all_leaves {
+            assert_captured_eq(leaf, &leaf.clone());
+        }
+
+        // Alternating Array/Object tree with nested empty containers, multiple sibling containers,
+        // duplicate keys preserving order, and every leaf variant.
+        let mixed = CapturedVal::Object(vec![
+            (String::from("empty_arr"), CapturedVal::Array(Vec::new())),
+            (String::from("empty_obj"), CapturedVal::Object(Vec::new())),
+            (
+                String::from("siblings"),
+                CapturedVal::Array(vec![
+                    CapturedVal::Array(Vec::new()),
+                    CapturedVal::Object(vec![
+                        (String::from("dup"), CapturedVal::Int(1)),
+                        (String::from("dup"), CapturedVal::Uint(2)),
+                        (
+                            String::from("nested"),
+                            CapturedVal::Array(vec![
+                                CapturedVal::Object(Vec::new()),
+                                CapturedVal::Object(vec![
+                                    (String::from("n"), CapturedVal::Null),
+                                    (String::from("b"), CapturedVal::Bool(true)),
+                                    (String::from("f"), CapturedVal::Float(2.5)),
+                                    (
+                                        String::from("num"),
+                                        CapturedVal::NumText(String::from("9e99")),
+                                    ),
+                                    (String::from("raw"), CapturedVal::Bytes(vec![7, 8, 9])),
+                                    (String::from("d"), CapturedVal::Date32(-5)),
+                                    (
+                                        String::from("ts"),
+                                        CapturedVal::Timestamp64 {
+                                            ticks: 99,
+                                            tz_id: 1,
+                                            unit: 2,
+                                        },
+                                    ),
+                                ]),
+                            ]),
+                        ),
+                    ]),
+                    CapturedVal::Array(vec![
+                        CapturedVal::Str(String::from("a")),
+                        CapturedVal::Object(vec![(
+                            String::from("inner"),
+                            CapturedVal::Array(vec![CapturedVal::Bool(false)]),
+                        )]),
+                    ]),
+                ]),
+            ),
+            (String::from("leaves"), CapturedVal::Array(all_leaves)),
+        ]);
+        assert_captured_eq(&mixed, &mixed.clone());
+
+        let mut arr = CapturedVal::Int(42);
+        for _ in 0..100_000 {
+            arr = CapturedVal::Array(vec![arr]);
+        }
+        let cloned_arr = arr.clone();
+        let mut cur = &cloned_arr;
+        for _ in 0..100_000 {
+            let CapturedVal::Array(items) = cur else {
+                panic!("expected nested array");
+            };
+            assert_eq!(items.len(), 1);
+            cur = &items[0];
+        }
+        assert!(matches!(cur, CapturedVal::Int(42)));
+        drop(cloned_arr);
+        drop(arr);
+
+        let mut obj = CapturedVal::Str(String::from("leaf"));
+        for i in 0..100_000 {
+            obj = CapturedVal::Object(vec![
+                (String::from("a"), CapturedVal::Int(i)),
+                (String::from("k"), obj),
+            ]);
+        }
+        let cloned_obj = obj.clone();
+        let mut cur = &cloned_obj;
+        for i in (0..100_000).rev() {
+            let CapturedVal::Object(entries) = cur else {
+                panic!("expected nested object");
+            };
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].0, "a");
+            assert!(matches!(entries[0].1, CapturedVal::Int(v) if v == i));
+            assert_eq!(entries[1].0, "k");
+            cur = &entries[1].1;
+        }
+        assert!(matches!(cur, CapturedVal::Str(s) if s == "leaf"));
+        drop(cloned_obj);
+        drop(obj);
     }
-    if let Ok(set) = obj.cast::<PySet>() {
-        return Some(set.iter().collect());
-    }
-    if let Ok(fset) = obj.cast::<PyFrozenSet>() {
-        return Some(fset.iter().collect());
-    }
-    None
 }

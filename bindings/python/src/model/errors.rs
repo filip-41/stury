@@ -17,6 +17,15 @@ const MAX_INPUT_PREVIEW_BYTES: usize = 128;
 
 static MODEL_VALIDATION_ERROR_CLS: PyOnceLock<Py<PyType>> = PyOnceLock::new();
 
+/// Returns the cached `stury._errors.SturyValidationError` Python exception type.
+pub(super) fn validation_error_cls(py: Python<'_>) -> PyResult<&'static Py<PyType>> {
+    MODEL_VALIDATION_ERROR_CLS.get_or_try_init(py, || -> PyResult<Py<PyType>> {
+        let mod_obj = py.import("stury._errors")?;
+        let cls = mod_obj.getattr("SturyValidationError")?;
+        Ok(cls.cast::<PyType>()?.clone().unbind())
+    })
+}
+
 /// One segment in a validation error location path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocSegment {
@@ -141,15 +150,7 @@ impl ErrorCollector {
         msg: impl Into<String>,
         input: &str,
     ) {
-        self.total_count += 1;
-        if self.errors.len() < MAX_ERRORS {
-            self.errors.push(ModelErrorEntry {
-                loc,
-                err_type: Cow::Borrowed(err_type),
-                msg: msg.into(),
-                input: truncate_preview(input),
-            });
-        }
+        self.push_owned_at(loc, Cow::Borrowed(err_type), msg, input);
     }
 
     pub fn push_owned_at(
@@ -211,12 +212,7 @@ impl ErrorCollector {
             summary.push_str(&format!("\n  ... and {} more", count - 5));
         }
 
-        let cls_res = MODEL_VALIDATION_ERROR_CLS.get_or_try_init(py, || -> PyResult<Py<PyType>> {
-            let mod_obj = py.import("stury._errors")?;
-            let cls = mod_obj.getattr("SturyValidationError")?;
-            Ok(cls.cast::<PyType>()?.clone().unbind())
-        });
-        let Ok(cls) = cls_res else {
+        let Ok(cls) = validation_error_cls(py) else {
             return SturySchemaError::new_err(summary);
         };
         let list = PyList::empty(py);

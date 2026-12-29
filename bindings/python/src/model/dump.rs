@@ -11,8 +11,10 @@
 //!   explicitly returns `SturyTypeError`.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use pyo3::prelude::*;
+use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
@@ -26,8 +28,10 @@ use stury::model::write::WriteOptions;
 use super::hooks::{_CompiledModel, _ModelBase};
 use super::plan::StructPlan;
 use super::spec::{SerializerKind, WhenUsed};
-use super::validators::cached_import;
-use crate::convert::parse_format;
+use super::validators::MAX_MODEL_DEPTH;
+use crate::convert::{
+    DATETIME_MOD, DECIMAL_CLS, ENUM_CLS, PURE_PATH_CLS, UUID_CLS, cached_import, parse_format,
+};
 use crate::error::{SturyError, SturyTypeError, SturyUnsupportedError};
 
 /// Options controlling `model_dump` / `model_dump_bytes` / `model_dump_json`.
@@ -38,7 +42,7 @@ pub struct DumpOptions {
     pub exclude_none: bool,
     pub exclude_defaults: bool,
     pub json_mode: bool,
-    pub skip_wrap: bool,
+    skip_wrap: bool,
     pub compact: bool,
     pub allow_inf_nan: bool,
     pub include: Option<HashSet<String>>,
@@ -63,12 +67,57 @@ impl DumpOptions {
     }
 }
 
-static DATETIME_MOD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static DECIMAL_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static UUID_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static PURE_PATH_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static ENUM_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static IDENTITY_FN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+struct DefaultDumpState {
+    obj: Py<PyAny>,
+    opts: DumpOptions,
+    depth: usize,
+    active: HashSet<usize>,
+}
+
+#[pyclass(frozen, module = "stury")]
+struct _DefaultDumpHandler {
+    state: Mutex<Option<Arc<DefaultDumpState>>>,
+}
+
+#[pymethods]
+impl _DefaultDumpHandler {
+    fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let state = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| SturyError::new_err("default dump handler has been cleared"))?;
+        if state.depth > MAX_MODEL_DEPTH {
+            return Err(SturyError::new_err("max serialization depth exceeded"));
+        }
+        let mut active = state.active.clone();
+        Ok(dump_model_to_py_body(
+            py,
+            state.obj.bind(py),
+            &state.opts,
+            state.depth,
+            &mut active,
+        )?
+        .unbind())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.state.try_lock()
+            && let Some(ref state) = *guard
+        {
+            visit.call(&state.obj)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let old = self.state.lock().ok().and_then(|mut g| g.take());
+        drop(old);
+    }
+}
 
 fn identity_fn(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     let obj = IDENTITY_FN.get_or_try_init(py, || -> PyResult<Py<PyAny>> {
@@ -170,7 +219,7 @@ fn dump_model_to_py_inner<'py>(
     depth: usize,
     active: &mut HashSet<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if depth > MAX_DUMP_DEPTH {
+    if depth > MAX_MODEL_DEPTH {
         return Err(SturyError::new_err("max serialization depth exceeded"));
     }
     let ptr_id = obj.as_ptr() as usize;
@@ -184,6 +233,8 @@ fn dump_model_to_py_inner<'py>(
     res
 }
 
+/// Dumps `obj` assuming the caller has already enforced `depth <= MAX_MODEL_DEPTH`
+/// and inserted `obj.as_ptr() as usize` into `active`.
 fn dump_model_to_py_body<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -212,30 +263,18 @@ fn dump_model_to_py_body<'py>(
             match ms.kind {
                 SerializerKind::Plain => return func.bind(py).call1((obj,)),
                 SerializerKind::Wrap => {
-                    let locals = PyDict::new(py);
-                    locals.set_item("_stury_obj", obj)?;
-                    locals.set_item("_stury_by_alias", opts.by_alias)?;
-                    locals.set_item("_stury_exclude_unset", opts.exclude_unset)?;
-                    locals.set_item("_stury_exclude_none", opts.exclude_none)?;
-                    locals.set_item("_stury_exclude_defaults", opts.exclude_defaults)?;
-                    locals.set_item("_stury_json_mode", opts.json_mode)?;
-                    locals.set_item("_stury_allow_inf_nan", opts.allow_inf_nan)?;
-                    locals.set_item(
-                        "_stury_include",
-                        opts.include
-                            .as_ref()
-                            .map(|s| s.iter().cloned().collect::<Vec<_>>()),
-                    )?;
-                    locals.set_item(
-                        "_stury_exclude",
-                        opts.exclude
-                            .as_ref()
-                            .map(|s| s.iter().cloned().collect::<Vec<_>>()),
-                    )?;
-                    let handler = py.eval(
-                        c"lambda: _stury_obj._stury_default_dump(by_alias=_stury_by_alias, exclude_unset=_stury_exclude_unset, exclude_none=_stury_exclude_none, exclude_defaults=_stury_exclude_defaults, json_mode=_stury_json_mode, allow_inf_nan=_stury_allow_inf_nan, include=_stury_include, exclude=_stury_exclude)",
-                        Some(&locals),
-                        None,
+                    let mut handler_opts = opts.clone();
+                    handler_opts.skip_wrap = true;
+                    let handler = Py::new(
+                        py,
+                        _DefaultDumpHandler {
+                            state: Mutex::new(Some(Arc::new(DefaultDumpState {
+                                obj: obj.clone().unbind(),
+                                opts: handler_opts,
+                                depth,
+                                active: active.clone(),
+                            }))),
+                        },
                     )?;
                     // Propagate wrap-serializer exceptions cleanly (never swallow `Err`).
                     return func.bind(py).call1((obj, handler));
@@ -377,7 +416,7 @@ fn dump_value_to_py_inner<'py>(
     depth: usize,
     active: &mut HashSet<usize>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if depth > MAX_DUMP_DEPTH {
+    if depth > MAX_MODEL_DEPTH {
         return Err(SturyError::new_err("max serialization depth exceeded"));
     }
     if val.is_none() {
@@ -521,45 +560,10 @@ fn dump_value_to_py_inner<'py>(
     Ok(val)
 }
 
-/// Writes an escaped RFC 8259 JSON string directly into `out`.
+/// Writes an escaped RFC 8259 JSON string directly into `out` via core's SIMD escaper.
+#[inline]
 fn write_json_str_bytes(s: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            0x08 => Some(b"\\b"),
-            0x0C => Some(b"\\f"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            0x00..=0x1F => None,
-            _ => continue,
-        };
-        if start < i {
-            out.extend_from_slice(&bytes[start..i]);
-        }
-        if let Some(e) = esc {
-            out.extend_from_slice(e);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.extend_from_slice(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(b >> 4) as usize],
-                HEX[(b & 0xF) as usize],
-            ]);
-        }
-        start = i + 1;
-    }
-    if start < bytes.len() {
-        out.extend_from_slice(&bytes[start..]);
-    }
-    out.push(b'"');
+    stury::model::write::write_json_escaped_str(s.as_bytes(), false, out);
 }
 
 #[inline]
@@ -568,6 +572,108 @@ fn write_json_indent(out: &mut Vec<u8>, level: usize) {
     for _ in 0..level {
         out.extend_from_slice(b"  ");
     }
+}
+
+/// Unwraps `Enum.value` chains and child `_ModelBase` instances that define `@model_serializer`
+/// hooks once before checking `opts.exclude_none`, keeping `model_dump_json(exclude_none=True)`
+/// aligned with `model_dump(mode="json", exclude_none=True)` without double-invoking hooks.
+///
+/// Any unwrapped model pointers stay in `active` and are recorded in `pushed_ids` so the caller
+/// keeps cycle tracking live across `emit_json_depth` and removes every id on all exit paths.
+fn resolve_json_field_value<'py>(
+    py: Python<'py>,
+    mut val: Bound<'py, PyAny>,
+    child_opts: &DumpOptions,
+    mut depth: usize,
+    active: &mut HashSet<usize>,
+    pushed_ids: &mut Vec<usize>,
+) -> PyResult<(Bound<'py, PyAny>, usize)> {
+    loop {
+        if depth > MAX_MODEL_DEPTH {
+            return Err(SturyError::new_err("max serialization depth exceeded"));
+        }
+        if val.is_none() {
+            return Ok((val, depth));
+        }
+        if let Ok(enum_cls) = cached_import(py, &ENUM_CLS, "enum", Some("Enum"))
+            && val.is_instance(&enum_cls)?
+        {
+            val = val.getattr("value")?;
+            depth += 1;
+            continue;
+        }
+        if val.is_instance_of::<_ModelBase>() {
+            let has_model_ser = val
+                .cast::<_ModelBase>()?
+                .get()
+                .compiled_clone(py)
+                .and_then(|c| {
+                    c.bind(py)
+                        .get()
+                        .plan()
+                        .root_struct()
+                        .map(|sp| !sp.model_serializers.is_empty())
+                })
+                .unwrap_or(false);
+            if has_model_ser {
+                let pid = val.as_ptr() as usize;
+                if !active.insert(pid) {
+                    return Err(SturyError::new_err(
+                        "circular reference detected during model serialization",
+                    ));
+                }
+                pushed_ids.push(pid);
+                val = dump_model_to_py_body(py, &val, child_opts, depth, active)?;
+                depth += 1;
+                continue;
+            }
+        }
+        return Ok((val, depth));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_json_field_entry(
+    py: Python<'_>,
+    key: &str,
+    val: Bound<'_, PyAny>,
+    opts: &DumpOptions,
+    child_opts: &DumpOptions,
+    out: &mut Vec<u8>,
+    depth: usize,
+    indent_depth: Option<usize>,
+    next_indent: Option<usize>,
+    first: &mut bool,
+    active: &mut HashSet<usize>,
+) -> PyResult<()> {
+    let mut pushed_ids = Vec::new();
+    let res = (|| -> PyResult<()> {
+        let (val, val_depth) = if opts.exclude_none {
+            resolve_json_field_value(py, val, child_opts, depth + 1, active, &mut pushed_ids)?
+        } else {
+            (val, depth + 1)
+        };
+        if opts.exclude_none && val.is_none() {
+            return Ok(());
+        }
+        if !*first {
+            out.push(b',');
+        }
+        *first = false;
+        if let Some(d) = next_indent {
+            write_json_indent(out, d);
+        }
+        write_json_str_bytes(key, out);
+        out.push(b':');
+        if indent_depth.is_some() {
+            out.push(b' ');
+        }
+        emit_json_depth(py, &val, child_opts, out, val_depth, next_indent, active)
+    })();
+    for pid in pushed_ids {
+        active.remove(&pid);
+    }
+    res
 }
 
 /// Emits a Python object directly as RFC 8259 JSON bytes, preserving arbitrary-precision
@@ -583,8 +689,6 @@ pub fn emit_json_bytes(
     emit_json_depth(py, obj, opts, out, 0, indent_depth, &mut active)
 }
 
-const MAX_DUMP_DEPTH: usize = 512;
-
 fn emit_json_depth(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -594,7 +698,7 @@ fn emit_json_depth(
     indent_depth: Option<usize>,
     active: &mut HashSet<usize>,
 ) -> PyResult<()> {
-    if depth > MAX_DUMP_DEPTH {
+    if depth > MAX_MODEL_DEPTH {
         return Err(SturyError::new_err("max serialization depth exceeded"));
     }
     if obj.is_none() {
@@ -652,28 +756,17 @@ fn emit_json_depth(
                                 val_b,
                                 true,
                             )?;
-                            if opts.exclude_none && ser.is_none() {
-                                continue;
-                            }
-                            if !first {
-                                out.push(b',');
-                            }
-                            first = false;
-                            if let Some(d) = next_indent {
-                                write_json_indent(out, d);
-                            }
-                            write_json_str_bytes(key, out);
-                            out.push(b':');
-                            if indent_depth.is_some() {
-                                out.push(b' ');
-                            }
-                            emit_json_depth(
+                            emit_json_field_entry(
                                 py,
-                                &ser,
+                                key,
+                                ser,
+                                opts,
                                 &child_opts,
                                 out,
-                                depth + 1,
+                                depth,
+                                indent_depth,
                                 next_indent,
+                                &mut first,
                                 active,
                             )?;
                         }
@@ -690,28 +783,17 @@ fn emit_json_depth(
                                 continue;
                             };
                             let raw = func.bind(py).call1((obj,))?;
-                            if opts.exclude_none && raw.is_none() {
-                                continue;
-                            }
-                            if !first {
-                                out.push(b',');
-                            }
-                            first = false;
-                            if let Some(d) = next_indent {
-                                write_json_indent(out, d);
-                            }
-                            write_json_str_bytes(key, out);
-                            out.push(b':');
-                            if indent_depth.is_some() {
-                                out.push(b' ');
-                            }
-                            emit_json_depth(
+                            emit_json_field_entry(
                                 py,
-                                &raw,
+                                key,
+                                raw,
+                                opts,
                                 &child_opts,
                                 out,
-                                depth + 1,
+                                depth,
+                                indent_depth,
                                 next_indent,
+                                &mut first,
                                 active,
                             )?;
                         }
@@ -721,28 +803,17 @@ fn emit_json_depth(
                                 if should_skip_field(&ks, &ks, true, opts) {
                                     continue;
                                 }
-                                if opts.exclude_none && v.is_none() {
-                                    continue;
-                                }
-                                if !first {
-                                    out.push(b',');
-                                }
-                                first = false;
-                                if let Some(d) = next_indent {
-                                    write_json_indent(out, d);
-                                }
-                                write_json_str_bytes(&ks, out);
-                                out.push(b':');
-                                if indent_depth.is_some() {
-                                    out.push(b' ');
-                                }
-                                emit_json_depth(
+                                emit_json_field_entry(
                                     py,
-                                    &v,
+                                    &ks,
+                                    v,
+                                    opts,
                                     &child_opts,
                                     out,
-                                    depth + 1,
+                                    depth,
+                                    indent_depth,
                                     next_indent,
+                                    &mut first,
                                     active,
                                 )?;
                             }
@@ -879,9 +950,14 @@ fn emit_json_depth(
         write_json_str_bytes(&obj.str()?.to_cow()?, out);
         return Ok(());
     }
-    if let Ok(list) = obj.cast::<PyList>() {
-        let pid = list.as_ptr() as usize;
-        if !active.insert(pid) {
+    if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.is_instance_of::<PySet>()
+        || obj.is_instance_of::<PyFrozenSet>()
+    {
+        let track_cycle = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PySet>();
+        let pid = obj.as_ptr() as usize;
+        if track_cycle && !active.insert(pid) {
             return Err(SturyError::new_err(
                 "circular reference detected during model serialization",
             ));
@@ -889,15 +965,34 @@ fn emit_json_depth(
         let res = (|| -> PyResult<()> {
             out.push(b'[');
             let mut first = true;
-            for item in list.iter() {
-                if !first {
-                    out.push(b',');
+            macro_rules! emit_item {
+                ($item:expr) => {{
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    if let Some(d) = next_indent {
+                        write_json_indent(out, d);
+                    }
+                    emit_json_depth(py, &$item, opts, out, depth + 1, next_indent, active)?;
+                }};
+            }
+            if let Ok(list) = obj.cast::<PyList>() {
+                for item in list.iter() {
+                    emit_item!(item);
                 }
-                first = false;
-                if let Some(d) = next_indent {
-                    write_json_indent(out, d);
+            } else if let Ok(tup) = obj.cast::<PyTuple>() {
+                for item in tup.iter() {
+                    emit_item!(item);
                 }
-                emit_json_depth(py, &item, opts, out, depth + 1, next_indent, active)?;
+            } else if let Ok(set) = obj.cast::<PySet>() {
+                for item in set.iter() {
+                    emit_item!(item);
+                }
+            } else if let Ok(fset) = obj.cast::<PyFrozenSet>() {
+                for item in fset.iter() {
+                    emit_item!(item);
+                }
             }
             if !first && let Some(d) = indent_depth {
                 write_json_indent(out, d);
@@ -905,65 +1000,10 @@ fn emit_json_depth(
             out.push(b']');
             Ok(())
         })();
-        active.remove(&pid);
+        if track_cycle {
+            active.remove(&pid);
+        }
         return res;
-    }
-    if let Ok(tup) = obj.cast::<PyTuple>() {
-        out.push(b'[');
-        let mut first = true;
-        for item in tup.iter() {
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            if let Some(d) = next_indent {
-                write_json_indent(out, d);
-            }
-            emit_json_depth(py, &item, opts, out, depth + 1, next_indent, active)?;
-        }
-        if !first && let Some(d) = indent_depth {
-            write_json_indent(out, d);
-        }
-        out.push(b']');
-        return Ok(());
-    }
-    if let Ok(set) = obj.cast::<PySet>() {
-        out.push(b'[');
-        let mut first = true;
-        for item in set.iter() {
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            if let Some(d) = next_indent {
-                write_json_indent(out, d);
-            }
-            emit_json_depth(py, &item, opts, out, depth + 1, next_indent, active)?;
-        }
-        if !first && let Some(d) = indent_depth {
-            write_json_indent(out, d);
-        }
-        out.push(b']');
-        return Ok(());
-    }
-    if let Ok(fset) = obj.cast::<PyFrozenSet>() {
-        out.push(b'[');
-        let mut first = true;
-        for item in fset.iter() {
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            if let Some(d) = next_indent {
-                write_json_indent(out, d);
-            }
-            emit_json_depth(py, &item, opts, out, depth + 1, next_indent, active)?;
-        }
-        if !first && let Some(d) = indent_depth {
-            write_json_indent(out, d);
-        }
-        out.push(b']');
-        return Ok(());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         let pid = dict.as_ptr() as usize;
@@ -1026,7 +1066,7 @@ fn py_to_strict_scalar_inner(
     depth: usize,
     active: &mut HashSet<usize>,
 ) -> PyResult<ScalarValue> {
-    if depth > MAX_DUMP_DEPTH {
+    if depth > MAX_MODEL_DEPTH {
         return Err(SturyError::new_err("max serialization depth exceeded"));
     }
     if obj.is_none() {
@@ -1074,7 +1114,7 @@ fn py_to_strict_scalar_inner(
         }
         // Parse from bounded `str(obj)` (never unbounded `__format__("f")`!).
         let s = obj.str()?.to_cow()?.into_owned();
-        return parse_decimal_to_scalar128(&s);
+        return crate::convert::parse_decimal_to_scalar128(&s);
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         let pid = dict.as_ptr() as usize;
@@ -1098,67 +1138,54 @@ fn py_to_strict_scalar_inner(
         res?;
         return Ok(ScalarValue::Struct(fields));
     }
-    if let Ok(list) = obj.cast::<PyList>() {
-        let pid = list.as_ptr() as usize;
-        if !active.insert(pid) {
+    if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.is_instance_of::<PySet>()
+        || obj.is_instance_of::<PyFrozenSet>()
+    {
+        let track_cycle = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PySet>();
+        let pid = obj.as_ptr() as usize;
+        if track_cycle && !active.insert(pid) {
             return Err(SturyError::new_err(
                 "circular reference detected during model serialization",
             ));
         }
-        let mut items = Vec::with_capacity(list.len());
+        let mut items = Vec::with_capacity(obj.len().unwrap_or(0));
         let res = (|| -> PyResult<()> {
-            for it in list.iter() {
-                items.push(py_to_strict_scalar_inner(
-                    py,
-                    &it,
-                    allow_inf_nan,
-                    depth + 1,
-                    active,
-                )?);
+            macro_rules! push_item {
+                ($it:expr) => {{
+                    items.push(py_to_strict_scalar_inner(
+                        py,
+                        &$it,
+                        allow_inf_nan,
+                        depth + 1,
+                        active,
+                    )?);
+                }};
+            }
+            if let Ok(list) = obj.cast::<PyList>() {
+                for it in list.iter() {
+                    push_item!(it);
+                }
+            } else if let Ok(tup) = obj.cast::<PyTuple>() {
+                for it in tup.iter() {
+                    push_item!(it);
+                }
+            } else if let Ok(set) = obj.cast::<PySet>() {
+                for it in set.iter() {
+                    push_item!(it);
+                }
+            } else if let Ok(fset) = obj.cast::<PyFrozenSet>() {
+                for it in fset.iter() {
+                    push_item!(it);
+                }
             }
             Ok(())
         })();
-        active.remove(&pid);
+        if track_cycle {
+            active.remove(&pid);
+        }
         res?;
-        return Ok(ScalarValue::List(items));
-    }
-    if let Ok(tup) = obj.cast::<PyTuple>() {
-        let mut items = Vec::with_capacity(tup.len());
-        for it in tup.iter() {
-            items.push(py_to_strict_scalar_inner(
-                py,
-                &it,
-                allow_inf_nan,
-                depth + 1,
-                active,
-            )?);
-        }
-        return Ok(ScalarValue::List(items));
-    }
-    if let Ok(set) = obj.cast::<PySet>() {
-        let mut items = Vec::with_capacity(set.len());
-        for it in set.iter() {
-            items.push(py_to_strict_scalar_inner(
-                py,
-                &it,
-                allow_inf_nan,
-                depth + 1,
-                active,
-            )?);
-        }
-        return Ok(ScalarValue::List(items));
-    }
-    if let Ok(fset) = obj.cast::<PyFrozenSet>() {
-        let mut items = Vec::with_capacity(fset.len());
-        for it in fset.iter() {
-            items.push(py_to_strict_scalar_inner(
-                py,
-                &it,
-                allow_inf_nan,
-                depth + 1,
-                active,
-            )?);
-        }
         return Ok(ScalarValue::List(items));
     }
     if let Ok(enum_cls) = cached_import(py, &ENUM_CLS, "enum", Some("Enum"))
@@ -1189,65 +1216,6 @@ fn py_to_strict_scalar_inner(
     // Fallback for uuid/path/other objects.
     let s = obj.str()?.to_cow()?.into_owned();
     Ok(ScalarValue::Utf8(s))
-}
-
-/// Parses a decimal string (possibly in scientific notation) into `ScalarValue::Decimal128`,
-/// explicitly failing with [`SturyTypeError`] if precision exceeds 38 digits or scale overflows `i8`.
-fn parse_decimal_to_scalar128(s: &str) -> PyResult<ScalarValue> {
-    let (neg, rest) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let (mant, exp) = match rest.find(['e', 'E']) {
-        Some(idx) => {
-            let e: i64 = rest[idx + 1..].parse().map_err(|_| {
-                SturyTypeError::new_err(
-                    "Decimal exponent out of range for non-JSON writer; use format='json'",
-                )
-            })?;
-            (&rest[..idx], e)
-        }
-        None => (rest, 0i64),
-    };
-    let (int_part, frac_part) = match mant.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mant, ""),
-    };
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let trimmed = digits.trim_start_matches('0');
-    let sig_len = trimmed.len();
-    if sig_len > 38 {
-        return Err(SturyTypeError::new_err(
-            "Decimal exceeds 38-digit precision for non-JSON writer; use format='json' or 'ndjson'",
-        ));
-    }
-    let scale_i64 = (frac_part.len() as i64)
-        .checked_sub(exp)
-        .filter(|&sc| (-38..=38).contains(&sc))
-        .ok_or_else(|| {
-            SturyTypeError::new_err(
-                "Decimal scale exceeds [-38, 38] range for non-JSON writer; use format='json' or 'ndjson'",
-            )
-        })?;
-    let scale = scale_i64 as i8;
-    let abs_val: i128 = if trimmed.is_empty() {
-        0
-    } else {
-        trimmed.parse().map_err(|_| {
-            SturyTypeError::new_err(
-                "Decimal exceeds 128-bit range for non-JSON writer; use format='json' or 'ndjson'",
-            )
-        })?
-    };
-    let value = if neg { -abs_val } else { abs_val };
-    let precision = sig_len.max(1).max(scale.max(0) as usize).min(38) as u8;
-    Ok(ScalarValue::Decimal128 {
-        value,
-        precision,
-        scale,
-    })
 }
 
 /// Serializes a model (or arbitrary dumped value) to bytes in `format`.

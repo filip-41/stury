@@ -14,6 +14,7 @@ use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyDict;
 
+use super::input::CompiledField;
 use super::plan::ModelPlan;
 use super::spec::HookTables;
 
@@ -31,6 +32,7 @@ pub struct _CompiledModel {
     default_values: Mutex<Vec<Py<PyAny>>>,
     default_factories: Mutex<Vec<Py<PyAny>>>,
     model_classes: Mutex<Vec<Py<PyAny>>>,
+    field_keys: Box<[CompiledField]>,
 }
 
 impl _CompiledModel {
@@ -44,7 +46,13 @@ impl _CompiledModel {
             default_values: Mutex::new(hooks.default_values),
             default_factories: Mutex::new(hooks.default_factories),
             model_classes: Mutex::new(hooks.model_classes),
+            field_keys: hooks.field_keys.into_boxed_slice(),
         }
+    }
+
+    #[inline]
+    pub fn compiled_field(&self, id: u32) -> Option<&CompiledField> {
+        self.field_keys.get(id as usize)
     }
 
     #[inline]
@@ -279,6 +287,18 @@ impl _ModelBase {
                 .and_then(|ovf| ovf.as_ref()?.get(word).copied())
                 .is_some_and(|w| (w & (1u64 << bit)) != 0)
         }
+    }
+
+    pub fn fields_set_count(&self) -> usize {
+        let mut count = self.fields_set.load(Ordering::Acquire).count_ones() as usize;
+        if let Ok(ovf) = self.fields_set_ovf.lock()
+            && let Some(words) = ovf.as_ref()
+        {
+            for &w in words {
+                count += w.count_ones() as usize;
+            }
+        }
+        count
     }
 
     pub fn extra_clone(&self, py: Python<'_>) -> Option<Py<PyDict>> {

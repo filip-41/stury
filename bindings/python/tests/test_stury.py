@@ -736,6 +736,26 @@ def test_stream_context_manager_preserves_exported_capsule() -> None:
     assert pa_tbl["v"].to_pylist() == [i * 10 for i in range(50)]
 
 
+def test_stream_context_manager_partial_iter_then_export_capsule() -> None:
+    """Calling `__arrow_c_stream__()` after partial `next(s)` inside `with` must not cancel on exit."""
+    n_rows = 5000
+    csv = b"id,v\n" + b"".join(f"{i},{i * 10}\n".encode() for i in range(n_rows))
+    with stury.query_arrow(csv, "SELECT id, v FROM input ORDER BY id", lang="sql", format="csv") as s:
+        first_batch = next(s)
+        assert 0 < first_batch.num_rows < n_rows
+        cap = s.__arrow_c_stream__()
+
+    class _CapWrapper:
+        def __arrow_c_stream__(self, requested_schema=None):
+            return cap
+
+    rest_tbl = pa.table(_CapWrapper())
+    first_dict = first_batch.to_pydict()
+    assert rest_tbl.num_rows == n_rows - first_batch.num_rows
+    assert first_dict["id"] + rest_tbl["id"].to_pylist() == list(range(n_rows))
+    assert first_dict["v"] + rest_tbl["v"].to_pylist() == [i * 10 for i in range(n_rows)]
+
+
 def test_exception_modules_and_exit_keyword_args(tmp_path: Path) -> None:
     for exc_cls in (
         stury.SturyError,
@@ -967,3 +987,45 @@ def test_dtd_schema_and_html_edit_and_sheet_patch() -> None:
         stury.patch_workbook(xlsx, [{"sheet": 0, "cell": "A2", "clear": "yes"}])
     with pytest.raises(ValueError):
         stury.patch_workbook(xlsx, [{"sheet": 0, "cell": "A2", "clear": True, "value": 1}])
+
+
+def test_arrow_dictionary_stream_zero_and_one_batch() -> None:
+    # 0-batch dictionary-encoded RecordBatchReaders preserve schema across read_all & SQL.
+    for idx_ty in (pa.int32(), pa.int16()):
+        dict_schema = pa.schema([pa.field("d", pa.dictionary(idx_ty, pa.string()))])
+
+        empty_reader_a = pa.RecordBatchReader.from_batches(dict_schema, [])
+        st_empty = stury.from_arrow(empty_reader_a)
+        assert st_empty.num_rows == 0
+        pa_empty = pa.table(st_empty)
+        assert pa_empty.num_rows == 0
+        assert pa.types.is_dictionary(pa_empty.schema.field("d").type)
+
+        empty_reader_b = pa.RecordBatchReader.from_batches(dict_schema, [])
+        sql_empty = stury.sql(empty_reader_b, "SELECT d FROM _").read_all()
+        assert sql_empty.to_pydict() == {"d": []}
+        pa_sql_empty = pa.table(sql_empty)
+        assert pa_sql_empty.num_rows == 0
+        assert pa.types.is_dictionary(pa_sql_empty.schema.field("d").type)
+
+    # 1-batch dictionary-encoded RecordBatchReader (`int32` indices narrowed to u16 internally
+    # while stream schema stays `int32` ABI-consistent).
+    dict_arr = pa.array(["a", "b", "a", None]).dictionary_encode()
+    rb = pa.RecordBatch.from_arrays([dict_arr], names=["d"])
+
+    reader_all = pa.RecordBatchReader.from_batches(rb.schema, [rb])
+    st_tbl = stury.from_arrow(reader_all)
+    assert st_tbl.to_pydict() == {"d": ["a", "b", "a", None]}
+    assert pa.table(st_tbl)["d"].to_pylist() == ["a", "b", "a", None]
+
+    reader_filter = pa.RecordBatchReader.from_batches(rb.schema, [rb])
+    filtered = stury.sql(reader_filter, "SELECT d FROM _ WHERE d = 'a'").read_all()
+    assert filtered.to_pydict() == {"d": ["a", "a"]}
+    assert pa.table(filtered)["d"].to_pylist() == ["a", "a"]
+
+    reader_agg = pa.RecordBatchReader.from_batches(rb.schema, [rb])
+    grouped = stury.sql(
+        reader_agg,
+        "SELECT d, COUNT(*) AS n FROM _ WHERE d IS NOT NULL GROUP BY d ORDER BY d",
+    ).read_all()
+    assert grouped.to_pydict() == {"d": ["a", "b"], "n": [2, 1]}

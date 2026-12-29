@@ -1,4 +1,4 @@
-//! Path 2: Iterative `TreeTape` decoder across all non-JSON tree, markup, and config formats
+//! TreeTape/CapturedVal path: Iterative `TreeTape` decoder across all non-JSON tree, markup, and config formats
 //! (YAML, TOML, XML, HTML, CBOR, MsgPack, JSONC, JSON5, HCL, INI, CSV, Parquet, etc.) via
 //! `stury::formats::dispatch::{with_doc_tape, for_each_doc_tape}`.
 //!
@@ -15,6 +15,7 @@ use stury::model::{NodeKind, NodeRole, TreeTape, node_flags, unescape_json_strin
 
 use super::errors::ErrorCollector;
 use super::hooks::_CompiledModel;
+use super::plan::ModelPlan;
 use super::spec::DuplicateMode;
 use super::validators::{CapturedVal, ValCtx, validate_captured};
 use crate::convert::format_decimal;
@@ -68,35 +69,27 @@ fn lossy_node_str(tape: &TreeTape<'_>, node_idx: usize, scratch: &mut Vec<u8>) -
 fn format_timestamp64_key(ticks: i64, meta: u32) -> String {
     let tz_id = (meta & 0xFFFF) as u16;
     let unit = (meta >> 16) & 3;
-    let (scale, frac_digits): (i128, usize) = match unit {
-        0 => (1, 0),
-        1 => (1_000, 3),
-        2 => (1_000_000, 6),
-        _ => (1_000_000_000, 9),
-    };
     let t = i128::from(ticks);
-    let total_secs = t.div_euclid(scale);
-    let frac = t.rem_euclid(scale);
-    let days = total_secs.div_euclid(86_400);
-    let sec_of_day = total_secs.rem_euclid(86_400);
-    let hour = sec_of_day / 3_600;
-    let min = (sec_of_day % 3_600) / 60;
-    let sec = sec_of_day % 60;
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    let mut out = if frac_digits > 0 {
-        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{frac:0frac_digits$}")
+    let (us_i128, extra_ns) = match unit {
+        0 => (t * 1_000_000, None),
+        1 => (t * 1_000, None),
+        2 => (t, None),
+        _ => (t.div_euclid(1_000), Some(t.rem_euclid(1_000))),
+    };
+    let mut out = if let Ok(us) = i64::try_from(us_i128) {
+        let base = stury::model::datetime::format_timestamp_us_iso(us);
+        if let Some(ns) = extra_ns
+            && ns != 0
+        {
+            let secs = base.split('.').next().unwrap_or(&base);
+            let sub_us = us.rem_euclid(1_000_000);
+            let frac = format!("{sub_us:06}{ns:03}");
+            format!("{secs}.{}", frac.trim_end_matches('0'))
+        } else {
+            base
+        }
     } else {
-        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}")
+        ticks.to_string()
     };
     match tz_id {
         0 => {}
@@ -425,6 +418,48 @@ pub fn tape_to_captured(tape: &TreeTape<'_>, root_idx: usize) -> Result<Captured
     completed.ok_or_else(|| String::from("document tape produced no root value"))
 }
 
+/// Determines whether `plan` (together with `dup_override`) enforces a single uniform
+/// [`DuplicateMode`] across the root config and every compiled [`StructPlan`].
+fn uniform_dup_mode(
+    plan: &ModelPlan,
+    dup_override: Option<DuplicateMode>,
+) -> Option<DuplicateMode> {
+    if let Some(mode) = dup_override {
+        return Some(mode);
+    }
+    let root_mode = plan.config.duplicate_keys;
+    if plan
+        .struct_plans
+        .iter()
+        .all(|sp| sp.config.duplicate_keys == root_mode)
+    {
+        Some(root_mode)
+    } else {
+        None
+    }
+}
+
+/// Selects the parser-level `ReadOptions::duplicates` mode for `TreeTape`/`CapturedVal` decoding.
+///
+/// Uniform `Last` (`Some(0)`) and uniform `First` (`Some(1)`) delegate directly to the format
+/// parser so YAML `<<` merge keys deduplicate anchor mappings with the matching policy.
+/// `Refuse` and mixed nested configs keep `All` (`Some(3)`) so `validators.rs` enforces each
+/// struct's policy with structured `SturyValidationError(type="duplicate_key")` and respects
+/// `extra="ignore"` on unvisited subtrees.
+fn tape_read_options(
+    read_opts: &ReadOptions,
+    plan: &ModelPlan,
+    dup_override: Option<DuplicateMode>,
+) -> ReadOptions {
+    let mut opts = read_opts.clone();
+    opts.duplicates = Some(match uniform_dup_mode(plan, dup_override) {
+        Some(DuplicateMode::Last) => 0,
+        Some(DuplicateMode::First) => 1,
+        Some(DuplicateMode::Refuse) | None => 3,
+    });
+    opts
+}
+
 /// Validates a single document in any tree/config format `fmt` via `with_doc_tape`.
 pub fn validate_via_tape(
     py: Python<'_>,
@@ -434,14 +469,15 @@ pub fn validate_via_tape(
     read_opts: &ReadOptions,
     dup_override: Option<DuplicateMode>,
 ) -> PyResult<Py<PyAny>> {
-    let cap: CapturedVal = with_doc_tape(src, fmt, read_opts, |tape, _facts| {
+    let plan = compiled.get().plan();
+    let tape_opts = tape_read_options(read_opts, plan, dup_override);
+    let cap: CapturedVal = with_doc_tape(src, fmt, &tape_opts, |tape, _facts| {
         tape_to_captured(tape, 0).map_err(|msg| {
             stury::model::SourceError::new(fmt.name(), stury::model::SourceErrorKind::Corrupt, msg)
         })
     })
     .map_err(|e| stury_err(py, stury::Error::from(e)))?;
 
-    let plan = compiled.get().plan();
     let mut ctx = ValCtx::new(py, compiled, plan);
     ctx.ro_dup_override = dup_override;
     let mut ec = ErrorCollector::new();
@@ -460,7 +496,9 @@ pub fn validate_json_array_via_tape(
     read_opts: &ReadOptions,
     dup_override: Option<DuplicateMode>,
 ) -> PyResult<Vec<Py<PyAny>>> {
-    let cap: CapturedVal = with_doc_tape(src, FormatId::Json, read_opts, |tape, _facts| {
+    let plan = compiled.get().plan();
+    let tape_opts = tape_read_options(read_opts, plan, dup_override);
+    let cap: CapturedVal = with_doc_tape(src, FormatId::Json, &tape_opts, |tape, _facts| {
         tape_to_captured(tape, 0).map_err(|msg| {
             stury::model::SourceError::new(
                 FormatId::Json.name(),
@@ -471,10 +509,9 @@ pub fn validate_json_array_via_tape(
     })
     .map_err(|e| stury_err(py, stury::Error::from(e)))?;
 
-    let CapturedVal::Array(elems) = cap else {
+    let CapturedVal::Array(ref elems) = cap else {
         return Err(SturySyntaxError::new_err("expected top-level JSON array"));
     };
-    let plan = compiled.get().plan();
     let mut ctx = ValCtx::new(py, compiled, plan);
     ctx.ro_dup_override = dup_override;
     let mut out = Vec::with_capacity(elems.len());
@@ -501,8 +538,10 @@ pub fn validate_many_via_tape(
     read_opts: &ReadOptions,
     dup_override: Option<DuplicateMode>,
 ) -> PyResult<Vec<Py<PyAny>>> {
+    let plan = compiled.get().plan();
+    let tape_opts = tape_read_options(read_opts, plan, dup_override);
     let mut captured_docs: Vec<CapturedVal> = Vec::new();
-    for_each_doc_tape(src, fmt, read_opts, |tape, _facts| {
+    for_each_doc_tape(src, fmt, &tape_opts, |tape, _facts| {
         let cap = tape_to_captured(tape, 0).map_err(|msg| {
             stury::model::SourceError::new(fmt.name(), stury::model::SourceErrorKind::Corrupt, msg)
         })?;
@@ -511,7 +550,6 @@ pub fn validate_many_via_tape(
     })
     .map_err(|e| stury_err(py, stury::Error::from(e)))?;
 
-    let plan = compiled.get().plan();
     let mut ctx = ValCtx::new(py, compiled, plan);
     ctx.ro_dup_override = dup_override;
     let mut out = Vec::with_capacity(captured_docs.len());
@@ -527,4 +565,50 @@ pub fn validate_many_via_tape(
         out.push(res.map(Bound::unbind).unwrap_or_else(|| py.None()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_timestamp64_key;
+
+    #[test]
+    fn timestamp64_nanosecond_key_zero_pads_microseconds() {
+        // 1970-01-01T00:00:01.500000123Z -> meta: tz_id=1 (UTC) | (unit=3 << 16)
+        let meta = 1u32 | (3u32 << 16);
+        assert_eq!(
+            format_timestamp64_key(1_500_000_123, meta),
+            "1970-01-01T00:00:01.500000123Z"
+        );
+        // 1970-01-01T00:00:01.000005007Z
+        assert_eq!(
+            format_timestamp64_key(1_000_005_007, meta),
+            "1970-01-01T00:00:01.000005007Z"
+        );
+        // Exact second + ns -> 000000 padded, trailing zeros trimmed
+        assert_eq!(
+            format_timestamp64_key(1_000_000_042, meta),
+            "1970-01-01T00:00:01.000000042Z"
+        );
+        assert_eq!(
+            format_timestamp64_key(1_500_000_100, meta),
+            "1970-01-01T00:00:01.5000001Z"
+        );
+        assert_eq!(
+            format_timestamp64_key(1_000_000_040, meta),
+            "1970-01-01T00:00:01.00000004Z"
+        );
+        // Pre-epoch negative timestamps
+        assert_eq!(
+            format_timestamp64_key(-1, meta),
+            "1969-12-31T23:59:59.999999999Z"
+        );
+        assert_eq!(
+            format_timestamp64_key(-999, meta),
+            "1969-12-31T23:59:59.999999001Z"
+        );
+        assert_eq!(
+            format_timestamp64_key(-999_999_999, meta),
+            "1969-12-31T23:59:59.000000001Z"
+        );
+    }
 }

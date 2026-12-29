@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import collections.abc
 import dataclasses
 import datetime
@@ -471,10 +473,95 @@ def _apply_field_constraints(spec: dict[str, Any], fi: FieldInfo | None) -> dict
     return spec
 
 
-def _extract_literal_discriminator(arm: Any, disc_name: str) -> str | None:
+def _local_scope_prefix(cls: type) -> str | None:
+    qn = getattr(cls, "__qualname__", "")
+    if not isinstance(qn, str):
+        return None
+    base_qn = qn.split("[", 1)[0]
+    marker = "<locals>."
+    idx = base_qn.rfind(marker)
+    if idx == -1:
+        return None
+    return base_qn[: idx + len(marker)]
+
+
+def _caller_scope_prefix(code: Any) -> str | None:
+    co_qn = getattr(code, "co_qualname", None)
+    if isinstance(co_qn, str):
+        return f"{co_qn}.<locals>."
+    co_name = getattr(code, "co_name", None)
+    if isinstance(co_name, str):
+        # Python 3.9/3.10 lack `code.co_qualname`; leading "." marks suffix matching.
+        return f".{co_name}.<locals>."
+    return None
+
+
+def _match_local_scope_prefix(cls_prefix: str | None, scope_prefix: str) -> bool:
+    if cls_prefix is None:
+        return False
+    if scope_prefix.startswith("."):
+        return cls_prefix == scope_prefix[1:] or cls_prefix.endswith(scope_prefix)
+    return cls_prefix == scope_prefix
+
+
+def _same_local_scope(
+    cls: type,
+    origin_module: str | None,
+    origin_prefix: str | None,
+) -> bool:
+    if origin_prefix is None:
+        return True
+    if getattr(cls, "__module__", None) != origin_module:
+        return False
+    return _match_local_scope_prefix(_local_scope_prefix(cls), origin_prefix)
+
+
+def _is_out_of_scope_local(base: type, local_scope: tuple[str, str] | None) -> bool:
+    return _local_scope_prefix(base) is not None and (
+        local_scope is None or not _same_local_scope(base, local_scope[0], local_scope[1])
+    )
+
+
+def _caller_localns(
+    cls: type,
+    caller: Any,
+    origin_prefix: str,
+) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    if caller is None:
+        return None, None
+    mod_name = caller.f_globals.get("__name__")
+    scope_prefix = _caller_scope_prefix(caller.f_code)
+    if (
+        isinstance(mod_name, str)
+        and scope_prefix is not None
+        and mod_name == cls.__module__
+        and _match_local_scope_prefix(origin_prefix, scope_prefix)
+    ):
+        return dict(caller.f_locals), (cls.__module__, origin_prefix)
+    return None, None
+
+
+def _scoped_localns(
+    tp: Any,
+    localns: dict[str, Any] | None,
+    local_scope: tuple[str, str] | None,
+) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    if localns is None or local_scope is None:
+        return localns, None
+    if _same_local_scope(tp, local_scope[0], local_scope[1]):
+        return localns, local_scope
+    return None, None
+
+
+def _extract_literal_discriminator(
+    arm: Any,
+    disc_name: str,
+    localns: dict[str, Any] | None = None,
+    local_scope: tuple[str, str] | None = None,
+) -> str | None:
     if not _is_model_subclass(arm) and not dataclasses.is_dataclass(arm):
         return None
-    hints = _resolve_hints(arm)
+    hints = _resolve_hints(arm, localns=localns, local_scope=local_scope)
     disc_tp = hints.get(disc_name)
     if disc_tp is None:
         return None
@@ -542,11 +629,33 @@ def _unwrap_annotated(
     return cur, ann_fis
 
 
+_SCALAR_KINDS: dict[Any, str] = {
+    bool: "bool",
+    int: "int",
+    float: "float",
+    str: "str",
+    bytes: "bytes",
+    decimal.Decimal: "decimal",
+    datetime.datetime: "datetime",
+    datetime.date: "date",
+    datetime.time: "time",
+    datetime.timedelta: "timedelta",
+    uuid.UUID: "uuid",
+}
+_COLLECTION_KINDS: dict[Any, str] = {
+    list: "list",
+    set: "set",
+    frozenset: "frozenset",
+}
+
+
 def _type_to_spec(
     tp: Any,
     stack: dict[type, int],
     fi: FieldInfo | None = None,
     typevars: dict[Any, Any] | None = None,
+    localns: dict[str, Any] | None = None,
+    local_scope: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     if typevars:
         try:
@@ -556,38 +665,27 @@ def _type_to_spec(
         if in_tv:
             sub = typevars[tp]
             remaining = {k: v for k, v in typevars.items() if k != tp}
-            return _type_to_spec(sub, stack, fi=fi, typevars=remaining or None)
+            return _type_to_spec(
+                sub,
+                stack,
+                fi=fi,
+                typevars=remaining or None,
+                localns=localns,
+                local_scope=local_scope,
+            )
 
     if tp is Any or tp is object:
         return {"kind": "any"}
     if tp is None or tp is type(None):
         return {"kind": "none"}
 
-    # Check `bool` strictly before `int` and `datetime` strictly before `date`!
-    if tp is bool:
-        return _apply_field_constraints({"kind": "bool"}, fi)
-    if tp is int:
-        return _apply_field_constraints({"kind": "int"}, fi)
-    if tp is float:
-        return _apply_field_constraints({"kind": "float"}, fi)
-    if tp is str:
-        return _apply_field_constraints({"kind": "str"}, fi)
-    if tp is bytes:
-        return _apply_field_constraints({"kind": "bytes"}, fi)
-    if tp is decimal.Decimal:
-        return _apply_field_constraints({"kind": "decimal"}, fi)
-    if tp is datetime.datetime:
-        return _apply_field_constraints({"kind": "datetime"}, fi)
-    if tp is datetime.date:
-        return _apply_field_constraints({"kind": "date"}, fi)
-    if tp is datetime.time:
-        return _apply_field_constraints({"kind": "time"}, fi)
-    if tp is datetime.timedelta:
-        return _apply_field_constraints({"kind": "timedelta"}, fi)
-    if tp is uuid.UUID:
-        return _apply_field_constraints({"kind": "uuid"}, fi)
-    if isinstance(tp, type) and issubclass(tp, pathlib.PurePath):
-        return _apply_field_constraints({"kind": "path"}, fi)
+    # Exact type lookup avoids `bool` matching `int` and `datetime` matching `date`.
+    if isinstance(tp, type):
+        scalar_kind = _SCALAR_KINDS.get(tp)
+        if scalar_kind is not None:
+            return _apply_field_constraints({"kind": scalar_kind}, fi)
+        if issubclass(tp, pathlib.PurePath):
+            return _apply_field_constraints({"kind": "path"}, fi)
 
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         values = [m.value for m in tp]
@@ -600,17 +698,22 @@ def _type_to_spec(
     if _is_model_subclass(tp):
         if tp in stack:
             return {"kind": "self_ref", "ref_id": stack[tp]}
-        return _build_model_spec(tp, stack, typevars=typevars)
+        child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
+        return _build_model_spec(
+            tp, stack, localns=child_localns, local_scope=child_scope, typevars=typevars
+        )
 
     if dataclasses.is_dataclass(tp) and isinstance(tp, type):
         if tp in stack:
             return {"kind": "self_ref", "ref_id": stack[tp]}
-        return _build_dataclass_spec(tp, stack)
+        child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
+        return _build_dataclass_spec(tp, stack, localns=child_localns, local_scope=child_scope)
 
     if _is_typed_dict(tp):
         if tp in stack:
             return {"kind": "self_ref", "ref_id": stack[tp]}
-        return _build_typed_dict_spec(tp, stack)
+        child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
+        return _build_typed_dict_spec(tp, stack, localns=child_localns, local_scope=child_scope)
 
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
@@ -620,33 +723,48 @@ def _type_to_spec(
         ann_fis = [m for m in args[1:] if isinstance(m, FieldInfo)]
         extras = [*ann_fis, fi] if fi is not None else ann_fis
         merged_fi = _merge_field_infos(extras)
-        return _type_to_spec(base_tp, stack, fi=merged_fi, typevars=typevars)
+        return _type_to_spec(
+            base_tp, stack, fi=merged_fi, typevars=typevars, localns=localns, local_scope=local_scope
+        )
 
     if origin is typing.Literal:
         return {"kind": "literal", "values": list(args)}
 
-    if origin is list or tp is list:
-        item_spec = _type_to_spec(args[0], stack, typevars=typevars) if args else {"kind": "any"}
-        return _apply_field_constraints({"kind": "list", "item": item_spec}, fi)
-
-    if origin is set or tp is set:
-        item_spec = _type_to_spec(args[0], stack, typevars=typevars) if args else {"kind": "any"}
-        return _apply_field_constraints({"kind": "set", "item": item_spec}, fi)
-
-    if origin is frozenset or tp is frozenset:
-        item_spec = _type_to_spec(args[0], stack, typevars=typevars) if args else {"kind": "any"}
-        return _apply_field_constraints({"kind": "frozenset", "item": item_spec}, fi)
+    coll_kind = _COLLECTION_KINDS.get(origin)
+    if coll_kind is None and isinstance(tp, type):
+        coll_kind = _COLLECTION_KINDS.get(tp)
+    if coll_kind is not None:
+        item_spec = (
+            _type_to_spec(
+                args[0], stack, typevars=typevars, localns=localns, local_scope=local_scope
+            )
+            if args
+            else {"kind": "any"}
+        )
+        return _apply_field_constraints({"kind": coll_kind, "item": item_spec}, fi)
 
     if origin is tuple or tp is tuple:
-        if not args:
+        if tp is tuple or tp is typing.Tuple:
             return _apply_field_constraints(
                 {"kind": "tuple", "items": [{"kind": "any"}], "variadic": True}, fi
+            )
+        if not args or args == ((),):
+            return _apply_field_constraints(
+                {"kind": "tuple", "items": [], "variadic": False}, fi
             )
         if len(args) == 2 and args[1] is Ellipsis:
             return _apply_field_constraints(
                 {
                     "kind": "tuple",
-                    "items": [_type_to_spec(args[0], stack, typevars=typevars)],
+                    "items": [
+                        _type_to_spec(
+                            args[0],
+                            stack,
+                            typevars=typevars,
+                            localns=localns,
+                            local_scope=local_scope,
+                        )
+                    ],
                     "variadic": True,
                 },
                 fi,
@@ -654,15 +772,32 @@ def _type_to_spec(
         return _apply_field_constraints(
             {
                 "kind": "tuple",
-                "items": [_type_to_spec(a, stack, typevars=typevars) for a in args],
+                "items": [
+                    _type_to_spec(
+                        a, stack, typevars=typevars, localns=localns, local_scope=local_scope
+                    )
+                    for a in args
+                ],
                 "variadic": False,
             },
             fi,
         )
 
     if origin is dict or tp is dict or origin is collections.abc.Mapping:
-        k_spec = _type_to_spec(args[0], stack, typevars=typevars) if len(args) >= 1 else {"kind": "str"}
-        v_spec = _type_to_spec(args[1], stack, typevars=typevars) if len(args) >= 2 else {"kind": "any"}
+        k_spec = (
+            _type_to_spec(
+                args[0], stack, typevars=typevars, localns=localns, local_scope=local_scope
+            )
+            if len(args) >= 1
+            else {"kind": "str"}
+        )
+        v_spec = (
+            _type_to_spec(
+                args[1], stack, typevars=typevars, localns=localns, local_scope=local_scope
+            )
+            if len(args) >= 2
+            else {"kind": "any"}
+        )
         return _apply_field_constraints({"kind": "dict", "key": k_spec, "value": v_spec}, fi)
 
     union_types: tuple[Any, ...] = (typing.Union,)
@@ -675,11 +810,21 @@ def _type_to_spec(
             tagged: list[tuple[str, dict[str, Any]]] = []
             all_ok = True
             for arm in args:
-                tag = _extract_literal_discriminator(arm, disc)
+                arm_localns, arm_scope = _scoped_localns(arm, localns, local_scope)
+                tag = _extract_literal_discriminator(
+                    arm, disc, localns=arm_localns, local_scope=arm_scope
+                )
                 if tag is None:
                     all_ok = False
                     break
-                tagged.append((tag, _type_to_spec(arm, stack, typevars=typevars)))
+                tagged.append(
+                    (
+                        tag,
+                        _type_to_spec(
+                            arm, stack, typevars=typevars, localns=localns, local_scope=local_scope
+                        ),
+                    )
+                )
             if all_ok and tagged:
                 return {
                     "kind": "discriminated_union",
@@ -688,7 +833,10 @@ def _type_to_spec(
                 }
         return {
             "kind": "union",
-            "variants": [_type_to_spec(a, stack, typevars=typevars) for a in args],
+            "variants": [
+                _type_to_spec(a, stack, typevars=typevars, localns=localns, local_scope=local_scope)
+                for a in args
+            ],
         }
 
     # Fallback for string forward references unresolved during initial class definition.
@@ -698,42 +846,298 @@ def _type_to_spec(
     return {"kind": "any"}
 
 
-def _resolve_hints(cls: type, localns: dict[str, Any] | None = None) -> dict[str, Any]:
+def _has_unresolved_refs(tp: Any) -> bool:
+    if isinstance(tp, (str, typing.ForwardRef)):
+        return True
+    if isinstance(tp, list):
+        return any(_has_unresolved_refs(a) for a in tp)
+    origin = typing.get_origin(tp)
+    if origin is None or origin is typing.Literal:
+        return False
+    args = typing.get_args(tp)
+    if origin is typing.Annotated:
+        return bool(args) and _has_unresolved_refs(args[0])
+    return any(a is not Ellipsis and _has_unresolved_refs(a) for a in args)
+
+
+def _own_annotations(base: type) -> dict[str, Any]:
+    try:
+        import annotationlib  # type: ignore[import-not-found]
+
+        return dict(
+            annotationlib.get_annotations(
+                base,
+                format=annotationlib.Format.FORWARDREF,
+            )
+        )
+    except Exception:
+        ann = base.__dict__.get("__annotations__")
+        return dict(ann) if isinstance(ann, dict) else {}
+
+
+def _seed_globalns(cls: type) -> dict[str, Any]:
     globalns: dict[str, Any] = {}
     mod = sys.modules.get(cls.__module__)
     if mod is not None:
         globalns.update(vars(mod))
-    merged_local: dict[str, Any] = {cls.__name__: cls}
-    if localns:
-        merged_local.update(localns)
+    # Seed `globalns` only for names missing in user modules so `Model`'s own
+    # `ClassVar` annotations don't trigger `NameError` under `from __future__ import annotations`.
+    globalns.setdefault("ClassVar", ClassVar)
+    globalns.setdefault("ConfigDict", ConfigDict)
+    globalns.setdefault("FieldInfo", FieldInfo)
+    globalns.setdefault("_CompiledModel", _CompiledModel)
+    return globalns
+
+
+def _eval_single_hint(
+    raw_ann: Any,
+    globalns: dict[str, Any],
+    localns: dict[str, Any],
+) -> Any:
+    def _holder() -> None:
+        pass
+
+    _holder.__annotations__ = {"_": raw_ann}
     try:
-        return typing.get_type_hints(cls, globalns=globalns, localns=merged_local, include_extras=True)
+        return typing.get_type_hints(
+            _holder, globalns=globalns, localns=localns, include_extras=True
+        )["_"]
     except Exception:
-        # Best-effort fallback when forward refs aren't yet defined (PEP 649 / 3.14-safe).
-        out: dict[str, Any] = {}
-        for base in reversed(cls.__mro__):
-            if base is object:
-                continue
-            try:
-                import annotationlib  # type: ignore[import-not-found]
+        return raw_ann
 
-                out.update(
-                    annotationlib.get_annotations(
-                        base,
-                        format=annotationlib.Format.FORWARDREF,
+
+def _collect_ast_names(
+    node: ast.AST,
+    out: set[str],
+    *,
+    parse_str_consts: bool = True,
+    depth: int = 0,
+) -> None:
+    if isinstance(node, ast.Name):
+        out.add(node.id)
+        return
+    if isinstance(node, ast.Attribute):
+        _collect_ast_names(
+            node.value, out, parse_str_consts=parse_str_consts, depth=depth
+        )
+        return
+    if isinstance(node, ast.Constant):
+        if parse_str_consts and isinstance(node.value, str) and depth < 4:
+            _collect_str_annotation_names(node.value, out, depth=depth + 1)
+        return
+    if isinstance(node, ast.Subscript):
+        _collect_ast_names(
+            node.value, out, parse_str_consts=parse_str_consts, depth=depth
+        )
+        base_name = (
+            node.value.id
+            if isinstance(node.value, ast.Name)
+            else node.value.attr
+            if isinstance(node.value, ast.Attribute)
+            else None
+        )
+        if base_name == "Literal":
+            _collect_ast_names(
+                node.slice, out, parse_str_consts=False, depth=depth
+            )
+            return
+        if (
+            base_name == "Annotated"
+            and isinstance(node.slice, ast.Tuple)
+            and node.slice.elts
+        ):
+            _collect_ast_names(
+                node.slice.elts[0],
+                out,
+                parse_str_consts=parse_str_consts,
+                depth=depth,
+            )
+            for meta in node.slice.elts[1:]:
+                _collect_ast_names(meta, out, parse_str_consts=False, depth=depth)
+            return
+        _collect_ast_names(
+            node.slice, out, parse_str_consts=parse_str_consts, depth=depth
+        )
+        return
+    if isinstance(node, ast.Call):
+        for child in ast.iter_child_nodes(node):
+            _collect_ast_names(child, out, parse_str_consts=False, depth=depth)
+        return
+    for child in ast.iter_child_nodes(node):
+        _collect_ast_names(
+            child, out, parse_str_consts=parse_str_consts, depth=depth
+        )
+
+
+def _collect_str_annotation_names(
+    expr: str, out: set[str], *, depth: int = 0
+) -> None:
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except (SyntaxError, ValueError):
+        return
+    _collect_ast_names(tree.body, out, parse_str_consts=True, depth=depth)
+
+
+def _annotation_referenced_names(ann: Any) -> set[str]:
+    names: set[str] = set()
+
+    def _visit(tp: Any) -> None:
+        if isinstance(tp, str):
+            _collect_str_annotation_names(tp, names)
+            return
+        if isinstance(tp, typing.ForwardRef):
+            arg = getattr(tp, "__forward_arg__", None)
+            if isinstance(arg, str):
+                _collect_str_annotation_names(arg, names)
+            return
+        if isinstance(tp, (list, tuple)):
+            for item in tp:
+                _visit(item)
+            return
+        origin = typing.get_origin(tp)
+        if origin is None or origin is typing.Literal:
+            return
+        args = typing.get_args(tp)
+        if origin is typing.Annotated:
+            if args:
+                _visit(args[0])
+            return
+        for arg in args:
+            if arg is not Ellipsis:
+                _visit(arg)
+
+    _visit(ann)
+    return names
+
+
+def _can_use_fast_get_type_hints(
+    cls: type,
+    globalns: dict[str, Any],
+    localns: dict[str, Any] | None,
+    local_scope: tuple[str, str] | None,
+) -> bool:
+    cls_name_shadowed = (
+        globalns.get(cls.__name__, cls) is not cls
+        or builtins.__dict__.get(cls.__name__, cls) is not cls
+        or (localns is not None and localns.get(cls.__name__, cls) is not cls)
+    )
+    for base in cls.__mro__:
+        if base in (object, _ModelBase, Model):
+            continue
+        has_ann = bool(_own_annotations(base))
+        if base.__module__ != cls.__module__ and has_ann:
+            return False
+        if (
+            base is not cls
+            and has_ann
+            and (base.__name__ == cls.__name__ or cls_name_shadowed)
+        ):
+            return False
+        if (
+            _is_out_of_scope_local(base, local_scope)
+            and isinstance(base.__dict__.get("__stury_resolved_hints__"), dict)
+        ):
+            return False
+        if (
+            local_scope is not None
+            and base is not cls
+            and has_ann
+            and not _same_local_scope(base, local_scope[0], local_scope[1])
+        ):
+            return False
+    return True
+
+
+def _resolve_hints(
+    cls: type,
+    localns: dict[str, Any] | None = None,
+    local_scope: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    explicit_ns = localns is not None and local_scope is None
+    globalns = _seed_globalns(cls)
+    merged_local: dict[str, Any] = dict(localns) if localns else {}
+    merged_local[cls.__name__] = cls
+    if _can_use_fast_get_type_hints(cls, globalns, localns, local_scope):
+        try:
+            return typing.get_type_hints(
+                cls, globalns=globalns, localns=merged_local, include_extras=True
+            )
+        except Exception:
+            pass
+
+    # Per-base / per-field fallback when forward refs aren't in scope or bases span
+    # different modules or lexical scopes (PEP 649 / 3.14-safe), consulting each Model's
+    # cached `__stury_resolved_hints__` for out-of-scope local models or unresolved refs.
+    out: dict[str, Any] = {}
+    raw_anns: dict[str, Any] = {}
+    for base in reversed(cls.__mro__):
+        if base in (object, _ModelBase, Model):
+            continue
+        cached = base.__dict__.get("__stury_resolved_hints__")
+        cached_dict = cached if isinstance(cached, dict) else None
+        is_out_of_scope_local = _is_out_of_scope_local(base, local_scope)
+        base_ann = _own_annotations(base)
+        if base_ann:
+            base_globalns = _seed_globalns(base)
+            if local_scope is not None and not _same_local_scope(
+                base, local_scope[0], local_scope[1]
+            ):
+                base_local: dict[str, Any] = {base.__name__: base}
+            elif base is cls:
+                base_local = dict(merged_local)
+            else:
+                base_local = dict(localns) if localns else {}
+                base_local.setdefault(base.__name__, base)
+            for fname, raw_ann in base_ann.items():
+                raw_anns[fname] = raw_ann
+                if (
+                    is_out_of_scope_local
+                    and cached_dict is not None
+                    and fname in cached_dict
+                    and not _has_unresolved_refs(cached_dict[fname])
+                    and not (
+                        explicit_ns
+                        and localns
+                        and not _annotation_referenced_names(raw_ann).isdisjoint(localns)
                     )
+                ):
+                    out[fname] = cached_dict[fname]
+                    continue
+                resolved = _eval_single_hint(raw_ann, base_globalns, base_local)
+                if (
+                    _has_unresolved_refs(resolved)
+                    and cached_dict is not None
+                    and fname in cached_dict
+                ):
+                    cached_val = cached_dict[fname]
+                    if not _has_unresolved_refs(cached_val):
+                        resolved = cached_val
+                out[fname] = resolved
+        if cached_dict is not None:
+            for fname, cur_val in list(out.items()):
+                if fname in base_ann or fname not in cached_dict:
+                    continue
+                use_inherited_cache = is_out_of_scope_local and not (
+                    explicit_ns
+                    and localns
+                    and fname in raw_anns
+                    and not _annotation_referenced_names(raw_anns[fname]).isdisjoint(localns)
                 )
-            except Exception:
-                out.update(getattr(base, "__annotations__", {}))
-        return out
+                if not (use_inherited_cache or _has_unresolved_refs(cur_val)):
+                    continue
+                cached_val = cached_dict[fname]
+                if not _has_unresolved_refs(cached_val):
+                    out[fname] = cached_val
+    return out
 
 
-def _validator_takes_cls(attr: Any, raw: Any, mode: str) -> bool:
-    if isinstance(attr, classmethod):
+def _takes_first_arg(attr: Any, raw: Any, mode: str, first_name: str, allow_classmethod: bool) -> bool:
+    if allow_classmethod and isinstance(attr, classmethod):
         return True
     if isinstance(attr, staticmethod):
         return False
-    needed_with_cls = 3 if mode == "wrap" else 2
+    needed = 3 if mode == "wrap" else 2
     try:
         sig = inspect.signature(raw)
         params = [
@@ -741,31 +1145,19 @@ def _validator_takes_cls(attr: Any, raw: Any, mode: str) -> bool:
             for p in sig.parameters.values()
             if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         ]
-        if params and params[0].name == "cls":
+        if params and params[0].name == first_name:
             return True
-        req_pos = sum(1 for p in params if p.default is inspect.Parameter.empty)
-        return req_pos >= needed_with_cls
+        return sum(1 for p in params if p.default is inspect.Parameter.empty) >= needed
     except (TypeError, ValueError):
         return False
+
+
+def _validator_takes_cls(attr: Any, raw: Any, mode: str) -> bool:
+    return _takes_first_arg(attr, raw, mode, "cls", True)
 
 
 def _serializer_takes_self(attr: Any, raw: Any, mode: str) -> bool:
-    if isinstance(attr, staticmethod):
-        return False
-    needed_with_self = 3 if mode == "wrap" else 2
-    try:
-        sig = inspect.signature(raw)
-        params = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        if params and params[0].name == "self":
-            return True
-        req_pos = sum(1 for p in params if p.default is inspect.Parameter.empty)
-        return req_pos >= needed_with_self
-    except (TypeError, ValueError):
-        return False
+    return _takes_first_arg(attr, raw, mode, "self", False)
 
 
 def _collect_decorators(
@@ -834,8 +1226,10 @@ def _build_model_spec(
     cls: type[Model],
     stack: dict[type, int],
     localns: dict[str, Any] | None = None,
+    local_scope: tuple[str, str] | None = None,
     typevars: dict[Any, Any] | None = None,
     out_fields: dict[str, FieldInfo] | None = None,
+    out_hints: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ref_id = len(stack)
     stack[cls] = ref_id
@@ -846,7 +1240,8 @@ def _build_model_spec(
         cfg.setdefault("duplicate_keys", "last")
         cfg["name"] = cls.__name__
 
-        hints = _resolve_hints(cls, localns=localns)
+        cls_localns, cls_scope = _scoped_localns(cls, localns, local_scope)
+        hints = _resolve_hints(cls, localns=cls_localns, local_scope=cls_scope)
         fvals, fsers, mvals, msers, comp = _collect_decorators(cls)
         raw_fields_meta: dict[str, FieldInfo] = getattr(cls, "__stury_raw_fields__", {})
 
@@ -864,6 +1259,8 @@ def _build_model_spec(
                 continue
             if _is_classvar_annotation(ftype):
                 continue
+            if out_hints is not None:
+                out_hints[fname] = ftype
             base_tp, ann_fis = _unwrap_annotated(ftype, typevars=merged_tv)
             assigned_fi = raw_fields_meta.get(fname)
             if ann_fis:
@@ -875,7 +1272,14 @@ def _build_model_spec(
                 fi = FieldInfo()
             if out_fields is not None:
                 out_fields[fname] = fi
-            node_spec = _type_to_spec(base_tp, stack, fi=fi, typevars=merged_tv)
+            node_spec = _type_to_spec(
+                base_tp,
+                stack,
+                fi=fi,
+                typevars=merged_tv,
+                localns=cls_localns,
+                local_scope=cls_scope,
+            )
             f_entry: dict[str, Any] = {
                 "name": fname,
                 "type": node_spec,
@@ -915,17 +1319,25 @@ def _build_model_spec(
         stack.pop(cls, None)
 
 
-def _build_dataclass_spec(cls: type, stack: dict[type, int]) -> dict[str, Any]:
+def _build_dataclass_spec(
+    cls: type,
+    stack: dict[type, int],
+    localns: dict[str, Any] | None = None,
+    local_scope: tuple[str, str] | None = None,
+) -> dict[str, Any]:
     ref_id = len(stack)
     stack[cls] = ref_id
     try:
-        hints = _resolve_hints(cls)
+        cls_localns, cls_scope = _scoped_localns(cls, localns, local_scope)
+        hints = _resolve_hints(cls, localns=cls_localns, local_scope=cls_scope)
         fields_spec: list[dict[str, Any]] = []
         for f in dataclasses.fields(cls):
+            if not f.init:
+                continue
             ftype = hints.get(f.name, f.type)
             entry: dict[str, Any] = {
                 "name": f.name,
-                "type": _type_to_spec(ftype, stack),
+                "type": _type_to_spec(ftype, stack, localns=cls_localns, local_scope=cls_scope),
             }
             if f.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
                 entry["default_kind"] = "factory"
@@ -949,11 +1361,17 @@ def _build_dataclass_spec(cls: type, stack: dict[type, int]) -> dict[str, Any]:
         stack.pop(cls, None)
 
 
-def _build_typed_dict_spec(cls: type, stack: dict[type, int]) -> dict[str, Any]:
+def _build_typed_dict_spec(
+    cls: type,
+    stack: dict[type, int],
+    localns: dict[str, Any] | None = None,
+    local_scope: tuple[str, str] | None = None,
+) -> dict[str, Any]:
     ref_id = len(stack)
     stack[cls] = ref_id
     try:
-        hints = _resolve_hints(cls)
+        cls_localns, cls_scope = _scoped_localns(cls, localns, local_scope)
+        hints = _resolve_hints(cls, localns=cls_localns, local_scope=cls_scope)
         req_keys: frozenset[str] = getattr(
             cls,
             "__required_keys__",
@@ -976,7 +1394,7 @@ def _build_typed_dict_spec(cls: type, stack: dict[type, int]) -> dict[str, Any]:
                 is_req = False
             entry: dict[str, Any] = {
                 "name": fname,
-                "type": _type_to_spec(inner_tp, stack),
+                "type": _type_to_spec(inner_tp, stack, localns=cls_localns, local_scope=cls_scope),
                 "default_kind": "required" if is_req else "omit",
             }
             fields_spec.append(entry)
@@ -1081,7 +1499,18 @@ class ModelMeta(type):
 
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         if any(isinstance(b, ModelMeta) for b in bases):
-            cls._compile_and_install()  # type: ignore[attr-defined]
+            localns: dict[str, Any] | None = None
+            local_scope: tuple[str, str] | None = None
+            origin_prefix = _local_scope_prefix(cls)
+            if origin_prefix is not None:
+                frame = inspect.currentframe()
+                caller: Any = None
+                try:
+                    caller = frame.f_back if frame is not None else None
+                    localns, local_scope = _caller_localns(cls, caller, origin_prefix)
+                finally:
+                    del frame, caller
+            cls._compile_and_install(localns=localns, local_scope=local_scope)  # type: ignore[attr-defined]
         return cls
 
 
@@ -1176,6 +1605,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
     model_config: ClassVar[ConfigDict] = {"frozen": False, "extra": "ignore", "duplicate_keys": "last"}
     __stury_raw_fields__: ClassVar[dict[str, FieldInfo]] = {}
     __stury_fields__: ClassVar[dict[str, FieldInfo]] = {}
+    __stury_resolved_hints__: ClassVar[dict[str, Any]] = {}
     __stury_compiled__: ClassVar[_CompiledModel | None] = None
     __stury_field_order__: ClassVar[tuple[str, ...]] = ()
     __stury_field_index__: ClassVar[dict[str, int]] = {}
@@ -1197,6 +1627,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
         sub_name = f"{cls.__name__}[{param_names}]"
         ns: dict[str, Any] = {
             "__module__": cls.__module__,
+            "__qualname__": f"{cls.__qualname__}[{param_names}]",
             "__stury_typevars__": mapping,
         }
         sub = ModelMeta(sub_name, (cls,), ns)
@@ -1208,9 +1639,21 @@ class Model(_ModelBase, metaclass=ModelMeta):
         return _ModelBase.__new__(cls, bool(cls.model_config.get("frozen", False)))
 
     @classmethod
-    def _compile_and_install(cls, localns: dict[str, Any] | None = None) -> None:
+    def _compile_and_install(
+        cls,
+        localns: dict[str, Any] | None = None,
+        local_scope: tuple[str, str] | None = None,
+    ) -> None:
         resolved_fields: dict[str, FieldInfo] = {}
-        spec = _build_model_spec(cls, {}, localns=localns, out_fields=resolved_fields)
+        resolved_hints: dict[str, Any] = {}
+        spec = _build_model_spec(
+            cls,
+            {},
+            localns=localns,
+            local_scope=local_scope,
+            out_fields=resolved_fields,
+            out_hints=resolved_hints,
+        )
         compiled = _compile_model(spec)
         field_names = tuple(f["name"] for f in spec["fields"])
         field_index = {name: i for i, name in enumerate(field_names)}
@@ -1224,6 +1667,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
 
         # Atomically swap the single-generation `_CompiledModel` reference!
         cls.__stury_fields__ = resolved_fields
+        cls.__stury_resolved_hints__ = resolved_hints
         cls.__stury_field_order__ = field_names
         cls.__stury_field_index__ = field_index
         cls.__stury_computed_names__ = comp_names
@@ -1232,7 +1676,19 @@ class Model(_ModelBase, metaclass=ModelMeta):
     @classmethod
     def model_rebuild(cls, *, _types_namespace: dict[str, Any] | None = None) -> None:
         """Recompile this model atomically after forward references become available."""
-        cls._compile_and_install(localns=_types_namespace)
+        localns = _types_namespace
+        local_scope: tuple[str, str] | None = None
+        if localns is None:
+            origin_prefix = _local_scope_prefix(cls)
+            if origin_prefix is not None:
+                frame = inspect.currentframe()
+                caller: Any = None
+                try:
+                    caller = frame.f_back if frame is not None else None
+                    localns, local_scope = _caller_localns(cls, caller, origin_prefix)
+                finally:
+                    del frame, caller
+        cls._compile_and_install(localns=localns, local_scope=local_scope)
 
     def __init__(self, **data: Any) -> None:
         compiled = type(self).__stury_compiled__
@@ -1282,7 +1738,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
 
     @classmethod
     def model_validate_json(cls: type[M], data: bytes | bytearray | memoryview | str) -> M:
-        """Validate strict RFC 8259 JSON directly into an instance of `cls` (Path 1 `DemandSink`)."""
+        """Validate strict RFC 8259 JSON directly into an instance of `cls` via the `DemandSink` JSON path."""
         compiled = cls.__stury_compiled__
         assert compiled is not None
         return _validate_json(compiled, data)  # type: ignore[no-any-return]
@@ -1330,31 +1786,6 @@ class Model(_ModelBase, metaclass=ModelMeta):
                 yield from _validate_many(compiled, rb, format, options=options)
             return
         yield from cls.model_validate_many(source, format, options=options)
-
-    def _stury_default_dump(
-        self,
-        *,
-        by_alias: bool = False,
-        exclude_unset: bool = False,
-        exclude_none: bool = False,
-        exclude_defaults: bool = False,
-        json_mode: bool = False,
-        allow_inf_nan: bool = True,
-        include: Any = None,
-        exclude: Any = None,
-    ) -> dict[str, Any]:
-        return _dump_model_py(
-            self,
-            by_alias=by_alias,
-            exclude_unset=exclude_unset,
-            exclude_none=exclude_none,
-            exclude_defaults=exclude_defaults,
-            json_mode=json_mode,
-            skip_wrap=True,
-            allow_inf_nan=allow_inf_nan,
-            include=include,
-            exclude=exclude,
-        )
 
     def model_dump(
         self,
@@ -1543,7 +1974,21 @@ class TypeAdapter(Generic[T]):
 
     def __init__(self, tp: Any) -> None:
         self._type = tp
-        spec = _type_to_spec(tp, {})
+        localns: dict[str, Any] | None = None
+        local_scope: tuple[str, str] | None = None
+        frame = inspect.currentframe()
+        caller: Any = None
+        try:
+            caller = frame.f_back if frame is not None else None
+            if caller is not None and caller.f_code.co_name != "<module>":
+                mod_name = caller.f_globals.get("__name__")
+                scope_prefix = _caller_scope_prefix(caller.f_code)
+                if isinstance(mod_name, str) and scope_prefix is not None:
+                    localns = dict(caller.f_locals)
+                    local_scope = (mod_name, scope_prefix)
+        finally:
+            del frame, caller
+        spec = _type_to_spec(tp, {}, localns=localns, local_scope=local_scope)
         self._compiled: _CompiledModel = _compile_model(spec)
 
     def validate_python(self, obj: Any, *, strict: bool | None = None) -> T:
