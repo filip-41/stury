@@ -22,7 +22,9 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 
 # Real external Rust library peers
+apache-avro = { version = "0.23", features = ["snappy", "zstandard"] }
 arrow-array = "60"
+arrow-array-59 = { package = "arrow-array", version = "59", default-features = false }
 arrow-buffer = "60"
 arrow-ipc = "60"
 arrow-schema = "60"
@@ -30,10 +32,16 @@ boon = "0.6"
 bytes = "1"
 calamine = "0.41"
 ciborium = "0.2"
+comrak = { version = "1.5", default-features = false }
 csv = "1"
 jsonschema = { version = "0.61", default-features = false }
+logfmt = "0.0.2"
 lol_html = "3"
+orc-rust = { version = "0.9", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs", "lz4"] }
+prost-reflect = { version = "0.16", features = ["text-format"] }
+protox = { version = "0.10", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
 regex = "1"
 rmp-serde = "1.3"
@@ -45,6 +53,7 @@ serde_yaml_ng = "0.10"
 simd-json = "0.19"
 sonic-rs = "0.5"
 toml = "0.8"
+tpt-logfmt-parse = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

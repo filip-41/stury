@@ -1,7 +1,7 @@
 //! End-to-end CLI benchmark runner measuring wall time, per-child peak RSS (`wait4`),
 //! and strict output parity between `stury` and installed external CLI peers:
 //! `jq`, `jaq`, `duckdb`, `dasel`, `mlr`, `qsv`, `yq`, `taplo`, `xmllint`, `xmlstarlet`,
-//! `htmlq`, `rg`, and `sqlite3`.
+//! `htmlq`, `pandoc`, `protoc`, `rg`, and `sqlite3`.
 
 use std::fs;
 use std::io::Read;
@@ -1232,6 +1232,37 @@ pub fn run_cli_suites(
                 &md_cmds,
                 cfg,
             )?);
+
+            let mut md_html_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec!["fmt".into(), "--to".into(), "html".into(), p(&md_p)],
+                stdin_file: None,
+                parity_mode: ParityMode::Contains("<h2"),
+            }];
+            if has_bin("pandoc") {
+                md_html_cmds.push(CmdSpec {
+                    tool: "pandoc",
+                    program: "pandoc".into(),
+                    args: vec![
+                        "-f".into(),
+                        "gfm".into(),
+                        "-t".into(),
+                        "html".into(),
+                        p(&md_p),
+                    ],
+                    stdin_file: None,
+                    parity_mode: ParityMode::Contains("<h2"),
+                });
+            }
+            cases.push(run_cli_case(
+                "cli_markup_config",
+                "markdown_to_html_500",
+                "Markdown GFM to HTML conversion over 500 sections (stury fmt vs pandoc)",
+                md_len,
+                &md_html_cmds,
+                cfg,
+            )?);
         }
 
         let tp_p = fixtures_dir.join("config.textproto");
@@ -1250,6 +1281,52 @@ pub fn run_cli_suites(
                 "Textproto query `.services | length` (1,500 messages)",
                 tp_len,
                 &tp_cmds,
+                cfg,
+            )?);
+        }
+
+        let pb_p = fixtures_dir.join("logs.pb");
+        let proto_p = fixtures_dir.join("service.proto");
+        if pb_p.exists() && proto_p.exists() {
+            let pb_len = file_len(&pb_p)?;
+            let mut pb_cmds = vec![CmdSpec {
+                tool: "stury",
+                program: stury_path.clone(),
+                args: vec![
+                    "fmt".into(),
+                    "--from".into(),
+                    "protobuf".into(),
+                    "--proto".into(),
+                    p(&proto_p),
+                    "--proto-message".into(),
+                    "bench.LogBatch".into(),
+                    "--to".into(),
+                    "textproto".into(),
+                    p(&pb_p),
+                ],
+                stdin_file: None,
+                parity_mode: ParityMode::LineCount,
+            }];
+            if has_bin("protoc") {
+                pb_cmds.push(CmdSpec {
+                    tool: "protoc",
+                    program: "protoc".into(),
+                    args: vec![
+                        "--decode=bench.LogBatch".into(),
+                        "-I".into(),
+                        p(fixtures_dir),
+                        "service.proto".into(),
+                    ],
+                    stdin_file: Some(pb_p.clone()),
+                    parity_mode: ParityMode::LineCount,
+                });
+            }
+            cases.push(run_cli_case(
+                "cli_markup_config",
+                "protobuf_decode_4000",
+                "Typed Protobuf wire decode to TextFormat over 4,000 records (stury vs protoc)",
+                pb_len,
+                &pb_cmds,
                 cfg,
             )?);
         }

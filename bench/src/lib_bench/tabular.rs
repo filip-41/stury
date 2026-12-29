@@ -1,5 +1,6 @@
-//! Tabular & analytical library benchmarks (CSV, TSV, Parquet, Arrow IPC, SQL Group-By,
-//! Join, Window) comparing `stury` (1t & multi-thread) against `csv`, `parquet`, and `arrow-ipc`.
+//! Tabular & analytical library benchmarks (CSV, TSV, Parquet, Arrow IPC, Avro, ORC, SQLite,
+//! Logfmt, SQL Group-By, Join, Window) comparing `stury` (1t & multi-thread) against `csv`,
+//! `parquet`, `arrow-ipc`, `apache-avro`, `orc-rust`, `rusqlite`, `tpt-logfmt-parse`, and `logfmt`.
 
 use std::fs;
 use std::io::Cursor;
@@ -641,13 +642,22 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 10. Apache Avro 1.11.1 OCF scan & score sum (50k rows)
+    // 10. Apache Avro 1.11.1 OCF scan & score sum (50k rows): stury vs apache-avro
     {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "stury_row")]
+        struct AvroScoreRow {
+            score: Option<i64>,
+        }
+
         let avro_bytes = fs::read(fixtures_dir.join("table.avro"))
             .map_err(|e| format!("read table.avro: {e}"))?;
         let avro_len = avro_bytes.len() as u64;
-        let avro_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(avro_bytes));
-        let entries = vec![measure_lib("stury", Some(stury_ver), avro_len, cfg, || {
+        let avro_reader: Arc<dyn stury::host::ReadAt> =
+            Arc::new(OwnedReadAt::new(Arc::from(avro_bytes.as_slice())));
+
+        let mut entries = Vec::new();
+        entries.push(measure_lib("stury", Some(stury_ver), avro_len, cfg, || {
             let (_meta, batches) = stury::formats::avro::read_avro_file(
                 Arc::clone(&avro_reader),
                 stury::formats::avro::AvroReadOptions {
@@ -659,23 +669,50 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             .expect("stury avro read");
             let (rows, sum) = sum_i64_col(&batches, 0);
             ProbeOutcome::checksum(rows ^ (sum as u64))
-        })];
+        }));
+        entries.push(measure_lib(
+            "apache-avro",
+            Some("0.23"),
+            avro_len,
+            cfg,
+            || {
+                let reader =
+                    apache_avro::Reader::new(avro_bytes.as_slice()).expect("apache-avro reader");
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                for item in reader.into_deser_iter::<AvroScoreRow>() {
+                    let row = item.expect("apache-avro deser row");
+                    rows += 1;
+                    if let Some(s) = row.score {
+                        sum = sum.wrapping_add(s);
+                    }
+                }
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            },
+        ));
+        let parity = check_case_parity(&entries);
         cases.push(CaseRecord {
             suite: "tabular".into(),
             case_id: "avro_scan_50k".into(),
-            description: "Apache Avro OCF projected scan + score sum over 50,000 rows".into(),
+            description:
+                "Apache Avro OCF projected scan + score sum over 50,000 rows (stury vs apache-avro)"
+                    .into(),
             input_bytes: avro_len,
-            parity: "ok".into(),
-            extra_note: None,
+            parity,
+            extra_note: Some(
+                "apache-avro uses into_deser_iter::<AvroScoreRow> (fastest path; ~2.5x faster than Value Reader::new and ~4.6x faster than reader_schema projection in apache-avro 0.23)"
+                    .into(),
+            ),
             entries,
         });
     }
 
-    // 11. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows)
+    // 11. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows): stury vs orc-rust
     {
         let orc_bytes =
             fs::read(fixtures_dir.join("table.orc")).map_err(|e| format!("read table.orc: {e}"))?;
         let orc_len = orc_bytes.len() as u64;
+        let orc_shared = Bytes::from(orc_bytes.clone());
         let orc_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(orc_bytes));
         let entries = vec![
             measure_lib("stury-1t", Some(stury_ver), orc_len, cfg, || {
@@ -702,13 +739,39 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 let (rows, sum) = sum_i64_col(&batches, 0);
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             }),
+            measure_lib("orc-rust", Some("0.9"), orc_len, cfg, || {
+                let builder = orc_rust::ArrowReaderBuilder::try_new(orc_shared.clone())
+                    .expect("orc-rust builder");
+                let mask = orc_rust::projection::ProjectionMask::named_roots(
+                    builder.file_metadata().root_data_type(),
+                    &["score"],
+                );
+                let reader = builder.with_projection(mask).build();
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                for batch in reader {
+                    let batch = batch.expect("orc-rust batch");
+                    rows += batch.num_rows() as u64;
+                    let col = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array_59::Int64Array>()
+                        .expect("orc-rust Int64Array");
+                    debug_assert_eq!(arrow_array_59::Array::null_count(col), 0);
+                    for &v in col.values() {
+                        sum = sum.wrapping_add(v);
+                    }
+                }
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
         ];
         let parity = check_case_parity(&entries);
         cases.push(CaseRecord {
             suite: "tabular".into(),
             case_id: "orc_scan_50k".into(),
-            description: "Apache ORC v0.12 projected scan + score sum over 50,000 rows (1t/mt)"
-                .into(),
+            description:
+                "Apache ORC v0.12 projected scan + score sum over 50,000 rows (stury 1t/mt vs orc-rust)"
+                    .into(),
             input_bytes: orc_len,
             parity,
             extra_note: None,
@@ -779,29 +842,321 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 13. Logfmt columnar batch scan (20k lines)
+    // 13. Logfmt scan + status sum (20k lines): stury (columnar & streaming) vs tpt-logfmt-parse vs logfmt
     {
+        struct LogfmtStatusSink<'a> {
+            src: &'a [u8],
+            rows: u64,
+            sum: i64,
+        }
+        impl stury::model::DemandSink for LogfmtStatusSink<'_> {
+            type Regs = (u64, i64, bool);
+            fn init_regs(&mut self) -> Self::Regs {
+                (0, 0, false)
+            }
+            fn finish_regs(&mut self, regs: Self::Regs) {
+                self.rows = regs.0;
+                self.sum = regs.1;
+            }
+            #[inline]
+            fn on_open(
+                &mut self,
+                mut regs: Self::Regs,
+                _lo: u64,
+                _kind: stury::model::NodeKind,
+                _role: stury::model::NodeRole,
+            ) -> (Self::Regs, stury::model::SinkAction) {
+                regs.0 += 1;
+                regs.2 = false;
+                (regs, stury::model::SinkAction::Continue)
+            }
+            #[inline]
+            fn on_close(
+                &mut self,
+                mut regs: Self::Regs,
+                _close_offset: u64,
+                _kind: stury::model::NodeKind,
+            ) -> (Self::Regs, stury::model::SinkAction) {
+                regs.2 = false;
+                (regs, stury::model::SinkAction::Continue)
+            }
+            #[inline]
+            fn on_scalar(
+                &mut self,
+                mut regs: Self::Regs,
+                lo: u64,
+                len: u32,
+                _kind: stury::model::NodeKind,
+                role: stury::model::NodeRole,
+                _flags: u16,
+            ) -> (Self::Regs, stury::model::SinkAction) {
+                let slice = &self.src[lo as usize..lo as usize + len as usize];
+                if role == stury::model::NodeRole::Key {
+                    regs.2 = slice == b"status";
+                } else if regs.2 {
+                    let s = std::str::from_utf8(slice).expect("status utf8");
+                    regs.1 = regs.1.wrapping_add(s.parse::<i64>().expect("status i64"));
+                    regs.2 = false;
+                }
+                (regs, stury::model::SinkAction::Continue)
+            }
+            #[inline]
+            fn on_scalar_bytes(
+                &mut self,
+                mut regs: Self::Regs,
+                bytes: &[u8],
+                _kind: stury::model::NodeKind,
+                role: stury::model::NodeRole,
+                _flags: u16,
+            ) -> (Self::Regs, stury::model::SinkAction) {
+                if role == stury::model::NodeRole::Key {
+                    regs.2 = bytes == b"status";
+                } else if regs.2 {
+                    let s = std::str::from_utf8(bytes).expect("status utf8");
+                    regs.1 = regs.1.wrapping_add(s.parse::<i64>().expect("status i64"));
+                    regs.2 = false;
+                }
+                (regs, stury::model::SinkAction::Continue)
+            }
+        }
+
         let lf_bytes = fs::read(fixtures_dir.join("app.logfmt"))
             .map_err(|e| format!("read app.logfmt: {e}"))?;
         let lf_len = lf_bytes.len() as u64;
-        let entries = vec![measure_lib("stury", Some(stury_ver), lf_len, cfg, || {
+        let mut entries = Vec::new();
+        entries.push(measure_lib("stury", Some(stury_ver), lf_len, cfg, || {
             let res = stury::formats::logfmt::read_logfmt_table_batches(
                 &lf_bytes,
                 stury::formats::logfmt::LogfmtOptions::default(),
                 &NeverCancel,
             )
             .expect("stury logfmt batches");
-            let rows: u64 = res.batches.iter().map(|b| b.len() as u64).sum();
-            ProbeOutcome::count(rows)
-        })];
+            let status_col = res
+                .names
+                .iter()
+                .position(|n| n == "status")
+                .expect("status col");
+            let (rows, sum) = sum_i64_col(&res.batches, status_col);
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        }));
+        entries.push(measure_lib(
+            "stury-stream",
+            Some(stury_ver),
+            lf_len,
+            cfg,
+            || {
+                let mut sink = LogfmtStatusSink {
+                    src: &lf_bytes,
+                    rows: 0,
+                    sum: 0,
+                };
+                stury::formats::logfmt::stream_logfmt_zero_dom(
+                    &lf_bytes,
+                    stury::formats::logfmt::LogfmtOptions::default(),
+                    &mut sink,
+                )
+                .expect("stury logfmt stream");
+                ProbeOutcome::checksum(sink.rows ^ (sink.sum as u64))
+            },
+        ));
+        entries.push(measure_lib(
+            "tpt-logfmt-parse",
+            Some("0.3"),
+            lf_len,
+            cfg,
+            || {
+                let text = std::str::from_utf8(&lf_bytes).expect("utf8 app.logfmt");
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                for line in text.lines() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    rows += 1;
+                    for pair in tpt_logfmt_parse::LogfmtParser::new(line) {
+                        let (k, v) = pair.expect("tpt-logfmt-parse pair");
+                        if k == "status" {
+                            sum = sum.wrapping_add(v.parse::<i64>().expect("status i64"));
+                        }
+                    }
+                }
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            },
+        ));
+        entries.push(measure_lib("logfmt", Some("0.0.2"), lf_len, cfg, || {
+            let text = std::str::from_utf8(&lf_bytes).expect("utf8 app.logfmt");
+            let mut rows = 0u64;
+            let mut sum = 0i64;
+            for line in text.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                rows += 1;
+                for pair in logfmt::parse(line) {
+                    if pair.key == "status"
+                        && let Some(val) = pair.val
+                    {
+                        sum = sum.wrapping_add(val.parse::<i64>().expect("status i64"));
+                    }
+                }
+            }
+            ProbeOutcome::checksum(rows ^ (sum as u64))
+        }));
+        let parity = check_case_parity(&entries);
         cases.push(CaseRecord {
             suite: "tabular".into(),
             case_id: "logfmt_table_20k".into(),
-            description: "Structured logfmt columnar batch decode over 20,000 log lines".into(),
+            description: "Structured logfmt parse + status sum over 20,000 log lines (stury columnar & stream vs tpt-logfmt-parse vs logfmt)".into(),
             input_bytes: lf_len,
+            parity,
+            extra_note: Some(
+                "stury builds all 7 typed columnar VectorBatches; stury-stream & tpt-logfmt-parse stream zero-copy key=value pairs; logfmt allocates Vec<Pair> per line"
+                    .into(),
+            ),
+            entries,
+        });
+    }
+
+    // 14. Phase 5 analytical SQL: multi-ref shared CTE, ASOF join, and stats/quantile aggs (50k rows)
+    {
+        use std::sync::Arc;
+        use stury::lang::sql::TableSchema;
+        use stury::model::columnar::ScalarValue;
+        use stury::ops::query::{BatchTableSource, QueryEngine};
+
+        const N: i64 = 50_000;
+        let trades_schema = TableSchema::from_pairs([
+            ("sym", LogicalType::Int64),
+            ("ts", LogicalType::Int64),
+            ("px", LogicalType::Float64),
+        ]);
+        let quotes_schema = TableSchema::from_pairs([
+            ("sym", LogicalType::Int64),
+            ("ts", LogicalType::Int64),
+            ("bid", LogicalType::Float64),
+        ]);
+
+        let t_sym: Vec<i64> = (0..N).map(|i| i % 8).collect();
+        let t_ts: Vec<i64> = (0..N).map(|i| i * 10 + 5).collect();
+        let t_px: Vec<f64> = (0..N)
+            .map(|i| 100.0 + ((i * 37) % 1000) as f64 * 0.25)
+            .collect();
+        let q_sym: Vec<i64> = (0..N).map(|i| i % 8).collect();
+        let q_ts: Vec<i64> = (0..N).map(|i| i * 10).collect();
+        let q_bid: Vec<f64> = (0..N)
+            .map(|i| 99.5 + ((i * 19) % 1000) as f64 * 0.25)
+            .collect();
+
+        let make_batches = |c0: &[i64], c1: &[i64], c2: &[f64]| -> Vec<VectorBatch<'static>> {
+            const CHUNK: usize = 2048;
+            let mut out = Vec::with_capacity(c0.len().div_ceil(CHUNK));
+            for (seq, s) in (0..c0.len()).step_by(CHUNK).enumerate() {
+                let e = (s + CHUNK).min(c0.len());
+                let cols = vec![
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c0[s..e].to_vec())),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c1[s..e].to_vec())),
+                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(c2[s..e].to_vec())),
+                ];
+                out.push(VectorBatch::dense(cols, e - s, seq as u64));
+            }
+            out
+        };
+
+        let eng = QueryEngine::new()
+            .with_table(
+                "trades",
+                Arc::new(BatchTableSource::new(
+                    trades_schema,
+                    make_batches(&t_sym, &t_ts, &t_px),
+                )),
+            )
+            .with_table(
+                "quotes",
+                Arc::new(BatchTableSource::new(
+                    quotes_schema,
+                    make_batches(&q_sym, &q_ts, &q_bid),
+                )),
+            );
+        let input_bytes = (N as u64) * 24;
+
+        let cte_sql = "WITH base AS (SELECT sym, ts, px FROM trades WHERE px >= 120.0) \
+                       SELECT b1.sym, COUNT(*) AS n, SUM(b1.px) AS s, \
+                              (SELECT COUNT(*) FROM base b2) AS total_n \
+                       FROM base b1 GROUP BY b1.sym";
+        let cte_entries = vec![measure_lib(
+            "stury",
+            Some(stury_ver),
+            input_bytes,
+            cfg,
+            || {
+                let res = eng.query_sql_serial(cte_sql).expect("shared cte sql");
+                let rows = res.rows().len() as u64;
+                ProbeOutcome::count(rows)
+            },
+        )];
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "sql_shared_cte_50k".into(),
+            description:
+                "Multi-reference spooled CTE with GROUP BY + scalar subquery over 50k rows".into(),
+            input_bytes,
             parity: "ok".into(),
             extra_note: None,
-            entries,
+            entries: cte_entries,
+        });
+
+        let asof_sql = "SELECT t.sym, COUNT(*) AS matched, SUM(q.bid) AS bid_sum \
+                        FROM trades t ASOF LEFT JOIN quotes q \
+                        ON t.sym = q.sym AND t.ts >= q.ts \
+                        GROUP BY t.sym";
+        let asof_entries = vec![measure_lib(
+            "stury",
+            Some(stury_ver),
+            input_bytes * 2,
+            cfg,
+            || {
+                let res = eng.query_sql_serial(asof_sql).expect("asof join sql");
+                let mut sum_matched = 0u64;
+                for r in res.rows() {
+                    if let ScalarValue::Int64(c) = r[1] {
+                        sum_matched += c as u64;
+                    }
+                }
+                ProbeOutcome::count(sum_matched)
+            },
+        )];
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "sql_asof_join_50k".into(),
+            description: "Keyed ASOF LEFT JOIN (50k x 50k) + GROUP BY sum".into(),
+            input_bytes: input_bytes * 2,
+            parity: "ok".into(),
+            extra_note: None,
+            entries: asof_entries,
+        });
+
+        let agg_sql = "SELECT sym, STDDEV_SAMP(px) AS sd, MEDIAN(px) AS med, ARG_MAX(ts, px) AS peak_ts \
+                       FROM trades GROUP BY sym";
+        let agg_entries = vec![measure_lib(
+            "stury",
+            Some(stury_ver),
+            input_bytes,
+            cfg,
+            || {
+                let res = eng
+                    .query_sql_serial(agg_sql)
+                    .expect("stats/quantile agg sql");
+                ProbeOutcome::count(res.rows().len() as u64)
+            },
+        )];
+        cases.push(CaseRecord {
+            suite: "tabular".into(),
+            case_id: "sql_agg_stats_quantile_50k".into(),
+            description: "Grouped STDDEV_SAMP + exact MEDIAN + ARG_MAX over 50k rows".into(),
+            input_bytes,
+            parity: "ok".into(),
+            extra_note: None,
+            entries: agg_entries,
         });
     }
 

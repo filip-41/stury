@@ -1,6 +1,7 @@
-//! Markup & config format library benchmarks (YAML, TOML, XML, HTML5, HCL, INI, Dotenv,
-//! Properties, Lua, streaming HTML5 rewrite, and cross-format validated typed models) comparing
-//! `stury` against `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml`, and `lol_html`.
+//! Markup & config format library benchmarks (YAML, TOML, XML, HTML5, Markdown, Textproto,
+//! Protobuf wire, HCL, INI, Dotenv, Properties, Lua, streaming HTML5 rewrite, and cross-format
+//! validated typed models) comparing `stury` against `saphyr`, `serde_yaml_ng`, `toml`,
+//! `roxmltree`, `quick-xml`, `lol_html`, `comrak`, `pulldown-cmark`, and `prost-reflect`.
 
 use std::fs;
 use std::path::Path;
@@ -388,74 +389,263 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 8. Markdown parse (500 sections, YAML frontmatter + fenced code + links)
+    // 8. Markdown parse (500 sections, YAML frontmatter + fenced code + links):
+    //    stury vs comrak (full DOM AST) vs pulldown-cmark (streaming pull parser)
     {
         let data =
             fs::read(fixtures_dir.join("config.md")).map_err(|e| format!("read config.md: {e}"))?;
         let len = data.len() as u64;
-        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+        let pack_md = |h2: u64, code: u64, links: u64| {
+            ProbeOutcome::checksum(h2 ^ code.rotate_left(16) ^ links.rotate_left(32))
+        };
+
+        let mut comrak_opts = comrak::Options::default();
+        comrak_opts.extension.strikethrough = true;
+        comrak_opts.extension.table = true;
+        comrak_opts.extension.autolink = true;
+        comrak_opts.extension.tasklist = true;
+        comrak_opts.extension.front_matter_delimiter = Some("---".to_owned());
+
+        let pd_opts = pulldown_cmark::Options::ENABLE_TABLES
+            | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+            | pulldown_cmark::Options::ENABLE_TASKLISTS
+            | pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+
+        let mut entries = Vec::new();
+        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
             let (tape, _facts) =
                 stury::formats::markdown::parse_markdown(&data).expect("stury markdown");
-            ProbeOutcome::count(tape.nodes().len() as u64)
-        })];
+            let nodes = tape.nodes();
+            let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
+            for (i, n) in nodes.iter().enumerate() {
+                if n.kind() == Some(stury::model::NodeKind::Element)
+                    && let Some(tag_node) = nodes.get(i + 1)
+                {
+                    match tape.raw_bytes(*tag_node).unwrap_or(&[]) {
+                        b"h2" => h2 += 1,
+                        b"pre" => code += 1,
+                        b"a" => links += 1,
+                        _ => {}
+                    }
+                }
+            }
+            pack_md(h2, code, links)
+        }));
+        entries.push(measure_lib("comrak", Some("1.5"), len, cfg, || {
+            let text = std::str::from_utf8(&data).expect("utf8 config.md");
+            let arena = comrak::Arena::new();
+            let root = comrak::parse_document(&arena, text, &comrak_opts);
+            let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
+            for node in root.descendants() {
+                match node.data.borrow().value {
+                    comrak::nodes::NodeValue::Heading(ref h) if h.level == 2 => h2 += 1,
+                    comrak::nodes::NodeValue::CodeBlock(_) => code += 1,
+                    comrak::nodes::NodeValue::Link(_) => links += 1,
+                    _ => {}
+                }
+            }
+            pack_md(h2, code, links)
+        }));
+        entries.push(measure_lib(
+            "pulldown-cmark",
+            Some("0.13"),
+            len,
+            cfg,
+            || {
+                let text = std::str::from_utf8(&data).expect("utf8 config.md");
+                let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
+                for ev in pulldown_cmark::Parser::new_ext(text, pd_opts) {
+                    if let pulldown_cmark::Event::Start(tag) = ev {
+                        match tag {
+                            pulldown_cmark::Tag::Heading {
+                                level: pulldown_cmark::HeadingLevel::H2,
+                                ..
+                            } => h2 += 1,
+                            pulldown_cmark::Tag::CodeBlock(_) => code += 1,
+                            pulldown_cmark::Tag::Link { .. } => links += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                pack_md(h2, code, links)
+            },
+        ));
+        let parity = check_case_parity(&entries);
         cases.push(CaseRecord {
             suite: "markup_config".into(),
             case_id: "markdown_parse_500".into(),
             description:
-                "Markdown MARKUP_TREE parse of 500 sections with frontmatter & code fences".into(),
+                "Markdown GFM parse of 500 sections with frontmatter & code fences (stury vs comrak DOM vs pulldown-cmark pull)"
+                    .into(),
             input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+            parity,
+            extra_note: Some(
+                "stury & comrak build full DOM/TreeTape; pulldown-cmark is a streaming pull parser; parity verifies (h2, code_block, link) counts"
+                    .into(),
+            ),
             entries,
         });
     }
 
-    // 9. Textproto parse (1,500 service messages)
+    // 9. Textproto parse (1,500 service messages): stury (schemaless) vs prost-reflect (schema-guided)
     {
+        const SERVICE_FLEET_PROTO: &str = r#"syntax = "proto3";
+package bench;
+
+message ServiceEntry {
+  int64 id = 1;
+  string name = 2;
+  string region = 3;
+  int32 port = 4;
+  int32 replicas = 5;
+  bool tls = 6;
+}
+
+message ServiceFleet {
+  int32 version = 1;
+  string cluster = 2;
+  repeated ServiceEntry services = 3;
+}
+"#;
+        let fleet_desc = compile_proto_message(
+            "service_fleet.proto",
+            SERVICE_FLEET_PROTO,
+            "bench.ServiceFleet",
+        )?;
+        let services_field = fleet_desc
+            .get_field_by_name("services")
+            .ok_or_else(|| "missing bench.ServiceFleet.services field".to_owned())?;
         let data = fs::read(fixtures_dir.join("config.textproto"))
             .map_err(|e| format!("read config.textproto: {e}"))?;
         let len = data.len() as u64;
-        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+
+        let mut entries = Vec::new();
+        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
             let tape = stury::formats::protobuf::parse_textproto(&data).expect("stury textproto");
-            ProbeOutcome::count(tape.nodes().len() as u64)
-        })];
+            ProbeOutcome::count(tape_object_field_array_len(&tape, b"services"))
+        }));
+        entries.push(measure_lib("prost-reflect", Some("0.16"), len, cfg, || {
+            let text = std::str::from_utf8(&data).expect("utf8 config.textproto");
+            let msg = prost_reflect::DynamicMessage::parse_text_format(fleet_desc.clone(), text)
+                .expect("prost-reflect textproto");
+            let n = match msg.get_field(&services_field).as_ref() {
+                prost_reflect::Value::List(items) => items.len() as u64,
+                _ => 0,
+            };
+            ProbeOutcome::count(n)
+        }));
+        let parity = check_case_parity(&entries);
         cases.push(CaseRecord {
             suite: "markup_config".into(),
             case_id: "textproto_parse_1500".into(),
-            description: "Protocol Buffers TextFormat parse of 1,500 service entries".into(),
+            description:
+                "Protocol Buffers TextFormat parse of 1,500 service entries (stury vs prost-reflect)"
+                    .into(),
             input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+            parity,
+            extra_note: Some(
+                "stury parses schemaless TextFormat into TreeTape; prost-reflect uses precompiled DescriptorPool"
+                    .into(),
+            ),
             entries,
         });
     }
 
-    // 10. Protobuf typed wire decode (4,000 log records)
+    // 10. Protobuf typed wire decode (4,000 log records): stury vs prost-reflect
     {
         let proto_src = fs::read_to_string(fixtures_dir.join("service.proto"))
             .map_err(|e| format!("read service.proto: {e}"))?;
         let schema = stury::formats::protobuf::parse_proto(&proto_src)
             .map_err(|e| format!("parse service.proto: {e}"))?;
+        let batch_desc = compile_proto_message("service.proto", &proto_src, "bench.LogBatch")?;
+        let records_field = batch_desc
+            .get_field_by_name("records")
+            .ok_or_else(|| "missing bench.LogBatch.records field".to_owned())?;
         let data =
             fs::read(fixtures_dir.join("logs.pb")).map_err(|e| format!("read logs.pb: {e}"))?;
         let len = data.len() as u64;
-        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+
+        let mut entries = Vec::new();
+        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
             let tape = stury::formats::protobuf::parse_wire_typed(&data, &schema, "bench.LogBatch")
                 .expect("stury protobuf wire");
-            ProbeOutcome::count(tape.nodes().len() as u64)
-        })];
+            ProbeOutcome::count(tape_object_field_array_len(&tape, b"records"))
+        }));
+        entries.push(measure_lib("prost-reflect", Some("0.16"), len, cfg, || {
+            let msg = prost_reflect::DynamicMessage::decode(batch_desc.clone(), data.as_slice())
+                .expect("prost-reflect decode");
+            let n = match msg.get_field(&records_field).as_ref() {
+                prost_reflect::Value::List(items) => items.len() as u64,
+                _ => 0,
+            };
+            ProbeOutcome::count(n)
+        }));
+        let parity = check_case_parity(&entries);
         cases.push(CaseRecord {
             suite: "markup_config".into(),
             case_id: "protobuf_wire_4000".into(),
-            description: "Typed Protocol Buffers wire binary decode of 4,000 records".into(),
+            description:
+                "Typed Protocol Buffers wire binary decode of 4,000 records (stury vs prost-reflect)"
+                    .into(),
             input_bytes: len,
-            parity: "ok".into(),
+            parity,
             extra_note: None,
             entries,
         });
     }
 
     Ok(cases)
+}
+
+fn compile_proto_message(
+    file_name: &str,
+    proto_src: &str,
+    msg_name: &str,
+) -> Result<prost_reflect::MessageDescriptor, String> {
+    struct InMemoryResolver {
+        name: String,
+        source: String,
+    }
+    impl protox::file::FileResolver for InMemoryResolver {
+        fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
+            if name == self.name {
+                protox::file::File::from_source(name, &self.source)
+            } else {
+                Err(protox::Error::file_not_found(name))
+            }
+        }
+    }
+    let mut compiler = protox::Compiler::with_file_resolver(InMemoryResolver {
+        name: file_name.to_owned(),
+        source: proto_src.to_owned(),
+    });
+    compiler
+        .open_file(file_name)
+        .map_err(|e| format!("protox compile {file_name}: {e}"))?;
+    compiler
+        .descriptor_pool()
+        .get_message_by_name(msg_name)
+        .ok_or_else(|| format!("protox missing message `{msg_name}`"))
+}
+
+fn tape_object_field_array_len(tape: &stury::model::TreeTape<'_>, key: &[u8]) -> u64 {
+    let nodes = tape.nodes();
+    if nodes.is_empty() || nodes[0].kind() != Some(stury::model::NodeKind::Object) {
+        return 0;
+    }
+    let end = tape.next_sibling(0);
+    let mut idx = 1usize;
+    while idx < end {
+        let val_idx = idx + 1;
+        if val_idx >= end {
+            break;
+        }
+        if tape.raw_bytes(nodes[idx]) == Some(key) {
+            return tape.container_len(val_idx as u32).unwrap_or(0) as u64;
+        }
+        idx = tape.next_sibling(val_idx);
+    }
+    0
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
