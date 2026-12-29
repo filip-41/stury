@@ -506,6 +506,7 @@ fuzz_target!(|data: &[u8]| {
         xml_declaration: (b0 & 128) != 0,
         root_tag: String::from("root"),
         row_tag: String::from("row"),
+        wrap_multi_root: false,
     };
     if let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone()) {
         let mut out = Vec::new();

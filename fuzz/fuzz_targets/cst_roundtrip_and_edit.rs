@@ -27,6 +27,7 @@ const FUZZ_YAML_LIMITS: YamlProjectionLimits = YamlProjectionLimits {
     max_tag_handles: 64,
     max_tag_prefix_bytes: 1_024,
     max_expanded_tag_bytes: 256 * 1024,
+    allow_aliases: true,
 };
 
 fn parse_for_format(buf: SourceBuf, fmt: FormatId) -> Result<CstTree, EditError> {

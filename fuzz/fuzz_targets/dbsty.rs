@@ -471,6 +471,7 @@ fn fuzz_search_params(seed: &[u8]) -> (String, String, String, SearchOptions) {
         } else {
             Vec::new()
         },
+        field_b: Vec::new(),
         require_all_terms: (b(3) & 32) != 0,
     };
     (q_str, like_pat, re_pat, opts)

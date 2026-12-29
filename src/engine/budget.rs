@@ -1009,7 +1009,7 @@ mod tests {
         assert!(!pool_a_res.can_transfer_to(&pool_b_res));
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
     #[test]
     fn memory_reservation_concurrent_transfer_and_release() {
         extern crate std;
