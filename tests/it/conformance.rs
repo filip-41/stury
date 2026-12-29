@@ -403,7 +403,7 @@ fn json_test_suite_and_stury_differential_oracle() {
                     .expect("run stury oracle");
                 let stury_valid = status.status.success();
                 if valid != stury_valid {
-                    stury_diffs.push(format!("{name}: stury={valid}, stury-odin={stury_valid}"));
+                    stury_diffs.push(format!("{name}: stury={valid}, ref={stury_valid}"));
                 }
             }
         }

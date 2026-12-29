@@ -925,7 +925,7 @@ fn between_range_merge_join_wide_overlapping_intervals_and_bnl_fallback() {
 
 #[test]
 fn shared_cte_drop_col0_and_empty_demand_count_star_pruning() {
-    // M1 + S2: col 0 (Int64) is completely unused while col 1 (Utf8) is joined across
+    // Unused col 0 (Int64) while col 1 (Utf8) is joined across
     // two SharedCteScans, AND also paired with a COUNT(*) (empty demand) consumer.
     let schema = TableSchema::from_pairs([
         ("unused_id", LogicalType::Int64),
@@ -987,7 +987,7 @@ fn shared_cte_drop_col0_and_empty_demand_count_star_pruning() {
         ]
     );
 
-    // S2: Project-backed CTE where col 0 is replaced by LogicalType::Null (def_map = None).
+    // Project-backed CTE where col 0 is replaced by LogicalType::Null (def_map = None).
     let proj_sql = "WITH c AS (SELECT unused_id + 1 AS x, tag FROM t) \
                     SELECT a.tag, b.tag AS btag FROM c a JOIN c b ON a.tag = b.tag ORDER BY a.tag";
     let proj_res = eng.query_sql_serial(proj_sql).unwrap();
@@ -1000,7 +1000,7 @@ fn shared_cte_32_step_diamond_chain_and_dead_cte_elimination() {
     let rows = vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]];
     let eng = engine_with(vec![("t", schema, rows)]);
 
-    // M3: 32-step diamond CTE chain (`c0..c31`, each self-joining `c_{k-1}` on `id`).
+    // 32-step diamond CTE chain (`c0..c31`, each self-joining `c_{k-1}` on `id`).
     // Must compile, optimize, and execute cleanly in milliseconds without exponential blowup.
     let mut parts = vec![String::from("c0 AS (SELECT id FROM t)")];
     for i in 1..32 {
@@ -1020,7 +1020,7 @@ fn shared_cte_32_step_diamond_chain_and_dead_cte_elimination() {
         vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
     );
 
-    // S4: Dead CTEs referencing an earlier CTE multiple times must NOT emit dead WithCte
+    // Dead CTEs referencing an earlier CTE multiple times must NOT emit dead WithCte
     // wrappers or prevent single-live-ref inlining of earlier CTEs.
     let dead_sql = "WITH c1 AS (SELECT id FROM t), \
                          dead1 AS (SELECT id FROM c1), \
@@ -1055,7 +1055,7 @@ fn correlated_subquery_with_multi_ref_cte_decorrelates_cleanly() {
     ];
     let eng = engine_with(vec![("t", t_schema, t_rows), ("u", u_schema, u_rows)]);
 
-    // M5 (uncorrelated def, correlated body):
+    // Uncorrelated def, correlated body:
     let sql1 = "SELECT t.id FROM t \
                 WHERE EXISTS ( \
                     WITH c AS (SELECT id FROM u) \
@@ -1067,7 +1067,7 @@ fn correlated_subquery_with_multi_ref_cte_decorrelates_cleanly() {
         vec![vec![ScalarValue::Int64(2)], vec![ScalarValue::Int64(3)]]
     );
 
-    // M5 (correlated def referencing outer `t.id` itself):
+    // Correlated def referencing outer `t.id` itself:
     let sql2 = "SELECT t.id FROM t \
                 WHERE EXISTS ( \
                     WITH c AS (SELECT id FROM u WHERE u.id = t.id) \
@@ -1225,7 +1225,7 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
             ),
         );
 
-    // M6: Cross-category ASOF rejections (even when strict_string_number_cmp is false).
+    // Cross-category ASOF rejections (even when strict_string_number_cmp is false).
     for q in [
         "SELECT * FROM ts ASOF JOIN ti ON ts.k >= ti.k",
         "SELECT * FROM td ASOF JOIN ti ON td.k >= ti.k",
@@ -1242,13 +1242,13 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
         );
     }
 
-    // M6: Pure Utf8 ASOF without tolerance still works cleanly!
+    // Pure Utf8 ASOF without tolerance still works cleanly!
     let utf8_ok = eng
         .query_sql_serial("SELECT a.k, b.k FROM ts a ASOF JOIN ts b ON a.k >= b.k ORDER BY a.k")
         .unwrap();
     assert_eq!(utf8_ok.row_count(), 2);
 
-    // M6: Binder must NOT lower cross-category or tz-mismatched BETWEEN into RangeJoinSpec.
+    // Binder must NOT lower cross-category or tz-mismatched BETWEEN into RangeJoinSpec.
     let plan_d_vs_i = explain(
         &eng,
         "SELECT * FROM td JOIN ri ON td.k BETWEEN ri.lo AND ri.hi",
@@ -1266,7 +1266,7 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
         "tz-mismatched BETWEEN must not lower to RangeJoinSpec:\n{plan_tz_mis}"
     );
 
-    // M6: Direct IR RangeJoinSpec rejects cross-category types, tz mismatch, runtime Variant
+    // Direct IR RangeJoinSpec rejects cross-category types, tz mismatch, runtime Variant
     // mix, and out-of-bounds column indices loudly.
     let run_ir_range = |l_tbl: &str,
                         l_ty: Vec<LogicalType>,
@@ -1441,7 +1441,7 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
 
 #[test]
 fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
-    // S5: Strict `<`/`>` range bounds, RIGHT/FULL outer range joins with residual,
+    // Strict `<`/`>` range bounds, RIGHT/FULL outer range joins with residual,
     // BNL outer/semi/anti parity, and RangeJoinSpec::Inequality (both sweep and BNL).
     let l_schema = TableSchema::from_pairs([
         ("id", LogicalType::Int64),
@@ -1630,7 +1630,7 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
         );
     }
 
-    // Also test BNL fallback parity specifically for RangeJoinSpec::Inequality (S5).
+    // Also test BNL fallback parity specifically for RangeJoinSpec::Inequality.
     // With 250 + 250 keyless rows: base_bytes = 2*64 KiB + 500*32 B = 147,072 B,
     // sweep_est = 8,000 B (total 155,072 B). A 148 KiB (151,552 B) budget forces BNL.
     let mut ineq_bnl_opts = QueryOptions::default();
@@ -1915,7 +1915,7 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
 
 #[test]
 fn shared_cte_scan_under_limit_does_not_trigger_inlj_unbound_cte() {
-    // M4: Joining a DAG-spooled SharedCteScan (with small estimated driving rows via LIMIT 1)
+    // Joining a DAG-spooled SharedCteScan (with small estimated driving rows via LIMIT 1)
     // against a larger indexed TableSource must bypass INLJ rather than failing with
     // `SharedCteScan referenced unbound cte_id`.
     use stury::engine::{DynMorselSource, EngineError};

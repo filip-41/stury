@@ -2690,9 +2690,9 @@ mod tests {
     }
 
     #[test]
-    fn p0_7_and_p0_8_composite_lits_unsup_ref_cycles_and_memo_poisoning() {
+    fn composite_lits_unsup_ref_cycles_and_memo_poisoning() {
         let opts = SubsumptionOptions::default();
-        // P0-7: composite const/enum & unsup LHS must never return false Yes
+        // Composite const/enum & unsup LHS must never return false Yes
         assert!(!is_subschema(&load(r#"{"const":[1,2]}"#), &load("false"), &opts).is_yes());
         assert!(
             !is_subschema(
@@ -2711,7 +2711,7 @@ mod tests {
             SubsumptionVerdict::Unknown(UnknownReason::NonRegularRegex)
         );
 
-        // P0-8a: unguarded RHS $ref cycle must not over-approximate to ANY_JSON
+        // Unguarded RHS $ref cycle must not over-approximate to ANY_JSON
         let cyc = load(
             r##"{"$defs":{"a":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
         );
@@ -2720,7 +2720,7 @@ mod tests {
             SubsumptionVerdict::Unknown(UnknownReason::UnsupportedConstraint)
         );
 
-        // P0-8b: co-inductive assumption must not poison memo for subsequent RHS branches
+        // Co-inductive assumption must not poison memo for subsequent RHS branches
         let lhs = load(
             r##"{"$defs":{"a":{"type":"object","properties":{"c":{"$ref":"#/$defs/c"},"x":{"type":"integer"}},"additionalProperties":false},"c":{"type":"object","properties":{"a":{"$ref":"#/$defs/a"}},"additionalProperties":false}},"$ref":"#/$defs/a"}"##,
         );
@@ -2731,14 +2731,14 @@ mod tests {
     }
 
     #[test]
-    fn p0_9_numeric_lattice_soundness_and_p0_10_p0_11_p0_13_p0_14() {
+    fn numeric_lattice_soundness_prefix_items_allof_and_utf8_witness() {
         let opts = SubsumptionOptions::default();
-        // P0-9a: upper-bounded domain steps downward (finds witness 9)
+        // Upper-bounded domain steps downward (finds witness 9)
         let ub = load(r#"{"type":"integer","maximum":10}"#);
         let lb_even = load(r#"{"type":"integer","minimum":10,"multipleOf":2}"#);
         assert!(is_subschema(&ub, &lb_even, &opts).is_no());
 
-        // P0-9b: scale_pair overflow must return Unknown (or valid No), never false Yes
+        // scale_pair overflow must return Unknown (or valid No), never false Yes
         let ovf = load(
             r#"{"type":"number","exclusiveMinimum":10000000000000000000000000,"exclusiveMaximum":10000000000000000000000001,"multipleOf":1e-20}"#,
         );
@@ -2746,13 +2746,13 @@ mod tests {
         let ovf_int = load(r#"{"type":"number","minimum":1e30,"maximum":2e30,"multipleOf":1e-20}"#);
         assert!(!is_subschema(&ovf_int, &load("false"), &opts).is_yes());
 
-        // P0-9c: uncovered open interval where witness synthesis fails returns Unknown, not Yes
+        // Uncovered open interval where witness synthesis fails returns Unknown, not Yes
         let tiny = load(r#"{"type":"number","exclusiveMinimum":1e-38,"exclusiveMaximum":2e-38}"#);
         assert!(
             is_subschema(&tiny, &load(r#"{"type":"number","maximum":1e-38}"#), &opts).is_unknown()
         );
 
-        // P0-9d: periodic scan must not ignore max_total_digits
+        // Periodic scan must not ignore max_total_digits
         let mut s2_td = SchemaDoc::new(crate::ops::schema::SchemaDialect::JsonDraft202012);
         s2_td.root = s2_td
             .push_num(
@@ -2766,19 +2766,19 @@ mod tests {
         s2_td.compile().unwrap();
         assert!(is_subschema(&load(r#"{"type":"integer"}"#), &s2_td, &opts).is_no());
 
-        // P0-10: uniqueItems on distinct prefixItems nodes never falls through to Yes
+        // uniqueItems on distinct prefixItems nodes never falls through to Yes
         let pfx = load(r#"{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}]}"#);
         let uniq = load(r#"{"type":"array","uniqueItems":true}"#);
         assert!(is_subschema(&pfx, &uniq, &opts).is_no());
 
-        // P0-11: allOf + additionalProperties: false merges additionalProperties onto every declared key
+        // allOf + additionalProperties: false merges additionalProperties onto every declared key
         let o1 = load(r#"{"properties":{"a":{"type":"integer"}},"additionalProperties":false}"#);
         let o2 = load(
             r#"{"allOf":[{"properties":{"a":{"type":"integer"}}},{"additionalProperties":false}]}"#,
         );
         assert!(is_subschema(&o1, &o2, &opts).is_no());
 
-        // P0-13: Draft-07 const:1 accepts 1.0 (MATH_INT) which Draft-04 type:integer rejects
+        // Draft-07 const:1 accepts 1.0 (MATH_INT) which Draft-04 type:integer rejects
         let c1 = load(r#"{"$schema":"http://json-schema.org/draft-07/schema#","const":1}"#);
         let d04 = load(r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"integer"}"#);
         let SubsumptionVerdict::No(ce) = is_subschema(&c1, &d04, &opts) else {
@@ -2786,7 +2786,7 @@ mod tests {
         };
         assert_eq!(ce.witness_json, "1.0");
 
-        // P0-14: product_bfs_witness fails closed when only non-UTF-8 byte witness exists
+        // product_bfs_witness fails closed when only non-UTF-8 byte witness exists
         use regex_automata::{MatchKind, nfa::thompson, util::syntax};
         let non_utf8_dfa = dense::Builder::new()
             .configure(
@@ -2806,7 +2806,7 @@ mod tests {
 
     #[cfg(feature = "fmt-xml")]
     #[test]
-    fn p0_12_xsd_subsumption_checks_child_types_attrs_fixed_abstract_and_simple() {
+    fn xsd_subsumption_checks_child_types_attrs_fixed_abstract_and_simple() {
         use crate::ops::schema::load_xsd_schema;
         let opts = SubsumptionOptions::default();
         let lx =

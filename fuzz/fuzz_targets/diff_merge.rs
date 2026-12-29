@@ -681,7 +681,7 @@ fuzz_target!(|data: &[u8]| {
     // Structured 3-way lossless merge_cst with determinism & re-parse checks.
     run_merge_cst_and_verify(&s_base, &s_ours, &s_theirs, fmt, &merge_opts, true);
 
-    // Raw RFC 6902 patch ops applied to structured CST doc across all 11 formats.
+    // Raw RFC 6902 patch ops applied to structured CST doc across all supported formats.
     if let Some(ref ops) = parsed_raw_patch {
         let _ = verify_cst_patch_determinism(&s_base, fmt, ops, edit_opts, false);
     }

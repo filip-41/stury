@@ -634,8 +634,8 @@ mod derive_tests {
     }
 
     #[test]
-    fn p0_deep_json_no_stack_overflow_and_ascii_7f_and_array_no_oom() {
-        // P0-2: 10,000-deep nested JSON must fail cleanly with DepthExceeded (no stack overflow).
+    fn deep_json_no_stack_overflow_and_ascii_7f_and_array_no_oom() {
+        // 10,000-deep nested JSON must fail cleanly with DepthExceeded (no stack overflow).
         let mut deep = vec![b'['; 10_000];
         deep.push(b'1');
         deep.extend(std::iter::repeat_n(b']', 10_000));
@@ -647,16 +647,16 @@ mod derive_tests {
             ParseErrorKind::DepthExceeded
         );
 
-        // P0-3: legal ASCII 0x7F in unescaped string borrows zero-copy.
+        // Legal ASCII 0x7F in unescaped string borrows zero-copy.
         let src = b"\"hello\x7fworld\"";
         let s: &str = from_json_slice(src).unwrap();
         assert_eq!(s, "hello\x7fworld");
         assert!(src.as_ptr_range().contains(&s.as_ptr()));
 
-        // P1-6: [T; N] on empty `[]` does NOT eagerly allocate heap Vec capacity.
+        // [T; N] on empty `[]` does NOT eagerly allocate heap Vec capacity.
         assert!(from_json_slice::<[String; 1024]>(b"[]").is_err());
 
-        // P1-7: allow_trailing checks RFC 8259 value-follow byte.
+        // allow_trailing checks RFC 8259 value-follow byte.
         let trail = ParseOptions {
             allow_trailing: true,
             ..ParseOptions::default()
@@ -681,7 +681,7 @@ mod derive_tests {
     }
 
     #[test]
-    fn p1_macro_edge_cases_discriminants_where_empty_enum_borrows_and_lazy_default() {
+    fn macro_edge_cases_discriminants_where_empty_enum_borrows_and_lazy_default() {
         // Discriminants with `<<` and `<` must NOT swallow subsequent variants.
         #[repr(u32)]
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
@@ -803,7 +803,7 @@ mod derive_tests {
     }
 
     #[test]
-    fn p1_option_flatten_rollback_and_large_flat_object() {
+    fn option_flatten_rollback_and_large_flat_object() {
         #[derive(Debug, PartialEq, SturyDecode, SturyEncode)]
         struct OptInner {
             x: i32,
@@ -867,7 +867,7 @@ mod derive_tests {
 
     #[test]
     #[should_panic(expected = "cannot flatten non-object JSON value")]
-    fn p1_flatten_non_object_encode_panics() {
+    fn flatten_non_object_encode_panics() {
         #[derive(SturyEncode)]
         struct BadFlat {
             #[stury(flatten)]
@@ -1314,7 +1314,7 @@ mod serde_tests {
         assert_eq!(map.get("name").map(String::as_str), Some("edge & core"));
         assert_eq!(map.get("region").map(String::as_str), Some("eu"));
 
-        // P1-8: Repeated XML sibling elements grouped into a sequence in document order!
+        // Repeated XML sibling elements grouped into a sequence in document order!
         let xml_rep = b"<root><item>a</item><item>b</item><item>c</item></root>";
         let (rtape, _) = stury::formats::xml::parse_xml_to_tape(xml_rep).unwrap();
         let rep: BTreeMap<String, Vec<String>> = serde_bridge::from_tape(&rtape).unwrap();
@@ -1326,7 +1326,7 @@ mod serde_tests {
 
     #[cfg(all(feature = "__columnar", feature = "fmt-json"))]
     #[test]
-    fn p0_1_variant_array_and_object_no_infinite_recursion() {
+    fn variant_array_and_object_no_infinite_recursion() {
         use stury::model::columnar::{ScalarValue, VariantSubtreeEncoder, variant_enc};
 
         let mut enc = VariantSubtreeEncoder::new();
@@ -1354,12 +1354,12 @@ mod serde_tests {
 
     #[cfg(feature = "fmt-json")]
     #[test]
-    fn p0_2_and_p0_4_serde_bridge_depth_numbers_bytes_enums_and_errors() {
+    fn serde_bridge_depth_numbers_bytes_enums_and_errors() {
         use std::error::Error as _;
         use stury::formats::json::ParseOptions;
         use stury::model::ParseErrorKind;
 
-        // P0-2: 10,000-deep JSON via serde_bridge::from_json_slice & 10,000-deep TreeTape via from_tape.
+        // 10,000-deep JSON via serde_bridge::from_json_slice & 10,000-deep TreeTape via from_tape.
         let mut deep = vec![b'['; 10_000];
         deep.push(b'1');
         deep.extend(std::iter::repeat_n(b']', 10_000));
@@ -1405,7 +1405,7 @@ mod serde_tests {
         let terr = serde_bridge::from_tape::<DeepList>(&deep_tape).unwrap_err();
         assert_eq!(terr.kind(), Some(ParseErrorKind::DepthExceeded));
 
-        // P0-4: 20-39 digit ints into f64/f32, -0 into f64 (-0.0) & u64 (err), f32 overflow on tape!
+        // 20-39 digit ints into f64/f32, -0 into f64 (-0.0) & u64 (err), f32 overflow on tape!
         let big = b"100000000000000000000";
         assert_eq!(serde_bridge::from_json_slice::<f64>(big).unwrap(), 1e20_f64);
         assert_eq!(serde_bridge::from_json_slice::<f32>(big).unwrap(), 1e20_f32);

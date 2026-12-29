@@ -1335,7 +1335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn p1_11_xlsx_open_tag_rejects_missing_ws_and_duplicate_attrs() {
+    fn xlsx_open_tag_rejects_missing_ws_and_duplicate_attrs() {
         assert!(open_tag(br#"<c r="A1"t="s">"#, b"<c", false, |_, _| Some(())).is_none());
         assert!(open_tag(br#"<c t="s" t="n">"#, b"<c", false, |_, _| Some(())).is_none());
         assert!(open_tag(br#"<c r="A1" t="s">"#, b"<c", false, |_, _| Some(())).is_some());

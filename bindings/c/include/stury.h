@@ -379,7 +379,7 @@ STURY_API stury_err_t stury_arrow_to_format(
     stury_bytes_t            *out
 );
 
-/* Reusable compiled query handle supporting all 7 query languages. */
+/* Reusable compiled query handle supporting all configured query languages. */
 STURY_API stury_err_t stury_query_compile(stury_lang_t lang, const char *expr, size_t expr_len, stury_query_t **out_query);
 STURY_API stury_err_t stury_query_eval(const stury_query_t *query, const uint8_t *data, size_t len, stury_format_t fmt, stury_bytes_t *out_json);
 STURY_API void        stury_query_free(stury_query_t *query);

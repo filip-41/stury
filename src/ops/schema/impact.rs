@@ -909,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_3_safe_ddl_guards_defaults_quoting_rfc6901_and_no_table_rewrite() {
+    fn safe_ddl_guards_defaults_quoting_rfc6901_and_no_table_rewrite() {
         let sub_opts = SubsumptionOptions::default();
         let load_opts = SchemaLoadOptions::default();
 

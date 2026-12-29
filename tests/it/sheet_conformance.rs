@@ -2999,7 +2999,7 @@ fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
   <si><t>col</t></si>
 </sst>"#;
 
-    // P0 #1: spaced/signed style indices (`s=" 1 "`, `s="+1"`) must not swallow Date32 style.
+    // Spaced/signed style indices (`s=" 1 "`, `s="+1"`) must not swallow Date32 style.
     for ws in [
         br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" s=" 1 "><v>45000</v></c></row></sheetData></worksheet>"#.as_slice(),
         br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" s="+1"><v>45000</v></c></row></sheetData></worksheet>"#.as_slice(),
@@ -3011,7 +3011,7 @@ fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
         assert_eq!(sch.columns[0].logical_type, LogicalType::Date32);
     }
 
-    // P0 #2: namespace-prefixed attributes (`x:t`, `x:s`) must fall back instead of being ignored.
+    // Namespace-prefixed attributes (`x:t`, `x:s`) must fall back instead of being ignored.
     let prefixed_bool = minimal_xlsx_with_styles(
         br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:x"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" x:t="b"><v>1</v></c></row></sheetData></worksheet>"#,
         Some(sst),
@@ -3036,7 +3036,7 @@ fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
         .unwrap();
     assert_eq!(sch_s.columns[0].logical_type, LogicalType::Date32);
 
-    // P0 #3: illegal characters (`<`, `"`, `'`, `\x0C`) in open tags must be rejected as InvalidXml.
+    // Illegal characters (`<`, `"`, `'`, `\x0C`) in open tags must be rejected as InvalidXml.
     let malformed: &[&[u8]] = &[
         b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\" a<b=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
         b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\" a\"b=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
@@ -3060,7 +3060,7 @@ fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
 
 #[test]
 fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
-    // P0 #4: empty far-corner trailing row / empty cell must not trigger false LimitExceeded.
+    // Empty far-corner trailing row / empty cell must not trigger false LimitExceeded.
     let tight = SheetLimits {
         max_dense_cells: 100,
         ..Default::default()
@@ -3078,7 +3078,7 @@ fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
         assert_batches_match_ref(&xlsx, &opts_tight);
     }
 
-    // P1 #6: `-0` integer in Float64 column canonicalizes to `+0.0`, while `-0.0` / `-0e0` stay `-0.0`.
+    // `-0` integer in Float64 column canonicalizes to `+0.0`, while `-0.0` / `-0e0` stay `-0.0`.
     let neg_zero = minimal_xlsx_with_parts(
         br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1.5</v></c></row><row r="2"><c r="A2"><v>-0</v></c></row><row r="3"><c r="A3"><v>-0.0</v></c></row><row r="4"><c r="A4"><v>-0e0</v></c></row></sheetData></worksheet>"#,
         None,
@@ -3101,7 +3101,7 @@ fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
         other => panic!("expected FlatF64, got {other:?}"),
     }
 
-    // P1 #7: second `<sheetData>` after a > 64 KiB first `<sheetData>` must not be dropped.
+    // Second `<sheetData>` after a > 64 KiB first `<sheetData>` must not be dropped.
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
     );
@@ -3124,7 +3124,7 @@ fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
 
 #[test]
 fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check() {
-    // P1 #5a: row-1 fallback on a ~2 MiB sheet + ~1 MiB SST fits inside a 3.5 MiB budget
+    // Row-1 fallback on a ~2 MiB sheet + ~1 MiB SST fits inside a 3.5 MiB budget
     // (proves styles/SST are NOT double-inflated and streaming aborts immediately at row 1).
     let mut sst = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>h</t></si>"#,
@@ -3161,7 +3161,7 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
         .unwrap();
     assert_eq!(b_early.iter().map(VectorBatch::len).sum::<usize>(), 40_000);
 
-    // P1 #5b: late fallback after inflating ~2 MiB MUST NOT bypass a 3 MiB decompression budget!
+    // Late fallback after inflating ~2 MiB MUST NOT bypass a 3 MiB decompression budget!
     let mut ws_late = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
     );
@@ -3190,7 +3190,7 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
         "late fallback must not bypass max_uncompressed_bytes, got {err_late:?}"
     );
 
-    // P1 #5c: > 4 MiB preamble (exceeding streaming carry cap) falls back cleanly and parses.
+    // > 4 MiB preamble (exceeding streaming carry cap) falls back cleanly and parses.
     let big_comment = "C".repeat(4 * 1024 * 1024 + 1024);
     let carry_ws = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><!--{big_comment}--><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>"#
@@ -3202,7 +3202,7 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
     };
     assert_batches_match_ref(&carry_xlsx, &opts_nohdr);
 
-    // P1 #8b: forged STORED entry with raw.len() != uncomp_size rejects upfront without charging budget.
+    // Forged STORED entry with raw.len() != uncomp_size rejects upfront without charging budget.
     let mut zw = ZipWriter::new();
     let forged_payload = vec![b'X'; 32 * 1024];
     let ok_payload = vec![b'Y'; 8 * 1024];

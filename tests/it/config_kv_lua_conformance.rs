@@ -1,4 +1,4 @@
-//! Conformance, writer round-trip, lossless CST editing, DoS/malformed, and Odin `stury`
+//! Conformance, writer round-trip, lossless CST editing, DoS/malformed, and differential parity
 //! differential parity test suite for INI, Dotenv, Java `.properties`, and Lua Tables.
 
 use std::collections::BTreeMap;
@@ -1070,26 +1070,26 @@ fn lua_malformed_and_dos() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Odin `stury` Differential Parity across ALL 4 Formats
+// 5. External Differential Parity across All Four Formats
 // ---------------------------------------------------------------------------
 
 #[test]
-fn odin_stury_differential_parity_all_four_formats() {
-    let Some(odin_bin) = std::env::var_os("STURY_ODIN_BIN") else {
+fn external_differential_parity_all_four_formats() {
+    let Some(ref_bin) = std::env::var_os("STURY_ODIN_BIN") else {
         return;
     };
-    if !Path::new(&odin_bin).exists() {
+    if !Path::new(&ref_bin).exists() {
         return;
     }
 
-    let run_odin = |from: &str, input: &str| -> String {
-        let mut child = Command::new(&odin_bin)
+    let run_ref = |from: &str, input: &str| -> String {
+        let mut child = Command::new(&ref_bin)
             .args(["--from", from, "-c", "."])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn odin stury");
+            .expect("spawn reference stury");
         use std::io::Write;
         child
             .stdin
@@ -1097,10 +1097,10 @@ fn odin_stury_differential_parity_all_four_formats() {
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        let out = child.wait_with_output().expect("wait odin stury");
+        let out = child.wait_with_output().expect("wait reference stury");
         assert!(
             out.status.success(),
-            "odin stury --from {from} failed on {input:?}: {}",
+            "reference stury --from {from} failed on {input:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout)
@@ -1117,7 +1117,7 @@ fn odin_stury_differential_parity_all_four_formats() {
     ] {
         assert_eq!(
             parse_ini_json(ini_case, IniOptions::default()),
-            run_odin("ini", ini_case),
+            run_ref("ini", ini_case),
             "INI parity mismatch on {ini_case:?}"
         );
     }
@@ -1129,7 +1129,7 @@ fn odin_stury_differential_parity_all_four_formats() {
     ] {
         assert_eq!(
             parse_dotenv_json(env_case, DotenvOptions::default()),
-            run_odin("dotenv", env_case),
+            run_ref("dotenv", env_case),
             "Dotenv parity mismatch on {env_case:?}"
         );
     }
@@ -1141,7 +1141,7 @@ fn odin_stury_differential_parity_all_four_formats() {
     ] {
         assert_eq!(
             parse_props_json(prop_case, PropertiesOptions::default()),
-            run_odin("properties", prop_case),
+            run_ref("properties", prop_case),
             "Properties parity mismatch on {prop_case:?}"
         );
     }
@@ -1156,7 +1156,7 @@ fn odin_stury_differential_parity_all_four_formats() {
     ] {
         assert_eq!(
             parse_lua_json(lua_case, LuaOptions::default()),
-            run_odin("lua", lua_case),
+            run_ref("lua", lua_case),
             "Lua parity mismatch on {lua_case:?}"
         );
     }
@@ -2101,7 +2101,7 @@ fn reorder_and_move_preserve_line_boundaries_without_trailing_newline() {
 fn raw_value_crlf_dotenv_space_footer_backslash_and_ini_cont_quote() {
     use stury::model::cst::EditError;
 
-    // P1 #2: Properties & INI reject trailing `\r`/`\n` in replace_raw.
+    // Properties & INI reject trailing `\r`/`\n` in replace_raw.
     let props = PropertiesCstAdapter::default();
     let mut pt = props
         .parse(SourceBuf::from_utf8(b"a=1\nb=2\n".to_vec()).unwrap())
@@ -2128,7 +2128,7 @@ fn raw_value_crlf_dotenv_space_footer_backslash_and_ini_cont_quote() {
         );
     }
 
-    // P1 #2: Dotenv rejects bare `#...` when `=` has trailing whitespace, allows quoted or no-ws.
+    // Dotenv rejects bare `#...` when `=` has trailing whitespace, allows quoted or no-ws.
     let env = DotenvCstAdapter::default();
     let mut dt = env
         .parse(SourceBuf::from_utf8(b"A = 1\n".to_vec()).unwrap())
@@ -2163,7 +2163,7 @@ fn raw_value_crlf_dotenv_space_footer_backslash_and_ini_cont_quote() {
         r##"{"A":"#ff0000"}"##
     );
 
-    // P1 #3: Properties & INI FooterComment on EOF entry ending with `\`.
+    // Properties & INI FooterComment on EOF entry ending with `\`.
     let mut pft = props
         .parse(SourceBuf::from_utf8(b"a=foo\\".to_vec()).unwrap())
         .unwrap();
@@ -2222,7 +2222,7 @@ fn raw_value_crlf_dotenv_space_footer_backslash_and_ini_cont_quote() {
         r#"{"a":"foo\\"}"#
     );
 
-    // P1 #4: INI ensure_prev_nl decodes continuation value before quoting.
+    // INI ensure_prev_nl decodes continuation value before quoting.
     let mut ic = ini
         .parse(SourceBuf::from_utf8(b"a = foo\\\n  bar\\".to_vec()).unwrap())
         .unwrap();
@@ -2245,7 +2245,7 @@ fn raw_value_crlf_dotenv_space_footer_backslash_and_ini_cont_quote() {
         r#"{"a":"foobar\\","b":1}"#
     );
 
-    // P2: Lua replace_raw rejects trailing `;`, comments, and extra whitespace.
+    // Lua replace_raw rejects trailing `;`, comments, and extra whitespace.
     let lua = LuaCstAdapter::default();
     let mut lt = lua
         .parse(SourceBuf::from_utf8(b"return { a = 1 }".to_vec()).unwrap())

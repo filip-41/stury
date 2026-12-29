@@ -1,4 +1,4 @@
-//! Production safety gates ported and expanded from Odin `stury` `tools/gates`:
+//! Production safety gates covering bounds, limits, and invariants:
 //!
 //! 1. **100k Deep-Nesting on a 1 MiB Worker Stack:** Deeply nested inputs (100,000 levels) must
 //!    never overflow a constrained 1 MiB stack across JSON (`validate`, `build`, `write`, `diff`,

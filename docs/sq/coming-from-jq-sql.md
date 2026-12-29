@@ -2,7 +2,7 @@
 
 If you already know `jq` or SQL, most of `sq` maps directly to patterns you use every day. The main additions are explicit `input` bindings, distinct `absent` vs `null` values, lazy sequences, `over (...)` window functions, and lossless CST edits.
 
-`stury` runs `jq` by default (`stury '...'`). Pass `--sq` for `sq` (or set `query_lang = "sq"` under `[defaults]` in `stury.toml`) and `--sql` for SQL. Any of the 7 query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can embed any other inline with `~lang{...}`.
+`stury` runs `jq` by default (`stury '...'`). Pass `--sq` for `sq` (or set `query_lang = "sq"` under `[defaults]` in `stury.toml`) and `--sql` for SQL. Any of the query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can embed any other inline with `~lang{...}`.
 
 ---
 

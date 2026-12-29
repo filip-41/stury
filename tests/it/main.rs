@@ -150,7 +150,7 @@ mod nav_conformance;
     feature = "query-nav",
     feature = "__regex"
 ))]
-mod odin_regressions;
+mod adversarial_corpus;
 
 #[cfg(all(
     feature = "std",

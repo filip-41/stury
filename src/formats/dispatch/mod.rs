@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn capflags_match_dispatch_1_to_1_for_all_30_formats() {
+    fn capflags_match_dispatch_for_all_formats() {
         for fmt in ALL_FORMATS {
             let flags = fmt.caps().flags;
             let bytes = sample_bytes(fmt);
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn odin_format_aliases_resolve() {
+    fn legacy_format_aliases_resolve() {
         for (alias, expected) in vec![
             ("sty", F::Sty),
             ("styf", F::Sty),

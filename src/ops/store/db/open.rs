@@ -269,7 +269,7 @@ fn recover_snapshot(
     read_only: bool,
     stripe_cache_budget: &Arc<StripeCacheBudget>,
 ) -> Result<RecoveredState, DbError> {
-    // P2: Verify CoW B+Tree INDEX roots and truncate uncheckpointed tail (CP-07).
+    // P2: Verify CoW B+Tree INDEX roots and truncate uncheckpointed tail.
     let roots = CowRoots {
         pages: slot.root_pages,
         crcs: slot.root_crcs,
@@ -612,7 +612,7 @@ impl DbEngine {
         )?;
         let mut pending_maint_edits = Vec::new();
 
-        // Recover VLog tails strictly above committed floor (P0-1).
+        // Recover VLog tails strictly above committed floor.
         let mut active_vlog = None;
         if !opts.read_only {
             let max_vid = catalog.vlogs.keys().next_back().copied();

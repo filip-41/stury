@@ -1143,7 +1143,7 @@ fn scaled_decimal_avg_timestamp64_parallel_hash_and_nested_group_keys() {
 }
 
 #[test]
-fn phase5_order_sensitive_aggs_disable_raw_partitions_and_preserve_sub_seq_ties() {
+fn order_sensitive_aggs_disable_raw_partitions_and_preserve_sub_seq_ties() {
     let schema = [LogicalType::Int64, LogicalType::Utf8, LogicalType::Utf8];
     let spec = AggregateSpec {
         group_by: vec![0],
@@ -1257,7 +1257,7 @@ fn phase5_order_sensitive_aggs_disable_raw_partitions_and_preserve_sub_seq_ties(
 }
 
 #[test]
-fn phase5_nan_ordering_quantiles_and_invalid_q_rejected() {
+fn nan_ordering_quantiles_and_invalid_q_rejected() {
     let schema = [LogicalType::Float64];
     let nan_batch = VectorBatch::dense(
         vec![ColumnVector::new(
@@ -1323,7 +1323,7 @@ fn phase5_nan_ordering_quantiles_and_invalid_q_rejected() {
 
 #[cfg(feature = "std")]
 #[test]
-fn phase5_new_aggs_spill_under_tight_budget_and_parallel_parity() {
+fn extended_aggs_spill_under_tight_budget_and_parallel_parity() {
     use crate::host::{MemSpillIo, SpillIo, ThreadPoolExecutor};
 
     let schema = [LogicalType::Int64, LogicalType::Float64, LogicalType::Utf8];
@@ -1427,7 +1427,7 @@ fn phase5_new_aggs_spill_under_tight_budget_and_parallel_parity() {
 }
 
 #[test]
-fn phase5_bit_aggs_uint64_bit63_and_string_agg_binary() {
+fn bit_aggs_uint64_bit63_and_string_agg_binary() {
     let hi = 1u64 << 63;
     let schema = [LogicalType::Int64, LogicalType::UInt64];
     let batch = VectorBatch::dense(
@@ -1504,7 +1504,7 @@ fn phase5_bit_aggs_uint64_bit63_and_string_agg_binary() {
 }
 
 #[test]
-fn phase5_exact_quantile_cont_infinities_overflow_and_welford_clamp() {
+fn exact_quantile_cont_infinities_overflow_and_welford_clamp() {
     assert_eq!(
         state::exact_quantile_cont(&mut [f64::INFINITY, f64::INFINITY], 0.5),
         Some(f64::INFINITY)
@@ -1539,7 +1539,7 @@ fn phase5_exact_quantile_cont_infinities_overflow_and_welford_clamp() {
 }
 
 #[test]
-fn phase5_ungrouped_budget_enforced_for_array_agg_and_median() {
+fn ungrouped_budget_enforced_for_array_agg_and_median() {
     let n = 2048usize;
     let batch = VectorBatch::dense(
         vec![ColumnVector::new(

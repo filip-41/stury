@@ -108,7 +108,7 @@ match input.event {
 
 ## Cross-language embeds (`~lang{...}`)
 
-All 7 query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can embed any of the others inline using `~lang[(target)][:mode][#...]{...}[#...]`:
+All query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can embed any of the others inline using `~lang[(target)][:mode][#...]{...}[#...]`:
 
 - Supported tags: `~sq{...}`, `~jq{...}`, `~sql{...}`, `~jsonpath{...}`, `~xpath{...}`, `~css{...}`, `~peg{...}`.
 - Optional `(target)` overrides the subject (defaults to `input` in `sq`, current value/node in `jq`/`jsonpath`/`xpath`, or per-row expression in `sql`).

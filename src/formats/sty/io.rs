@@ -1973,7 +1973,7 @@ impl StyReader {
         )
     }
 
-    /// Reads one complete stripe with an optional column projection (M4.2 `.dbsty/` seam).
+    /// Reads one complete stripe with an optional column projection (`.dbsty/` seam).
     pub fn read_stripe(
         &self,
         stripe_idx: usize,

@@ -1,4 +1,4 @@
-//! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and Odin
+//! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and external
 //! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
 use stury::formats::hcl::{
@@ -46,7 +46,7 @@ fn parse_hcl_str(s: &str) -> Result<stury::model::cst::CstTree, EditError> {
     parse_hcl_cst(SourceBuf::from_utf8(s.as_bytes().to_vec())?)
 }
 
-fn run_odin_stury(fmt: &str, input: &str) -> Option<String> {
+fn run_ref_stury(fmt: &str, input: &str) -> Option<String> {
     let bin = std::env::var_os("STURY_ODIN_BIN")?;
     if !std::path::Path::new(&bin).exists() {
         return None;
@@ -501,7 +501,7 @@ ip = "10.0.0.2"
 }
 
 #[test]
-fn toml_differential_against_odin_stury() {
+fn toml_external_differential() {
     let cases = [
         "a = 1\nb = \"hello\"\nc = [1, 2, 3]\n",
         "[pkg]\nname = \"stury\"\nversion = \"1.0\"\n[pkg.meta]\nedition = 2024\n",
@@ -509,13 +509,13 @@ fn toml_differential_against_odin_stury() {
         "x.y.z = true\nx.y.w = 0x10\nd = 2024-01-02\nt = 2024-01-02T03:04:05Z\n",
     ];
     for case in cases {
-        let Some(odin_json) = run_odin_stury("toml", case) else {
-            return; // Odin binary not present in this environment.
+        let Some(ref_json) = run_ref_stury("toml", case) else {
+            return; // Reference binary not present in this environment.
         };
         let tree = parse_toml_str(case, TomlSpec::V1_1).expect("rust parse toml");
         let (tape, _, _) = project_toml_tape(&tree).expect("rust project toml");
         let rust_json = tape_to_json(&tape);
-        assert_eq!(rust_json, odin_json, "TOML diff mismatch on:\n{case}");
+        assert_eq!(rust_json, ref_json, "TOML diff mismatch on:\n{case}");
     }
 }
 
@@ -806,7 +806,7 @@ EOF
 }
 
 #[test]
-fn hcl_writer_round_trip_and_differential_against_odin() {
+fn hcl_writer_round_trip_and_external_differential() {
     let src = r#"
 locals {
   a = 1
@@ -844,10 +844,10 @@ ingress {
     let tree = parse_hcl_str(src).expect("parse hcl");
     let (tape, facts, _) = project_hcl_tape(&tree).expect("project hcl");
 
-    // 1. Differential check against Odin `stury --from hcl`.
-    if let Some(odin_json) = run_odin_stury("hcl", src) {
+    // 1. Differential check against external reference `stury --from hcl`.
+    if let Some(ref_json) = run_ref_stury("hcl", src) {
         let rust_json = tape_to_json(&tape);
-        assert_eq!(rust_json, odin_json, "HCL Odin differential mismatch");
+        assert_eq!(rust_json, ref_json, "HCL external differential mismatch");
     }
 
     // 2. Streaming HclWriter round-trip!

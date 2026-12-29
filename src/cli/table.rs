@@ -582,7 +582,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_p2_edge_cases_decimal_nan_clamp_and_ragged() {
+    fn table_edge_cases_decimal_nan_clamp_and_ragged() {
         let nan = format_cell(&ScalarValue::Float64(f64::NAN));
         assert_eq!(nan.text, "null");
         assert!(nan.kind == CellKind::Null);

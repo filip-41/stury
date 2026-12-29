@@ -430,8 +430,8 @@ fn ddsketch_decode_and_synth_profile_reject_adversarial_inputs() {
 }
 
 #[test]
-fn review_regressions_detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
-    let dir = temp_dir("review_regs");
+fn detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact() {
+    let dir = temp_dir("detect_redact");
 
     // 1. Pretty-printed multi-line JSON works with --detect-only.
     let pretty = dir.join("pretty.json");
@@ -635,8 +635,8 @@ fn review_regressions_detect_json_csv_rfc4180_ipv6_drop_redact_and_debug_redact(
 }
 
 #[test]
-fn wave2_polish_regressions() {
-    let dir = temp_dir("wave2");
+fn redact_synth_edge_cases_and_format_guards() {
+    let dir = temp_dir("redact_synth_edges");
     let key = b"0123456789abcdef0123456789abcdef";
 
     // 1. synth pattern range-end escape mapping & rejection.
@@ -880,7 +880,7 @@ fn wave2_polish_regressions() {
 }
 
 #[test]
-fn neon_review_regressions_rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
+fn rfc7464_limits_pointer_dups_toml_pattern_and_rules() {
     use stury::host::SplitMix64;
     use stury::model::cst::FormatId;
     use stury::ops::anonymize::parse_rules_toml;
@@ -888,7 +888,7 @@ fn neon_review_regressions_rfc7464_limits_pointer_dups_toml_pattern_and_rules() 
         SynthLimits, SynthOptions, SynthSource, generate_ndjson, generate_pattern,
     };
 
-    let dir = temp_dir("neon_review");
+    let dir = temp_dir("rfc7464_rules");
     let key = b"0123456789abcdef0123456789abcdef";
 
     // 1. Multi-line RFC 7464 --detect-only and --detect.
@@ -1121,13 +1121,13 @@ fn neon_review_regressions_rfc7464_limits_pointer_dups_toml_pattern_and_rules() 
 }
 
 #[test]
-fn neon_r2_regressions_dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
+fn dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_params() {
     use stury::model::cst::FormatId;
     use stury::ops::anonymize::{AnonClass, parse_rules_toml};
     use stury::ops::schema::{EmptyResolver, SchemaLoadOptions, parse_json_schema};
     use stury::ops::synth::{SynthOptions, SynthSource, generate_ndjson};
 
-    let dir = temp_dir("neon_r2");
+    let dir = temp_dir("dup_cst_bounds");
     let key = b"0123456789abcdef0123456789abcdef";
 
     // 1. Duplicate YAML (and INI/Dotenv/Properties) keys in anonymize_cst:
@@ -1384,7 +1384,7 @@ fn neon_r2_regressions_dup_cst_detect_ptr_synth_bounds_privacy_flags_and_strict_
 }
 
 #[test]
-fn neon_r3_regressions_lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
+fn lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_paths() {
     use stury::model::cst::FormatId;
     use stury::ops::anonymize::{AnonClass, AnonymizeError, Detector, parse_rules_toml};
     use stury::ops::schema::{EmptyResolver, SchemaLoadOptions, parse_json_schema};
@@ -1556,8 +1556,8 @@ fn neon_r3_regressions_lua_dups_toml_bool_overrides_zero_exclusive_max_ipv6_and_
 }
 
 #[test]
-fn neon_r4_csv_rule_paths_and_entity_pointer() {
-    let dir = temp_dir("neon_r4_csv");
+fn csv_rule_paths_and_entity_pointer() {
+    let dir = temp_dir("csv_rule_paths");
     let csv = dir.join("data.csv");
     fs::write(
         &csv,

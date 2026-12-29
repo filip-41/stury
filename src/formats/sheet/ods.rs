@@ -856,7 +856,7 @@ mod tests {
     use crate::model::columnar::ScalarValue;
 
     #[test]
-    fn p0_6_comment_spoofed_office_spreadsheet_does_not_hijack_sheet_0() {
+    fn comment_spoofed_office_spreadsheet_does_not_hijack_sheet_0() {
         let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content>
 <!-- <office:spreadsheet><table:table table:name="Fake"><table:table-row><table:table-cell office:value-type="string"><text:p>SPOOFED</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet> -->
@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_6_ods_fast_path_enforces_max_xml_depth_and_utf8() {
+    fn ods_fast_path_enforces_max_xml_depth_and_utf8() {
         let deep_xml = br#"<office:document-content><w1><w2><w3><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>ok</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></w3></w2></w1></office:document-content>"#;
         let lim = SheetLimits {
             max_xml_depth: 8,
@@ -912,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_11_ods_open_tag_rejects_missing_ws_and_duplicate_attrs() {
+    fn ods_open_tag_rejects_missing_ws_and_duplicate_attrs() {
         assert!(
             open_tag(
                 br#"<table:table-cell office:value-type="float"office:value="1">"#,

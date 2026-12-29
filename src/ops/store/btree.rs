@@ -38,7 +38,7 @@ const KIND_FREE_BITMAP: u8 = 3;
 const KIND_HEADER: u8 = 4;
 const DOMAIN_META: u8 = 0;
 
-#[allow(dead_code)] // Catalog & SecIdx are frozen M4.2a/b domains.
+#[allow(dead_code)] // Reserved on-disk PageDomain discriminants for wire compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum PageDomain {
@@ -2080,7 +2080,7 @@ impl CowBTreeStore {
         Self::bootstrap_opt_sync(file, reader, page_size_exp, true)
     }
 
-    /// Opens an existing `INDEX-*.idx`, truncating any uncheckpointed CoW tail (P2) and verifying roots.
+    /// Opens an existing `INDEX-*.idx`, truncating any uncheckpointed CoW tail (crash-recovery phase P2) and verifying roots.
     pub(crate) fn open_verified(
         reader: Arc<dyn ReadAt>,
         writer: Option<Arc<dyn StoreFile>>,
@@ -2749,7 +2749,7 @@ mod tests {
 
     #[test]
     fn btree_height_ge3_non_root_branch_shrink_to_single_child_stays_valid() {
-        // P0-3 regression: build a height >= 3 tree (root.level >= 2) on 4 KiB pages,
+        // Build a height >= 3 tree (root.level >= 2) on 4 KiB pages,
         // then delete keys from one non-root level-1 branch until it shrinks to 1 leaf
         // (and then 0 leaves), verifying zero "B+Tree child level mismatch" corruption.
         let (_vfs, mut store, mut roots, mut alloc) = make_store(12);

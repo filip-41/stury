@@ -1233,7 +1233,7 @@ mod tests {
     }
 
     #[test]
-    fn deep_check_expression_hits_depth_limit_without_overflow_p0_2() {
+    fn deep_check_expression_hits_depth_limit_without_overflow() {
         let deep_not = format!(
             "CREATE TABLE t (x INT CHECK ({}x > 0));",
             "NOT ".repeat(300)
@@ -1254,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn check_is_not_null_bare_numeric_and_invalid_precision_p1_15_p1_16() {
+    fn check_is_not_null_bare_numeric_and_invalid_precision() {
         let sql = r#"
             CREATE TABLE t (
                 a INT CHECK (a IS NOT NULL),
@@ -1293,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn quoted_ident_escapes_and_alter_table_add_clauses_p1_17() {
+    fn quoted_ident_escapes_and_alter_table_add_clauses() {
         let sql = r#"
             CREATE TABLE "my""tbl" (
                 "col""1" INT,

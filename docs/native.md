@@ -155,7 +155,7 @@ When `DbEngine::open` runs, it:
 3. Replays `WAL-*.wal` forward from the last checkpoint barrier up to the first torn or corrupt tail frame so every committed batch stays atomic.
 4. Cleans up orphaned temporary files and frees MVCC `PendingFree` pages once no snapshot still holds them.
 
-Crash recovery, torn writes, fsync reordering, compaction, and concurrent-reader isolation are tested with a seeded VOPR Deterministic Simulation Test suite in `tests/dbsty_dst/`:
+Crash recovery, torn writes, fsync reordering, compaction, and concurrent-reader isolation are tested with a seeded Deterministic Simulation Test suite in `tests/dbsty_dst/`:
 
 ```sh
 cargo test --test dbsty_dst

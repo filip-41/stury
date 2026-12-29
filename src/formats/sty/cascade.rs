@@ -73,7 +73,7 @@ pub(crate) struct EncodedChunkInto<'a> {
 }
 
 /// Escapes `\` and `.` in a VARIANT shred path segment so literal keys like `"a.b"` never collide
-/// with nested paths `["a", "b"]` (P2-1).
+/// with nested paths `["a", "b"]`.
 pub(crate) fn append_shred_segment(prefix: &str, seg: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + seg.len() + 2);
     if !prefix.is_empty() {
@@ -3131,7 +3131,7 @@ fn decode_shredded_node(
     })
 }
 
-/// Returns `Ok(Some((shredded, outer_null_count, outer_row_count)))` (P0-7).
+/// Returns `Ok(Some((shredded, outer_null_count, outer_row_count)))`.
 pub(crate) fn decode_shredded_variant_page(
     hdr: &StyPageFrameHeader,
     payload: &[u8],

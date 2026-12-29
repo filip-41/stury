@@ -2191,7 +2191,7 @@ mod tests {
                 vec![vec![ScalarValue::Int64(3)]]
             );
 
-            // P2-3: empty projection with empty predicates MUST NOT bypass hint.point_lookup!
+            // Empty projection with empty predicates MUST NOT bypass hint.point_lookup!
             let hint = ScanHint {
                 point_lookup: Some((0, ScalarValue::Int64(999_999))),
                 ..ScanHint::default()
@@ -2340,7 +2340,7 @@ mod tests {
         drop(qe);
         drop(rtx);
 
-        // P2-3: search_source rejects table with existing `_score` column; P0-5: IndexDef rejects NUL/overlong search col.
+        // search_source rejects table with existing `_score` column; IndexDef rejects NUL/overlong search col.
         let mut w = db.begin_write().unwrap();
         w.create_table(
             "sc",

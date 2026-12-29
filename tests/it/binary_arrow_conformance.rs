@@ -1,5 +1,5 @@
-//! Comprehensive conformance, round-trip, zero-copy, parallel SQL `TableSource`, differential
-//! Odin `stury`, and adversarial DoS tests for Binary Formats (`cbor`, `msgpack`), Zero-Dep
+//! Comprehensive conformance, round-trip, zero-copy, parallel SQL `TableSource`, external
+//! differential, and adversarial DoS tests for Binary Formats (`cbor`, `msgpack`), Zero-Dep
 //! Arrow IPC (`arrow`), and Non-Draining Format Sniffer (`detect`).
 
 use std::error::Error;
@@ -42,7 +42,7 @@ use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
 use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::query::{QueryEngine, TableSource};
 
-fn run_odin_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+fn run_ref_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     let bin = std::env::var_os("STURY_ODIN_BIN")?;
     if !Path::new(&bin).exists() {
         return None;
@@ -53,12 +53,12 @@ fn run_odin_stury(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn odin stury");
+        .expect("spawn reference stury");
     child.stdin.as_mut().unwrap().write_all(input).unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
-        "odin stury {:?} failed: {}",
+        "reference stury {:?} failed: {}",
         args,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -175,7 +175,7 @@ fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
 }
 
 // =================================================================================================
-// 1. CBOR (RFC 8949) CONFORMANCE, EDGE VECTORS, F16, TAGS, DETERMINISTIC WRITER, DOS, ODIN DIFF
+// 1. CBOR (RFC 8949) CONFORMANCE, EDGE VECTORS, F16, TAGS, DETERMINISTIC WRITER, DOS, EXT DIFF
 // =================================================================================================
 
 #[test]
@@ -476,23 +476,23 @@ fn cbor_adversarial_dos_and_malformed() {
 }
 
 #[test]
-fn cbor_differential_against_odin_stury() {
+fn cbor_external_differential() {
     let json = br#"{"int":42,"neg":-999,"flt":3.5,"ok":true,"nil":null,"arr":[1,"hello",[false]]}"#;
-    let Some(odin_cbor) = run_odin_stury(&["--to", "cbor"], json) else {
+    let Some(ref_cbor) = run_ref_stury(&["--to", "cbor"], json) else {
         return;
     };
-    let doc = cbor::parse(&odin_cbor).expect("Rust CBOR failed to parse Odin CBOR output");
+    let doc = cbor::parse(&ref_cbor).expect("Rust CBOR failed to parse reference CBOR output");
     let rust_cbor = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
-    let odin_back = run_odin_stury(&["--from", "cbor", "-S", "-c", "."], &rust_cbor).unwrap();
-    let odin_orig = run_odin_stury(&["--from", "cbor", "-S", "-c", "."], &odin_cbor).unwrap();
+    let ref_back = run_ref_stury(&["--from", "cbor", "-S", "-c", "."], &rust_cbor).unwrap();
+    let ref_orig = run_ref_stury(&["--from", "cbor", "-S", "-c", "."], &ref_cbor).unwrap();
     assert_eq!(
-        String::from_utf8(odin_back).unwrap(),
-        String::from_utf8(odin_orig).unwrap()
+        String::from_utf8(ref_back).unwrap(),
+        String::from_utf8(ref_orig).unwrap()
     );
 }
 
 // =================================================================================================
-// 2. MESSAGEPACK CONFORMANCE, EXT -1 TIMESTAMPS, BIN/STR, MULTIDOC, DOS, ODIN DIFF
+// 2. MESSAGEPACK CONFORMANCE, EXT -1 TIMESTAMPS, BIN/STR, MULTIDOC, DOS, EXTERNAL DIFF
 // =================================================================================================
 
 #[test]
@@ -599,7 +599,7 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
 }
 
 #[test]
-fn msgpack_adversarial_and_odin_diff() {
+fn msgpack_adversarial_and_external_diff() {
     assert!(matches!(msgpack::parse(&[]), Err(MsgPackError::Empty)));
     assert!(matches!(
         msgpack::parse(&[0xC1]),
@@ -632,23 +632,23 @@ fn msgpack_adversarial_and_odin_diff() {
         Err(MsgPackError::InvalidUtf8(_))
     ));
 
-    // Differential check against Odin stury.
+    // Differential check against external reference stury.
     let json = br#"{"k":"val","nums":[-1,0,127,128,65535,-32768],"f":1.25,"b":false}"#;
-    let Some(odin_mp) = run_odin_stury(&["--to", "msgpack"], json) else {
+    let Some(ref_mp) = run_ref_stury(&["--to", "msgpack"], json) else {
         return;
     };
-    let doc = msgpack::parse(&odin_mp).expect("Rust MsgPack failed to parse Odin output");
+    let doc = msgpack::parse(&ref_mp).expect("Rust MsgPack failed to parse reference output");
     let rust_mp = msgpack::to_bytes(&doc.tape, Some(&doc.facts)).unwrap();
-    let odin_back = run_odin_stury(&["--from", "msgpack", "-c", "."], &rust_mp).unwrap();
-    let odin_orig = run_odin_stury(&["--from", "msgpack", "-c", "."], &odin_mp).unwrap();
+    let ref_back = run_ref_stury(&["--from", "msgpack", "-c", "."], &rust_mp).unwrap();
+    let ref_orig = run_ref_stury(&["--from", "msgpack", "-c", "."], &ref_mp).unwrap();
     assert_eq!(
-        String::from_utf8(odin_back).unwrap(),
-        String::from_utf8(odin_orig).unwrap()
+        String::from_utf8(ref_back).unwrap(),
+        String::from_utf8(ref_orig).unwrap()
     );
 }
 
 // =================================================================================================
-// 3. ZERO-DEP ARROW IPC (FILE & STREAM, ALL TYPES, COMPRESSION, DICT DELTA, ZERO-COPY, SQL, ODIN)
+// 3. ZERO-DEP ARROW IPC (FILE & STREAM, ALL TYPES, COMPRESSION, DICT DELTA, ZERO-COPY, SQL, DIFF)
 // =================================================================================================
 
 fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
@@ -1368,7 +1368,7 @@ fn arrow_zero_copy_tracked_buf_parallel_projection_and_sql_table_source() {
 }
 
 #[test]
-fn arrow_differential_against_odin_stury_and_malformed() {
+fn arrow_external_differential_and_malformed() {
     // Adversarial / malformed Arrow inputs.
     let rd_empty: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(&b"ARROW1"[..])));
     assert!(matches!(
@@ -1395,31 +1395,31 @@ fn arrow_differential_against_odin_stury_and_malformed() {
         Err(ArrowError::OutOfMemory)
     ));
 
-    // Differential check against Odin stury --to arrow / --from arrow.
+    // Differential check against external reference stury --to arrow / --from arrow.
     let json = br#"[{"id":1,"name":"alice"},{"id":2,"name":"bob_long_name_123"}]"#;
-    let Some(odin_arrow) = run_odin_stury(&["--to", "arrow"], json) else {
+    let Some(ref_arrow) = run_ref_stury(&["--to", "arrow"], json) else {
         return;
     };
-    let (sch, bs) = if odin_arrow.starts_with(b"ARROW1\0\0") {
+    let (sch, bs) = if ref_arrow.starts_with(b"ARROW1\0\0") {
         read_arrow_file(
-            Arc::new(OwnedReadAt::new(Arc::from(odin_arrow.clone()))),
+            Arc::new(OwnedReadAt::new(Arc::from(ref_arrow.clone()))),
             ArrowReadOptions::default(),
             &InlineExecutor,
             &NeverCancel,
         )
-        .expect("Rust Arrow File failed on Odin Arrow output")
+        .expect("Rust Arrow File failed on reference Arrow output")
     } else {
-        read_arrow_stream(odin_arrow.as_slice(), ArrowReadOptions::default())
-            .expect("Rust Arrow Stream failed on Odin Arrow output")
+        read_arrow_stream(ref_arrow.as_slice(), ArrowReadOptions::default())
+            .expect("Rust Arrow Stream failed on reference Arrow output")
     };
     let rows = collect_rows(&bs);
     assert_eq!(rows.len(), 2);
     assert_eq!(sch.fields.len(), 2);
 
-    // Write with classic Utf8 (for widest tool compatibility) and feed back to Odin stury!
+    // Write with classic Utf8 (for widest tool compatibility) and feed back to reference stury.
     let mut rust_arrow = Vec::new();
     let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-        format: if odin_arrow.starts_with(b"ARROW1\0\0") {
+        format: if ref_arrow.starts_with(b"ARROW1\0\0") {
             ArrowFormat::File
         } else {
             ArrowFormat::Stream
@@ -1435,11 +1435,11 @@ fn arrow_differential_against_odin_stury_and_malformed() {
     .unwrap();
     w.write_batch(&bs[0], &mut rust_arrow).unwrap();
     w.finish(&mut rust_arrow).unwrap();
-    let odin_back = run_odin_stury(&["--from", "arrow", "-c", "."], &rust_arrow).unwrap();
-    let odin_orig = run_odin_stury(&["--from", "arrow", "-c", "."], &odin_arrow).unwrap();
+    let ref_back = run_ref_stury(&["--from", "arrow", "-c", "."], &rust_arrow).unwrap();
+    let ref_orig = run_ref_stury(&["--from", "arrow", "-c", "."], &ref_arrow).unwrap();
     assert_eq!(
-        String::from_utf8(odin_back).unwrap(),
-        String::from_utf8(odin_orig).unwrap()
+        String::from_utf8(ref_back).unwrap(),
+        String::from_utf8(ref_orig).unwrap()
     );
 }
 
@@ -1775,7 +1775,7 @@ fn replace_single_compressed_body(
 }
 
 #[test]
-fn arrow_dependent_lz4_blocks_and_odin_250_rows() {
+fn arrow_dependent_lz4_blocks_and_external_250_rows() {
     // 1. Self-contained multi-block dependent LZ4 frame (FLG=0x40, B.Indep=0):
     // Block 1 writes 16 uncompressed bytes (b"0123456789abcdef");
     // Block 2 is compressed with 0 literals and a match of length 16 at offset 16 (pointing into block 1!).
@@ -1838,7 +1838,7 @@ fn arrow_dependent_lz4_blocks_and_odin_250_rows() {
         .collect();
     assert_eq!(rows, expected_vals);
 
-    // 2. Real 250-row Odin `stury --to arrow` output (emits dependent LZ4 blocks FLG=0x4C).
+    // 2. Real 250-row reference `stury --to arrow` output (emits dependent LZ4 blocks FLG=0x4C).
     let mut big_json = String::from("[");
     for i in 0..250 {
         if i > 0 {
@@ -1850,20 +1850,20 @@ fn arrow_dependent_lz4_blocks_and_odin_250_rows() {
         ));
     }
     big_json.push(']');
-    let Some(odin_arrow) = run_odin_stury(&["--to", "arrow"], big_json.as_bytes()) else {
+    let Some(ref_arrow) = run_ref_stury(&["--to", "arrow"], big_json.as_bytes()) else {
         return;
     };
-    let (_, bs) = if odin_arrow.starts_with(b"ARROW1\0\0") {
+    let (_, bs) = if ref_arrow.starts_with(b"ARROW1\0\0") {
         read_arrow_file(
-            Arc::new(OwnedReadAt::new(Arc::from(odin_arrow))),
+            Arc::new(OwnedReadAt::new(Arc::from(ref_arrow))),
             ArrowReadOptions::default(),
             &InlineExecutor,
             &NeverCancel,
         )
-        .expect("read_arrow_file failed on 250-row Odin dependent-LZ4 Arrow output")
+        .expect("read_arrow_file failed on 250-row reference dependent-LZ4 Arrow output")
     } else {
-        read_arrow_stream(odin_arrow.as_slice(), ArrowReadOptions::default())
-            .expect("read_arrow_stream failed on 250-row Odin dependent-LZ4 Arrow output")
+        read_arrow_stream(ref_arrow.as_slice(), ArrowReadOptions::default())
+            .expect("read_arrow_stream failed on 250-row reference dependent-LZ4 Arrow output")
     };
     let rows = collect_rows(&bs);
     assert_eq!(rows.len(), 250);
@@ -2505,7 +2505,7 @@ fn detect_peek_reader_refills_after_partial_read_and_empty_read() {
 }
 
 #[test]
-fn msgpack_sort_keys_matches_utf8_order_and_odin() {
+fn msgpack_sort_keys_matches_utf8_order_and_external() {
     let raw = hex("82 a1 62 01 a2 61 61 02"); // {"b":1,"aa":2}
     let doc = msgpack::parse(&raw).unwrap();
     let sorted = msgpack::to_bytes_with_options(
@@ -2536,9 +2536,9 @@ fn msgpack_sort_keys_matches_utf8_order_and_odin() {
     .unwrap();
     assert_eq!(sc_out, expected);
 
-    // Must match Odin `stury -S --to msgpack`.
-    if let Some(odin_sorted) = run_odin_stury(&["-S", "--to", "msgpack"], br#"{"b":1,"aa":2}"#) {
-        assert_eq!(sorted, odin_sorted);
+    // Must match reference `stury -S --to msgpack`.
+    if let Some(ref_sorted) = run_ref_stury(&["-S", "--to", "msgpack"], br#"{"b":1,"aa":2}"#) {
+        assert_eq!(sorted, ref_sorted);
     }
 }
 

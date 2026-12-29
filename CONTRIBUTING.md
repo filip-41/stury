@@ -57,7 +57,7 @@ All contributions must uphold the invariants enforced by CI:
    - `serde` must remain strictly opt-in (never pulled into default features; enforced by `make lint`).
 4. **Fuzzing & Deterministic Simulation Testing:**
    - New parsers, binary codecs, or untrusted-input paths should add or extend a fuzz target in `fuzz/` and pass `make fuzz-smoke`.
-   - Storage engine changes (`.dbsty/`) must pass `cargo test --test dbsty_dst` (seeded VOPR DST).
+   - Storage engine changes (`.dbsty/`) must pass `cargo test --test dbsty_dst` (seeded DST).
 
 ## Commit and PR guidelines
 

@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteWrite, IoError};
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::DocElemRoots;
 #[cfg(any(
     feature = "fmt-json",
@@ -4077,7 +4078,7 @@ mod tests {
         let (mut meta, mut val) = (Vec::new(), Vec::new());
         assert!(enc.finish_into(&mut meta, &mut val));
 
-        // 1. ScalarValue::Variant via format_scalar_json (previously stack-overflowed).
+        // 1. ScalarValue::Variant via format_scalar_json (nested containers without stack overflow).
         let sv = ScalarValue::variant(&meta, &val);
         let mut out_str = String::new();
         format_scalar_json(&sv, &mut out_str);

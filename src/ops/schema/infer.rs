@@ -2675,7 +2675,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_1_depth_key_and_byte_budget_caps() {
+    fn depth_key_and_byte_budget_caps() {
         // Deep nesting (> MAX_DEPTH) stays bounded without quadratic PathKey allocation.
         let mut deep = String::new();
         for _ in 0..200 {
@@ -2762,7 +2762,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_2_collapsed_containers_keep_descendants_separate() {
+    fn collapsed_containers_keep_descendants_separate() {
         let opts = InferOptions {
             max_active_paths: 6,
             ..InferOptions::default()
@@ -2797,7 +2797,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_3_tuple_with_nested_containers_validates_observed_inputs() {
+    fn tuple_with_nested_containers_validates_observed_inputs() {
         let mut sc = ValidateScratch::new();
         let vopts = ValidateOptions::default();
 
@@ -2854,7 +2854,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_4_format_detection_strict_validator_parity() {
+    fn format_detection_strict_validator_parity() {
         let long_local = format!("{}@example.com", "a".repeat(65));
         let bogus: &[(&str, String)] = &[
             ("d1", "2026-02-31".into()),
@@ -2893,7 +2893,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_5_exact_decimal128_bounds_for_large_int_and_float() {
+    fn exact_decimal128_bounds_for_large_int_and_float() {
         let mut sc = ValidateScratch::new();
         let vopts = ValidateOptions::default();
 
@@ -2936,7 +2936,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_6_dynamic_map_folds_nested_objects_and_arrays() {
+    fn dynamic_map_folds_nested_objects_and_arrays() {
         let mut sc = ValidateScratch::new();
         let vopts = ValidateOptions::default();
 
@@ -3016,7 +3016,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_7_monoid_commutativity_shapes_overflow_and_relocation() {
+    fn monoid_commutativity_shapes_overflow_and_relocation() {
         // Shape cluster merge must not evict shared cluster before summing counts.
         let opts = InferOptions {
             max_shape_clusters: 2,
@@ -3092,7 +3092,7 @@ mod tests {
     }
 
     #[test]
-    fn p0_8_feed_tape_depth_cap_bytes_and_xml() {
+    fn feed_tape_depth_cap_bytes_and_xml() {
         // Deep TreeTape does not overflow the call stack.
         let mut deep = String::new();
         for _ in 0..200 {
@@ -3161,7 +3161,7 @@ mod tests {
 
     #[cfg(feature = "__columnar")]
     #[test]
-    fn p0_9_columnar_neg_scale_temporal_binary_dict_variant_outliers() {
+    fn columnar_neg_scale_temporal_binary_dict_variant_outliers() {
         use crate::model::columnar::{
             BufferBacking, BufferBackingList, DictKeys, LogicalType, StringView, TimeUnit,
             VariantColumn, encode_variant_metadata, variant_enc,
@@ -3321,7 +3321,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_1_single_16_field_object_stays_fixed_struct() {
+    fn single_16_field_object_stays_fixed_struct() {
         let mut s = String::from("{");
         for i in 0..20 {
             if i > 0 {
@@ -3339,7 +3339,7 @@ mod tests {
     }
 
     #[test]
-    fn p1_2_widen_dedup_and_ancestor_container_constraints() {
+    fn widen_dedup_and_ancestor_container_constraints() {
         // Duplicate pointers only advance one widening stage per call.
         let mut inf = SchemaInferrer::new(InferOptions::default());
         inf.observe_json(br#"{"a":"x"}"#).unwrap();

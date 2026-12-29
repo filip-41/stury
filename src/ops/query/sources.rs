@@ -1,5 +1,5 @@
 //! Format-agnostic [`TableSource`] implementations (`Batch`, `Csv`, `Parquet`, `Ndjson`,
-//! `Arrow`, `Sty`, `Sheet`, and multi-file [`UnionTableSource`]) plus M4.2 index/hint hooks.
+//! `Arrow`, `Sty`, `Sheet`, and multi-file [`UnionTableSource`]) plus index/hint hooks.
 
 #![forbid(unsafe_code)]
 
@@ -56,7 +56,7 @@ pub type RangeBoundHint = (
 );
 
 /// Optional scan hint passed to [`TableSource::open_source_with_hint`] so indexed storage engines
-/// (e.g. M4.2 `.dbsty/`) can exploit point lookups, text pre-filtering, or limit pushdown without
+/// (e.g. `.dbsty/`) can exploit point lookups, text pre-filtering, or limit pushdown without
 /// branching on format.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
@@ -137,7 +137,7 @@ pub trait TableSource: Send + Sync {
         })
     }
 
-    /// Optional indexed point-lookup capability for M4.2 storage engines (returns `None` by
+    /// Optional indexed point-lookup capability for storage engines (returns `None` by
     /// default for sequential sources).
     fn row_lookup(&self) -> Option<&dyn RowLookup> {
         None

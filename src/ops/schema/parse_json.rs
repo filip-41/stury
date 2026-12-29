@@ -1755,7 +1755,7 @@ mod tests {
     }
 
     #[test]
-    fn deep_schema_respects_max_nodes_without_quadratic_clone_p0_4() {
+    fn deep_schema_respects_max_nodes_without_quadratic_clone() {
         let mut s = String::from(r#"{"type":"object","properties":{"#);
         for i in 0..200 {
             if i > 0 {
@@ -1775,7 +1775,7 @@ mod tests {
     }
 
     #[test]
-    fn root_id_preserves_retrieval_uri_and_resources_zero_p1_13() {
+    fn root_id_preserves_retrieval_uri_and_resources_zero() {
         let src = br##"{
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.com/canonical.json",
@@ -1816,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    fn colocated_anchor_and_dynamic_anchor_both_resolve_p1_14() {
+    fn colocated_anchor_and_dynamic_anchor_both_resolve() {
         let src = br##"{
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "$id": "https://example.com/coloc.json",
@@ -1847,7 +1847,7 @@ mod tests {
             .expect("$dynamicAnchor dynamic entry");
         assert_eq!(s_node, d_static);
         assert_eq!(s_node, d_dyn);
-        // Root resource has dynamic_anchors and doc has $dynamicRef -> Tier3Dynamic (P1-10)
+        // Root resource has dynamic_anchors and doc has $dynamicRef -> Tier3Dynamic
         assert_eq!(doc.node_tier(doc.root), ExecTier::Tier3Dynamic);
     }
 

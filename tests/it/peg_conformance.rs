@@ -1266,7 +1266,7 @@ fn peg_phase2_diagnostics_consistency_and_packrat_mismatch_linear_time() {
         fail.expected
     );
 
-    // 30-paren Packrat mismatch must stay linear in BOTH `matches()` and `parse()` (Phase 2).
+    // 30-paren Packrat mismatch must stay linear in BOTH `matches()` and `parse()` (Phase-2 replay).
     let p_eng = PegEngine::new(
         peg::compile("s <- a '!' / a '?'; a <- '(' a ')' / 'x' a 'x' / 'x'").unwrap(),
     )

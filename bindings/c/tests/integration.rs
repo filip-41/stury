@@ -294,7 +294,7 @@ fn cursor_v1_traversal_and_doc_lifetime() {
 }
 
 #[test]
-fn ops_validate_convert_diff_and_all_7_query_languages() {
+fn ops_validate_convert_diff_and_query_languages() {
     // SAFETY: All pointers are valid stack locals / slices.
     unsafe {
         // Validate
@@ -2913,7 +2913,7 @@ fn markdown_html_mode_css_and_inspect_and_logfmt_inspect() {
         // stury_inspect on Markdown.
         let mut md_ins = SturyBytes::empty();
         assert_eq!(
-            stury_c::extra::stury_inspect(
+            stury_c::inspect::stury_inspect(
                 md.as_ptr(),
                 md.len(),
                 stury_c::STURY_FORMAT_MARKDOWN,
@@ -2930,7 +2930,7 @@ fn markdown_html_mode_css_and_inspect_and_logfmt_inspect() {
         // stury_inspect on Logfmt.
         let mut lf_ins = SturyBytes::empty();
         assert_eq!(
-            stury_c::extra::stury_inspect(
+            stury_c::inspect::stury_inspect(
                 logfmt.as_ptr(),
                 logfmt.len(),
                 stury_c::STURY_FORMAT_LOGFMT,

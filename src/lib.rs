@@ -23,7 +23,7 @@
 //!   lossless CST slabs; `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore with CoW B+Tree
 //!   primary/secondary indexes and `.sidx` BM25F/trigram search indexes; and the 3-tier Schema
 //!   Engine (JSON Schema Draft-04/07/2019-09/2020-12, XSD 1.0, SQL DDL, 0%-FP subsumption,
-//!   structural impact/migration planning, 2-pass MDL inference, and 5-target codegen).
+//!   structural impact/migration planning, 2-pass MDL inference, and multi-target codegen).
 //! - **Typed Rust codecs** (opt-in `derive` & `serde` features): zero-`syn`
 //!   `#[derive(SturyDecode, SturyEncode)]` over [`formats::json::cursor::JsonCursor`] and an
 //!   opt-in zero-DOM `serde` bridge (`serde_bridge`, zero `serde` dependency in default builds).

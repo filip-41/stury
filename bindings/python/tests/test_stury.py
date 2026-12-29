@@ -692,7 +692,7 @@ def test_multithreaded_concurrent_queries_and_db_reads(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0 / P1 Regression Tests: Capsule GC, Cancellation, Timestamps, Variant, API
+# Capsule GC, Cancellation, Timestamps, Variant, and API Invariant Tests
 # ---------------------------------------------------------------------------
 
 

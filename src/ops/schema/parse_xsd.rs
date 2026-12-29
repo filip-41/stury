@@ -1928,8 +1928,8 @@ mod tests {
     }
 
     #[test]
-    fn xsd10_cyclic_attr_group_group_dag_and_transition_cap_p0_1_p0_3_p0_6() {
-        // P0-1: cyclic xs:attributeGroup
+    fn xsd10_cyclic_attr_group_group_dag_and_transition_cap() {
+        // Cyclic xs:attributeGroup
         let cyc_ag = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
             <xs:attributeGroup name="A"><xs:attributeGroup ref="A"/></xs:attributeGroup>
             <xs:element name="r"><xs:complexType><xs:attributeGroup ref="A"/></xs:complexType></xs:element>
@@ -1939,7 +1939,7 @@ mod tests {
             Err(SchemaError::CyclicInclude { .. })
         ));
 
-        // P0-3: cyclic xs:group with 2 self-refs
+        // Cyclic xs:group with 2 self-refs
         let cyc_g = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
             <xs:group name="G"><xs:sequence><xs:group ref="G"/><xs:group ref="G"/></xs:sequence></xs:group>
             <xs:element name="r"><xs:complexType><xs:group ref="G"/></xs:complexType></xs:element>
@@ -1949,7 +1949,7 @@ mod tests {
             Err(SchemaError::CyclicInclude { .. })
         ));
 
-        // P0-3: acyclic 25-level DAG billion-laughs hits max_nodes cleanly
+        // Acyclic 25-level DAG billion-laughs hits max_nodes cleanly
         let mut dag = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
         for i in 0..25 {
             dag.push_str(&format!(
@@ -1970,7 +1970,7 @@ mod tests {
             Err(SchemaError::LimitExceeded { .. })
         ));
 
-        // P0-6: quadratic Glushkov transitions capped cleanly
+        // Quadratic Glushkov transitions capped cleanly
         let mut wide = String::from(
             r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence>"#,
         );
@@ -1991,8 +1991,8 @@ mod tests {
     }
 
     #[test]
-    fn xsd10_upa_same_to_pos_counter_ambiguity_and_accept_ops_p0_7_p0_8() {
-        // P0-7: same to_pos with different counter_ops is a UPA violation
+    fn xsd10_upa_same_to_pos_counter_ambiguity_and_accept_ops() {
+        // Same to_pos with different counter_ops is a UPA violation
         let amb = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
             <xs:element name="r"><xs:complexType>
                 <xs:sequence maxOccurs="3">
@@ -2005,7 +2005,7 @@ mod tests {
             Err(SchemaError::UpaViolation { .. })
         ));
 
-        // P0-8: accept_ops preserves CheckRange on end-of-sequence minOccurs="2"
+        // accept_ops preserves CheckRange on end-of-sequence minOccurs="2"
         let seq = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
             <xs:element name="r"><xs:complexType><xs:sequence>
                 <xs:element name="a" type="xs:string"/>
@@ -2024,7 +2024,7 @@ mod tests {
     }
 
     #[test]
-    fn xsd10_complex_extension_preserves_base_particles_p1_18() {
+    fn xsd10_complex_extension_preserves_base_particles() {
         let xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
             targetNamespace="urn:ext" xmlns:tns="urn:ext" elementFormDefault="qualified">
             <xs:complexType name="Base">
@@ -2067,7 +2067,7 @@ mod tests {
     }
 
     #[test]
-    fn xsd10_qname_redefine_simple_list_binary_cycles_and_unresolved_refs_p1_19() {
+    fn xsd10_qname_redefine_simple_list_binary_cycles_and_unresolved_refs() {
         // Undeclared prefix rejected
         let bad_pfx =
             br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">

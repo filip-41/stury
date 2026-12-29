@@ -1063,9 +1063,9 @@ mod tests {
     }
 
     #[test]
-    fn manifest_indexes_sidx_cascades_and_m42a_wire_compat() {
+    fn manifest_indexes_sidx_cascades_and_v1_wire_compat() {
         use crate::ops::store::IndexKind;
-        // 0 indexes + 0 sidx segments produces the exact M4.2a header zeros (next_tid, min_wal, 0u32, 0u32, 4x0u32).
+        // 0 indexes + 0 sidx segments produces zeroed header fields (next_tid, min_wal, 0u32, 0u32, 4x0u32).
         let empty = CatalogState {
             next_table_id: 1,
             next_index_id: 1,
@@ -1182,7 +1182,7 @@ mod tests {
             st.retired_files
                 .contains(&(12, SegmentKind::Search.file_name(20)))
         );
-        // P0-1: Snapshot preserves next_index_id even after all indexes are dropped!
+        // Snapshot preserves next_index_id even after all indexes are dropped!
         let mut snap2 = Vec::new();
         encode_catalog_state(&st, &mut snap2).unwrap();
         let mut sc2 = LeCursor::new(&snap2, DbError::CorruptManifest);

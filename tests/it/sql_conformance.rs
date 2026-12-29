@@ -4846,7 +4846,7 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         scale: 0,
     };
 
-    // P0-1: Window SUM() uses Decimal(38, 0) matching window engine — no TopK panic, no NULL.
+    // Window SUM() uses Decimal(38, 0) matching window engine — no TopK panic, no NULL.
     let topk = eng
         .query_sql_serial("SELECT id, sum(x) OVER () w FROM t ORDER BY id LIMIT 2")
         .unwrap();
@@ -4862,8 +4862,8 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         .unwrap();
     assert_eq!(max_sum.rows(), vec![vec![dec(81)]]);
 
-    // P0-2: FILTER (WHERE ...) and DISTINCT on window calls must error cleanly, never silently drop.
-    // Phase 5: framed window aggregate FILTER (WHERE ...) succeeds; non-aggregate FILTER and DISTINCT still error.
+    // FILTER (WHERE ...) and DISTINCT on window calls must error cleanly, never silently drop.
+    // Framed window aggregate FILTER (WHERE ...) succeeds; non-aggregate FILTER and DISTINCT still error.
     let flt_sum = eng
         .query_sql_serial("SELECT sum(x) FILTER (WHERE x > 20) OVER () FROM t")
         .unwrap();
@@ -4892,7 +4892,7 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         );
     }
 
-    // P0-3: LAG/LEAD negative offset flips direction (matching DuckDB); non-constant offset/default
+    // LAG/LEAD negative offset flips direction (matching DuckDB); non-constant offset/default
     // and non-constant NTH_VALUE position error cleanly.
     let neg_lag = eng
         .query_sql_serial(
@@ -4953,7 +4953,7 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         );
     }
 
-    // P2-7: Correlated subqueries in SELECT and HAVING over GROUP BY resolve table-qualified t.g.
+    // Correlated subqueries in SELECT and HAVING over GROUP BY resolve table-qualified t.g.
     let corr_sel = eng
         .query_sql_serial(
             "SELECT g, (SELECT count(*) FROM u WHERE u.k = t.g) AS cnt FROM t GROUP BY g ORDER BY g",
@@ -4973,7 +4973,7 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         .unwrap();
     assert_eq!(corr_hav.rows(), vec![vec![ScalarValue::Int64(2)]]);
 
-    // P2-8: percent_rank()/cume_dist() work cleanly; unsupported ntile() reports unsupported before
+    // percent_rank()/cume_dist() work cleanly; unsupported ntile() reports unsupported before
     // arg-count check; fractional float RANGE bounds produce a crisp diagnostic.
     let pr = eng
         .query_sql_serial(
@@ -5749,7 +5749,7 @@ fn sql_per_row_scalar_embeds_all_languages_and_guards() {
 }
 
 #[test]
-fn phase5_sql_aggregates_filter_and_column_pruning() {
+fn sql_aggregates_filter_and_column_pruning() {
     let schema = TableSchema::from_pairs([
         ("unused1", LogicalType::Utf8),
         ("grp", LogicalType::Utf8),
@@ -5920,7 +5920,7 @@ fn phase5_sql_aggregates_filter_and_column_pruning() {
 }
 
 #[test]
-fn phase5_window_filter_accepts_aggregates_and_rejects_ranking() {
+fn window_filter_accepts_aggregates_and_rejects_ranking() {
     let eng = sample_sales_engine();
     let res = eng
         .query_sql_serial(
@@ -5961,7 +5961,7 @@ fn phase5_window_filter_accepts_aggregates_and_rejects_ranking() {
 }
 
 #[test]
-fn phase5_regexp_and_time_bucket_functions() {
+fn regexp_and_time_bucket_functions() {
     let schema = TableSchema::from_pairs([
         ("s", LogicalType::Utf8),
         ("pat", LogicalType::Utf8),
@@ -6070,7 +6070,7 @@ fn phase5_regexp_and_time_bucket_functions() {
 }
 
 #[test]
-fn phase5_generate_series_streaming_bounds_and_temporal() {
+fn generate_series_streaming_bounds_and_temporal() {
     let eng = QueryEngine::new();
     // Positive & negative steps
     let r = eng
@@ -6149,7 +6149,7 @@ fn phase5_generate_series_streaming_bounds_and_temporal() {
 }
 
 #[test]
-fn phase5_union_by_name_order_by_all_and_select_rename() {
+fn union_by_name_order_by_all_and_select_rename() {
     let eng = sample_sales_engine();
 
     // UNION [ALL] BY NAME with case-insensitive alignment & left-then-right-only order & widening
@@ -6270,7 +6270,7 @@ fn phase5_union_by_name_order_by_all_and_select_rename() {
 }
 
 #[test]
-fn phase5_review_edge_cases_and_regressions() {
+fn select_rename_chains_and_agg_edge_cases() {
     use stury::model::columnar::{ColumnData, ColumnVector, DictKeys, TimeUnit, VectorBatch};
 
     let eng = sample_sales_engine();
@@ -6692,7 +6692,7 @@ fn phase5_review_edge_cases_and_regressions() {
 }
 
 #[test]
-fn phase5_generate_series_try_and_dict_agg_regressions() {
+fn generate_series_try_and_dict_agg_edge_cases() {
     use stury::engine::{EvalErrorCode, eval_expr_arena, eval_expr_arena_capturing};
     use stury::ir::FrameInterval;
     use stury::lang::sql::{SqlCatalog, compile_sql};

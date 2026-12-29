@@ -1,6 +1,6 @@
 name: fuzz
 
-# Scheduled and manual libFuzzer campaign across all 24 fuzz targets in fuzz/.
+# Scheduled and manual libFuzzer campaign across all fuzz targets in fuzz/.
 on:
   schedule:
     - cron: "0 4 * * *"
@@ -10,7 +10,7 @@ on:
         description: "Fuzzing duration in seconds per target"
         default: "60"
       target:
-        description: "Single fuzz target name (leave empty to run all 24 targets across 4 shards)"
+        description: "Single fuzz target name (leave empty to run all targets across 4 shards)"
         default: ""
 
 permissions:
@@ -47,23 +47,23 @@ jobs:
               peg_parse:peg:4096
               jq_parse:jq:4096
               sq_parse:sq:8192
-              fuzz_schema:json:8192
+              schema:json:8192
           - shard: cst-edit-markup
             specs: >-
               cst_roundtrip_and_edit:cst:8192
               write_and_escape:json:8192
-              fuzz_diff_merge:cst:8192
-              fuzz_html_parse_rewrite::8192
-              fuzz_config_cst_edit:cst:8192
-              fuzz_writers_transcode:json:8192
+              diff_merge:cst:8192
+              html_parse_rewrite::8192
+              config_cst_edit:cst:8192
+              writers_transcode:json:8192
           - shard: binary-storage-io
             specs: >-
-              fuzz_sheet_zip_formula::8192
-              fuzz_binary_arrow::8192
-              fuzz_sty::8192
-              fuzz_dbsty::8192
-              fuzz_compress::16384
-              fuzz_cursor_serde:json:8192
+              sheet_zip_formula::8192
+              binary_arrow::8192
+              sty::8192
+              dbsty::8192
+              compress::16384
+              cursor_serde:json:8192
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
@@ -131,9 +131,9 @@ jobs:
             peg_parse) dict="peg"; maxlen="4096" ;;
             jq_parse) dict="jq"; maxlen="4096" ;;
             sq_parse) dict="sq"; maxlen="8192" ;;
-            fuzz_schema|write_and_escape|fuzz_writers_transcode|fuzz_cursor_serde) dict="json"; maxlen="8192" ;;
-            cst_roundtrip_and_edit|fuzz_diff_merge|fuzz_config_cst_edit) dict="cst"; maxlen="8192" ;;
-            fuzz_compress) maxlen="16384" ;;
+            schema|write_and_escape|writers_transcode|cursor_serde) dict="json"; maxlen="8192" ;;
+            cst_roundtrip_and_edit|diff_merge|config_cst_edit) dict="cst"; maxlen="8192" ;;
+            compress) maxlen="16384" ;;
           esac
           args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
           if [ -n "$dict" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then

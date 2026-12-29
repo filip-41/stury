@@ -1519,7 +1519,7 @@ fn cli_end_to_end_fmt_validate_and_sql() {
 }
 
 // ============================================================================
-// 7. Security / P0 Regression Suite, Parquet SBBF Interop & M4.2 API Seams
+// 7. Security, Integrity, Parquet SBBF Interop & Storage API Seams
 // ============================================================================
 
 fn resign_sty_footer_and_trailer(buf: &mut [u8], footer_off: usize, footer_len: usize) {
@@ -1547,7 +1547,7 @@ fn trailer_footer_span(buf: &[u8]) -> (usize, usize) {
 }
 
 #[test]
-fn p0_1_run_end_integer_with_nulls_rejected() {
+fn run_end_integer_with_nulls_rejected() {
     // 64 identical i64 values -> encoder selects Stage0Codec::RunEnd (code 6).
     let batch = dense_batch(
         vec![ColumnVector::new(
@@ -1595,9 +1595,9 @@ fn p0_1_run_end_integer_with_nulls_rejected() {
     frame[1 + 56..1 + 60].copy_from_slice(&pcrc.to_le_bytes());
     frame[65..].copy_from_slice(&new_pay);
     // Direct probe must not panic on RunEnd + nulls.
-    stury::formats::sty::fuzz_probe_internal(5, &frame);
+    stury::formats::sty::decode_raw_frame_stage(5, &frame);
 
-    // Also test container-level footer vs page header null_count mismatch rejection (P0-6).
+    // Also test container-level footer vs page header null_count mismatch rejection.
     raw[styp + 24..styp + 28].copy_from_slice(&1u32.to_le_bytes());
     patch_crc32c_at(&mut raw, styp..styp + 60, styp + 60);
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(raw.into()));
@@ -1609,8 +1609,8 @@ fn p0_1_run_end_integer_with_nulls_rejected() {
 }
 
 #[test]
-fn p0_2_and_p0_3_oom_and_svs1_bombs_rejected_cleanly() {
-    // P0-2a: all-null page claiming row_count = u32::MAX (must fail cap without OOM/panic).
+fn oom_and_svs1_bombs_rejected_cleanly() {
+    // All-null page claiming row_count = u32::MAX (must fail cap without OOM/panic).
     let mut f = vec![0u8; 1 + 64];
     f[0] = 1; // Int64
     f[1..5].copy_from_slice(b"STYP");
@@ -1618,9 +1618,9 @@ fn p0_2_and_p0_3_oom_and_svs1_bombs_rejected_cleanly() {
     f[1 + 20..1 + 24].copy_from_slice(&u32::MAX.to_le_bytes());
     f[1 + 24..1 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
     f[1 + 48..1 + 52].copy_from_slice(&1u32.to_le_bytes()); // ALL_NULL
-    stury::formats::sty::fuzz_probe_internal(5, &f);
+    stury::formats::sty::decode_raw_frame_stage(5, &f);
 
-    // P0-2b: BitPackFoR bw=0 claiming huge row_count.
+    // BitPackFoR bw=0 claiming huge row_count.
     let mut bp = vec![0u8; 1 + 64 + 24];
     bp[0] = 1;
     bp[1..5].copy_from_slice(b"STYP");
@@ -1630,24 +1630,24 @@ fn p0_2_and_p0_3_oom_and_svs1_bombs_rejected_cleanly() {
     bp[1 + 32..1 + 36].copy_from_slice(&24u32.to_le_bytes());
     bp[65..69].copy_from_slice(&[0, 0, 8, 0]);
     bp[69..73].copy_from_slice(&10_000_000u32.to_le_bytes());
-    stury::formats::sty::fuzz_probe_internal(5, &bp);
+    stury::formats::sty::decode_raw_frame_stage(5, &bp);
 
-    // P0-2c: Truncated 16B ALP payload claiming huge total_values.
+    // Truncated 16B ALP payload claiming huge total_values.
     let mut alp_bomb = vec![0u8; 2 + 16];
     alp_bomb[0..2].copy_from_slice(&8192u16.to_le_bytes());
     alp_bomb[2] = 0; // ALP_SCHEME_DECIMAL
     alp_bomb[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-    stury::formats::sty::fuzz_probe_internal(1, &alp_bomb);
+    stury::formats::sty::decode_raw_frame_stage(1, &alp_bomb);
 
-    // P0-3a: SVS1 metadata_len = u32::MAX pre-bounds bomb.
+    // SVS1 metadata_len = u32::MAX pre-bounds bomb.
     let mut svs_meta = Vec::new();
     svs_meta.extend_from_slice(&1u16.to_le_bytes());
     svs_meta.extend_from_slice(b"SVS1");
     svs_meta.extend_from_slice(&1u32.to_le_bytes());
     svs_meta.extend_from_slice(&u32::MAX.to_le_bytes());
-    stury::formats::sty::fuzz_probe_internal(3, &svs_meta);
+    stury::formats::sty::decode_raw_frame_stage(3, &svs_meta);
 
-    // P0-3b: SVS1 Array with offsets [0, 100_000_000] amplification bomb.
+    // SVS1 Array with offsets [0, 100_000_000] amplification bomb.
     let mut svs_arr = Vec::new();
     svs_arr.extend_from_slice(&1u16.to_le_bytes());
     svs_arr.extend_from_slice(b"SVS1");
@@ -1659,11 +1659,11 @@ fn p0_2_and_p0_3_oom_and_svs1_bombs_rejected_cleanly() {
     svs_arr.extend_from_slice(&0u32.to_le_bytes());
     svs_arr.extend_from_slice(&100_000_000u32.to_le_bytes());
     svs_arr.push(0); // empty child node
-    stury::formats::sty::fuzz_probe_internal(3, &svs_arr);
+    stury::formats::sty::decode_raw_frame_stage(3, &svs_arr);
 }
 
 #[test]
-fn p0_4_overlapping_sketch_blobs_rejected() {
+fn overlapping_sketch_blobs_rejected() {
     let batch = dense_batch(
         vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((0..64).collect())),
@@ -1725,7 +1725,7 @@ fn p0_4_overlapping_sketch_blobs_rejected() {
 
 #[cfg(feature = "cst")]
 #[test]
-fn p0_5_cst_slab_shared_trivia_and_tree_overlap_rejected() {
+fn cst_slab_shared_trivia_and_tree_overlap_rejected() {
     use stury::model::cst::{
         CstBuilder, SourceBuf, SyntaxKind, TokenKind, TriviaKind, TriviaPiece,
     };
@@ -1818,7 +1818,7 @@ fn p0_5_cst_slab_shared_trivia_and_tree_overlap_rejected() {
 }
 
 #[test]
-fn p0_6_dict_crc_and_dict_page_idx_kind_validated() {
+fn dict_crc_and_dict_page_idx_kind_validated() {
     let items: Vec<Option<&[u8]>> = (0..128)
         .map(|i| {
             Some(if i % 2 == 0 {
@@ -1878,7 +1878,7 @@ fn p0_6_dict_crc_and_dict_page_idx_kind_validated() {
 }
 
 #[test]
-fn p0_7_variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
+fn variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
     // 1. Outer SQL NULL rows + non-null objects where EVERY object has non-null `price`.
     let col = make_shredded_variant_col(64, false, 100);
     let bytes = write_sty_batches(
@@ -1899,7 +1899,7 @@ fn p0_7_variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
     assert!(
         r.variant_field_may_match(0, 0, &["price"], &PredicateOp::IsNull)
             .expect("variant_field_may_match"),
-        "P0-7: outer SQL NULLs must prevent IsNull skip even when all non-null objects have non-null price"
+        "outer SQL NULLs must prevent IsNull skip even when all non-null objects have non-null price"
     );
     // Meanwhile `price > 500` CAN still safely skip (max price is 139).
     assert!(
@@ -1913,7 +1913,7 @@ fn p0_7_variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
         "price > 500 should still skip soundly"
     );
 
-    // 2. P2-1: literal dotted key `"a.b"` must NOT collide with nested path `["a", "b"]`!
+    // 2. Literal dotted key `"a.b"` must NOT collide with nested path `["a", "b"]`!
     let mut mb = VariantMetadataBuilder::new();
     let r_ab = mb.intern(b"a.b") as usize;
     let r_a = mb.intern(b"a") as usize;
@@ -1980,7 +1980,7 @@ fn p0_7_variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
 }
 
 #[test]
-fn p0_8_nested_stage1_compression_inside_compressed_list_rejected() {
+fn nested_stage1_compression_inside_compressed_list_rejected() {
     // Craft an outer List<Int64> frame with stage1=Lz4Raw whose embedded child frame also sets stage1=Lz4Raw.
     let child_pay = vec![0u8; 64];
     let mut child_hdr = [0u8; 64];
@@ -2015,11 +2015,11 @@ fn p0_8_nested_stage1_compression_inside_compressed_list_rejected() {
     frame[1 + 32..1 + 36].copy_from_slice(&(logical.len() as u32).to_le_bytes());
     frame[1 + 36..1 + 40].copy_from_slice(&(logical.len() as u32).to_le_bytes());
     frame[65..].copy_from_slice(&comp);
-    stury::formats::sty::fuzz_probe_internal(5, &frame);
+    stury::formats::sty::decode_raw_frame_stage(5, &frame);
 }
 
 #[test]
-fn parquet_sbbf_wire_spec_interop_and_m42_api_seams() {
+fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
     use stury::formats::detect::sniff_bytes;
     use stury::host::{OsStoreVfs, StoreVfs, WriteAtByteWrite};
     use stury::io::checksum::xxh64_seed0;
@@ -2028,8 +2028,8 @@ fn parquet_sbbf_wire_spec_interop_and_m42_api_seams() {
     // 1. Sniff non-collision: `STYF: true\n` must NOT sniff as Sty!
     assert_ne!(sniff_bytes(b"STYF: true\n").format, Some(FormatId::Sty));
 
-    // 2. Write via `WriteAtByteWrite` onto `OsStoreVfs` with M4.2 flags + custom aux slab.
-    let dir = std::env::temp_dir().join(format!("stury-sty-m42-{}", std::process::id()));
+    // 2. Write via `WriteAtByteWrite` onto `OsStoreVfs` with storage flags + custom aux slab.
+    let dir = std::env::temp_dir().join(format!("stury-sty-storage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let vfs = OsStoreVfs::new(dir.clone());
@@ -2080,7 +2080,7 @@ fn parquet_sbbf_wire_spec_interop_and_m42_api_seams() {
     let sf = sink.into_inner();
     assert_eq!(report.bytes_written, sf.len());
 
-    // Open back from disk and exercise every M4.2 API seam!
+    // Open back from disk and exercise every storage API seam!
     let raw = std::fs::read(dir.join("seg0.sty")).unwrap();
     assert_eq!(sniff_bytes(&raw).format, Some(FormatId::Sty));
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(raw.clone().into()));
@@ -2278,7 +2278,7 @@ fn multi_col_predicate_and_page_zone_map_pruning_soundness() {
 }
 
 #[test]
-fn p1_1_stripe_accum_logical_type_compat_and_dict_key_widening() {
+fn stripe_accum_logical_type_compat_and_dict_key_widening() {
     // Batch 0: Decimal(9, 2) + Utf8 + Dict<U16, Utf8>
     // Batch 1: Decimal(9, 4) + Binary(non-UTF8) + Dict<U32, Utf8> (shared dict values)
     let shared_dict_vals = Arc::new(make_string_col(
@@ -2420,7 +2420,7 @@ fn p1_1_stripe_accum_logical_type_compat_and_dict_key_widening() {
 }
 
 #[test]
-fn p1_2_dictionary_zonemap_nan_count_and_null_dict_slot() {
+fn dictionary_zonemap_nan_count_and_null_dict_slot() {
     // 1. Dictionary<Float64> with 5 repeated NaN rows + 1 outer null + 2 finite rows.
     let f64_vals = Arc::new(ColumnVector::new(
         LogicalType::Float64,
@@ -2545,7 +2545,7 @@ fn p1_2_dictionary_zonemap_nan_count_and_null_dict_slot() {
 }
 
 #[test]
-fn p1_3_sparse_filtered_stringview_bounded_memory_and_roundtrip() {
+fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
     // 1. Mix one initial dense Owned batch (pins buf 0) with 120 sparsely-filtered batches where
     //    each batch's Owned backing buffer is 256 KiB (~30 MiB raw) but only 2 ~24-byte strings
     //    survive selection (must compact into `str_bufs` instead of pinning 30 MiB into `db`).

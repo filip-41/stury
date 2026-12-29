@@ -1,6 +1,6 @@
-//! Deterministic replay of all tracked `fuzz/regressions/` seeds under standard `cargo test`.
+//! Deterministic replay of tracked adversarial corpus seeds under standard `cargo test`.
 //!
-//! Runs in `< 200 ms` with zero nightly or libFuzzer requirement, enforcing the same semantic
+//! Runs in `< 200 ms` on standard stable Rust, enforcing the same semantic
 //! oracles used by the fuzz targets (JSON SIMD parity + stream round-trip, CST Law 1/2/3 +
 //! `apply_batch` rollback, Parquet exact predicate parity, SQL opt==unopt parity, jq
 //! hybrid==pure-VM parity, nav bounds + normalized paths, PEG memo & regex backend parity).
@@ -823,7 +823,7 @@ fn optional_fuzz_corpus_seeds(subdir: &str, max_files: usize) -> Vec<(String, Ve
 
 #[cfg(feature = "fmt-config")]
 #[test]
-fn replay_m3_config_and_cst_edit_corpus() {
+fn replay_config_and_cst_edit_corpus() {
     use stury::formats::dotenv::{
         self, DotenvOptions, DotenvWriter, parse_dotenv_cst_with_options,
         project_dotenv_tape_with_options,
@@ -985,7 +985,7 @@ fn replay_m3_config_and_cst_edit_corpus() {
         let mut s = EditSession::parse(raw, fmt).unwrap();
         let pre = s.tree().render();
         assert_eq!(pre, raw, "CST Law 1 mismatch for {fmt:?}");
-        let missing = [EditStep::Key("__missing_m3_key__")];
+        let missing = [EditStep::Key("__missing_key__")];
         assert!(
             s.apply_batch(&[BatchEditOp::Delete { path: &missing }])
                 .is_err()
@@ -1010,8 +1010,8 @@ fn replay_m3_config_and_cst_edit_corpus() {
         );
     }
 
-    // Replay optional untracked `fuzz/corpus/fuzz_config_cst_edit` seeds without panicking.
-    for (name, bytes) in optional_fuzz_corpus_seeds("fuzz_config_cst_edit", 64) {
+    // Replay optional untracked `fuzz/corpus/config_cst_edit` seeds without panicking.
+    for (name, bytes) in optional_fuzz_corpus_seeds("config_cst_edit", 64) {
         let payload = if bytes.len() > 2 { &bytes[2..] } else { &bytes };
         let _ = toml::validate_with_spec(payload, TomlSpec::V1_1);
         let _ = hcl::validate(payload);
@@ -1046,7 +1046,7 @@ fn replay_m3_config_and_cst_edit_corpus() {
 
 #[cfg(feature = "fmt-html")]
 #[test]
-fn replay_m3_html_corpus() {
+fn replay_html_corpus() {
     use stury::formats::html::{
         HtmlParseOptions, parse_html_fragment, parse_html_with_options, write_html,
     };
@@ -1064,7 +1064,7 @@ fn replay_m3_html_corpus() {
         .enumerate()
         .map(|(i, b)| (format!("embedded_html_{i}"), b.to_vec()))
         .collect();
-    for (name, bytes) in optional_fuzz_corpus_seeds("fuzz_html_parse_rewrite", 64) {
+    for (name, bytes) in optional_fuzz_corpus_seeds("html_parse_rewrite", 64) {
         let html = if bytes.len() > 3 { &bytes[3..] } else { &bytes };
         inputs.push((name, html.to_vec()));
     }
@@ -1092,7 +1092,7 @@ fn replay_m3_html_corpus() {
 }
 
 #[test]
-fn replay_m3_xml_yaml_writers_and_cst_edit_corpus() {
+fn replay_xml_yaml_writers_and_cst_edit_corpus() {
     use stury::formats::xml::write::XmlWriter;
     use stury::formats::yaml::write::YamlWriter;
     use stury::model::write::{FormatWriter, WriteOptions};
@@ -1168,7 +1168,7 @@ fn replay_m3_xml_yaml_writers_and_cst_edit_corpus() {
 
 #[cfg(all(feature = "fmt-binary", feature = "fmt-arrow"))]
 #[test]
-fn replay_m3_binary_and_arrow_corpus() {
+fn replay_binary_and_arrow_corpus() {
     use stury::formats::arrow::{
         ArrowReadOptions, ArrowWriteOptions, read_arrow_file, read_arrow_stream, write_arrow_file,
         write_arrow_stream,
@@ -1329,7 +1329,7 @@ fn replay_m3_binary_and_arrow_corpus() {
     assert!(read_arrow_stream(SliceByteRead(bad_arrow), ArrowReadOptions::default()).is_err());
 
     // Optional untracked fuzz corpus replay.
-    for (_, bytes) in optional_fuzz_corpus_seeds("fuzz_binary_arrow", 64) {
+    for (_, bytes) in optional_fuzz_corpus_seeds("binary_arrow", 64) {
         let payload = if bytes.len() > 2 { &bytes[2..] } else { &bytes };
         assert_eq!(
             cbor::validate(payload).is_ok(),
@@ -1345,7 +1345,7 @@ fn replay_m3_binary_and_arrow_corpus() {
 
 #[cfg(feature = "fmt-sheet")]
 #[test]
-fn replay_m3_sheet_xlsx_ods_xls_corpus() {
+fn replay_sheet_xlsx_ods_xls_corpus() {
     use stury::formats::sheet::formula::{parse_formula, recalculate_workbook};
     use stury::formats::sheet::{
         CellCoord, CellData, CellEdit, CellValue, PatchOptions, SheetData, SheetFormat,
@@ -1419,14 +1419,14 @@ fn replay_m3_sheet_xlsx_ods_xls_corpus() {
     assert!(parse_formula("=(((1+", limits.max_formula_depth).is_err());
 
     // Optional untracked fuzz corpus replay.
-    for (_, bytes) in optional_fuzz_corpus_seeds("fuzz_sheet_zip_formula", 64) {
+    for (_, bytes) in optional_fuzz_corpus_seeds("sheet_zip_formula", 64) {
         let _ = SheetReader::open_with_limits(&bytes, limits);
         let _ = patch_workbook(&bytes, &edits, &patch_opts);
     }
 }
 
 #[test]
-fn replay_m3_diff_and_merge_corpus() {
+fn replay_diff_and_merge_corpus() {
     use stury::ops::diff::{
         ConflictStrategy, DiffOptions, DiffValue, MergeOptions, MergeResult, apply_patch_value,
         diff_to_json_patch, diff_values, merge_cst, merge_values, parse_json_patch,
@@ -1536,8 +1536,8 @@ fn replay_m3_diff_and_merge_corpus() {
         }
     }
 
-    // Optional untracked `fuzz/corpus/fuzz_diff_merge` replay.
-    for (_, bytes) in optional_fuzz_corpus_seeds("fuzz_diff_merge", 64) {
+    // Optional untracked `fuzz/corpus/diff_merge` replay.
+    for (_, bytes) in optional_fuzz_corpus_seeds("diff_merge", 64) {
         let payload = if bytes.len() > 2 { &bytes[2..] } else { &bytes };
         let _ = parse_json_patch(payload);
         let third = payload.len() / 3;

@@ -32,10 +32,10 @@ pub use io::{
 #[doc(hidden)]
 pub use io::{StyMorsel, StyWorkerState};
 
-/// Internal fuzzing entrypoint bypassing container CRC barriers to directly hammer deep `.sty`
-/// decoders (`alp`, `cst_slab`, `SVS1`, `StyFooter`, and raw `StyPageFrameHeader` payloads).
+/// Directly decodes a single raw `.sty` frame stage (`alp`, `cst_slab`, `SVS1`, `StyFooter`, or
+/// `StyPageFrameHeader` payload), bypassing container CRC framing.
 #[doc(hidden)]
-pub fn fuzz_probe_internal(mode: u8, data: &[u8]) {
+pub fn decode_raw_frame_stage(mode: u8, data: &[u8]) {
     use crate::model::columnar::LogicalType as L;
     const CAP: usize = 64 * 1024;
     let take_u16 = |max: usize| -> Option<(usize, &[u8])> {

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::sty::{
-    StyReadOptions, StyReader, StyWriteOptions, fuzz_probe_internal, write_sty_batches,
+    StyReadOptions, StyReader, StyWriteOptions, decode_raw_frame_stage, write_sty_batches,
 };
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{
@@ -472,7 +472,7 @@ fuzz_target!(|data: &[u8]| {
     let body = &data[1..];
     match mode {
         0 => fuzz_container_reader(body),
-        1..=5 => fuzz_probe_internal(mode, body),
+        1..=5 => decode_raw_frame_stage(mode, body),
         _ => fuzz_differential_pruning(body),
     }
 });

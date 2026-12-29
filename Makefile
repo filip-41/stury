@@ -133,17 +133,17 @@ fuzz-smoke:
 		jq_parse:jq:4096 \
 		sq_parse:sq:8192 \
 		write_and_escape:json:8192 \
-		fuzz_sheet_zip_formula::8192 \
-		fuzz_diff_merge:cst:8192 \
-		fuzz_html_parse_rewrite::8192 \
-		fuzz_config_cst_edit:cst:8192 \
-		fuzz_writers_transcode:json:8192 \
-		fuzz_binary_arrow::8192 \
-		fuzz_sty::8192 \
-		fuzz_dbsty::8192 \
-		fuzz_compress::16384 \
-		fuzz_cursor_serde:json:8192 \
-		fuzz_schema:json:8192; do \
+		sheet_zip_formula::8192 \
+		diff_merge:cst:8192 \
+		html_parse_rewrite::8192 \
+		config_cst_edit:cst:8192 \
+		writers_transcode:json:8192 \
+		binary_arrow::8192 \
+		sty::8192 \
+		dbsty::8192 \
+		compress::16384 \
+		cursor_serde:json:8192 \
+		schema:json:8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \

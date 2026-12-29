@@ -2590,7 +2590,7 @@ mod tests {
 
     #[test]
     fn adversarial_zero_fn_and_wire_hardening_regressions() {
-        // P0 #1-#5: Unicode case-fold, multi-char escapes, nested/escaped classes,
+        // Unicode case-fold, multi-char escapes, nested/escaped classes,
         // group-scoped (?-i), and case-insensitive LIKE ESCAPE.
         let docs = [
             "Kelvin",
@@ -2660,7 +2660,7 @@ mod tests {
             }
         }
 
-        // P0 #6: OOM amplification bomb in decode_postings rejected before allocating.
+        // OOM amplification bomb in decode_postings rejected before allocating.
         let mut bomb_post = vec![0u8; 64];
         for b in 0..8usize {
             bomb_post[b * 8..b * 8 + 4].copy_from_slice(&((b as u32) * 128 + 127).to_le_bytes());
@@ -2670,13 +2670,13 @@ mod tests {
             Err(Corrupt(_))
         ));
 
-        // P1 #7: all-zero 256B term_dict block rejected by verify().
+        // All-zero 256B term_dict block rejected by verify().
         assert!(matches!(
             scan_term_block(&[0u8; 256], true, |_, _| Ok(true)),
             Err(Corrupt(_))
         ));
 
-        // P0-2 (Wave 2b): non-quantifier `{...}` containing `|` must fall back to `All`.
+        // Non-quantifier `{...}` containing `|` must fall back to `All`.
         assert_eq!(TrigramQuery::from_regex("abcd{x|y}ef"), TrigramQuery::All);
         assert_eq!(TrigramQuery::from_regex("abcd{x|y}"), TrigramQuery::All);
         assert_eq!(
@@ -2686,7 +2686,7 @@ mod tests {
         assert_eq!(TrigramQuery::from_regex("abcd{,2}"), TrigramQuery::All);
         assert_ne!(TrigramQuery::from_regex("abcd{2,3}"), TrigramQuery::All);
 
-        // P2-1 (Wave 2b): huge `field_weights` overflowing to `+inf` must not produce NaN.
+        // Huge `field_weights` overflowing to `+inf` must not produce NaN.
         let inf_hits = bm25f_merge_hits(
             2,
             &[1],
@@ -2704,7 +2704,7 @@ mod tests {
         assert_eq!(inf_hits.len(), 1);
         assert!(inf_hits[0].score.is_finite() && inf_hits[0].score > 0.0);
 
-        // P1 #8: field_count == 0 in norms and unknown mode flag rejected.
+        // field_count == 0 in norms and unknown mode flag rejected.
         let mut bad_hdr = SearchSegmentHeader {
             mode_flags: 1 << 2,
             segment_id: 1,
@@ -2735,7 +2735,7 @@ mod tests {
         let r = open_bytes(craft, Some(1), Some(1)).unwrap();
         assert!(matches!(r.field_count(), Err(Corrupt(_))));
 
-        // P1 #10: df > N and NaN options still emit matches with positive score.
+        // df > N and NaN options still emit matches with positive score.
         let cands = vec![Bm25fDocInput {
             key: 1u32,
             field_lens: vec![3.0],
@@ -2750,14 +2750,14 @@ mod tests {
         assert_eq!(hits_bm.len(), 1);
         assert!(hits_bm[0].score > 0.0);
 
-        // P2 #11: >128B token streaming guard drops overlong token without buffering it.
+        // >128B token streaming guard drops overlong token without buffering it.
         let mut big = "a".repeat(20_000);
         big.push_str(" ok");
         let mut toks = Vec::new();
         tokenize_utf8(&big, &mut toks);
         assert_eq!(toks, vec![String::from("ok")]);
 
-        // P2 #12: All(0) intersect Docs(...) is All(0).
+        // All(0) intersect Docs(...) is All(0).
         assert_eq!(
             CandidateDocs::All(0).intersect(CandidateDocs::Docs(vec![1, 2])),
             CandidateDocs::All(0)

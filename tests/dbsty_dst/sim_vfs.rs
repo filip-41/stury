@@ -1,5 +1,5 @@
 //! Deterministic in-memory virtual filesystem (`SimVfs`) and fault-injection engine for
-//! VOPR-style Deterministic Simulation Testing (DST) of `.dbsty/` and `.sty` storage layers.
+//! Deterministic Simulation Testing (DST) of `.dbsty/` and `.sty` storage layers.
 //!
 //! Design invariants:
 //! - `#![forbid(unsafe_code)]`, zero ambient OS I/O (`std::fs`, `std::time`, `HashMap`/`HashSet`).
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use stury::host::{Clock, IoError, ReadAt, Rng, StoreFile, StoreLock, StoreVfs, WriteAt};
 
-/// Alias matching the PDF §10 / blueprint naming (`SimStoreVfs`) alongside `SimVfs`.
+/// Alias (`SimStoreVfs`) alongside `SimVfs`.
 #[allow(dead_code)]
 pub type SimStoreVfs = SimVfs;
 
@@ -554,7 +554,7 @@ pub struct FaultSchedule {
     /// Optional maximum total bytes across all live volatile files (`ENOSPC` / `StorageFull`).
     pub max_total_bytes: Option<u64>,
     /// Hard ceiling on consecutive injected `IoError::WouldBlock` faults so caller retry loops
-    /// always terminate cleanly (default `1_024`, per PDF §10).
+    /// always terminate cleanly (default `1_024`).
     pub max_consecutive_would_block: u32,
 }
 

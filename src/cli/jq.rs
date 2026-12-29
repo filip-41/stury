@@ -2444,7 +2444,7 @@ mod tests {
     #[test]
     fn parallel_raw_regex_join_output_counts_empty_matches_for_exit_status() {
         let dir = env::temp_dir().join(format!(
-            "stury_p0_2_test_{}_{}",
+            "stury_jq_test_{}_{}",
             std::process::id(),
             Instant::now().elapsed().as_nanos()
         ));
@@ -2510,7 +2510,7 @@ mod tests {
     #[test]
     fn lazy_reduce_and_foreach_inputs_stream_bounded_memory_parity() {
         let dir = env::temp_dir().join(format!(
-            "stury_p0_1b_lazy_inputs_{}_{}",
+            "stury_jq_lazy_inputs_{}_{}",
             std::process::id(),
             Instant::now().elapsed().as_nanos()
         ));

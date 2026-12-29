@@ -1694,7 +1694,7 @@ fn sq_plan_vs_vm_parity_and_executor_forwarding() {
         }
     }
 
-    // 2a. `present(null)` must return `true` in `lower_plan` (matching VM & Odin `sq`).
+    // 2a. `present(null)` must return `true` in `lower_plan` (matching VM semantics).
     let schema = TableSchema::from_pairs([("id", LogicalType::Int64), ("val", LogicalType::Int64)]);
     let tbl = BatchTableSource::from_rows(
         schema,
@@ -2481,7 +2481,7 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
 }
 
 #[test]
-fn sq_vm_hardening_dag_same_depth_pad_merge_patch_prune_and_search() {
+fn sq_vm_dag_same_depth_pad_merge_patch_prune_and_search() {
     let eng = QueryEngine::new();
     let tight = SqRunOptions {
         max_steps: 50_000,

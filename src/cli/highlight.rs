@@ -821,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn highlight_preserves_bytes_and_fixes_p1_9() {
+    fn highlight_preserves_bytes_and_comments() {
         let yaml = "port: 8080 # http\nflag: true # ok\n\"a:b\": 1\nurl: //cdn.example.com\nitems:\n  - https://example.com\nscript: |-\n  key: value\n  # inside block\nnext: 42\n";
         let hi =
             String::from_utf8(highlight_bytes(FormatId::Yaml, yaml.as_bytes()).unwrap()).unwrap();

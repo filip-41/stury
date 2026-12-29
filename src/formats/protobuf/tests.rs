@@ -631,7 +631,7 @@ fn textproto_cst_lossless_roundtrip_and_edits() {
 }
 
 #[test]
-fn review_regression_guards_proto_wire_textproto_and_cst() {
+fn proto_wire_textproto_and_cst_edge_guards() {
     // 1. Deeply nested .proto fails cleanly instead of overflowing stack.
     let mut deep_proto = String::from("syntax = \"proto3\"; ");
     for i in 0..80 {

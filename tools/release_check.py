@@ -79,6 +79,8 @@ def check_mcp_tool_parity(errs: list[str]) -> None:
         errs.append("src/cli/serve.rs: could not locate MCP_TOOLS_JSON")
         return
     serve_tools = {t["name"] for t in json.loads(m.group(1)).get("tools", [])}
+    if not serve_tools:
+        errs.append("src/cli/serve.rs: MCP_TOOLS_JSON has no tools")
     sdoc = json.loads(server_json_path.read_text(encoding="utf-8"))
     json_tools = set(sdoc.get("capabilities", {}).get("tools", []))
     missing = sorted(serve_tools - json_tools)

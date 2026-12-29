@@ -805,7 +805,7 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
 }
 
 // ============================================================================
-// 6. Adversarial Regressions (Wave 2 Hardening)
+// 6. Adversarial Edge-Case Tests
 // ============================================================================
 
 #[test]

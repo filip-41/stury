@@ -1,8 +1,8 @@
-//! VOPR Deterministic Simulation Testing (DST) campaigns for `.dbsty/`:
+//! Deterministic Simulation Testing (DST) campaigns for `.dbsty/`:
 //!
 //! 1. Exhaustive `OnWriteOp(k)` & `OnSyncOp(k)` crash-prefix sweeps across `DropAllUnsynced`,
 //!    `TearAllUnsynced`, and `ReorderSubset`.
-//! 2. Multi-seed randomized VOPR sweep (48 seeds) mixing `WriteTx`, `OptimisticTx`, pinned
+//! 2. Multi-seed randomized DST sweep mixing `WriteTx`, `OptimisticTx`, pinned
 //!    `ReadTx`, `step_maintenance`, `ENOSPC`, `WouldBlock`, `ShortIo`, `FsyncGate`, clock skew,
 //!    and mid-flight power losses.
 //! 3. Bit-rot corruption sweep across `CURRENT` (single-slot ping-pong survival & dual-slot
@@ -494,7 +494,7 @@ pub fn run_exhaustive_crash_prefix_sweep() -> (u64, u64, usize) {
 }
 
 // ============================================================================
-// Campaign 2: Randomized Multi-Seed VOPR Sweep (48 Deterministic Seeds)
+// Campaign 2: Randomized Multi-Seed DST Sweep
 // ============================================================================
 
 struct PinnedSnapshot {
@@ -524,7 +524,7 @@ fn reopen_after_fault_or_crash(
     db
 }
 
-fn run_single_vopr_seed(seed_idx: u64) -> (u64, u64) {
+fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
     let seed =
         0xD857_0000_0000_0000u64 ^ seed_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
     let mut rng = SimRng::new(seed);
@@ -556,7 +556,7 @@ fn run_single_vopr_seed(seed_idx: u64) -> (u64, u64) {
             .with_crash_policy(CrashPolicy::Randomized),
     ));
     let mut oracle = ShadowOracle::new();
-    let ctx_base = format!("vopr_seed={seed_idx}({seed:#x}) dur={durability:?}");
+    let ctx_base = format!("dst_seed={seed_idx}({seed:#x}) dur={durability:?}");
 
     let mut db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone())
         .unwrap_or_else(|e| panic!("[{ctx_base}] initial open failed: {e}"));
@@ -917,12 +917,12 @@ fn run_single_vopr_seed(seed_idx: u64) -> (u64, u64) {
     (commits_ok, crashes_survived)
 }
 
-/// Runs 48 deterministic randomized VOPR seeds and returns `(total_commits, total_crashes_survived)`.
-pub fn run_randomized_vopr_sweep(num_seeds: u64) -> (u64, u64) {
+/// Runs deterministic randomized simulation seeds and returns `(total_commits, total_crashes_survived)`.
+pub fn run_randomized_dst_sweep(num_seeds: u64) -> (u64, u64) {
     let mut total_commits = 0u64;
     let mut total_crashes = 0u64;
     for seed_idx in 0..num_seeds {
-        let (c, k) = run_single_vopr_seed(seed_idx);
+        let (c, k) = run_single_dst_seed(seed_idx);
         total_commits += c;
         total_crashes += k;
     }
@@ -1194,7 +1194,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
             drop(rtx);
             drop(ro);
 
-            // P0-1 regression: RW open MUST reject committed VLog bit-rot and NEVER truncate it!
+            // RW open MUST reject committed VLog bit-rot and NEVER truncate it!
             let orig_len = vv.durable_bytes(&vlog_name).unwrap().len();
             let mut rw_opts = opts.clone();
             rw_opts.create_if_missing = false;
@@ -1588,17 +1588,17 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
 }
 
 // ============================================================================
-// Campaign 5: Targeted P0/P1 ACID, Fault, Rollover & Security Regressions
+// Campaign 5: Targeted ACID, Fault, Rollover & Security Invariants
 // ============================================================================
 
-/// Covers every VOPR blind spot identified in audit `#756`:
+/// Covers key deterministic storage fault-injection scenarios:
 /// 1. `DropTable` + flush + reopen + `compact_all()` (purges dropped table & still compacts higher tids).
 /// 2. `ENOSPC` during `flush_and_checkpoint()` and `compact_all()` (clean abort, no desync/orphans).
 /// 3. `FsyncGate` on `CURRENT`, `MANIFEST-`, `INDEX-`, `VLOG-`, `WAL-`, and `SyncDir`.
 /// 4. `Immediate` <-> `Buffered` durability mode switching across reopens.
-/// 5. `DbTableSource` snapshot-pinned-before-flush `ExactEmpty` regression.
+/// 5. `DbTableSource` snapshot-pinned-before-flush `ExactEmpty` handling.
 /// 6. Aggressive `MANIFEST` & `VLOG` rollover under power-loss crashes.
-pub fn run_p0_p1_acid_and_fault_regressions() {
+pub fn run_acid_fault_and_rollover_campaign() {
     // 1. DropTable + flush + reopen + compact_all() must purge dropped table & compact higher tid.
     {
         let vfs = Arc::new(SimVfs::new(0xD801_0001));
@@ -1911,7 +1911,7 @@ pub fn run_p0_p1_acid_and_fault_regressions() {
         ));
     }
 
-    // 5. DbTableSource snapshot-pinned-before-flush ExactEmpty regression (P0-7).
+    // 5. DbTableSource snapshot-pinned-before-flush ExactEmpty handling.
     {
         let vfs = Arc::new(SimVfs::new(0xD801_0300));
         let opts = compact_opts(0xD801_0300, Durability::Immediate);
@@ -2340,17 +2340,17 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
     db2.close().unwrap();
 }
 
-/// Regression suite for all M4.2b audit `#834` P0/P1/P2 fixes:
-/// - P0-1: `next_index_id` persisted across `DropIndex` + manifest rollover + reopen (no ID reuse).
-/// - P0-2: `persist_superblock_flip(..., ckpt = None)` (compaction / `dur_changed`) with pending DDL.
-/// - P0-4: Multi-threaded concurrent `begin_read` + flush/compaction/VLog-GC stress (zero UAF).
-/// - P1-1: Unflushed MemTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
-/// - P1-2: `ENOSPC` atomicity on `tables_mvcc`/`indexes_mvcc` + cross-table `indexes_mvcc` preservation.
-/// - P1-4: `ReadTx::get_by_index` scalar type/scale/unit validation (`SchemaMismatch`).
-/// - P1-5: Unique overlay index scaling, delete+reinsert, and multi-unique-index atomicity.
-/// - P2-1: Concurrent `OptimisticTx::create_index` same-name conflict -> `TxError::WriteConflict`.
-/// - P2-2: `put_batch` statement atomicity via savepoint/rollback on mid-batch `UniqueViolation`.
-pub fn run_m42b_audit_p0_p1_p2_regressions() {
+/// Covers secondary-index ID persistence, pending DDL, concurrent MVCC GC, and `ENOSPC` atomicity:
+/// - `next_index_id` persisted across `DropIndex` + manifest rollover + reopen (no ID reuse).
+/// - `persist_superblock_flip(..., ckpt = None)` (compaction / `dur_changed`) with pending DDL.
+/// - Multi-threaded concurrent `begin_read` + flush/compaction/VLog-GC stress (zero UAF).
+/// - Unflushed MemTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
+/// - `ENOSPC` atomicity on `tables_mvcc`/`indexes_mvcc` + cross-table `indexes_mvcc` preservation.
+/// - `ReadTx::get_by_index` scalar type/scale/unit validation (`SchemaMismatch`).
+/// - Unique overlay index scaling, delete+reinsert, and multi-unique-index atomicity.
+/// - Concurrent `OptimisticTx::create_index` same-name conflict -> `TxError::WriteConflict`.
+/// - `put_batch` statement atomicity via savepoint/rollback on mid-batch `UniqueViolation`.
+pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
     let emp_cols = || {
         vec![
             ColumnSpec {
@@ -2371,7 +2371,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         ]
     };
 
-    // P0-1: DropIndex + manifest rollover + reopen must NOT reuse index_id = 1!
+    // DropIndex + manifest rollover + reopen must NOT reuse index_id = 1!
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0001));
         let mut opts = compact_opts(0x8340_0001, Durability::Immediate);
@@ -2425,7 +2425,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
             .unwrap();
         assert!(
             i2_def.index_id >= 2,
-            "P0-1: index_id reused after DropIndex + rollover + reopen: {}",
+            "index_id reused after DropIndex + rollover + reopen: {}",
             i2_def.index_id
         );
         let rtx = db2.begin_read().unwrap();
@@ -2445,7 +2445,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         db2.close().unwrap();
     }
 
-    // P0-2: persist_superblock_flip(..., ckpt = None) via compact_table AND dur_changed with pending DDL.
+    // persist_superblock_flip(..., ckpt = None) via compact_table AND dur_changed with pending DDL.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0002));
         let mut opts = compact_opts(0x8340_0002, Durability::Immediate);
@@ -2518,7 +2518,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         db3.close().unwrap();
     }
 
-    // P0-4: Multi-threaded concurrent begin_read + flush/compaction/VLog-GC stress (zero UAF!).
+    // Multi-threaded concurrent begin_read + flush/compaction/VLog-GC stress (zero UAF!).
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         let vfs = Arc::new(SimVfs::new(0x8340_0004));
@@ -2582,7 +2582,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         db.close().unwrap();
     }
 
-    // P1-1: Unflushed DropTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
+    // Unflushed DropTable VLog/SecIdx safety + reopened VLog-only dropped table purge.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0011));
         let mut opts = compact_opts(0x8340_0011, Durability::Immediate);
@@ -2620,13 +2620,13 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         assert_eq!(
             db2.status().live_vlog_segments,
             0,
-            "P1-1: reopened VLog-only dropped table leaked VLog segment"
+            "reopened VLog-only dropped table leaked VLog segment"
         );
-        ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "p1_1_vlog_only_dropped_reopen");
+        ShadowOracle::assert_zero_leaks(&db2, &vfs, true, "vlog_only_dropped_reopen");
         db2.close().unwrap();
     }
 
-    // P1-2, P1-4, P1-5, P2-1, P2-2 regressions.
+    // ENOSPC atomicity, typed index lookup, unique overlay, and put_batch rollback checks.
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0012));
         let opts = compact_opts(0x8340_0012, Durability::Immediate);
@@ -2673,7 +2673,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
             ],
         )
         .unwrap();
-        // P1-5: multi-unique-index atomicity: price is new (5678), code collides ("c1") ->
+        // Multi-unique-index atomicity: price is new (5678), code collides ("c1") ->
         // uq_price MUST NOT record 5678 in overlay sec map after failing on uq_code!
         assert_eq!(
             w.put(
@@ -2700,7 +2700,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         .unwrap();
         w.commit().unwrap();
 
-        // P1-4: ReadTx::get_by_index must reject mismatched types and wrong Decimal scales!
+        // ReadTx::get_by_index must reject mismatched types and wrong Decimal scales!
         let rtx = db.begin_read().unwrap();
         assert!(matches!(
             rtx.get_by_index("items", "uq_price", &[dec(1234, 3)]),
@@ -2718,7 +2718,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         );
         drop(rtx);
 
-        // P1-5: delete + reinsert same unique key in same WriteTx + newly created unique index.
+        // Delete + reinsert same unique key in same WriteTx + newly created unique index.
         let mut w = db.begin_write().unwrap();
         w.delete("items", &[ScalarValue::Int64(1)]).unwrap();
         w.put(
@@ -2732,7 +2732,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         .unwrap();
         w.commit().unwrap();
 
-        // P2-1: Concurrent OptimisticTx::create_index with same name on disjoint tables -> WriteConflict!
+        // Concurrent OptimisticTx::create_index with same name on disjoint tables -> WriteConflict!
         let mut o1 = db.begin_optimistic_tx().unwrap();
         let mut o2 = db.begin_optimistic_tx().unwrap();
         o1.create_index("items", "shared_idx_name", vec![2], IndexKind::Secondary)
@@ -2742,7 +2742,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         o1.commit().unwrap();
         assert_eq!(o2.commit(), Err(TxError::WriteConflict));
 
-        // P2-2: put_batch statement atomicity on mid-batch UniqueViolation.
+        // put_batch statement atomicity on mid-batch UniqueViolation.
         {
             use stury::model::columnar::{ColumnData, ColumnVector, VectorBatch};
             let mut w = db.begin_write().unwrap();
@@ -2795,7 +2795,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
             w.commit().unwrap();
         }
 
-        // P1-2: ENOSPC during compact_all with dropped index must keep engine Ready & atomic.
+        // ENOSPC during compact_all with dropped index must keep engine Ready & atomic.
         db.drop_index("shared_idx_name").unwrap();
         db.flush_and_checkpoint().unwrap();
         let cur = vfs.total_volatile_bytes();
@@ -2804,7 +2804,7 @@ pub fn run_m42b_audit_p0_p1_p2_regressions() {
         vfs.clear_faults();
         assert_eq!(db.state(), EngineState::Ready);
         db.compact_all().unwrap();
-        ShadowOracle::assert_zero_leaks(&db, &vfs, true, "p1_2_enospc_index_atomic");
+        ShadowOracle::assert_zero_leaks(&db, &vfs, true, "enospc_index_atomic");
         db.close().unwrap();
     }
 }

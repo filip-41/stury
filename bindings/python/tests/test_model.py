@@ -4998,4 +4998,83 @@ def test_hint_resolution_empty_locals_builtin_shadow_and_explicit_rebuild() -> N
         sys.modules.pop(mod_name, None)
 
 
+def test_yaml_merge_anchor_duplicate_key_policies() -> None:
+    """YAML `<<` merge anchors enforce `duplicate_keys="refuse"` and mixed nested policies."""
+
+    class InnerRefuse(Model):
+        model_config: ConfigDict = {"duplicate_keys": "refuse"}
+        a: int
+        b: int
+
+    class OuterLast(Model):
+        model_config: ConfigDict = {"duplicate_keys": "last", "extra": "ignore"}
+        inner: InnerRefuse
+
+    class RefuseWrapper(Model):
+        model_config: ConfigDict = {"duplicate_keys": "refuse", "extra": "ignore"}
+        item: InnerRefuse
+
+    # Explicit direct key overrides a merged `<<` key even under `duplicate_keys="refuse"`.
+    override_yaml = (
+        b"base: &base\n"
+        b"  a: 1\n"
+        b"  b: 2\n"
+        b"item:\n"
+        b"  <<: *base\n"
+        b"  a: 10\n"
+    )
+    ok_item = RefuseWrapper.model_validate_bytes(override_yaml, format="yaml")
+    assert ok_item.item.a == 10
+    assert ok_item.item.b == 2
+
+    # Duplicate explicit keys alongside `<<` fail with `duplicate_key` under `refuse`.
+    dup_direct_yaml = (
+        b"base: &base\n"
+        b"  a: 1\n"
+        b"  b: 2\n"
+        b"item:\n"
+        b"  <<: *base\n"
+        b"  a: 10\n"
+        b"  a: 20\n"
+    )
+    with pytest.raises(SturyValidationError) as exc_refuse:
+        RefuseWrapper.model_validate_bytes(dup_direct_yaml, format="yaml")
+    assert any(e["type"] == "duplicate_key" for e in exc_refuse.value.errors())
+
+    # Mixed nested policy: `OuterLast(extra="ignore")` still rejects duplicates inside `InnerRefuse`.
+    mixed_dup_inner_yaml = (
+        b"base: &base\n"
+        b"  a: 1\n"
+        b"  b: 2\n"
+        b"ignored:\n"
+        b"  x: 1\n"
+        b"  x: 2\n"
+        b"inner:\n"
+        b"  <<: *base\n"
+        b"  a: 10\n"
+        b"  a: 20\n"
+    )
+    with pytest.raises(SturyValidationError) as exc_mixed:
+        OuterLast.model_validate_bytes(mixed_dup_inner_yaml, format="yaml")
+    assert any(e["type"] == "duplicate_key" for e in exc_mixed.value.errors())
+
+    # Duplicate key override on `OuterLast` (plus duplicate inside ignored extra) with clean `inner` succeeds.
+    mixed_outer_dup_yaml = (
+        b"base: &base\n"
+        b"  a: 1\n"
+        b"  b: 2\n"
+        b"ignored:\n"
+        b"  x: 1\n"
+        b"  x: 2\n"
+        b"inner:\n"
+        b"  a: 0\n"
+        b"  b: 0\n"
+        b"inner:\n"
+        b"  <<: *base\n"
+    )
+    parsed = OuterLast.model_validate_bytes(mixed_outer_dup_yaml, format="yaml")
+    assert parsed.inner.a == 1
+    assert parsed.inner.b == 2
+
+
 

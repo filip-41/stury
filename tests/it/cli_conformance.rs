@@ -5420,10 +5420,10 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
 }
 
 #[test]
-fn cli_audit_subwave_b_p0_p1_p2_regressions() {
-    let dir = TempDir::new("cli-subwave-b");
+fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
+    let dir = TempDir::new("cli-atomic-guards");
 
-    // P0-1: `--sql` / relational `sq` writing `-o` to an EXISTING file must flush & commit atomically.
+    // `--sql` / relational `sq` writing `-o` to an EXISTING file must flush & commit atomically.
     let src_csv = dir.write("in.csv", "id,name\n1,alice\n2,bob\n");
     let existing_csv = dir.write("out.csv", "stale,data\n");
     let sql_ov = run_cli(
@@ -5444,7 +5444,7 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
         written_csv.contains("1,alice")
             && written_csv.contains("2,bob")
             && !written_csv.contains("stale"),
-        "P0-1 stale output: {written_csv}"
+        "stale output: {written_csv}"
     );
 
     let existing_nd = dir.write("out.ndjson", "{\"stale\":true}\n");
@@ -5464,10 +5464,10 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
     let written_nd = fs::read_to_string(&existing_nd).unwrap();
     assert!(
         written_nd.contains("\"bob\"") && !written_nd.contains("stale"),
-        "P0-1 sq stale output: {written_nd}"
+        "sq stale output: {written_nd}"
     );
 
-    // P0-2: Multi-file `-o` must NOT clobber earlier files (and must not commit on later parse failure).
+    // Multi-file `-o` must NOT clobber earlier files (and must not commit on later parse failure).
     let j1 = dir.write("m1.json", "{\"k\":1}\n");
     let j2 = dir.write("m2.json", "{\"k\":2}\n");
     let jbad = dir.write("mbad.json", "{bad");
@@ -5504,7 +5504,7 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
     assert_eq!(
         fs::read_to_string(&multi_out).unwrap(),
         "{\"k\":1}\n{\"k\":2}\n",
-        "P0-2 atomic rollback failed"
+        "atomic rollback failed"
     );
 
     let edit_multi_out = dir.path("edit_multi.json");
@@ -5525,7 +5525,7 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
         "{\"k\":9}\n{\"k\":9}\n"
     );
 
-    // P0-3: `-o /dev/null` succeeds, and `-o symlink` preserves symlink & target permissions.
+    // `-o /dev/null` succeeds, and `-o symlink` preserves symlink & target permissions.
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -5549,17 +5549,17 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
                 .unwrap()
                 .file_type()
                 .is_symlink(),
-            "P0-3 symlink was replaced with regular file"
+            "symlink was replaced with regular file"
         );
         assert_eq!(fs::read_to_string(&real_f).unwrap(), "{\"new\":2}\n");
         assert_eq!(
             fs::metadata(&real_f).unwrap().permissions().mode() & 0o777,
             0o600,
-            "P0-3 target permissions corrupted"
+            "target permissions corrupted"
         );
     }
 
-    // P0-4 & P1-8: Streaming `.ndjson.gz` / `.ndjson.zst` / `.ndjson.lz4` enforce `--max-memory`
+    // Streaming `.ndjson.gz` / `.ndjson.zst` / `.ndjson.lz4` enforce `--max-memory`
     // and report exit 5 on corrupt compressed streams.
     let big_nd: Vec<u8> = "{\"a\":1}\n".repeat(4096).into_bytes();
     let gz_p = dir.write("big.ndjson.gz", make_gzip(&big_nd));
@@ -5628,13 +5628,13 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
         5
     );
 
-    // P1-5: `fmt --diff -C` must NOT inject ANSI escapes into JSON before diffing.
+    // `fmt --diff -C` must NOT inject ANSI escapes into JSON before diffing.
     let clean_j = dir.write("clean.json", "{\n  \"a\": 1\n}\n");
     let fd_clean = run_cli(&["fmt", "--diff", "-C", clean_j.to_str().unwrap()], None);
     assert_eq!(code_of(&fd_clean), 0, "stdout={}", stdout_str(&fd_clean));
     assert!(stdout_str(&fd_clean).is_empty());
 
-    // P1-6: `--sq` & `check --sq` honor `--expand-env` (Dotenv) and `--from toml:1.0`.
+    // `--sq` & `check --sq` honor `--expand-env` (Dotenv) and `--from toml:1.0`.
     let env_f = dir.write("sq.env", "A=hello\nB=${A}_sq\n");
     let sq_env = run_cli(
         &[
@@ -5690,7 +5690,7 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
         5
     );
 
-    // P1-7: `--sheet` honored on `fmt --to json`, `validate`, and `--jsonpath` for XLSX.
+    // `--sheet` honored on `fmt --to json`, `validate`, and `--jsonpath` for XLSX.
     use stury::formats::sheet::{
         CellData, CellValue, SheetData, SheetFormat, WorkbookData, write_xlsx_workbook,
     };
@@ -5750,7 +5750,7 @@ fn cli_audit_subwave_b_p0_p1_p2_regressions() {
     assert_eq!(code_of(&jp_sh2), 0, "stderr={}", stderr_str(&jp_sh2));
     assert_eq!(stdout_str(&jp_sh2).trim(), "42");
 
-    // P1-10 & P2s: `diff --key --stat` piped, `diff --table` without `--key`, `diff -o` equal case,
+    // `diff --key --stat` piped, `diff --table` without `--key`, `diff -o` equal case,
     // `add()` array insert, `--to json --table` conflict, `--peg -R` line number, `inspect` Arrow IPC stream.
     let c1 = dir.write("dk1.csv", "id,v\n1,10\n2,20\n");
     let c2 = dir.write("dk2.csv", "id,v\n1,10\n2,99\n");

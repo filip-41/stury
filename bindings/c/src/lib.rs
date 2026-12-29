@@ -6,13 +6,15 @@
 
 pub mod arrow;
 pub mod bytes;
+pub mod compress;
 pub mod db;
 pub mod doc;
 pub mod edit;
 pub mod error;
-pub mod extra;
 pub mod html;
+pub mod inspect;
 pub mod ops;
+pub mod partial;
 pub mod schema;
 
 use std::ffi::{CStr, c_char};

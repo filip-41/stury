@@ -3184,7 +3184,7 @@ mod tests {
     }
 
     #[test]
-    fn decimal128_extreme_exponents_and_zero_folding_p0_9() {
+    fn decimal128_extreme_exponents_and_zero_folding() {
         let tiny_one = format!("0.{}1e10001", "0".repeat(10_000));
         assert_eq!(
             Decimal128::from_str_exact(&tiny_one),
@@ -3222,7 +3222,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_classifier_promotes_res_root_nonreg_unique_and_composite_p1_10() {
+    fn tier_classifier_promotes_res_root_nonreg_unique_and_composite() {
         let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
         let nr_rid = doc
             .push_regex(normalize_pattern(r"(?=a)ab", RegexDialect::Ecma262, None).unwrap())
@@ -3322,7 +3322,7 @@ mod tests {
     }
 
     #[test]
-    fn ecma262_and_sql_similar_to_normalization_fixes_p1_11_p1_12() {
+    fn ecma262_and_sql_similar_to_normalization() {
         // ECMA-262 dot excludes \n, \r, \u{2028}, \u{2029}
         let mut dot = normalize_pattern("^.$", RegexDialect::Ecma262, None).unwrap();
         dot.compile_automaton().unwrap();
@@ -3362,7 +3362,7 @@ mod tests {
         let mut bad_dash = normalize_pattern("^[a--b]$", RegexDialect::Ecma262, None).unwrap();
         assert!(bad_dash.compile_automaton().is_err());
 
-        // SQL SIMILAR TO char-class escaping (P1-12)
+        // SQL SIMILAR TO char-class escaping
         let mut sim_dash =
             normalize_pattern("[a!-z]", RegexDialect::SqlSimilarTo, Some('!')).unwrap();
         sim_dash.compile_automaton().unwrap();
@@ -3380,7 +3380,7 @@ mod tests {
     }
 
     #[test]
-    fn intern_qname_indexed_dedup_p1_20() {
+    fn intern_qname_indexed_dedup() {
         let mut doc = SchemaDoc::new(SchemaDialect::Xsd10);
         let mut ids = Vec::new();
         for i in 0..500 {

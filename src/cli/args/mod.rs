@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_051_parity_flags_and_rejects_bad_combos() {
+    fn parses_format_parity_flags_and_rejects_bad_combos() {
         let o = parse(&[
             "--jq",
             "--dups",

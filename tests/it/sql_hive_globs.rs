@@ -788,7 +788,7 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
 }
 
 #[test]
-fn phase5_cross_feature_cte_asof_range_aggs_and_hive_partition() {
+fn cross_feature_cte_asof_range_aggs_and_hive_partition() {
     use stury::model::columnar::LogicalType;
 
     // 1. Multi-ref CTE feeding ASOF JOIN + STRING_AGG + MEDIAN.

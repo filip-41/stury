@@ -1,4 +1,4 @@
-"""Phase 3 Tier A hardening tests for stury Python bindings."""
+"""API contract and hardening tests for stury Python bindings."""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ import pytest
 import stury
 
 
-def test_all_30_formats_and_caps() -> None:
-    assert len(stury.FORMATS) == 30
+def test_all_formats_and_caps() -> None:
+    assert len(stury.FORMATS) > 0
+    assert len(stury.FORMATS) == len(set(stury.FORMATS))
     for name in ("logfmt", "protobuf", "textproto", "sqlite", "markdown", "avro", "orc"):
         assert name in stury.FORMATS
+    for name in stury.FORMATS:
         caps = stury.format_caps(name)
         assert caps.format == name
         assert isinstance(caps.flags, int)

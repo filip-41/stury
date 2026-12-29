@@ -1,4 +1,4 @@
-//! Multi-version linearizability and ACID `ShadowOracle` for `.dbsty/` VOPR DST.
+//! Multi-version linearizability and ACID `ShadowOracle` for `.dbsty/` DST.
 //!
 //! Tracks the exact commit history `H = [(S_1, delta_1), ..., (S_m, delta_m)]`, distinguishing
 //! `DurableAcked` (`Durability::Immediate` or checkpointed) commits from `InFlight` commits, and

@@ -5,7 +5,12 @@
 //! stack-copied before vector loads so loads never cross `haystack.len()` (guard-page and Miri
 //! safe).
 
-use crate::kern::{ClampedTier, IsaTier};
+use crate::kern::ClampedTier;
+#[cfg(any(
+    test,
+    all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri))
+))]
+use crate::kern::IsaTier;
 
 /// Orthogonal 16 × 8 ASCII character-class lookup table for exact zero-false-positive
 /// SIMD classification of any subset of 7-bit ASCII (`0x00..=0x7F`).
@@ -15,6 +20,10 @@ use crate::kern::{ClampedTier, IsaTier};
 #[repr(align(16))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AsciiClassLut {
+    #[cfg_attr(
+        not(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri))),
+        allow(dead_code)
+    )]
     lo_lut: [u8; 16],
     scalar_bitmap: [u64; 2],
 }

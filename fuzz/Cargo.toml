@@ -15,7 +15,7 @@ serde = { version = "1", features = ["derive"] }
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-arrow", "fmt-sheet", "fmt-yaml", "fmt-xml", "fmt-html", "fmt-config", "fmt-binary", "fmt-sty", "dbsty", "query-nav", "query-peg", "query-core", "schema", "io-gzip", "io-zstd", "derive", "serde"]
+features = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-orc", "fmt-arrow", "fmt-avro", "fmt-sqlite", "fmt-sheet", "fmt-yaml", "fmt-xml", "fmt-html", "fmt-markdown", "fmt-config", "fmt-binary", "fmt-logfmt", "fmt-protobuf", "fmt-sty", "dbsty", "query-nav", "query-peg", "query-core", "schema", "io-gzip", "io-zstd", "derive", "serde"]
 
 [[bin]]
 name = "json_parallel"
@@ -109,78 +109,78 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_sheet_zip_formula"
-path = "fuzz_targets/fuzz_sheet_zip_formula.rs"
+name = "sheet_zip_formula"
+path = "fuzz_targets/sheet_zip_formula.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_diff_merge"
-path = "fuzz_targets/fuzz_diff_merge.rs"
+name = "diff_merge"
+path = "fuzz_targets/diff_merge.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_html_parse_rewrite"
-path = "fuzz_targets/fuzz_html_parse_rewrite.rs"
+name = "html_parse_rewrite"
+path = "fuzz_targets/html_parse_rewrite.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_config_cst_edit"
-path = "fuzz_targets/fuzz_config_cst_edit.rs"
+name = "config_cst_edit"
+path = "fuzz_targets/config_cst_edit.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_writers_transcode"
-path = "fuzz_targets/fuzz_writers_transcode.rs"
+name = "writers_transcode"
+path = "fuzz_targets/writers_transcode.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_binary_arrow"
-path = "fuzz_targets/fuzz_binary_arrow.rs"
+name = "binary_arrow"
+path = "fuzz_targets/binary_arrow.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_sty"
-path = "fuzz_targets/fuzz_sty.rs"
+name = "sty"
+path = "fuzz_targets/sty.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_dbsty"
-path = "fuzz_targets/fuzz_dbsty.rs"
+name = "dbsty"
+path = "fuzz_targets/dbsty.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_compress"
-path = "fuzz_targets/fuzz_compress.rs"
+name = "compress"
+path = "fuzz_targets/compress.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_cursor_serde"
-path = "fuzz_targets/fuzz_cursor_serde.rs"
+name = "cursor_serde"
+path = "fuzz_targets/cursor_serde.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_schema"
-path = "fuzz_targets/fuzz_schema.rs"
+name = "schema"
+path = "fuzz_targets/schema.rs"
 test = false
 doc = false
 bench = false

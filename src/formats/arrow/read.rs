@@ -2723,14 +2723,14 @@ pub(crate) fn append_cols(
 }
 
 #[cfg(test)]
-mod m6_hardening_tests {
+mod bounds_and_budget_tests {
     use super::*;
     use crate::formats::arrow::write::{ArrowWriteOptions, write_arrow_file};
     use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt};
     use crate::model::columnar::ScalarValue;
 
     #[test]
-    fn p0_1_inline_fast_path_ge_32_rows_with_short_data_buffer() {
+    fn inline_fast_path_ge_32_rows_with_short_data_buffer() {
         let mut scalars = vec![ScalarValue::Utf8(alloc::string::String::new()); 40];
         scalars[39] = ScalarValue::Utf8(alloc::string::String::from("hi"));
         let col = ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap();
@@ -2768,7 +2768,7 @@ mod m6_hardening_tests {
     }
 
     #[test]
-    fn p0_2_non_monotonic_and_negative_offsets_return_corrupt_without_underflow() {
+    fn non_monotonic_and_negative_offsets_return_corrupt_without_underflow() {
         let scalars = vec![
             ScalarValue::Utf8(alloc::string::String::from("hello")),
             ScalarValue::Utf8(alloc::string::String::from("world")),
@@ -2809,7 +2809,7 @@ mod m6_hardening_tests {
     }
 
     #[test]
-    fn p1_9_arrow_file_source_new_enforces_budget() {
+    fn arrow_file_source_new_enforces_budget() {
         struct CappedBudget {
             limit: usize,
             used: AtomicUsize,

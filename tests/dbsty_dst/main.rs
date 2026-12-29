@@ -1,4 +1,4 @@
-//! Standalone VOPR Deterministic Simulation Testing (DST) harness for `.dbsty/` and `.sty`.
+//! Standalone Deterministic Simulation Testing (DST) harness for `.dbsty/` and `.sty`.
 //!
 //! All simulation infrastructure (`SimVfs`, fault schedules, crash triggers, deterministic clock
 //! and PRNG) lives strictly inside `tests/dbsty_dst/` (0 production LOC).
@@ -971,28 +971,29 @@ fn sim_vfs_crash_schedule_and_global_op_fault_rule() {
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_exhaustive_crash_prefix_sweep() {
+fn dst_exhaustive_crash_prefix_sweep() {
     let (writes, syncs, crash_points) = campaigns::run_exhaustive_crash_prefix_sweep();
     assert!(writes >= 20 && syncs >= 10 && crash_points == (writes + syncs) as usize * 3);
 }
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_randomized_multi_seed_48() {
-    let (commits, crashes) = campaigns::run_randomized_vopr_sweep(48);
+fn dst_randomized_multi_seed_sweep() {
+    const SEEDS: u64 = 48;
+    let (commits, crashes) = campaigns::run_randomized_dst_sweep(SEEDS);
     assert!(
         commits >= 400,
-        "expected >= 400 commits across 48 seeds, got {commits}"
+        "expected >= 400 commits across {SEEDS} seeds, got {commits}"
     );
     assert!(
-        crashes >= 48,
-        "expected >= 48 crashes survived across 48 seeds, got {crashes}"
+        crashes >= SEEDS,
+        "expected >= {SEEDS} crashes survived across {SEEDS} seeds, got {crashes}"
     );
 }
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_bit_rot_corruption_sweep() {
+fn dst_bit_rot_corruption_sweep() {
     let checked = campaigns::run_bit_rot_corruption_sweep();
     assert!(
         checked >= 20,
@@ -1002,30 +1003,30 @@ fn vopr_bit_rot_corruption_sweep() {
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_mvcc_si_fcw_and_space_leak_stress() {
+fn dst_mvcc_si_fcw_and_space_leak_stress() {
     campaigns::run_mvcc_si_fcw_and_space_leak_campaign();
 }
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_p0_p1_acid_fault_and_rollover_regressions() {
-    campaigns::run_p0_p1_acid_and_fault_regressions();
+fn dst_acid_fault_and_rollover_invariants() {
+    campaigns::run_acid_fault_and_rollover_campaign();
 }
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_secidx_unique_concurrency_and_mvcc_gc() {
+fn dst_secidx_unique_concurrency_and_mvcc_gc() {
     campaigns::run_secidx_concurrency_and_unique_campaign();
 }
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_m42b_audit_p0_p1_p2_regressions() {
-    campaigns::run_m42b_audit_p0_p1_p2_regressions();
+fn dst_index_id_ddl_mvcc_and_enospc_invariants() {
+    campaigns::run_index_id_ddl_mvcc_and_enospc_campaign();
 }
 
 #[cfg(feature = "dbsty")]
 #[test]
-fn vopr_sidx_search_bm25f_sql_zero_io_and_mvcc() {
+fn dst_sidx_search_bm25f_sql_zero_io_and_mvcc() {
     campaigns::run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign();
 }
