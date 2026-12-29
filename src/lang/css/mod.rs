@@ -107,6 +107,42 @@ fn split_css_trailing_embeds(
                 i = (i + 2).min(bytes.len());
                 continue;
             }
+            b':' if bytes
+                .get(i + 1..i + 9)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"matches(")) =>
+            {
+                let mut j = i + 9;
+                while j < bytes.len() {
+                    if is_css_ws(bytes[j]) {
+                        j += 1;
+                    } else if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                        j += 2;
+                        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                            j += 1;
+                        }
+                        j = (j + 2).min(bytes.len());
+                    } else {
+                        break;
+                    }
+                }
+                if bytes.get(j) == Some(&b'/') {
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'/' {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                paren += 1;
+                i = j;
+                continue;
+            }
             b'"' | b'\'' => quote = b,
             b'[' => bracket += 1,
             b']' => bracket = bracket.saturating_sub(1),
@@ -679,7 +715,7 @@ impl<'a> Parser<'a> {
                     })
                 }
             }
-            "contains" => {
+            "contains" | "icontains" | "direct-contains" | "direct-icontains" => {
                 let text = if matches!(self.peek(), Some(b'"' | b'\'')) {
                     self.parse_str()?
                 } else {
@@ -689,13 +725,90 @@ impl<'a> Parser<'a> {
                     }
                     String::from(self.src[s0..self.pos].trim())
                 };
-                NavPred::CssPseudo(CssPseudo::Contains(text))
+                NavPred::CssPseudo(match lower.as_str() {
+                    "contains" => CssPseudo::Contains(text),
+                    "icontains" => CssPseudo::IContains(text),
+                    "direct-contains" => CssPseudo::DirectContains(text),
+                    _ => CssPseudo::DirectIContains(text),
+                })
             }
+            "matches" => self.parse_matches_pseudo(off)?,
             _ => return Err(syn(off, "unknown functional pseudo-class")),
         };
         self.skip_ws();
         self.expect_byte(b')', "expected ')'")?;
         Ok(pred)
+    }
+
+    fn parse_matches_pseudo(&mut self, off: usize) -> Result<NavPred, CompileError> {
+        if self.peek() != Some(b'/') {
+            return Err(self.syn("expected '/pattern/flags' inside :matches()"));
+        }
+        self.pos += 1;
+        let pat_start = self.pos;
+        let mut pat = String::new();
+        let mut closed = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\\' && self.pos + 1 < self.bytes.len() {
+                let next = self.bytes[self.pos + 1];
+                if next == b'/' {
+                    pat.push('/');
+                    self.pos += 2;
+                    continue;
+                }
+                let ch = self.src[self.pos + 1..].chars().next().unwrap();
+                pat.push('\\');
+                pat.push(ch);
+                self.pos += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == b'/' {
+                self.pos += 1;
+                closed = true;
+                break;
+            }
+            let ch = self.src[self.pos..].chars().next().unwrap();
+            pat.push(ch);
+            self.pos += ch.len_utf8();
+        }
+        if !closed {
+            return Err(syn(pat_start, "unterminated regex literal in :matches()"));
+        }
+        let mut case_insensitive = false;
+        let mut dot_all = false;
+        let mut multiline = false;
+        while let Some(b) = self.peek() {
+            if is_css_ws(b) || b == b')' {
+                break;
+            }
+            match b {
+                b'i' => case_insensitive = true,
+                b's' => dot_all = true,
+                b'm' => multiline = true,
+                _ => {
+                    return Err(CompileError::new(
+                        self.pos,
+                        CompileErrorKind::Semantic,
+                        "unsupported regex flag in :matches() (allowed: i, s, m)",
+                    ));
+                }
+            }
+            self.pos += 1;
+        }
+        if crate::ir::nav::compile_css_regex(&pat, case_insensitive, dot_all, multiline).is_none() {
+            return Err(CompileError::new(
+                off,
+                CompileErrorKind::Semantic,
+                "invalid regex pattern in :matches()",
+            ));
+        }
+        Ok(NavPred::CssPseudo(CssPseudo::Matches {
+            pattern: pat,
+            case_insensitive,
+            dot_all,
+            multiline,
+        }))
     }
 
     fn peek_word_ci(&self, kw: &[u8]) -> bool {
@@ -934,5 +1047,29 @@ mod tests {
         let big_has_plan =
             compile(&big_has).expect("50k :has() items must compile without stack overflow");
         assert!(!big_has_plan.ops.is_empty());
+    }
+
+    #[test]
+    fn split_css_trailing_embeds_skips_matches_regex_literals() {
+        let (sel, embeds) = split_css_trailing_embeds("section:matches(/a\\/*b/) ~jq{.}", 16)
+            .expect("escaped slash and comment-like sequence inside :matches regex");
+        assert_eq!(sel, "section:matches(/a\\/*b/)");
+        assert_eq!(embeds.len(), 1);
+
+        let (sel, embeds) = split_css_trailing_embeds("section:matches(/a/*b/) ~jq{.}", 16)
+            .expect("comment-like sequence inside :matches regex");
+        assert_eq!(sel, "section:matches(/a/*b/)");
+        assert_eq!(embeds.len(), 1);
+
+        let (sel, embeds) =
+            split_css_trailing_embeds("section:matches(/*note*/ /don't/) ~jq{.}", 16)
+                .expect("comment and quote inside :matches regex");
+        assert_eq!(sel, "section:matches(/*note*/ /don't/)");
+        assert_eq!(embeds.len(), 1);
+
+        let (sel, embeds) = split_css_trailing_embeds("section:matches(/*c*/ /foo) ~jq{bar}/)", 16)
+            .expect("comment, paren, and embed-like sequence inside :matches regex");
+        assert_eq!(sel, "section:matches(/*c*/ /foo) ~jq{bar}/)");
+        assert!(embeds.is_empty());
     }
 }

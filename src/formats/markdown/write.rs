@@ -166,6 +166,299 @@ pub fn write_markdown_at(
     }
 }
 
+/// Serializes multiple matched `TreeTape` node handles (e.g. from CSS/XPath queries) as Markdown:
+/// 1. Deduplicates ancestor-subsumed matches in strict document order (suppressing any match whose
+///    subtree interval lies inside an already-emitted match).
+/// 2. Reconstructs and prepends the enclosing `<thead>` + GFM alignment separator row when emitting
+///    standalone `<tr>` matches so extracted rows remain valid GFM tables without duplicating header
+///    rows.
+pub fn write_markdown_matches(
+    tape: &TreeTape<'_>,
+    handles: &[u32],
+    facts: Option<&TreeFacts>,
+    opts: &MarkdownWriteOptions,
+    out: &mut dyn ByteWrite,
+) -> Result<WriteReport, WriteError> {
+    write_markdown_matches_counted(tape, handles, facts, opts, out).map(|(rep, _)| rep)
+}
+
+/// Variant of [`write_markdown_matches`] that also returns the number of deduplicated non-empty
+/// matched nodes emitted.
+pub fn write_markdown_matches_counted(
+    tape: &TreeTape<'_>,
+    handles: &[u32],
+    facts: Option<&TreeFacts>,
+    opts: &MarkdownWriteOptions,
+    out: &mut dyn ByteWrite,
+) -> Result<(WriteReport, usize), WriteError> {
+    validate_indent(&opts.base)?;
+    let present = present_facts(tape, facts);
+    let dropped = present - FormatId::Markdown.caps().native_facts;
+    let nodes = tape.nodes();
+
+    // Sort in document order and deduplicate ancestor-subsumed matches.
+    let mut sorted: Vec<usize> = handles
+        .iter()
+        .map(|&h| h as usize)
+        .filter(|&i| i < nodes.len())
+        .collect();
+    sorted.sort_unstable();
+    let mut kept: Vec<usize> = Vec::with_capacity(sorted.len());
+    let mut covered_end: usize = 0;
+    for idx in sorted {
+        if !kept.is_empty() && idx < covered_end {
+            continue;
+        }
+        let end = tape
+            .next_sibling(idx)
+            .max(idx.saturating_add(1))
+            .min(nodes.len());
+        kept.push(idx);
+        covered_end = end;
+    }
+
+    if kept.is_empty() {
+        return Ok((
+            WriteReport {
+                bytes_written: 0,
+                dropped_facts: dropped,
+            },
+            0,
+        ));
+    }
+
+    let elem_tag = |idx: usize| -> &[u8] {
+        nodes
+            .get(idx + 1)
+            .and_then(|&tn| tape.raw_bytes(tn))
+            .unwrap_or(b"")
+    };
+    let is_tr = |idx: usize| {
+        nodes[idx].kind() == Some(NodeKind::Element) && elem_tag(idx).eq_ignore_ascii_case(b"tr")
+    };
+    let is_inline_match = |idx: usize| {
+        nodes[idx].kind() == Some(NodeKind::Element)
+            && tag_is_any(
+                elem_tag(idx),
+                &[
+                    b"a", b"img", b"code", b"em", b"i", b"strong", b"b", b"del", b"s", b"sup",
+                    b"br",
+                ],
+            )
+    };
+
+    // Single two-pointer sweep over sorted `kept` instead of a full-tape BTreeMap.
+    let tr_tables: Vec<Option<usize>> = if kept.iter().any(|&i| is_tr(i)) {
+        let mut tables = alloc::vec![None; kept.len()];
+        let mut table_stack: Vec<(usize, usize)> = Vec::new();
+        let mut k_ptr = 0usize;
+        let mut i = 0usize;
+        while i < nodes.len() && k_ptr < kept.len() {
+            while let Some(&(_, end)) = table_stack.last() {
+                if i >= end {
+                    table_stack.pop();
+                } else {
+                    break;
+                }
+            }
+            if nodes[i].kind() == Some(NodeKind::Element)
+                && elem_tag(i).eq_ignore_ascii_case(b"table")
+            {
+                let tbl_end = tape
+                    .next_sibling(i)
+                    .max(i.saturating_add(1))
+                    .min(nodes.len());
+                table_stack.push((i, tbl_end));
+            }
+            if kept[k_ptr] == i {
+                if is_tr(i)
+                    && let Some(&(tbl_idx, _)) = table_stack.last()
+                {
+                    tables[k_ptr] = Some(tbl_idx);
+                }
+                k_ptr += 1;
+            }
+            i += 1;
+        }
+        tables
+    } else {
+        Vec::new()
+    };
+
+    let mut buf = String::with_capacity(tape.src().len().clamp(64, 64 * 1024));
+    let mut ctx = MarkupSerializer {
+        tape,
+        facts: if opts.preserve_styles { facts } else { None },
+        out: &mut buf,
+        writer: out,
+        bytes_written: 0,
+        io_err: None,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_width: opts.max_width,
+        prefix_stack: Vec::new(),
+    };
+
+    let mut cell_scratch = String::new();
+    let mut row_cells: Vec<String> = Vec::new();
+    let mut inline_buf = String::new();
+    // (tbl_idx, header_tr_idx, ncols)
+    let mut active_table: Option<(usize, Option<usize>, usize)> = None;
+    let mut emitted_any = false;
+    let mut matches_written = 0usize;
+
+    for (k_idx, &idx) in kept.iter().enumerate() {
+        if is_tr(idx)
+            && let Some(tbl_idx) = tr_tables.get(k_idx).copied().flatten()
+            && let Some(rv) = ctx.elem_view(idx)
+        {
+            let (_, header_tr_idx, ncols) = match active_table {
+                Some(entry) if entry.0 == tbl_idx => entry,
+                _ => {
+                    if emitted_any {
+                        ctx.write_line_sep();
+                    }
+                    let hdr_info = ctx
+                        .elem_view(tbl_idx)
+                        .and_then(|tv| emit_table_header_for_row(&mut ctx, tv, &mut cell_scratch));
+                    if hdr_info.is_some() {
+                        emitted_any = true;
+                    }
+                    let entry = (tbl_idx, hdr_info.map(|h| h.0), hdr_info.map_or(0, |h| h.1));
+                    active_table = Some(entry);
+                    entry
+                }
+            };
+            if header_tr_idx == Some(idx) {
+                matches_written += 1;
+                continue;
+            }
+            row_cells.clear();
+            ctx.collect_row_cells(rv, 1, &mut cell_scratch, &mut row_cells);
+            let width = ncols.max(row_cells.len());
+            ctx.write_pipe_row(&row_cells, width);
+            emitted_any = true;
+            matches_written += 1;
+            ctx.maybe_flush();
+            continue;
+        }
+
+        let before_len = ctx.out.len();
+        let before_bw = ctx.bytes_written;
+        active_table = None;
+        if emitted_any {
+            ctx.out.push('\n');
+        }
+        let after_sep_len = ctx.out.len();
+        let after_sep_bw = ctx.bytes_written;
+
+        if is_inline_match(idx) {
+            let end = tape
+                .next_sibling(idx)
+                .max(idx.saturating_add(1))
+                .min(nodes.len());
+            inline_buf.clear();
+            ctx.render_inlines_into(idx, end, 0, false, &mut inline_buf);
+            if !inline_buf.is_empty() {
+                ctx.out.push_str(&inline_buf);
+                if !inline_buf.ends_with('\n') {
+                    ctx.write_line_sep();
+                }
+            }
+        } else {
+            match nodes[idx].kind() {
+                Some(
+                    NodeKind::Document | NodeKind::Element | NodeKind::Text | NodeKind::Comment,
+                ) => {
+                    ctx.emit_root(idx);
+                }
+                Some(NodeKind::Array | NodeKind::Object) => {
+                    render_structured_table(tape, idx, opts.base.sort_keys, ctx.out);
+                }
+                Some(_) => {
+                    inline_buf.clear();
+                    scalar_node_to_string(tape, idx, &mut inline_buf);
+                    if !inline_buf.is_empty() {
+                        ctx.out.push_str(&inline_buf);
+                        if !inline_buf.ends_with('\n') {
+                            ctx.write_line_sep();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if ctx.out.len() == after_sep_len && ctx.bytes_written == after_sep_bw {
+            if ctx.bytes_written == before_bw {
+                ctx.out.truncate(before_len);
+            }
+        } else {
+            emitted_any = true;
+            matches_written += 1;
+            ctx.maybe_flush();
+        }
+    }
+
+    if let Some(e) = ctx.io_err {
+        return Err(e);
+    }
+    ctx.flush();
+    if let Some(e) = ctx.io_err {
+        return Err(e);
+    }
+    Ok((
+        WriteReport {
+            bytes_written: ctx.bytes_written,
+            dropped_facts: dropped,
+        },
+        matches_written,
+    ))
+}
+
+/// Emits the header + GFM alignment separator row for `tv` when present, returning
+/// `Some((header_tr_idx, ncols))`.
+fn emit_table_header_for_row(
+    ctx: &mut MarkupSerializer<'_, '_>,
+    tv: ElemView<'_>,
+    scratch: &mut String,
+) -> Option<(usize, usize)> {
+    let mut header: Vec<(String, &'static str)> = Vec::new();
+    let mut header_tr_idx: Option<usize> = None;
+    let mut cur = tv.children_start;
+    while cur < tv.end {
+        if let Some(sv) = ctx.elem_view(cur) {
+            if sv.tag.eq_ignore_ascii_case(b"thead") {
+                let mut rc = sv.children_start;
+                while rc < sv.end {
+                    if let Some(rv) = ctx.elem_view(rc)
+                        && rv.tag.eq_ignore_ascii_case(b"tr")
+                    {
+                        ctx.collect_header_cells(rv, 1, scratch, &mut header);
+                        header_tr_idx = Some(rc);
+                        break;
+                    }
+                    rc = ctx.next_child(rc);
+                }
+                break;
+            } else if sv.tag.eq_ignore_ascii_case(b"tr") {
+                let mut row = Vec::new();
+                let has_th = ctx.collect_header_cells_check_th(sv, 1, scratch, &mut row);
+                if has_th {
+                    header = row;
+                    header_tr_idx = Some(cur);
+                    break;
+                }
+            }
+        }
+        cur = ctx.next_child(cur);
+    }
+    if header.is_empty() {
+        return None;
+    }
+    ctx.write_pipe_header(&header);
+    Some((header_tr_idx?, header.len()))
+}
+
 impl FormatWriter for MarkdownWriter {
     #[inline]
     fn format(&self) -> FormatId {
@@ -1084,9 +1377,97 @@ impl<'a> MarkupSerializer<'a, '_> {
         }
     }
 
+    fn collect_row_cells(
+        &self,
+        rv: ElemView<'a>,
+        depth: usize,
+        scratch: &mut String,
+        out: &mut Vec<String>,
+    ) {
+        let mut cc = rv.children_start;
+        while cc < rv.end {
+            if let Some(cv) = self.elem_view(cc)
+                && tag_is_any(cv.tag, &[b"td", b"th"])
+            {
+                scratch.clear();
+                self.render_inlines_into(cv.children_start, cv.end, depth, false, scratch);
+                out.push(String::from(scratch.trim()));
+            }
+            cc = self.next_child(cc);
+        }
+    }
+
+    fn collect_header_cells(
+        &self,
+        rv: ElemView<'a>,
+        depth: usize,
+        scratch: &mut String,
+        out: &mut Vec<(String, &'static str)>,
+    ) {
+        let _ = self.collect_header_cells_check_th(rv, depth, scratch, out);
+    }
+
+    fn collect_header_cells_check_th(
+        &self,
+        rv: ElemView<'a>,
+        depth: usize,
+        scratch: &mut String,
+        out: &mut Vec<(String, &'static str)>,
+    ) -> bool {
+        let mut has_th = false;
+        let mut cc = rv.children_start;
+        while cc < rv.end {
+            if let Some(cv) = self.elem_view(cc)
+                && tag_is_any(cv.tag, &[b"th", b"td"])
+            {
+                if cv.tag.eq_ignore_ascii_case(b"th") {
+                    has_th = true;
+                }
+                scratch.clear();
+                self.render_inlines_into(cv.children_start, cv.end, depth, false, scratch);
+                out.push((String::from(scratch.trim()), self.align_sep(cv)));
+            }
+            cc = self.next_child(cc);
+        }
+        has_th
+    }
+
+    fn write_pipe_header(&mut self, header: &[(String, &'static str)]) {
+        self.write_prefix();
+        self.out.push('|');
+        for (h, _) in header {
+            self.out.push(' ');
+            push_escaped_cell_inner(self.out, h, false);
+            self.out.push_str(" |");
+        }
+        self.write_line_sep();
+        self.write_prefix();
+        self.out.push('|');
+        for (_, sep) in header {
+            self.out.push(' ');
+            self.out.push_str(sep);
+            self.out.push_str(" |");
+        }
+        self.write_line_sep();
+    }
+
+    fn write_pipe_row(&mut self, row: &[String], ncols: usize) {
+        self.write_prefix();
+        self.out.push('|');
+        for ci in 0..ncols {
+            self.out.push(' ');
+            if let Some(cell) = row.get(ci) {
+                push_escaped_cell_inner(self.out, cell, false);
+            }
+            self.out.push_str(" |");
+        }
+        self.write_line_sep();
+    }
+
     fn emit_table(&mut self, ev: ElemView<'a>, depth: usize) -> bool {
         let mut header: Vec<(String, &'static str)> = Vec::new();
         let mut body_rows: Vec<Vec<String>> = Vec::new();
+        let mut scratch = String::new();
         let mut cur = ev.children_start;
         while cur < ev.end {
             let Some(sv) = self.elem_view(cur) else {
@@ -1099,23 +1480,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                     if let Some(rv) = self.elem_view(rc)
                         && rv.tag.eq_ignore_ascii_case(b"tr")
                     {
-                        let mut cc = rv.children_start;
-                        while cc < rv.end {
-                            if let Some(cv) = self.elem_view(cc)
-                                && tag_is_any(cv.tag, &[b"th", b"td"])
-                            {
-                                let mut txt = String::new();
-                                self.render_inlines_into(
-                                    cv.children_start,
-                                    cv.end,
-                                    depth + 1,
-                                    false,
-                                    &mut txt,
-                                );
-                                header.push((String::from(txt.trim()), self.align_sep(cv)));
-                            }
-                            cc = self.next_child(cc);
-                        }
+                        self.collect_header_cells(rv, depth + 1, &mut scratch, &mut header);
                         break;
                     }
                     rc = self.next_child(rc);
@@ -1127,50 +1492,15 @@ impl<'a> MarkupSerializer<'a, '_> {
                         && rv.tag.eq_ignore_ascii_case(b"tr")
                     {
                         let mut row = Vec::new();
-                        let mut cc = rv.children_start;
-                        while cc < rv.end {
-                            if let Some(cv) = self.elem_view(cc)
-                                && tag_is_any(cv.tag, &[b"td", b"th"])
-                            {
-                                let mut txt = String::new();
-                                self.render_inlines_into(
-                                    cv.children_start,
-                                    cv.end,
-                                    depth + 1,
-                                    false,
-                                    &mut txt,
-                                );
-                                row.push(String::from(txt.trim()));
-                            }
-                            cc = self.next_child(cc);
-                        }
+                        self.collect_row_cells(rv, depth + 1, &mut scratch, &mut row);
                         body_rows.push(row);
                     }
                     rc = self.next_child(rc);
                 }
             } else if sv.tag.eq_ignore_ascii_case(b"tr") {
                 let mut row = Vec::new();
-                let mut cc = sv.children_start;
-                let mut is_hdr = false;
-                while cc < sv.end {
-                    if let Some(cv) = self.elem_view(cc)
-                        && tag_is_any(cv.tag, &[b"td", b"th"])
-                    {
-                        if cv.tag.eq_ignore_ascii_case(b"th") {
-                            is_hdr = true;
-                        }
-                        let mut txt = String::new();
-                        self.render_inlines_into(
-                            cv.children_start,
-                            cv.end,
-                            depth + 1,
-                            false,
-                            &mut txt,
-                        );
-                        row.push((String::from(txt.trim()), self.align_sep(cv)));
-                    }
-                    cc = self.next_child(cc);
-                }
+                let is_hdr =
+                    self.collect_header_cells_check_th(sv, depth + 1, &mut scratch, &mut row);
                 if header.is_empty() && (is_hdr || body_rows.is_empty()) {
                     header = row;
                 } else {
@@ -1190,33 +1520,9 @@ impl<'a> MarkupSerializer<'a, '_> {
                 .collect();
         }
         let ncols = header.len();
-        self.write_prefix();
-        self.out.push('|');
-        for (h, _) in &header {
-            self.out.push(' ');
-            push_escaped_cell_inner(self.out, h, false);
-            self.out.push_str(" |");
-        }
-        self.write_line_sep();
-        self.write_prefix();
-        self.out.push('|');
-        for (_, sep) in &header {
-            self.out.push(' ');
-            self.out.push_str(sep);
-            self.out.push_str(" |");
-        }
-        self.write_line_sep();
-        for row in body_rows {
-            self.write_prefix();
-            self.out.push('|');
-            for ci in 0..ncols {
-                self.out.push(' ');
-                if let Some(cell) = row.get(ci) {
-                    push_escaped_cell_inner(self.out, cell, false);
-                }
-                self.out.push_str(" |");
-            }
-            self.write_line_sep();
+        self.write_pipe_header(&header);
+        for row in &body_rows {
+            self.write_pipe_row(row, ncols);
         }
         true
     }

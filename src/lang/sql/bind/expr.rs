@@ -24,7 +24,7 @@ ifnull ilike instr isinf isinfinite isnan j0 j1 jn lag last_value lcase lead lea
 make_date make_timestamp max md5 median min mod nth_value nullif nvl octet_length \
 parse_date parse_timestamp percent_rank pi pow power prefix quantile_cont quantile_disc rank regexp_extract regexp_matches regexp_replace regexp_split_to_array repeat replace reverse right round row_number rpad rtrim \
 sha256 sign similar_to sin sinh split_part sqrt starts_with stddev stddev_pop stddev_samp str_split strftime string_agg string_split strlen strpos strptime substr substring suffix sum \
-tan tanh time_bucket timestamp to_base64 to_hex to_timestamp trim trunc truncate typeof ucase unhex upper url_decode url_encode var_pop var_samp variance y0 y1 yn";
+tan tanh time_bucket timestamp to_base64 to_hex to_timestamp trim trunc truncate typeof ucase under unhex upper url_decode url_encode var_pop var_samp variance y0 y1 yn";
 
 fn scalar_type(v: &ScalarValue) -> LogicalType {
     match v {

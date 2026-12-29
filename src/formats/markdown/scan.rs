@@ -5,6 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -85,6 +86,12 @@ pub struct HeadingEntry {
     pub code_block_count: u32,
     /// Number of GFM tables directly inside this section.
     pub table_count: u32,
+    /// Number of checked GFM task list items (`- [x]`) directly inside this section.
+    pub task_checked_count: u32,
+    /// Number of unchecked GFM task list items (`- [ ]`) directly inside this section.
+    pub task_unchecked_count: u32,
+    /// Approximate count of inline links and images directly inside this section.
+    pub link_count: u32,
 }
 
 /// Indexed fenced or indented code block span.
@@ -185,6 +192,12 @@ pub struct MarkdownIndex {
     /// Empty (`0` bytes) when all code blocks are top-level.
     /// Encoding: `0` = strip one blockquote `>` prefix; `1..=255` = strip that many indent columns.
     pub(crate) code_prefix_ops: Vec<u8>,
+    /// Checked GFM task items before the first heading (preamble).
+    pub(crate) preamble_tasks_checked: u32,
+    /// Unchecked GFM task items before the first heading (preamble).
+    pub(crate) preamble_tasks_unchecked: u32,
+    /// Approximate inline links/images before the first heading (preamble).
+    pub(crate) preamble_link_count: u32,
 }
 
 impl MarkdownIndex {
@@ -223,6 +236,33 @@ impl MarkdownIndex {
             out.push_str(part);
         }
         out
+    }
+
+    /// Computes the inclusive 1-based ending line number of each heading's section subtree.
+    #[must_use]
+    pub fn section_line_ends(&self) -> Vec<u64> {
+        let n = self.headings.len();
+        let default_end = self.stats.lines.max(1);
+        let mut line_ends = vec![default_end; n];
+        let mut stack: Vec<usize> = Vec::with_capacity(6);
+        for (i, h) in self.headings.iter().enumerate() {
+            while let Some(&top) = stack.last() {
+                if self.headings[top].level >= h.level {
+                    stack.pop();
+                    let end_l = u64::from(h.line_start)
+                        .saturating_sub(1)
+                        .max(u64::from(self.headings[top].line_end));
+                    line_ends[top] = end_l;
+                } else {
+                    break;
+                }
+            }
+            stack.push(i);
+        }
+        for top in stack {
+            line_ends[top] = self.stats.lines.max(u64::from(self.headings[top].line_end));
+        }
+        line_ends
     }
 }
 
@@ -302,6 +342,8 @@ struct IndexBlockSink {
     para_lines: Vec<(String, LineMeta)>,
     para_bytes: usize,
     para_line_count: u32,
+    para_link_delta: u32,
+    para_link_sec: Option<usize>,
     max_lines_seen: u32,
     inline_scratch: Option<InlineScratch>,
 }
@@ -318,6 +360,8 @@ impl IndexBlockSink {
             para_lines: Vec::new(),
             para_bytes: 0,
             para_line_count: 0,
+            para_link_delta: 0,
+            para_link_sec: None,
             max_lines_seen: 0,
             inline_scratch: None,
         }
@@ -326,6 +370,38 @@ impl IndexBlockSink {
     #[inline]
     fn active_section(&self) -> Option<usize> {
         self.section_stack.last().copied()
+    }
+
+    #[inline]
+    fn record_link_delta(&mut self, delta: u32) {
+        if delta > 0 {
+            if let Some(si) = self.active_section() {
+                self.index.headings[si].link_count =
+                    self.index.headings[si].link_count.saturating_add(delta);
+            } else {
+                self.index.preamble_link_count =
+                    self.index.preamble_link_count.saturating_add(delta);
+            }
+        }
+    }
+
+    fn count_and_record_links(&mut self, text: &str) -> u32 {
+        let before = self
+            .index
+            .stats
+            .links
+            .saturating_add(self.index.stats.images);
+        count_line_links_images(text, &mut self.index.stats);
+        let delta = u32::try_from(
+            self.index
+                .stats
+                .links
+                .saturating_add(self.index.stats.images)
+                .saturating_sub(before),
+        )
+        .unwrap_or(u32::MAX);
+        self.record_link_delta(delta);
+        delta
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -368,6 +444,9 @@ impl IndexBlockSink {
             parent_idx,
             code_block_count: 0,
             table_count: 0,
+            task_checked_count: 0,
+            task_unchecked_count: 0,
+            link_count: 0,
         });
         self.section_stack.push(idx);
     }
@@ -460,10 +539,26 @@ impl BlockSink for IndexBlockSink {
 
     fn on_task_item(&mut self, _item_id: u32, checked: bool, meta: LineMeta) {
         self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
+        let sec = self.active_section();
         if checked {
             self.index.stats.tasks_checked += 1;
+            if let Some(si) = sec {
+                self.index.headings[si].task_checked_count =
+                    self.index.headings[si].task_checked_count.saturating_add(1);
+            } else {
+                self.index.preamble_tasks_checked =
+                    self.index.preamble_tasks_checked.saturating_add(1);
+            }
         } else {
             self.index.stats.tasks_unchecked += 1;
+            if let Some(si) = sec {
+                self.index.headings[si].task_unchecked_count = self.index.headings[si]
+                    .task_unchecked_count
+                    .saturating_add(1);
+            } else {
+                self.index.preamble_tasks_unchecked =
+                    self.index.preamble_tasks_unchecked.saturating_add(1);
+            }
         }
     }
 
@@ -477,7 +572,6 @@ impl BlockSink for IndexBlockSink {
     ) -> Result<(), MarkdownError> {
         self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
         self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        count_line_links_images(content, &mut self.index.stats);
         if depth == 0 {
             self.index.stats.blocks += 1;
             let ts = (meta.byte_start + title_off as u64).min(meta.byte_end);
@@ -494,6 +588,7 @@ impl BlockSink for IndexBlockSink {
                 te,
             );
         }
+        let _ = self.count_and_record_links(content);
         Ok(())
     }
 
@@ -681,11 +776,16 @@ impl BlockSink for IndexBlockSink {
     ) -> Result<(), MarkdownError> {
         self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
         self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        if self.para_line_count == 0 && depth == 0 {
-            self.index.stats.blocks += 1;
+        if self.para_line_count == 0 {
+            if depth == 0 {
+                self.index.stats.blocks += 1;
+            }
+            self.para_link_sec = self.active_section();
+            self.para_link_delta = 0;
         }
         self.para_line_count = self.para_line_count.saturating_add(1);
-        count_line_links_images(text, &mut self.index.stats);
+        let delta = self.count_and_record_links(text);
+        self.para_link_delta = self.para_link_delta.saturating_add(delta);
         const MAX_SETEXT_PREVIEW: usize = 4 * 1024;
         if self.para_bytes < MAX_SETEXT_PREVIEW {
             self.para_bytes += text.len();
@@ -698,6 +798,8 @@ impl BlockSink for IndexBlockSink {
         self.para_lines.clear();
         self.para_bytes = 0;
         self.para_line_count = 0;
+        self.para_link_delta = 0;
+        self.para_link_sec = None;
         Ok(())
     }
 
@@ -708,7 +810,19 @@ impl BlockSink for IndexBlockSink {
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
         self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
+        let saved_delta = self.para_link_delta;
+        let saved_sec = self.para_link_sec;
         if depth == 0 && !self.para_lines.is_empty() {
+            if saved_delta > 0 {
+                if let Some(si) = saved_sec {
+                    self.index.headings[si].link_count = self.index.headings[si]
+                        .link_count
+                        .saturating_sub(saved_delta);
+                } else {
+                    self.index.preamble_link_count =
+                        self.index.preamble_link_count.saturating_sub(saved_delta);
+                }
+            }
             let first = &self.para_lines[0].1;
             let last = &self.para_lines[self.para_lines.len() - 1].1;
             let mut joined = String::new();
@@ -729,10 +843,13 @@ impl BlockSink for IndexBlockSink {
                 first.byte_start,
                 last.byte_end,
             );
+            self.record_link_delta(saved_delta);
         }
         self.para_lines.clear();
         self.para_bytes = 0;
         self.para_line_count = 0;
+        self.para_link_delta = 0;
+        self.para_link_sec = None;
         Ok(())
     }
 
@@ -750,6 +867,8 @@ impl BlockSink for IndexBlockSink {
         self.para_lines.clear();
         self.para_bytes = 0;
         self.para_line_count = 0;
+        self.para_link_delta = 0;
+        self.para_link_sec = None;
         if depth != 0 {
             self.open_table = None;
             return Ok(());
@@ -778,20 +897,22 @@ impl BlockSink for IndexBlockSink {
 
     fn on_table_row(&mut self, text: &str, meta: LineMeta) -> Result<(), MarkdownError> {
         self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        if let Some(ref mut ot) = self.open_table {
-            if !ot.saw_header {
-                ot.saw_header = true;
-                let cells = split_table_row(text);
-                ot.span.headers = cells.into_iter().map(|c| c.into_owned()).collect();
-                ot.span.byte_start = ot.span.byte_start.min(meta.byte_start);
-                ot.span.line_start = ot.span.line_start.min(meta.line_num);
-            } else {
-                count_line_links_images(text, &mut self.index.stats);
-                ot.span.row_count += 1;
-                ot.span.byte_end = meta.byte_end;
-                ot.span.line_end = meta.line_num;
-            }
+        let Some(mut ot) = self.open_table.take() else {
+            return Ok(());
+        };
+        if !ot.saw_header {
+            ot.saw_header = true;
+            let cells = split_table_row(text);
+            ot.span.headers = cells.into_iter().map(|c| c.into_owned()).collect();
+            ot.span.byte_start = ot.span.byte_start.min(meta.byte_start);
+            ot.span.line_start = ot.span.line_start.min(meta.line_num);
+        } else {
+            let _ = self.count_and_record_links(text);
+            ot.span.row_count += 1;
+            ot.span.byte_end = meta.byte_end;
+            ot.span.line_end = meta.line_num;
         }
+        self.open_table = Some(ot);
         Ok(())
     }
 

@@ -97,7 +97,7 @@ const BUILTIN_ARITY: [(u8, u8); BuiltinId::COUNT] = [
     (2, 2), (2, 3), (3, 3), (1, 1), (3, 3), (6, 6), (2, 2), (2, 2), (1, 1), (1, 1),
     (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
     (2, 2), (2, 2), (1, 1), (1, 255), (1, 255), (0, 255), (2, 2),
-    (2, 3), (3, 4), (2, 4), (2, 3), (2, 3),
+    (2, 3), (3, 4), (2, 4), (2, 3), (2, 3), (4, 4),
 ];
 
 #[inline]
@@ -133,7 +133,28 @@ fn eval_strict_view(
     if let Some(v) = encoding::try_eval_view(builtin, args)? {
         return Ok(v);
     }
+    if builtin == BuiltinId::Under {
+        return eval_under_view(args);
+    }
     Ok(math::eval_view(builtin, args, dialect)?)
+}
+
+fn view_req_int_bound(v: ValueView<'_>) -> Result<i128, ViewErr> {
+    match unbox_view(v) {
+        ValueView::Int32(x) => Ok(i128::from(x)),
+        ValueView::Int64(x) => Ok(i128::from(x)),
+        ValueView::UInt64(x) => Ok(i128::from(x)),
+        ValueView::Int128(x) => Ok(x.get()),
+        _ => Err(ViewErr::Code(EvalErrorCode::TypeMismatch)),
+    }
+}
+
+fn eval_under_view(args: &[ValueView<'_>]) -> Result<ScalarValue, ViewErr> {
+    let pre = view_req_int_bound(args[0])?;
+    let post = view_req_int_bound(args[1])?;
+    let anc_pre = view_req_int_bound(args[2])?;
+    let anc_post = view_req_int_bound(args[3])?;
+    Ok(ScalarValue::Bool(anc_pre < pre && post < anc_post))
 }
 
 /// Evaluates a single-row built-in call directly over borrowed [`ValueView`] arguments with zero
@@ -1351,5 +1372,46 @@ mod tests {
         assert_eq!(url.port, Some(8443));
         assert_eq!(net::ip_in_cidr("10.1.2.3", "10.0.0.0/8"), Ok(true));
         assert_eq!(stats::median(&[1.0, 5.0, 3.0]), Some(3.0));
+    }
+
+    #[test]
+    fn under_unboxes_variant_integers() {
+        let vc = crate::model::columnar::variant_column_from_scalars(&[
+            ScalarValue::Int64(5),
+            ScalarValue::Int64(6),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(8),
+        ]);
+        let framed: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                let meta = vc.meta_for_row(i);
+                let raw = vc.raw_value(i);
+                let mut buf = Vec::with_capacity(4 + meta.len() + raw.len());
+                buf.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+                buf.extend_from_slice(meta);
+                buf.extend_from_slice(raw);
+                buf
+            })
+            .collect();
+        let args = [
+            ValueView::Variant(&framed[0]),
+            ValueView::Variant(&framed[1]),
+            ValueView::Variant(&framed[2]),
+            ValueView::Variant(&framed[3]),
+        ];
+        let res =
+            eval_scalar_builtin_view(BuiltinId::Under, &args, EvalDialect::Sql3vl, &[]).unwrap();
+        assert_eq!(res, ScalarValue::Bool(true));
+
+        let bad_args = [
+            ValueView::Variant(&framed[2]),
+            ValueView::Variant(&framed[3]),
+            ValueView::Variant(&framed[0]),
+            ValueView::Variant(&framed[1]),
+        ];
+        let res_false =
+            eval_scalar_builtin_view(BuiltinId::Under, &bad_args, EvalDialect::Sql3vl, &[])
+                .unwrap();
+        assert_eq!(res_false, ScalarValue::Bool(false));
     }
 }

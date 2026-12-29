@@ -11,6 +11,32 @@ use alloc::vec::Vec;
 
 use crate::model::hash_name16;
 
+/// Maximum Thompson NFA size (2 MiB) for CSS `:matches(/pattern/flags)` regex compilation.
+const CSS_NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Compiles a CSS `:matches(/pattern/flags)` regex using shared syntax and Thompson NFA limits.
+pub(crate) fn compile_css_regex(
+    pattern: &str,
+    case_insensitive: bool,
+    dot_all: bool,
+    multiline: bool,
+) -> Option<regex_automata::nfa::thompson::pikevm::PikeVM> {
+    use regex_automata::nfa::thompson::{self, pikevm::PikeVM};
+    use regex_automata::util::syntax;
+    PikeVM::builder()
+        .syntax(
+            syntax::Config::new()
+                .unicode(true)
+                .case_insensitive(case_insensitive)
+                .dot_matches_new_line(dot_all)
+                .multi_line(multiline)
+                .nest_limit(128),
+        )
+        .thompson(thompson::Config::new().nfa_size_limit(Some(CSS_NFA_SIZE_LIMIT)))
+        .build(pattern)
+        .ok()
+}
+
 /// Source query dialect that compiled a [`NavPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -334,6 +360,23 @@ pub enum CssPseudo {
     Enabled,
     /// `:contains(text)`.
     Contains(String),
+    /// `:icontains(text)` (case-insensitive descendant text substring match).
+    IContains(String),
+    /// `:direct-contains(text)` (case-sensitive direct non-`<section>` text match).
+    DirectContains(String),
+    /// `:direct-icontains(text)` (case-insensitive direct non-`<section>` text match).
+    DirectIContains(String),
+    /// `:matches(/pattern/flags)` (regex match over element text).
+    Matches {
+        /// Regex pattern body (without surrounding `/` delimiters).
+        pattern: String,
+        /// `i` flag (case-insensitive).
+        case_insensitive: bool,
+        /// `s` flag (dot matches newline).
+        dot_all: bool,
+        /// `m` flag (multiline `^`/`$`).
+        multiline: bool,
+    },
 }
 
 /// All 27 W3C XPath 1.0 §4 core library functions.

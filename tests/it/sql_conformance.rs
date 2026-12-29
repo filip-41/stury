@@ -7067,3 +7067,78 @@ fn generate_series_try_and_dict_agg_edge_cases() {
     assert!(!cast_out.is_valid(0) && !cast_out.is_absent(0));
     assert!(!cast_out.is_valid(1) && cast_out.is_absent(1));
 }
+
+#[test]
+fn sql_under_interval_join_and_null_propagation() {
+    let sections_src = BatchTableSource::from_rows(
+        TableSchema::from_pairs([
+            ("slug", LogicalType::Utf8),
+            ("pre", LogicalType::Int32),
+            ("post", LogicalType::Int32),
+        ]),
+        &[
+            vec![
+                ScalarValue::Utf8(String::from("guide")),
+                ScalarValue::Int32(1),
+                ScalarValue::Int32(8),
+            ],
+            vec![
+                ScalarValue::Utf8(String::from("install")),
+                ScalarValue::Int32(4),
+                ScalarValue::Int32(7),
+            ],
+            vec![
+                ScalarValue::Utf8(String::from("faq")),
+                ScalarValue::Int32(9),
+                ScalarValue::Int32(12),
+            ],
+        ],
+    );
+    let code_src = BatchTableSource::from_rows(
+        TableSchema::from_pairs([
+            ("lang", LogicalType::Utf8),
+            ("pre", LogicalType::Int32),
+            ("post", LogicalType::Int32),
+        ]),
+        &[
+            vec![
+                ScalarValue::Utf8(String::from("rust")),
+                ScalarValue::Int32(5),
+                ScalarValue::Int32(6),
+            ],
+            vec![
+                ScalarValue::Utf8(String::from("sh")),
+                ScalarValue::Int32(10),
+                ScalarValue::Int32(11),
+            ],
+        ],
+    );
+
+    let eng = QueryEngine::new()
+        .with_table("sections", Arc::new(sections_src.unwrap()))
+        .with_table("code", Arc::new(code_src.unwrap()));
+
+    let res = eng
+        .query_sql_serial(
+            "SELECT s.slug, c.lang FROM sections s JOIN code c ON under(c.pre, c.post, s.pre, s.post) ORDER BY s.pre, c.pre",
+        )
+        .unwrap();
+    let rows = res.rows();
+    assert_eq!(rows.len(), 3); // guide->rust, install->rust, faq->sh
+    assert_eq!(rows[0][0], ScalarValue::Utf8(String::from("guide")));
+    assert_eq!(rows[1][0], ScalarValue::Utf8(String::from("install")));
+    assert_eq!(rows[2][0], ScalarValue::Utf8(String::from("faq")));
+
+    // Strict `<` (self is not under self) + Int64 + UInt64::MAX + SQL 3VL NULL propagation.
+    let check_res = eng
+        .query_sql_serial(
+            "SELECT under(5, 6, 1, 8), under(1, 8, 1, 8), under(CAST(5 AS BIGINT), CAST(6 AS BIGINT), 1, 8), under(NULL, 6, 1, 8), under(5, 6, 1, CAST('18446744073709551615' AS UINT64))",
+        )
+        .unwrap();
+    let check = check_res.rows();
+    assert_eq!(check[0][0], ScalarValue::Bool(true));
+    assert_eq!(check[0][1], ScalarValue::Bool(false));
+    assert_eq!(check[0][2], ScalarValue::Bool(true));
+    assert_eq!(check[0][3], ScalarValue::Null);
+    assert_eq!(check[0][4], ScalarValue::Bool(true));
+}

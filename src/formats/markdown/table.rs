@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -26,6 +26,7 @@ use super::block::{
     BlockMachine, BlockSink, LineMeta, RefDefCollectSink, run_block_machine_read_at,
     split_table_row,
 };
+use super::frontmatter::{FmValue, parse_frontmatter};
 use super::inline::{RefLinkMap, sanitize_nul_cow};
 use super::inline_fast::{
     InlineEmitSink, InlineScratch, extract_plain_text, push_normalized_code_span,
@@ -157,7 +158,69 @@ const SECTIONS_COLS: &[(&str, LogicalType)] = &[
     ("line_end", LogicalType::Int64),
     ("code_blocks", LogicalType::Int32),
     ("tables", LogicalType::Int32),
+    ("parent_slug", LogicalType::Utf8),
+    ("pre", LogicalType::Int32),
+    ("post", LogicalType::Int32),
+    ("plain_text", LogicalType::Utf8),
+    ("doc_title", LogicalType::Utf8),
+    ("tags", LogicalType::Utf8),
+    ("fm_format", LogicalType::Utf8),
+    ("fm_keys", LogicalType::Utf8),
+    ("task_open", LogicalType::Int32),
+    ("task_done", LogicalType::Int32),
+    ("link_count", LogicalType::Int32),
+    ("content_hash", LogicalType::Utf8),
 ];
+
+const COL_SEC_IDX: usize = 0;
+const COL_SEC_LEVEL: usize = 1;
+const COL_SEC_SLUG: usize = 2;
+const COL_SEC_HEADING: usize = 3;
+const COL_SEC_PATH: usize = 4;
+const COL_SEC_BODY: usize = 5;
+const COL_SEC_FRONTMATTER: usize = 6;
+const COL_SEC_BYTE_START: usize = 7;
+const COL_SEC_BYTE_END: usize = 8;
+const COL_SEC_LINE_START: usize = 9;
+const COL_SEC_LINE_END: usize = 10;
+const COL_SEC_CODE_BLOCKS: usize = 11;
+const COL_SEC_TABLES: usize = 12;
+const COL_SEC_PARENT_SLUG: usize = 13;
+const COL_SEC_PRE: usize = 14;
+const COL_SEC_POST: usize = 15;
+const COL_SEC_PLAIN_TEXT: usize = 16;
+const COL_SEC_DOC_TITLE: usize = 17;
+const COL_SEC_TAGS: usize = 18;
+const COL_SEC_FM_FORMAT: usize = 19;
+const COL_SEC_FM_KEYS: usize = 20;
+const COL_SEC_TASK_OPEN: usize = 21;
+const COL_SEC_TASK_DONE: usize = 22;
+const COL_SEC_LINK_COUNT: usize = 23;
+const COL_SEC_CONTENT_HASH: usize = 24;
+const COL_CODE_IDX: usize = 0;
+const COL_CODE_LANG: usize = 1;
+const COL_CODE_INFO: usize = 2;
+const COL_CODE_BODY: usize = 3;
+const COL_CODE_SECTION_IDX: usize = 4;
+const COL_CODE_SECTION_SLUG: usize = 5;
+const COL_CODE_PATH: usize = 6;
+const COL_CODE_BYTE_START: usize = 7;
+const COL_CODE_BYTE_END: usize = 8;
+const COL_CODE_LINE_START: usize = 9;
+const COL_CODE_LINE_END: usize = 10;
+const COL_CODE_PRE: usize = 11;
+const COL_CODE_POST: usize = 12;
+const COL_CODE_HASH: usize = 13;
+const COL_LINK_IDX: usize = 0;
+const COL_LINK_KIND: usize = 1;
+const COL_LINK_TEXT: usize = 2;
+const COL_LINK_HREF: usize = 3;
+const COL_LINK_TITLE: usize = 4;
+const COL_LINK_SECTION_IDX: usize = 5;
+const COL_LINK_SECTION_SLUG: usize = 6;
+const COL_LINK_LINE: usize = 7;
+const COL_LINK_PRE: usize = 8;
+const COL_LINK_POST: usize = 9;
 
 const CODE_COLS: &[(&str, LogicalType)] = &[
     ("block_idx", LogicalType::Int64),
@@ -171,6 +234,9 @@ const CODE_COLS: &[(&str, LogicalType)] = &[
     ("byte_end", LogicalType::Int64),
     ("line_start", LogicalType::Int64),
     ("line_end", LogicalType::Int64),
+    ("pre", LogicalType::Int32),
+    ("post", LogicalType::Int32),
+    ("content_hash", LogicalType::Utf8),
 ];
 
 const LINKS_COLS: &[(&str, LogicalType)] = &[
@@ -182,6 +248,8 @@ const LINKS_COLS: &[(&str, LogicalType)] = &[
     ("section_idx", LogicalType::Int64),
     ("section_slug", LogicalType::Utf8),
     ("line", LogicalType::Int64),
+    ("pre", LogicalType::Int32),
+    ("post", LogicalType::Int32),
 ];
 
 // ---------------------------------------------------------------------------
@@ -343,26 +411,41 @@ struct SectionMeta {
     section_idx: i64,
     level: i32,
     slug: String,
+    parent_slug: Option<String>,
     heading: String,
     heading_path: String,
     byte_start: u64,
     byte_end: u64,
+    direct_body_start: u64,
+    direct_body_end: u64,
     line_start: i64,
     line_end: i64,
     code_blocks: i32,
     tables: i32,
+    pre: i32,
+    post: i32,
+    task_open: i32,
+    task_done: i32,
+    link_count: i32,
 }
 
 struct SectionsPlan {
     items: Vec<SectionMeta>,
     frontmatter: Option<String>,
+    doc_title: String,
+    tags_json: String,
+    fm_format: Option<&'static str>,
+    fm_keys_json: String,
     max_section_bytes: Option<usize>,
     need_body: bool,
+    need_direct_body: bool,
 }
 
 struct CodePlan {
     has_preamble: bool,
     heading_paths: Vec<String>,
+    preamble_slot: Option<(i32, i32)>,
+    heading_slots: Vec<(i32, i32)>,
 }
 
 struct ParsedTableRow {
@@ -384,6 +467,8 @@ struct LinkSliceRange {
     line_start: i64,
     section_idx: Option<i64>,
     section_slug: Option<String>,
+    pre: i32,
+    post: i32,
 }
 
 struct LinksPlan {
@@ -433,6 +518,8 @@ enum MarkdownMorselKind {
         sub_line: i64,
         /// Loaded UTF-8 text of the currently chunked section.
         active_buf: Option<String>,
+        /// Cached `(plain_text, content_hash)` for the currently chunked section.
+        cached_direct: Option<(Option<String>, Option<String>)>,
     },
     Tables {
         cursor: usize,
@@ -460,12 +547,17 @@ struct ExtractedLink {
     section_idx: Option<i64>,
     section_slug: Option<String>,
     line: i64,
+    pre: i32,
+    post: i32,
 }
 
 /// Reusable worker-local scratch state for [`MarkdownMorselSource`].
 #[derive(Default)]
 pub struct MarkdownWorkerState {
     read_buf: Vec<u8>,
+    hex_buf: String,
+    plain_scratch: Option<InlineScratch>,
+    plain_buf: String,
 }
 
 impl MarkdownMorselSource {
@@ -481,12 +573,22 @@ impl MarkdownMorselSource {
         if cancel.is_cancelled() {
             return Err(md_cancelled());
         }
-        let heading_paths = build_heading_paths(&index);
-        let section_line_ends = build_section_line_ends(&index);
+        let heading_paths = matches!(opts.view, MarkdownView::Sections | MarkdownView::Code)
+            .then(|| build_heading_paths(&index))
+            .unwrap_or_default();
+        let section_line_ends = matches!(opts.view, MarkdownView::Sections)
+            .then(|| index.section_line_ends())
+            .unwrap_or_default();
         let (preamble_range, has_preamble) = detect_preamble(ra.as_ref(), &index, cancel)?;
+        let intervals = matches!(
+            opts.view,
+            MarkdownView::Sections | MarkdownView::Code | MarkdownView::Links
+        )
+        .then(|| build_nested_set_intervals(&index, has_preamble));
 
         let (full_names, full_schema, plan) = match opts.view {
             MarkdownView::Sections => {
+                let intervals = intervals.as_ref().expect("intervals built for Sections");
                 let (names, schema) = fixed_cols_schema(SECTIONS_COLS);
                 let mut items =
                     Vec::with_capacity(index.headings.len() + usize::from(has_preamble));
@@ -515,35 +617,64 @@ impl MarkdownMorselSource {
                             .count(),
                     )
                     .unwrap_or(i32::MAX);
+                    let (pre, post) = intervals.preamble.map_or((0, 0), |iv| (iv.pre, iv.post));
                     items.push(SectionMeta {
                         section_idx: 0,
                         level: 0,
                         slug: String::new(),
+                        parent_slug: None,
                         heading: String::new(),
                         heading_path: String::new(),
                         byte_start: ps,
                         byte_end: pe,
+                        direct_body_start: ps,
+                        direct_body_end: pe,
                         line_start,
                         line_end,
                         code_blocks: cb_count,
                         tables: tbl_count,
+                        pre,
+                        post,
+                        task_open: i32::try_from(index.preamble_tasks_unchecked)
+                            .unwrap_or(i32::MAX),
+                        task_done: i32::try_from(index.preamble_tasks_checked).unwrap_or(i32::MAX),
+                        link_count: i32::try_from(index.preamble_link_count).unwrap_or(i32::MAX),
                     });
                 }
                 for (hi, h) in index.headings.iter().enumerate() {
+                    let parent_slug = h
+                        .parent_idx
+                        .and_then(|pi| index.headings.get(pi))
+                        .map(|ph| ph.slug.clone());
+                    let direct_end = index
+                        .headings
+                        .get(hi + 1)
+                        .map_or(h.section_end, |nh| nh.byte_start.min(h.section_end));
+                    let iv = intervals.headings[hi];
                     items.push(SectionMeta {
                         section_idx: (hi + usize::from(has_preamble)) as i64,
                         level: i32::from(h.level),
                         slug: h.slug.clone(),
+                        parent_slug,
                         heading: h.title.clone(),
                         heading_path: heading_paths[hi].clone(),
                         byte_start: h.byte_start,
                         byte_end: h.section_end,
+                        direct_body_start: h.byte_end.min(direct_end),
+                        direct_body_end: direct_end,
                         line_start: i64::from(h.line_start),
                         line_end: i64::try_from(section_line_ends[hi]).unwrap_or(i64::MAX),
                         code_blocks: i32::try_from(h.code_block_count).unwrap_or(i32::MAX),
                         tables: i32::try_from(h.table_count).unwrap_or(i32::MAX),
+                        pre: iv.pre,
+                        post: iv.post,
+                        task_open: i32::try_from(h.task_unchecked_count).unwrap_or(i32::MAX),
+                        task_done: i32::try_from(h.task_checked_count).unwrap_or(i32::MAX),
+                        link_count: i32::try_from(h.link_count).unwrap_or(i32::MAX),
                     });
                 }
+                let fm_format = index.frontmatter.as_ref().map(|fm| fm.lang);
+                let has_override = opts.frontmatter_override.is_some();
                 let frontmatter = if let Some(ov) = opts.frontmatter_override {
                     Some(ov)
                 } else if let Some(fm) = &index.frontmatter {
@@ -559,6 +690,20 @@ impl MarkdownMorselSource {
                 } else {
                     None
                 };
+                let first_h1 = index
+                    .headings
+                    .iter()
+                    .find(|h| h.level == 1)
+                    .map(|h| h.title.as_str());
+                let (doc_title, tags_json, fm_keys_json) = extract_doc_fm_metadata(
+                    frontmatter.as_deref(),
+                    if has_override {
+                        Some("json")
+                    } else {
+                        fm_format
+                    },
+                    first_h1,
+                );
                 let max_section_bytes = opts.max_section_bytes.filter(|&b| b > 0);
                 (
                     names,
@@ -566,19 +711,33 @@ impl MarkdownMorselSource {
                     ViewPlan::Sections(SectionsPlan {
                         items,
                         frontmatter,
+                        doc_title,
+                        tags_json,
+                        fm_format,
+                        fm_keys_json,
                         max_section_bytes,
                         need_body: true, // refined after projection validation below
+                        need_direct_body: true, // refined after projection validation below
                     }),
                 )
             }
             MarkdownView::Code => {
+                let intervals = intervals.as_ref().expect("intervals built for Code");
                 let (names, schema) = fixed_cols_schema(CODE_COLS);
+                let preamble_slot = intervals.preamble.map(|iv| (iv.direct_pre, iv.direct_post));
+                let heading_slots = intervals
+                    .headings
+                    .iter()
+                    .map(|iv| (iv.direct_pre, iv.direct_post))
+                    .collect();
                 (
                     names,
                     schema,
                     ViewPlan::Code(CodePlan {
                         has_preamble,
                         heading_paths,
+                        preamble_slot,
+                        heading_slots,
                     }),
                 )
             }
@@ -586,6 +745,7 @@ impl MarkdownMorselSource {
                 build_tables_plan(ra.as_ref(), &index, &md_opts, &opts, has_preamble, cancel)?
             }
             MarkdownView::Links => {
+                let intervals = intervals.as_ref().expect("intervals built for Links");
                 let (names, schema) = fixed_cols_schema(LINKS_COLS);
                 let mut slices =
                     Vec::with_capacity(index.headings.len() + usize::from(has_preamble));
@@ -594,12 +754,17 @@ impl MarkdownMorselSource {
                         .frontmatter
                         .as_ref()
                         .map_or(1i64, |fm| i64::from(fm.line_end) + 1);
+                    let (pre, post) = intervals
+                        .preamble
+                        .map_or((0, 0), |iv| (iv.direct_pre, iv.direct_post));
                     slices.push(LinkSliceRange {
                         byte_start: ps,
                         byte_end: pe,
                         line_start,
                         section_idx: Some(0),
                         section_slug: Some(String::new()),
+                        pre,
+                        post,
                     });
                 }
                 for (hi, h) in index.headings.iter().enumerate() {
@@ -607,12 +772,15 @@ impl MarkdownMorselSource {
                         .headings
                         .get(hi + 1)
                         .map_or(index.stats.bytes, |nh| nh.byte_start);
+                    let iv = intervals.headings[hi];
                     slices.push(LinkSliceRange {
                         byte_start: h.byte_start,
                         byte_end: end,
                         line_start: i64::from(h.line_start),
                         section_idx: Some((hi + usize::from(has_preamble)) as i64),
                         section_slug: Some(h.slug.clone()),
+                        pre: iv.direct_pre,
+                        post: iv.direct_post,
                     });
                 }
                 let refs = collect_streaming_ref_defs(ra.as_ref(), &index, &md_opts, cancel)?;
@@ -643,7 +811,9 @@ impl MarkdownMorselSource {
 
         let mut plan = plan;
         if let ViewPlan::Sections(sp) = &mut plan {
-            sp.need_body = proj.contains(&5) || sp.max_section_bytes.is_some();
+            sp.need_body = proj.contains(&COL_SEC_BODY) || sp.max_section_bytes.is_some();
+            sp.need_direct_body =
+                proj.contains(&COL_SEC_PLAIN_TEXT) || proj.contains(&COL_SEC_CONTENT_HASH);
         }
 
         Ok(Self {
@@ -761,6 +931,7 @@ impl MorselSource<'static> for MarkdownMorselSource {
                     sub_byte_off: 0,
                     sub_line: 0,
                     active_buf: None,
+                    cached_direct: None,
                 }
             }
             ViewPlan::Tables(tp) => {
@@ -818,6 +989,7 @@ impl MorselSource<'static> for MarkdownMorselSource {
                     sub_byte_off,
                     sub_line,
                     active_buf,
+                    cached_direct,
                 },
             ) => {
                 if *cursor >= *end {
@@ -832,6 +1004,7 @@ impl MorselSource<'static> for MarkdownMorselSource {
                     sub_byte_off,
                     sub_line,
                     active_buf,
+                    cached_direct,
                     state,
                     out,
                     morsel.batch_seq,
@@ -921,49 +1094,113 @@ impl MarkdownMorselSource {
         sub_byte_off: &mut usize,
         sub_line: &mut i64,
         active_buf: &mut Option<String>,
+        cached_direct: &mut Option<(Option<String>, Option<String>)>,
         state: &mut MarkdownWorkerState,
         out: &mut VectorBatch<'static>,
         batch_seq: u64,
         batch_sub_seq: u32,
         cancel: &dyn CancelToken,
     ) -> Result<usize, SourceError> {
-        let mut c_sec_idx = self.projection.contains(&0).then(|| Vec::with_capacity(64));
-        let mut c_level = self.projection.contains(&1).then(|| Vec::with_capacity(64));
+        let mut c_sec_idx = self
+            .projection
+            .contains(&COL_SEC_IDX)
+            .then(|| Vec::with_capacity(64));
+        let mut c_level = self
+            .projection
+            .contains(&COL_SEC_LEVEL)
+            .then(|| Vec::with_capacity(64));
         let mut c_slug = self
             .projection
-            .contains(&2)
+            .contains(&COL_SEC_SLUG)
             .then(|| Utf8ColBuilder::with_capacity(64));
         let mut c_heading = self
             .projection
-            .contains(&3)
+            .contains(&COL_SEC_HEADING)
             .then(|| Utf8ColBuilder::with_capacity(64));
         let mut c_path = self
             .projection
-            .contains(&4)
+            .contains(&COL_SEC_PATH)
             .then(|| Utf8ColBuilder::with_capacity(64));
         let mut c_body = self
             .projection
-            .contains(&5)
+            .contains(&COL_SEC_BODY)
             .then(|| Utf8ColBuilder::with_capacity(64));
         let mut c_fm = self
             .projection
-            .contains(&6)
+            .contains(&COL_SEC_FRONTMATTER)
             .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_bstart = self.projection.contains(&7).then(|| Vec::with_capacity(64));
-        let mut c_bend = self.projection.contains(&8).then(|| Vec::with_capacity(64));
-        let mut c_lstart = self.projection.contains(&9).then(|| Vec::with_capacity(64));
+        let mut c_bstart = self
+            .projection
+            .contains(&COL_SEC_BYTE_START)
+            .then(|| Vec::with_capacity(64));
+        let mut c_bend = self
+            .projection
+            .contains(&COL_SEC_BYTE_END)
+            .then(|| Vec::with_capacity(64));
+        let mut c_lstart = self
+            .projection
+            .contains(&COL_SEC_LINE_START)
+            .then(|| Vec::with_capacity(64));
         let mut c_lend = self
             .projection
-            .contains(&10)
+            .contains(&COL_SEC_LINE_END)
             .then(|| Vec::with_capacity(64));
         let mut c_cblocks = self
             .projection
-            .contains(&11)
+            .contains(&COL_SEC_CODE_BLOCKS)
             .then(|| Vec::with_capacity(64));
         let mut c_tables = self
             .projection
-            .contains(&12)
+            .contains(&COL_SEC_TABLES)
             .then(|| Vec::with_capacity(64));
+        let mut c_parent_slug = self
+            .projection
+            .contains(&COL_SEC_PARENT_SLUG)
+            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut c_pre = self
+            .projection
+            .contains(&COL_SEC_PRE)
+            .then(|| Vec::with_capacity(64));
+        let mut c_post = self
+            .projection
+            .contains(&COL_SEC_POST)
+            .then(|| Vec::with_capacity(64));
+        let mut c_plain = self
+            .projection
+            .contains(&COL_SEC_PLAIN_TEXT)
+            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut c_doc_title = self
+            .projection
+            .contains(&COL_SEC_DOC_TITLE)
+            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut c_tags = self
+            .projection
+            .contains(&COL_SEC_TAGS)
+            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut c_fm_fmt = self
+            .projection
+            .contains(&COL_SEC_FM_FORMAT)
+            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut c_fm_keys = self
+            .projection
+            .contains(&COL_SEC_FM_KEYS)
+            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut c_task_open = self
+            .projection
+            .contains(&COL_SEC_TASK_OPEN)
+            .then(|| Vec::with_capacity(64));
+        let mut c_task_done = self
+            .projection
+            .contains(&COL_SEC_TASK_DONE)
+            .then(|| Vec::with_capacity(64));
+        let mut c_link_cnt = self
+            .projection
+            .contains(&COL_SEC_LINK_COUNT)
+            .then(|| Vec::with_capacity(64));
+        let mut c_hash = self
+            .projection
+            .contains(&COL_SEC_CONTENT_HASH)
+            .then(|| Utf8ColBuilder::with_capacity(64));
 
         let mut nrows = 0usize;
         while *cursor < end && nrows < BATCH_SIZE {
@@ -1083,8 +1320,105 @@ impl MarkdownMorselSource {
             if let Some(v) = &mut c_tables {
                 v.push(item.tables);
             }
+            if let Some(b) = &mut c_parent_slug {
+                b.push_opt_str(item.parent_slug.as_deref())?;
+            }
+            if let Some(v) = &mut c_pre {
+                v.push(item.pre);
+            }
+            if let Some(v) = &mut c_post {
+                v.push(item.post);
+            }
+            if sp.need_direct_body {
+                if let Some((p_opt, h_opt)) = cached_direct.as_ref() {
+                    if let Some(b) = &mut c_plain {
+                        b.push_str(p_opt.as_deref().unwrap_or(""))?;
+                    }
+                    if let Some(b) = &mut c_hash {
+                        b.push_str(h_opt.as_deref().unwrap_or(""))?;
+                    }
+                } else {
+                    let slice_cand = active_buf
+                        .as_deref()
+                        .map(|full| (full, item.byte_start, item.byte_end))
+                        .or_else(|| {
+                            row_body
+                                .as_deref()
+                                .map(|rb| (rb, row_bstart as u64, row_bend as u64))
+                        });
+                    let borrowed_direct = slice_cand.and_then(|(src, s_start, s_end)| {
+                        if item.direct_body_start >= s_start
+                            && item.direct_body_end <= s_end
+                            && (src.len() as u64) == (s_end - s_start)
+                        {
+                            let rel_s = (item.direct_body_start - s_start) as usize;
+                            let rel_e = (item.direct_body_end - s_start) as usize;
+                            if rel_e <= src.len()
+                                && src.is_char_boundary(rel_s)
+                                && src.is_char_boundary(rel_e)
+                            {
+                                return Some(&src[rel_s..rel_e]);
+                            }
+                        }
+                        None
+                    });
+                    let direct_str: Cow<'_, str> = match borrowed_direct {
+                        Some(slice) => Cow::Borrowed(slice),
+                        None => {
+                            let raw_direct = read_range_into(
+                                self.ra.as_ref(),
+                                item.direct_body_start,
+                                item.direct_body_end,
+                                &mut state.read_buf,
+                            )?;
+                            core::str::from_utf8(raw_direct)
+                                .map_or_else(|_| String::from_utf8_lossy(raw_direct), Cow::Borrowed)
+                        }
+                    };
+                    if let Some(b) = &mut c_plain {
+                        state.plain_buf.clear();
+                        let sc = state.plain_scratch.get_or_insert_with(InlineScratch::new);
+                        extract_plain_text(sc, &direct_str, None, None, &mut state.plain_buf);
+                        b.push_str(state.plain_buf.trim())?;
+                    }
+                    if let Some(b) = &mut c_hash {
+                        let norm = normalize_direct_body(&direct_str);
+                        write_sha256_hex(norm.as_bytes(), &mut state.hex_buf);
+                        b.push_str(&state.hex_buf)?;
+                    }
+                    if !advance_item {
+                        let plain_val = c_plain
+                            .is_some()
+                            .then(|| String::from(state.plain_buf.trim()));
+                        let hash_val = c_hash.is_some().then(|| state.hex_buf.clone());
+                        *cached_direct = Some((plain_val, hash_val));
+                    }
+                }
+            }
+            if let Some(b) = &mut c_doc_title {
+                b.push_str(&sp.doc_title)?;
+            }
+            if let Some(b) = &mut c_tags {
+                b.push_str(&sp.tags_json)?;
+            }
+            if let Some(b) = &mut c_fm_fmt {
+                b.push_opt_str(sp.fm_format)?;
+            }
+            if let Some(b) = &mut c_fm_keys {
+                b.push_str(&sp.fm_keys_json)?;
+            }
+            if let Some(v) = &mut c_task_open {
+                v.push(item.task_open);
+            }
+            if let Some(v) = &mut c_task_done {
+                v.push(item.task_done);
+            }
+            if let Some(v) = &mut c_link_cnt {
+                v.push(item.link_count);
+            }
             nrows += 1;
             if advance_item {
+                *cached_direct = None;
                 *cursor += 1;
             }
         }
@@ -1093,7 +1427,7 @@ impl MarkdownMorselSource {
             return Ok(0);
         }
 
-        let mut built: [Option<ColumnVector<'static>>; 13] = [
+        let mut built: [Option<ColumnVector<'static>>; 25] = [
             c_sec_idx.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
             c_level.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
             c_slug.map(Utf8ColBuilder::finish),
@@ -1107,6 +1441,18 @@ impl MarkdownMorselSource {
             c_lend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
             c_cblocks.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
             c_tables.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_parent_slug.map(Utf8ColBuilder::finish),
+            c_pre.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_post.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_plain.map(Utf8ColBuilder::finish),
+            c_doc_title.map(Utf8ColBuilder::finish),
+            c_tags.map(Utf8ColBuilder::finish),
+            c_fm_fmt.map(Utf8ColBuilder::finish),
+            c_fm_keys.map(Utf8ColBuilder::finish),
+            c_task_open.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_task_done.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_link_cnt.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_hash.map(Utf8ColBuilder::finish),
         ];
         let columns = take_projected_columns(&mut built, &self.projection);
         set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
@@ -1131,48 +1477,61 @@ impl MarkdownMorselSource {
         }
         let mut c_idx = self
             .projection
-            .contains(&0)
+            .contains(&COL_CODE_IDX)
             .then(|| Vec::with_capacity(nrows));
         let mut c_lang = self
             .projection
-            .contains(&1)
+            .contains(&COL_CODE_LANG)
             .then(|| Utf8ColBuilder::with_capacity(nrows));
         let mut c_info = self
             .projection
-            .contains(&2)
+            .contains(&COL_CODE_INFO)
             .then(|| Utf8ColBuilder::with_capacity(nrows));
         let mut c_body = self
             .projection
-            .contains(&3)
+            .contains(&COL_CODE_BODY)
             .then(|| Utf8ColBuilder::with_capacity(nrows));
         let mut c_sidx = self
             .projection
-            .contains(&4)
+            .contains(&COL_CODE_SECTION_IDX)
             .then(|| OptI64ColBuilder::with_capacity(nrows));
         let mut c_sslug = self
             .projection
-            .contains(&5)
+            .contains(&COL_CODE_SECTION_SLUG)
             .then(|| Utf8ColBuilder::with_capacity(nrows));
         let mut c_hpath = self
             .projection
-            .contains(&6)
+            .contains(&COL_CODE_PATH)
             .then(|| Utf8ColBuilder::with_capacity(nrows));
         let mut c_bstart = self
             .projection
-            .contains(&7)
+            .contains(&COL_CODE_BYTE_START)
             .then(|| Vec::with_capacity(nrows));
         let mut c_bend = self
             .projection
-            .contains(&8)
+            .contains(&COL_CODE_BYTE_END)
             .then(|| Vec::with_capacity(nrows));
         let mut c_lstart = self
             .projection
-            .contains(&9)
+            .contains(&COL_CODE_LINE_START)
             .then(|| Vec::with_capacity(nrows));
         let mut c_lend = self
             .projection
-            .contains(&10)
+            .contains(&COL_CODE_LINE_END)
             .then(|| Vec::with_capacity(nrows));
+        let mut c_pre = self
+            .projection
+            .contains(&COL_CODE_PRE)
+            .then(|| Vec::with_capacity(nrows));
+        let mut c_post = self
+            .projection
+            .contains(&COL_CODE_POST)
+            .then(|| Vec::with_capacity(nrows));
+        let mut c_hash = self
+            .projection
+            .contains(&COL_CODE_HASH)
+            .then(|| Utf8ColBuilder::with_capacity(nrows));
+        let need_code_body = c_body.is_some() || c_hash.is_some();
 
         for i in start..end {
             if ((i - start) & 63) == 0 && cancel.is_cancelled() {
@@ -1188,7 +1547,7 @@ impl MarkdownMorselSource {
             if let Some(b) = &mut c_info {
                 b.push_str(&cb.info)?;
             }
-            if let Some(b) = &mut c_body {
+            if need_code_body {
                 let raw = read_range_into(
                     self.ra.as_ref(),
                     cb.body_start,
@@ -1222,7 +1581,13 @@ impl MarkdownMorselSource {
                     raw_cow
                 };
                 let sanitized = sanitize_nul_cow(body);
-                b.push_str(&sanitized)?;
+                if let Some(b) = &mut c_body {
+                    b.push_str(&sanitized)?;
+                }
+                if let Some(b) = &mut c_hash {
+                    write_sha256_hex(sanitized.as_bytes(), &mut state.hex_buf);
+                    b.push_str(&state.hex_buf)?;
+                }
             }
             let sec_meta = match cb.section_idx {
                 Some(si) => self.index.headings.get(si).map(|h| {
@@ -1256,9 +1621,19 @@ impl MarkdownMorselSource {
             if let Some(v) = &mut c_lend {
                 v.push(i64::from(cb.line_end));
             }
+            let (pre, post) = match cb.section_idx {
+                Some(si) => cp.heading_slots.get(si).copied().unwrap_or((0, 0)),
+                None => cp.preamble_slot.unwrap_or((0, 0)),
+            };
+            if let Some(v) = &mut c_pre {
+                v.push(pre);
+            }
+            if let Some(v) = &mut c_post {
+                v.push(post);
+            }
         }
 
-        let mut built: [Option<ColumnVector<'static>>; 11] = [
+        let mut built: [Option<ColumnVector<'static>>; 14] = [
             c_idx.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
             c_lang.map(Utf8ColBuilder::finish),
             c_info.map(Utf8ColBuilder::finish),
@@ -1270,6 +1645,9 @@ impl MarkdownMorselSource {
             c_bend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
             c_lstart.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
             c_lend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
+            c_pre.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_post.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_hash.map(Utf8ColBuilder::finish),
         ];
         let columns = take_projected_columns(&mut built, &self.projection);
         set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
@@ -1381,35 +1759,43 @@ impl MarkdownMorselSource {
 
         let mut c_idx = self
             .projection
-            .contains(&0)
+            .contains(&COL_LINK_IDX)
             .then(|| Vec::with_capacity(take));
         let mut c_kind = self
             .projection
-            .contains(&1)
+            .contains(&COL_LINK_KIND)
             .then(|| Utf8ColBuilder::with_capacity(take));
         let mut c_text = self
             .projection
-            .contains(&2)
+            .contains(&COL_LINK_TEXT)
             .then(|| Utf8ColBuilder::with_capacity(take));
         let mut c_href = self
             .projection
-            .contains(&3)
+            .contains(&COL_LINK_HREF)
             .then(|| Utf8ColBuilder::with_capacity(take));
         let mut c_title = self
             .projection
-            .contains(&4)
+            .contains(&COL_LINK_TITLE)
             .then(|| Utf8ColBuilder::with_capacity(take));
         let mut c_sidx = self
             .projection
-            .contains(&5)
+            .contains(&COL_LINK_SECTION_IDX)
             .then(|| OptI64ColBuilder::with_capacity(take));
         let mut c_sslug = self
             .projection
-            .contains(&6)
+            .contains(&COL_LINK_SECTION_SLUG)
             .then(|| Utf8ColBuilder::with_capacity(take));
         let mut c_line = self
             .projection
-            .contains(&7)
+            .contains(&COL_LINK_LINE)
+            .then(|| Vec::with_capacity(take));
+        let mut c_pre = self
+            .projection
+            .contains(&COL_LINK_PRE)
+            .then(|| Vec::with_capacity(take));
+        let mut c_post = self
+            .projection
+            .contains(&COL_LINK_POST)
             .then(|| Vec::with_capacity(take));
 
         for l in chunk {
@@ -1437,9 +1823,15 @@ impl MarkdownMorselSource {
             if let Some(v) = &mut c_line {
                 v.push(l.line);
             }
+            if let Some(v) = &mut c_pre {
+                v.push(l.pre);
+            }
+            if let Some(v) = &mut c_post {
+                v.push(l.post);
+            }
         }
 
-        let mut built: [Option<ColumnVector<'static>>; 8] = [
+        let mut built: [Option<ColumnVector<'static>>; 10] = [
             c_idx.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
             c_kind.map(Utf8ColBuilder::finish),
             c_text.map(Utf8ColBuilder::finish),
@@ -1448,6 +1840,8 @@ impl MarkdownMorselSource {
             c_sidx.map(OptI64ColBuilder::finish),
             c_sslug.map(Utf8ColBuilder::finish),
             c_line.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
+            c_pre.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
+            c_post.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
         ];
         let columns = take_projected_columns(&mut built, &self.projection);
         set_batch(out, columns, take, batch_seq, batch_sub_seq);
@@ -1579,31 +1973,192 @@ fn build_heading_paths(index: &MarkdownIndex) -> Vec<String> {
     paths
 }
 
-fn build_section_line_ends(index: &MarkdownIndex) -> Vec<u64> {
+#[derive(Clone, Copy)]
+struct NestedInterval {
+    pre: i32,
+    direct_pre: i32,
+    direct_post: i32,
+    post: i32,
+}
+
+struct NestedSetIntervals {
+    preamble: Option<NestedInterval>,
+    headings: Vec<NestedInterval>,
+}
+
+/// Assigns per-document DFS Nested-Set `(pre, post)` intervals with a reserved inner leaf slot
+/// `(direct_pre, direct_post)` for every section's direct code blocks and links so
+/// `under(c.pre, c.post, s.pre, s.post)` holds strictly (`anc_pre < pre && post < anc_post`)
+/// for direct items and all descendants alike.
+fn build_nested_set_intervals(index: &MarkdownIndex, has_preamble: bool) -> NestedSetIntervals {
+    let mut timer: i32 = 1;
+    let alloc_node_open = |t: &mut i32| -> (i32, i32, i32) {
+        let pre = *t;
+        *t = t.saturating_add(1);
+        let direct_pre = *t;
+        *t = t.saturating_add(1);
+        let direct_post = *t;
+        *t = t.saturating_add(1);
+        (pre, direct_pre, direct_post)
+    };
+    let alloc_node_close = |t: &mut i32| -> i32 {
+        let post = *t;
+        *t = t.saturating_add(1);
+        post
+    };
+
+    let preamble = has_preamble.then(|| {
+        let (pre, direct_pre, direct_post) = alloc_node_open(&mut timer);
+        let post = alloc_node_close(&mut timer);
+        NestedInterval {
+            pre,
+            direct_pre,
+            direct_post,
+            post,
+        }
+    });
+
     let n = index.headings.len();
-    let mut line_ends = vec![index.stats.lines; n];
+    let mut headings = vec![
+        NestedInterval {
+            pre: 0,
+            direct_pre: 0,
+            direct_post: 0,
+            post: 0,
+        };
+        n
+    ];
     let mut stack: Vec<usize> = Vec::with_capacity(6);
     for (i, h) in index.headings.iter().enumerate() {
         while let Some(&top) = stack.last() {
             if index.headings[top].level >= h.level {
                 stack.pop();
-                let end_l = u64::from(h.line_start)
-                    .saturating_sub(1)
-                    .max(u64::from(index.headings[top].line_end));
-                line_ends[top] = end_l;
+                headings[top].post = alloc_node_close(&mut timer);
             } else {
                 break;
             }
         }
+        let (pre, direct_pre, direct_post) = alloc_node_open(&mut timer);
+        headings[i] = NestedInterval {
+            pre,
+            direct_pre,
+            direct_post,
+            post: 0,
+        };
         stack.push(i);
     }
-    for top in stack {
-        line_ends[top] = index
-            .stats
-            .lines
-            .max(u64::from(index.headings[top].line_end));
+    while let Some(top) = stack.pop() {
+        headings[top].post = alloc_node_close(&mut timer);
     }
-    line_ends
+    NestedSetIntervals { preamble, headings }
+}
+
+fn write_sha256_hex(bytes: &[u8], out: &mut String) {
+    let digest = crate::io::checksum::sha256(bytes);
+    out.clear();
+    crate::model::write::encode_hex_lower(&digest, out);
+}
+
+fn normalize_direct_body(raw: &str) -> Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let Some(first_cr) = memchr::memchr(b'\r', bytes) else {
+        return Cow::Borrowed(raw.trim_end());
+    };
+    let mut out = String::with_capacity(raw.len());
+    out.push_str(&raw[..first_cr]);
+    let mut i = first_cr;
+    loop {
+        out.push('\n');
+        i += if bytes.get(i + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        };
+        match memchr::memchr(b'\r', &bytes[i..]) {
+            Some(rel) => {
+                out.push_str(&raw[i..i + rel]);
+                i += rel;
+            }
+            None => {
+                out.push_str(&raw[i..]);
+                break;
+            }
+        }
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    Cow::Owned(out)
+}
+
+fn format_json_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        crate::model::write::write_json_escaped_str_sink(item.as_bytes(), false, &mut out);
+    }
+    out.push(']');
+    out
+}
+
+fn push_unique_tag(tags: &mut Vec<String>, seen_tags: &mut BTreeSet<String>, raw: &str) {
+    let t = raw.trim();
+    if t.is_empty() || seen_tags.contains(t) {
+        return;
+    }
+    let owned = String::from(t);
+    seen_tags.insert(owned.clone());
+    tags.push(owned);
+}
+
+/// Extracts `(doc_title, tags_json, fm_keys_json)` without importing sibling format parsers
+/// (YAML/TOML/JSON) so `formats::markdown` stays strictly DAG-clean.
+fn extract_doc_fm_metadata(
+    fm_text: Option<&str>,
+    fm_format: Option<&'static str>,
+    first_h1: Option<&str>,
+) -> (String, String, String) {
+    let mut title: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut seen_tags: BTreeSet<String> = BTreeSet::new();
+    let mut keys: Vec<String> = Vec::new();
+
+    if let Some(text) = fm_text {
+        for entry in parse_frontmatter(text, fm_format) {
+            keys.push(entry.key.clone());
+            if entry.key.eq_ignore_ascii_case("title") && title.is_none() {
+                if let FmValue::Scalar { text: t, .. } = entry.value
+                    && !t.is_empty()
+                {
+                    title = Some(t);
+                }
+            } else if entry.key.eq_ignore_ascii_case("tags") {
+                match entry.value {
+                    FmValue::List(items) => {
+                        for item in items {
+                            push_unique_tag(&mut tags, &mut seen_tags, &item);
+                        }
+                    }
+                    FmValue::Scalar { text: t, .. } => {
+                        push_unique_tag(&mut tags, &mut seen_tags, &t);
+                    }
+                    FmValue::Map(_) => {}
+                }
+            }
+        }
+    }
+
+    keys.sort();
+    let doc_title = title
+        .filter(|t| !t.is_empty())
+        .or_else(|| first_h1.map(String::from))
+        .unwrap_or_default();
+    (
+        doc_title,
+        format_json_str_array(&tags),
+        format_json_str_array(&keys),
+    )
 }
 
 /// Returns `3` when `ra` starts with a UTF-8 BOM (`\xEF\xBB\xBF`), else `0`.
@@ -2453,6 +3008,8 @@ fn extract_links_in_slice(
                 section_idx: self.sl.section_idx,
                 section_slug: self.sl.section_slug.clone(),
                 line: self.cur_line,
+                pre: self.sl.pre,
+                post: self.sl.post,
             });
             self.active_link_out_idx = Some(out_idx);
         }
@@ -2474,6 +3031,8 @@ fn extract_links_in_slice(
                 section_idx: self.sl.section_idx,
                 section_slug: self.sl.section_slug.clone(),
                 line: self.cur_line,
+                pre: self.sl.pre,
+                post: self.sl.post,
             });
         }
         fn on_footnote_ref(&mut self, label: &'b str, _: &str) {
@@ -2660,4 +3219,163 @@ fn extract_links_in_slice(
     sink.flush_pending_para().map_err(SourceError::from)?;
     *ref_expand_remaining = ref_expand_remaining.saturating_sub(sink.scratch.ref_expand_used());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt};
+
+    #[test]
+    fn extract_doc_fm_metadata_dedups_large_tag_list() {
+        let mut yaml = String::from("title: Doc\ntags:\n");
+        let mut expected = Vec::new();
+        for i in 0..256 {
+            let tag = format!("tag-{i}");
+            yaml.push_str("  - ");
+            yaml.push_str(&tag);
+            yaml.push('\n');
+            if i % 2 == 0 {
+                yaml.push_str("  - ");
+                yaml.push_str(&tag);
+                yaml.push('\n');
+            }
+            expected.push(tag);
+        }
+        yaml.push_str("  -   \n");
+        yaml.push_str("Tags:\n  - tag-0\n  - extra\n");
+        expected.push(String::from("extra"));
+
+        let (title, tags_json, keys_json) =
+            extract_doc_fm_metadata(Some(&yaml), Some("yaml"), None);
+        assert_eq!(title, "Doc");
+        assert_eq!(tags_json, format_json_str_array(&expected));
+        assert_eq!(keys_json, r#"["Tags","tags","title"]"#);
+    }
+
+    #[test]
+    fn normalize_direct_body_handles_mixed_cr_and_utf8() {
+        let raw = "café\r\nline2\rline3\r\n\r";
+        assert_eq!(normalize_direct_body(raw).as_ref(), "café\nline2\nline3");
+        let lf = "no cr here  \n";
+        assert!(matches!(
+            normalize_direct_body(lf),
+            Cow::Borrowed("no cr here")
+        ));
+    }
+
+    #[test]
+    fn table_and_links_views_open_and_read_cleanly() {
+        let doc = b"# Intro\n\nSee [home](https://example.com).\n\n| a | b |\n|---|---|\n| 1 | x |\n| 2 | y |\n";
+        let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(doc.to_vec()));
+        let md_opts = MarkdownOptions::default();
+
+        let tbl_res = read_markdown_table_batches(
+            Arc::clone(&ra),
+            &md_opts,
+            &MarkdownTableOptions {
+                view: MarkdownView::Tables,
+                ..MarkdownTableOptions::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(tbl_res.names, vec!["a", "b"]);
+        assert_eq!(tbl_res.batches.iter().map(|b| b.len()).sum::<usize>(), 2);
+
+        let link_res = read_markdown_table_batches(
+            ra,
+            &md_opts,
+            &MarkdownTableOptions {
+                view: MarkdownView::Links,
+                ..MarkdownTableOptions::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(link_res.batches.iter().map(|b| b.len()).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn reused_worker_state_does_not_leak_cached_direct_across_sources() {
+        fn first_row_str(batch: &VectorBatch<'static>, col_idx: usize) -> String {
+            let ColumnData::StringView { views, buffers } = &batch.columns[col_idx].data else {
+                panic!("expected StringView column at index {col_idx}");
+            };
+            String::from_utf8(views[0].as_bytes(buffers.as_slice()).to_vec()).unwrap()
+        }
+
+        let md_opts = MarkdownOptions::default();
+        let proj = vec![COL_SEC_PLAIN_TEXT, COL_SEC_CONTENT_HASH];
+        let opts = MarkdownTableOptions {
+            view: MarkdownView::Sections,
+            max_section_bytes: Some(1),
+            ..MarkdownTableOptions::default()
+        };
+
+        let mut doc1 = String::from("# First\n\n");
+        doc1.push_str(&"a".repeat(BATCH_SIZE + 64));
+        doc1.push('\n');
+        let mut doc2 = String::from("# Second\n\n");
+        doc2.push_str(&"b".repeat(BATCH_SIZE + 64));
+        doc2.push('\n');
+
+        let src1 = MarkdownMorselSource::open_read_at(
+            Arc::new(OwnedReadAt::from_vec(doc1.into_bytes())),
+            &md_opts,
+            opts.clone(),
+            Some(proj.clone()),
+            &NeverCancel,
+        )
+        .unwrap();
+        let src2 = MarkdownMorselSource::open_read_at(
+            Arc::new(OwnedReadAt::from_vec(doc2.into_bytes())),
+            &md_opts,
+            opts,
+            Some(proj),
+            &NeverCancel,
+        )
+        .unwrap();
+
+        let mut state = src1.new_worker_state();
+        let mut morsel1 = src1.claim_morsel().unwrap();
+        let mut out1 = VectorBatch::dense(Vec::new(), 0, 0);
+        assert!(
+            src1.next_batch(&mut morsel1, &mut state, &mut out1, &NeverCancel)
+                .unwrap()
+        );
+        assert_eq!(out1.len(), BATCH_SIZE);
+        match &morsel1.kind {
+            MarkdownMorselKind::Sections {
+                active_buf,
+                cached_direct,
+                ..
+            } => {
+                assert!(active_buf.is_some(), "source 1 should stop mid-section");
+                assert!(
+                    cached_direct.is_some(),
+                    "source 1 morsel should hold cached_direct mid-section"
+                );
+            }
+            _ => panic!("expected Sections morsel"),
+        }
+        let plain1 = first_row_str(&out1, 0);
+        let hash1 = first_row_str(&out1, 1);
+
+        // Abandon morsel1 mid-split-section and reuse `state` on a distinct source.
+        let mut morsel2 = src2.claim_morsel().unwrap();
+        let mut out2 = VectorBatch::dense(Vec::new(), 0, 0);
+        assert!(
+            src2.next_batch(&mut morsel2, &mut state, &mut out2, &NeverCancel)
+                .unwrap()
+        );
+        let plain2 = first_row_str(&out2, 0);
+        let hash2 = first_row_str(&out2, 1);
+
+        assert_ne!(plain1, plain2);
+        assert_ne!(hash1, hash2);
+        assert!(plain2.contains('b') && !plain2.contains('a'));
+    }
 }

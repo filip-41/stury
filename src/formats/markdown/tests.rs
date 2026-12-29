@@ -1323,7 +1323,7 @@ See https://example.org and ![logo](logo.png \"Logo\").
         &NeverCancel,
     )
     .unwrap();
-    assert_eq!(sec.names.len(), 13);
+    assert_eq!(sec.names.len(), 25);
     assert_eq!(sec.batches.len(), 1);
     assert_eq!(sec.batches[0].len(), 3);
     assert_eq!(
@@ -1357,7 +1357,7 @@ See https://example.org and ![logo](logo.png \"Logo\").
         &NeverCancel,
     )
     .unwrap();
-    assert_eq!(empty_sec.names.len(), 13);
+    assert_eq!(empty_sec.names.len(), 25);
     assert!(empty_sec.batches.is_empty());
 
     // Projection pushdown on Sections.
@@ -1468,7 +1468,7 @@ See https://example.org and ![logo](logo.png \"Logo\").
         &NeverCancel,
     )
     .unwrap();
-    assert_eq!(code.names.len(), 11);
+    assert_eq!(code.names.len(), 14);
     assert_eq!(code.batches[0].len(), 1);
     assert_eq!(
         code.batches[0].columns[1].slice_row_typed_scalar(0),
@@ -1495,7 +1495,7 @@ See https://example.org and ![logo](logo.png \"Logo\").
         &NeverCancel,
     )
     .unwrap();
-    assert_eq!(links.names.len(), 8);
+    assert_eq!(links.names.len(), 10);
     assert_eq!(links.batches[0].len(), 3);
     assert_eq!(
         links.batches[0].columns[1].slice_row_typed_scalar(0),

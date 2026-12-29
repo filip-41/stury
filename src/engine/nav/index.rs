@@ -623,6 +623,49 @@ pub(crate) fn collect_descendant_text(tape: &TreeTape<'_>, container_idx: u32, o
     }
 }
 
+/// Appends descendant [`NodeKind::Text`] payloads under `container_idx`, skipping nested
+/// `<section>` child subtrees so section queries match only direct content.
+pub(crate) fn collect_direct_text_skip_sections(
+    tape: &TreeTape<'_>,
+    container_idx: u32,
+    out: &mut String,
+) {
+    let (nodes, i) = (tape.nodes(), container_idx as usize);
+    let Some(&n) = nodes.get(i) else {
+        return;
+    };
+    let end = tape.next_sibling(i).min(nodes.len());
+    let mut cur = if n.kind() == Some(NodeKind::Element) {
+        tape.first_content(container_idx)
+    } else {
+        i + 1
+    };
+    while cur < end {
+        let node = nodes[cur];
+        match node.kind() {
+            Some(NodeKind::Text) => {
+                if let Some(raw) = tape.raw_bytes(node) {
+                    out.push_str(&String::from_utf8_lossy(raw));
+                }
+                cur += 1;
+            }
+            Some(NodeKind::Element) => {
+                if TapeElementView::new(tape, cur as u32)
+                    .local_name()
+                    .eq_ignore_ascii_case(b"section")
+                {
+                    cur = tape.next_sibling(cur).max(cur + 1).min(end);
+                } else {
+                    cur = tape.first_content(cur as u32).max(cur + 1).min(end);
+                }
+            }
+            _ => {
+                cur += 1;
+            }
+        }
+    }
+}
+
 /// Decodes a [`NodeKind::String`] node into a `Cow<str>` (zero-copy when unescaped UTF-8).
 #[inline]
 #[must_use]

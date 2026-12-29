@@ -214,6 +214,31 @@ pub(crate) fn write_nav_result(
         }
     };
     let is_tree = matches!(sink, SqValueSink::Tree { .. });
+    #[cfg(feature = "fmt-markdown")]
+    if let SqValueSink::Tree {
+        writer,
+        redact_ptrs,
+    } = sink
+        && writer.format() == FormatId::Markdown
+        && res.display_suffix == DisplaySuffix::Default
+        && redact_ptrs.is_empty()
+        && !opts.raw_output
+        && !handles.is_empty()
+    {
+        let md_opts = stury::formats::markdown::MarkdownWriteOptions {
+            base: opts.clone(),
+            ..Default::default()
+        };
+        let (rep, matches_written) = stury::formats::markdown::write_markdown_matches_counted(
+            tape, handles, None, &md_opts, out,
+        )?;
+        out.maybe_flush()?;
+        let emitted = rep.bytes_written > 0 && matches_written > 0;
+        return Ok((
+            if emitted { matches_written as u64 } else { 0 },
+            emitted.then_some(true),
+        ));
+    }
     let emit_line = |text: &str, out: &mut OutWriter, em: &mut u64, tr: &mut Option<bool>| {
         out.write_all(text.as_bytes())?;
         out.write_all(b"\n")?;
@@ -770,5 +795,77 @@ impl BatchSink for CliBatchSink {
             Self::RawTsv { out, .. } => out,
         };
         Ok(out.flush_final().map_err(WriteError::Io)?)
+    }
+}
+
+#[cfg(all(test, feature = "fmt-markdown"))]
+mod tests {
+    use super::*;
+    use stury::engine::nav::NavResult;
+    use stury::formats::markdown::parse_markdown;
+
+    #[test]
+    fn write_nav_result_markdown_truthiness_and_match_count() {
+        let (tape, _) = parse_markdown(b"# Title\n\nPara 1.\n\nPara 2.\n").unwrap();
+        let make_sink = || SqValueSink::Tree {
+            writer: Box::new(
+                stury::formats::markdown::MarkdownWriter::new(Default::default()).unwrap(),
+            ),
+            redact_ptrs: Vec::new(),
+        };
+        let opts = WriteOptions::default();
+        let mut out = OutWriter::sink();
+        let mut sink = make_sink();
+
+        // Non-matching out-of-bounds handle emits 0 bytes and returns `None` (never `Some(false)`).
+        let empty = NavResult {
+            value: NavValue::NodeSet(vec![u32::MAX]),
+            display_suffix: DisplaySuffix::Default,
+            normalized_paths: Vec::new(),
+        };
+        let (em0, tr0) = write_nav_result(
+            &empty,
+            &tape,
+            FormatId::Markdown,
+            &opts,
+            &mut sink,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(em0, 0);
+        assert_eq!(tr0, None);
+
+        // Two distinct paragraph/heading nodes return count 2 and `Some(true)`.
+        let handles: Vec<u32> = tape
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                (n.kind() == Some(NodeKind::Element)
+                    && tape
+                        .nodes()
+                        .get(i + 1)
+                        .and_then(|&t| tape.raw_bytes(t))
+                        .is_some_and(|b| b == b"p"))
+                .then_some(i as u32)
+            })
+            .collect();
+        assert_eq!(handles.len(), 2);
+        let nonempty = NavResult {
+            value: NavValue::NodeSet(handles),
+            display_suffix: DisplaySuffix::Default,
+            normalized_paths: Vec::new(),
+        };
+        let (em2, tr2) = write_nav_result(
+            &nonempty,
+            &tape,
+            FormatId::Markdown,
+            &opts,
+            &mut sink,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(em2, 2);
+        assert_eq!(tr2, Some(true));
     }
 }

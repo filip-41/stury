@@ -996,14 +996,18 @@ impl SidxReader {
         let weights: Vec<f64> = (0..fcu)
             .map(|fi| Bm25fParams::fin_or(&opts.field_weights, fi, 1.0).max(0.0))
             .collect();
+        let bs: Vec<f64> = (0..fcu)
+            .map(|fi| Bm25fParams::fin_or(&opts.field_b, fi, bp.b).clamp(0.0, 1.0))
+            .collect();
         let avg_fls: Vec<f64> = (0..fcu)
             .map(|fi| Ok(f64::from(le_u32(&p, 4 + fi * 4)?) / 16.0))
             .collect::<SidxRes<_>>()?;
         let dcu = dc as usize;
         let field_eff = |fi: usize, d: u32, tf: u32| {
-            bp.field_eff(
+            Bm25fParams::field_eff(
                 tf,
                 weights[fi],
+                bs[fi],
                 dec_dl(norms[fi * dcu + d as usize]).max(0.0),
                 avg_fls[fi],
             )
@@ -1893,6 +1897,9 @@ pub struct SearchOptions {
     pub b: f64,
     /// Optional per-field BM25F weights overriding the index's configured `col_weights`.
     pub field_weights: Vec<f64>,
+    /// Optional per-field BM25F length-normalization parameters (`b_f` in `[0, 1]`).
+    /// When empty or missing at index `f`, falls back to [`Self::b`].
+    pub field_b: Vec<f64>,
     /// When `true`, every query token must appear in at least one indexed field (AND semantics).
     pub require_all_terms: bool,
 }
@@ -1903,6 +1910,7 @@ impl Default for SearchOptions {
             k1: 1.2,
             b: 0.75,
             field_weights: Vec::new(),
+            field_b: Vec::new(),
             require_all_terms: false,
         }
     }
@@ -1950,12 +1958,12 @@ impl Bm25fParams {
         libm::log(1.0 + ((n - df_c + 0.5) / (df_c + 0.5)).max(0.0))
     }
     #[inline]
-    fn field_eff(self, tf: u32, w: f64, dl: f64, avg: f64) -> f64 {
+    fn field_eff(tf: u32, w: f64, b_f: f64, dl: f64, avg: f64) -> f64 {
         if tf == 0 || w == 0.0 {
             return 0.0;
         }
         let ratio = if avg > 0.0 { dl / avg } else { 1.0 };
-        w * f64::from(tf) / ((1.0 - self.b) + self.b * ratio).max(1e-9)
+        w * f64::from(tf) / ((1.0 - b_f) + b_f * ratio).max(1e-9)
     }
     #[inline]
     fn sat(self, idf: f64, eff: f64) -> f64 {
@@ -2038,9 +2046,10 @@ pub(crate) fn bm25f_merge_hits<K: Ord>(
                 continue;
             }
             let w = Bm25fParams::fin_or(&opts.field_weights, fi, 1.0).max(0.0);
+            let b_f = Bm25fParams::fin_or(&opts.field_b, fi, bp.b).clamp(0.0, 1.0);
             let dl = Bm25fParams::fin_or(&doc.field_lens, fi, 0.0).max(0.0);
             let avg = Bm25fParams::fin_or(avg_field_lens, fi, 0.0);
-            eff[ti] += bp.field_eff(tf, w, dl, avg);
+            eff[ti] += Bm25fParams::field_eff(tf, w, b_f, dl, avg);
         }
         if opts.require_all_terms && eff.iter().any(|&v| v <= 0.0) {
             continue;
@@ -2793,5 +2802,82 @@ mod tests {
         let hits = d.eval_terms(&[String::from("zig"), String::from("binary")], true);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, b"k1");
+    }
+
+    #[test]
+    fn bm25f_per_field_b_parity_and_zero_penalty() {
+        let docs = [
+            ["rust", "rust"],
+            ["rust alpha beta gamma", "rust delta epsilon zeta"],
+        ];
+        let spec = SidxBuildSpec::standard(
+            1,
+            2,
+            1,
+            2,
+            1,
+            vec![String::from("title"), String::from("body")],
+        );
+        let seg_bytes = SidxWriter::write_to_vec(&spec, &docs).unwrap();
+        let seg = open_bytes(seg_bytes, Some(1), Some(2)).unwrap();
+
+        let toks = vec![String::from("rust")];
+        let fields = ["title", "body"];
+
+        // Empty `field_b` matches `self.b` identically.
+        let base_opts = SearchOptions {
+            b: 0.75,
+            field_weights: vec![3.0, 1.0],
+            field_b: Vec::new(),
+            ..SearchOptions::default()
+        };
+        let explicit_same_b = SearchOptions {
+            field_b: vec![0.75, 0.75],
+            ..base_opts.clone()
+        };
+        let h_base = seg.search_bm25f(&toks, &fields, &base_opts).unwrap();
+        let h_same = seg.search_bm25f(&toks, &fields, &explicit_same_b).unwrap();
+        assert_eq!(h_base, h_same);
+
+        // `b_f = 0.0` removes length penalty so equal-tf docs tie regardless of field length.
+        let zero_b = SearchOptions {
+            k1: 1.25,
+            field_weights: vec![4.0, 1.0],
+            field_b: vec![0.0, 0.0],
+            ..SearchOptions::default()
+        };
+        let h_zero = seg.search_bm25f(&toks, &fields, &zero_b).unwrap();
+        assert_eq!(h_zero.len(), 2);
+        assert!(
+            (h_zero[0].score - h_zero[1].score).abs() < 1e-12,
+            "expected identical scores with b_f=0.0: {h_zero:?}"
+        );
+
+        // Parity between `search_bm25f` and `collect_bm25f_candidates` + `bm25f_merge_hits`.
+        let mixed_b = SearchOptions {
+            k1: 1.25,
+            field_weights: vec![3.5, 1.0],
+            field_b: vec![0.0, 0.65],
+            ..SearchOptions::default()
+        };
+        let h_fast = seg.search_bm25f(&toks, &fields, &mixed_b).unwrap();
+        let (dfs, cands) = seg.collect_bm25f_candidates(&toks, &fields, false).unwrap();
+        let avg_lens: Vec<f64> = seg
+            .avg_dl_x16()
+            .unwrap()
+            .into_iter()
+            .map(|v| f64::from(v) / 16.0)
+            .collect();
+        let h_merge = bm25f_merge_hits(2, &dfs, &avg_lens, cands, &mixed_b);
+        assert_eq!(h_fast.len(), h_merge.len());
+        for (a, b) in h_fast.iter().zip(&h_merge) {
+            assert_eq!(a.key, b.key);
+            assert!(
+                (a.score - b.score).abs() < 1e-9,
+                "score mismatch: fast={} merge={}",
+                a.score,
+                b.score
+            );
+        }
     }
 }

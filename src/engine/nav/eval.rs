@@ -8,6 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use regex_automata::nfa::thompson::pikevm::{self, PikeVM};
 
 use crate::ir::nav::{
     HasScope, NavAxis, NavCmpOp, NavDialect, NavOp, NavPlan, NavPred, NavResultOrder, NodeTest,
@@ -37,6 +38,10 @@ pub(crate) struct EvalCtx<'a, 'b, 'src> {
     pub(crate) has_cache: Vec<(HasScope, *const NavPlan, TapeBitSet)>,
     pub(crate) iregexp_cache: BTreeMap<String, Option<IRegexp>>,
     pub(crate) iregexp_scratch: IRegexpScratch,
+    pub(crate) css_regex_cache: Vec<(String, u8, Option<PikeVM>)>,
+    pub(crate) css_regex_scratch: Option<pikevm::Cache>,
+    pub(crate) css_regex_last_idx: Option<usize>,
+    pub(crate) css_text_buf: String,
     pub(crate) child_elems_cache: BTreeMap<u32, Vec<u32>>,
     #[cfg(feature = "__columnar")]
     pub(crate) embed_hook: Option<&'b mut dyn super::NavEmbedHook>,
@@ -222,6 +227,10 @@ pub(crate) fn execute_plan<'a>(
         has_cache: Vec::new(),
         iregexp_cache: BTreeMap::new(),
         iregexp_scratch: IRegexpScratch::new(),
+        css_regex_cache: Vec::new(),
+        css_regex_scratch: None,
+        css_regex_last_idx: None,
+        css_text_buf: String::new(),
         child_elems_cache: BTreeMap::new(),
         #[cfg(feature = "__columnar")]
         embed_hook,

@@ -147,6 +147,8 @@ impl Write for LazyFile {
 enum OutSink {
     Stdout(BufWriter<Stdout>),
     File(LazyFile),
+    #[cfg(test)]
+    Sink(io::Sink),
 }
 
 impl Write for OutSink {
@@ -155,6 +157,8 @@ impl Write for OutSink {
         match self {
             Self::Stdout(w) => w.write(buf),
             Self::File(w) => w.write(buf),
+            #[cfg(test)]
+            Self::Sink(w) => w.write(buf),
         }
     }
     #[inline]
@@ -162,6 +166,8 @@ impl Write for OutSink {
         match self {
             Self::Stdout(w) => w.flush(),
             Self::File(w) => w.flush(),
+            #[cfg(test)]
+            Self::Sink(w) => w.flush(),
         }
     }
 }
@@ -171,6 +177,8 @@ impl OutSink {
         match self {
             Self::Stdout(mut w) => w.flush(),
             Self::File(mut lf) => lf.commit(),
+            #[cfg(test)]
+            Self::Sink(_) => Ok(()),
         }
     }
 }
@@ -205,6 +213,15 @@ pub(crate) struct OutWriter {
 }
 
 impl OutWriter {
+    #[cfg(test)]
+    pub(crate) fn sink() -> Self {
+        Self {
+            inner: Some(StdWrite::new(OutDest::Plain(OutSink::Sink(io::sink())))),
+            flush_each: false,
+            line_prefix: None,
+            at_line_start: true,
+        }
+    }
     pub(crate) fn new(unbuffered: bool) -> Self {
         let tty = io::stdout().is_terminal();
         let inner = StdWrite::new(OutDest::Plain(OutSink::Stdout(BufWriter::with_capacity(

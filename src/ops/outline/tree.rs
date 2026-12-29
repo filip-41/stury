@@ -431,6 +431,8 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
             columns: Vec::new(),
             omitted: 0,
             truncated: false,
+            #[cfg(feature = "fmt-markdown")]
+            md_outline: None,
         };
     };
     let budget = opts.effective_budget_bytes();
@@ -743,6 +745,8 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
         columns: Vec::new(),
         omitted,
         truncated,
+        #[cfg(feature = "fmt-markdown")]
+        md_outline: None,
     }
 }
 
@@ -921,6 +925,8 @@ impl StreamMerger {
             columns: Vec::new(),
             omitted: omitted_fields,
             truncated: truncated || omitted_fields > 0,
+            #[cfg(feature = "fmt-markdown")]
+            md_outline: None,
         }
     }
 }

@@ -114,6 +114,10 @@ fn format_column_line(c: &OutlineColumn, denom: Option<u64>) -> String {
 }
 
 pub(crate) fn render_text_with_meta(rep: &OutlineReport, budget: usize) -> (String, bool) {
+    #[cfg(feature = "fmt-markdown")]
+    if let Some(ref md) = rep.md_outline {
+        return super::markdown::render_markdown_text(md, budget);
+    }
     if budget == 0 {
         let trunc =
             rep.truncated || rep.omitted > 0 || !rep.entries.is_empty() || !rep.columns.is_empty();
@@ -332,6 +336,10 @@ fn build_json(
 }
 
 pub(crate) fn render_json_with_meta(rep: &OutlineReport, budget: usize) -> (String, bool) {
+    #[cfg(feature = "fmt-markdown")]
+    if let Some(ref md) = rep.md_outline {
+        return super::markdown::render_markdown_json(md, budget);
+    }
     if budget == 0 {
         let trunc =
             rep.truncated || rep.omitted > 0 || !rep.entries.is_empty() || !rep.columns.is_empty();

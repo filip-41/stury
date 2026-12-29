@@ -169,6 +169,8 @@ impl TableAccum {
             columns,
             omitted: omitted_cols,
             truncated: omitted_cols > 0 || self.hit_row_limit,
+            #[cfg(feature = "fmt-markdown")]
+            md_outline: None,
         }
     }
 }

@@ -1476,6 +1476,7 @@ fn nav_ancestor_bloom_reverse_axis_last_and_unescape() {
     }
 }
 
+#[cfg(feature = "query-core")]
 #[test]
 fn nav_languages_host_cross_language_embeds_and_guardrails() {
     use stury::formats::json as fjson;
@@ -1727,4 +1728,40 @@ fn xpath_namespace_qname_never_matches() {
         parse_xml_cst(SourceBuf::from_utf8(br#"<root xmlns:xml:foo="urn:x"/>"#.to_vec()).unwrap())
             .is_err()
     );
+}
+
+#[cfg(feature = "fmt-markdown")]
+#[test]
+fn css_content_and_regex_functional_pseudos() {
+    use stury::formats::markdown::parse_markdown;
+
+    let md = b"# Parent\nDirect Alpha text.\n\n## Child\nNested Beta secret.\n";
+    let (tape, _) = parse_markdown(md).unwrap();
+
+    // :icontains matches case-insensitively across descendant text.
+    let ic = css::compile("section:icontains(\"ALPHA\")").unwrap();
+    assert_eq!(eval_nodes(&tape, &ic).unwrap().len(), 1);
+    let ic_nested = css::compile("section:icontains(\"BETA\")").unwrap();
+    assert_eq!(eval_nodes(&tape, &ic_nested).unwrap().len(), 2);
+
+    // :direct-contains and :direct-icontains skip nested <section> subtrees.
+    let dc = css::compile("section:direct-contains(\"Beta\")").unwrap();
+    assert_eq!(eval_nodes(&tape, &dc).unwrap().len(), 1); // only Child, NOT Parent
+    let dic = css::compile("section:direct-icontains(\"alpha\")").unwrap();
+    assert_eq!(eval_nodes(&tape, &dic).unwrap().len(), 1); // only Parent
+    let dic_beta = css::compile("section:direct-icontains(\"beta\")").unwrap();
+    assert_eq!(eval_nodes(&tape, &dic_beta).unwrap().len(), 1); // only Child
+
+    // :matches(/pattern/flags) matches regex on element text.
+    let re_ok = css::compile("h2:matches(/^child$/i)").unwrap();
+    assert_eq!(eval_nodes(&tape, &re_ok).unwrap().len(), 1);
+    let re_no = css::compile("h2:matches(/^child$/)").unwrap();
+    assert_eq!(eval_nodes(&tape, &re_no).unwrap().len(), 0);
+    let re_dot = css::compile("section:matches(/Alpha.+secret/s)").unwrap();
+    assert_eq!(eval_nodes(&tape, &re_dot).unwrap().len(), 1);
+
+    // Invalid regex, unsupported flags, and oversized NFA fail at compile time (matching runtime limits).
+    assert!(css::compile("h1:matches(/[unclosed/)").is_err());
+    assert!(css::compile("h1:matches(/foo/z)").is_err());
+    assert!(css::compile("h1:matches(/a{1000}{1000}/)").is_err());
 }

@@ -428,6 +428,8 @@ define_builtins! {
     RegexpSplitToArray = 100 => ListUtf8 : ["regexp_split_to_array"],
     /// Bucket a `Date32` or `Timestamp64` into fixed/calendar interval windows (`time_bucket(interval, ts[, origin])`).
     TimeBucket = 101 => None : ["time_bucket"],
+    /// Nested-set strict containment check (`under(pre, post, anc_pre, anc_post)`) (`Bool`).
+    Under = 102 => Bool : ["under"],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.

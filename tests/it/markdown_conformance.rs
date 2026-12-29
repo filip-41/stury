@@ -550,7 +550,6 @@ fn cli_markdown_e2e_fmt_inspect_strict_and_from() {
 #[test]
 fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     use stury::model::NodeKind;
-    use stury::model::write::FormatBatchWriter;
 
     // 1. Two-space `<br>` hard break preserved across parse and roundtrip.
     let hb = "line one  \nline two\n";
@@ -757,6 +756,7 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     // 7. MarkdownBatchWriter honors `sort_keys: true`.
     #[cfg(feature = "fmt-csv")]
     {
+        use stury::model::write::FormatBatchWriter;
         let (schema, batches) = stury::formats::csv::read_csv_batches(
             b"z,a\n1,2\n",
             stury::formats::csv::CsvOptions::default(),
@@ -1129,5 +1129,879 @@ fn outline_tape_preserves_all_roots_of_multiroot_markdown_document() {
     assert!(
         report.entries.iter().any(|e| e.path == ".section[1]"),
         "{report:?}"
+    );
+}
+
+#[cfg(feature = "__columnar")]
+#[test]
+fn enriched_markdown_views_and_nested_set_intervals() {
+    use stury::formats::markdown::{
+        MarkdownOptions, MarkdownTableOptions, MarkdownView, read_markdown_table_batches,
+    };
+    use stury::host::{InlineExecutor, NeverCancel, SliceReadAt};
+    use stury::model::columnar::ScalarValue;
+
+    let md = b"---\ntitle: Service Spec\ntags: [ops, \"k8s\"]\nowner: alice\n---\n\nIntro prose before headings.\n\n# Guide\nTop section prose with [doc](https://example.com).\n\n- [ ] open task\n- [x] done task\n\n```rust\nfn hello() {}\n```\n\n## Install\nInstall **details**.\n\n```bash\necho hi\n```\n\nSee [home](/).\n";
+    let ra = std::sync::Arc::new(SliceReadAt::new(md));
+    let md_opts = MarkdownOptions::default();
+
+    let sec = read_markdown_table_batches(
+        ra.clone(),
+        &md_opts,
+        &MarkdownTableOptions {
+            view: MarkdownView::Sections,
+            ..Default::default()
+        },
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let col = |name: &str| sec.names.iter().position(|n| n == name).unwrap();
+    let b = &sec.batches[0];
+    assert_eq!(b.raw_len, 3); // preamble + Guide + Install
+
+    // Check appended columns exist and preserve leading order.
+    assert_eq!(
+        &sec.names[..13],
+        &[
+            "section_idx",
+            "level",
+            "slug",
+            "heading",
+            "heading_path",
+            "body",
+            "frontmatter",
+            "byte_start",
+            "byte_end",
+            "line_start",
+            "line_end",
+            "code_blocks",
+            "tables",
+        ]
+    );
+    for name in [
+        "parent_slug",
+        "pre",
+        "post",
+        "plain_text",
+        "doc_title",
+        "tags",
+        "fm_format",
+        "fm_keys",
+        "task_open",
+        "task_done",
+        "link_count",
+        "content_hash",
+    ] {
+        assert!(sec.names.iter().any(|n| n == name), "missing column {name}");
+    }
+
+    assert_eq!(
+        b.columns[col("parent_slug")].slice_row_typed_scalar(1),
+        ScalarValue::Null
+    );
+    assert_eq!(
+        b.columns[col("parent_slug")].slice_row_typed_scalar(2),
+        ScalarValue::Utf8(String::from("guide"))
+    );
+    assert_eq!(
+        b.columns[col("doc_title")].slice_row_typed_scalar(1),
+        ScalarValue::Utf8(String::from("Service Spec"))
+    );
+    assert_eq!(
+        b.columns[col("fm_format")].slice_row_typed_scalar(1),
+        ScalarValue::Utf8(String::from("yaml"))
+    );
+    assert_eq!(
+        b.columns[col("tags")].slice_row_typed_scalar(1),
+        ScalarValue::Utf8(String::from("[\"ops\",\"k8s\"]"))
+    );
+    assert_eq!(
+        b.columns[col("fm_keys")].slice_row_typed_scalar(1),
+        ScalarValue::Utf8(String::from("[\"owner\",\"tags\",\"title\"]"))
+    );
+    assert_eq!(
+        b.columns[col("task_open")].slice_row_typed_scalar(1),
+        ScalarValue::Int32(1)
+    );
+    assert_eq!(
+        b.columns[col("task_done")].slice_row_typed_scalar(1),
+        ScalarValue::Int32(1)
+    );
+    assert_eq!(
+        b.columns[col("link_count")].slice_row_typed_scalar(1),
+        ScalarValue::Int32(1)
+    );
+    assert_eq!(
+        b.columns[col("link_count")].slice_row_typed_scalar(2),
+        ScalarValue::Int32(1)
+    );
+    let ScalarValue::Utf8(plain_install) = b.columns[col("plain_text")].slice_row_typed_scalar(2)
+    else {
+        panic!("expected plain_text string");
+    };
+    assert!(
+        plain_install.contains("Install details."),
+        "{plain_install}"
+    );
+    let ScalarValue::Utf8(sec_hash) = b.columns[col("content_hash")].slice_row_typed_scalar(1)
+    else {
+        panic!("expected content_hash string");
+    };
+    assert_eq!(sec_hash.len(), 64);
+    assert!(sec_hash.bytes().all(|c| c.is_ascii_hexdigit()));
+
+    let int_i32 = |cv: &stury::model::columnar::ColumnVector<'_>, r: usize| match cv
+        .slice_row_typed_scalar(r)
+    {
+        ScalarValue::Int32(v) => v,
+        other => panic!("expected Int32, got {other:?}"),
+    };
+    let (g_pre, g_post) = (
+        int_i32(&b.columns[col("pre")], 1),
+        int_i32(&b.columns[col("post")], 1),
+    );
+    let (i_pre, i_post) = (
+        int_i32(&b.columns[col("pre")], 2),
+        int_i32(&b.columns[col("post")], 2),
+    );
+    assert!(
+        g_pre < i_pre && i_post < g_post,
+        "Install must nest under Guide"
+    );
+
+    // Code view carries `(pre, post)` and 64-hex `content_hash`.
+    let code = read_markdown_table_batches(
+        ra.clone(),
+        &md_opts,
+        &MarkdownTableOptions {
+            view: MarkdownView::Code,
+            ..Default::default()
+        },
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let cc = |name: &str| code.names.iter().position(|n| n == name).unwrap();
+    let cb = &code.batches[0];
+    assert_eq!(cb.raw_len, 2);
+    let c0_pre = int_i32(&cb.columns[cc("pre")], 0);
+    let c0_post = int_i32(&cb.columns[cc("post")], 0);
+    let c1_pre = int_i32(&cb.columns[cc("pre")], 1);
+    let c1_post = int_i32(&cb.columns[cc("post")], 1);
+    assert!(g_pre < c0_pre && c0_post < g_post);
+    assert!(!(i_pre < c0_pre && c0_post < i_post));
+    assert!(g_pre < c1_pre && c1_post < g_post);
+    assert!(i_pre < c1_pre && c1_post < i_post);
+    let ScalarValue::Utf8(chash) = cb.columns[cc("content_hash")].slice_row_typed_scalar(0) else {
+        panic!("expected code content_hash");
+    };
+    assert_eq!(chash.len(), 64);
+
+    // Links view carries `(pre, post)`.
+    let links = read_markdown_table_batches(
+        ra,
+        &md_opts,
+        &MarkdownTableOptions {
+            view: MarkdownView::Links,
+            ..Default::default()
+        },
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let lc = |name: &str| links.names.iter().position(|n| n == name).unwrap();
+    let lb = &links.batches[0];
+    assert_eq!(lb.raw_len, 2);
+    let l1_pre = int_i32(&lb.columns[lc("pre")], 1);
+    let l1_post = int_i32(&lb.columns[lc("post")], 1);
+    assert!(g_pre < l1_pre && l1_post < g_post);
+    assert!(i_pre < l1_pre && l1_post < i_post);
+}
+
+#[test]
+fn markdown_outline_wide_changelog_budget_and_tiers() {
+    use stury::ops::outline::{OutlineOptions, outline_bytes};
+
+    // 1. Wide 1,400-heading changelog under strict 512-byte budget.
+    let mut changelog = String::from("# Changelog\n\n");
+    for i in (1..=1400).rev() {
+        changelog.push_str(&format!("## v1.{i}.0\nRelease notes for version {i}.\n\n"));
+    }
+    let opts = OutlineOptions {
+        budget_bytes: 512,
+        ..Default::default()
+    };
+    let rep = outline_bytes(
+        changelog.as_bytes(),
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &opts,
+    )
+    .unwrap();
+    let txt = rep.render_text(&opts);
+    assert!(txt.len() <= 512, "len {} > 512:\n{txt}", txt.len());
+    assert!(txt.contains("⋯ +"), "expected sibling fold pointer:\n{txt}");
+    assert!(rep.truncated);
+
+    let js = rep.render_json(&opts);
+    assert!(js.len() <= 512, "json len {} > 512:\n{js}", js.len());
+    #[cfg(feature = "fmt-json")]
+    stury::formats::json::validate(js.as_bytes()).expect("valid markdown outline json");
+
+    // 2. Frontmatter digest + Tier 0-3 slack upgrades + token sizing.
+    let rich_doc = b"---\ntitle: API Guide\ntags: [api, http]\n---\n\n# Overview\nShort summary.\n\n## Endpoints\nDescription here.\n\n- [ ] add retry\n- [x] add auth\n\n```rust\nfn get() {}\n```\n\n| Field | Type |\n| --- | --- |\n| id | i64 |\n| name | str |\n";
+    let rich_opts = OutlineOptions {
+        budget_bytes: 4096,
+        ..Default::default()
+    };
+    let rrep = outline_bytes(
+        rich_doc,
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &rich_opts,
+    )
+    .unwrap();
+    let rtxt = rrep.render_text(&rich_opts);
+    assert!(rtxt.contains("fm: {"), "expected fm digest:\n{rtxt}");
+    assert!(
+        rtxt.contains("code:1(rust)"),
+        "expected Tier 2 code:\n{rtxt}"
+    );
+    assert!(rtxt.contains("tbl:1(2x2)"), "expected Tier 2 tbl:\n{rtxt}");
+    assert!(rtxt.contains("tasks:1/2"), "expected Tier 2 tasks:\n{rtxt}");
+    assert!(
+        rtxt.contains("cols:[Field,Type]"),
+        "expected Tier 3 cols:\n{rtxt}"
+    );
+
+    let rjs = rrep.render_json(&rich_opts);
+    assert!(rjs.contains("\"view\":\"outline\""), "{rjs}");
+    assert!(rjs.contains("\"used_bytes\":"), "{rjs}");
+    assert!(rjs.contains("\"budget_bytes\":4096"), "{rjs}");
+
+    let tok_opts = OutlineOptions {
+        budget_bytes: 4096,
+        budget_tokens: Some(1024),
+        ..Default::default()
+    };
+    let trep = outline_bytes(
+        rich_doc,
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &tok_opts,
+    )
+    .unwrap();
+    let ttxt = trep.render_text(&tok_opts);
+    assert!(ttxt.contains('t'), "expected token unit in {ttxt}");
+}
+
+#[cfg(feature = "query-nav")]
+#[test]
+fn markdown_write_matches_dedups_subsumed_and_prepends_thead_for_tr() {
+    use stury::engine::nav::{NavOptions, NavValue, eval_plan};
+    use stury::formats::markdown::{MarkdownWriteOptions, write_markdown_matches};
+    use stury::lang::css;
+
+    let md = b"# Alpha\nOuter text.\n\n## Child\nInner text.\n\n| Name | Role |\n| :--- | ---: |\n| Alice | Admin |\n| Bob | User |\n";
+    let (tape, facts) = parse_markdown(md).unwrap();
+
+    // Subsumption dedup: matching both outer <section> and nested <section> emits outer once.
+    let plan = css::compile("section").unwrap();
+    let NavValue::NodeSet(handles) = eval_plan(&tape, &plan, &NavOptions::default())
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodeset");
+    };
+    assert_eq!(handles.len(), 2);
+    let mut out = Vec::new();
+    write_markdown_matches(
+        &tape,
+        &handles,
+        facts.as_ref(),
+        &MarkdownWriteOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    let s = String::from_utf8(out).unwrap();
+    assert_eq!(
+        s.matches("## Child").count(),
+        1,
+        "subsumed child duplicated:\n{s}"
+    );
+
+    // Standalone <tr> match automatically prepends <thead> + alignment separator row.
+    let tr_plan = css::compile("tbody tr:contains(\"Bob\")").unwrap();
+    let NavValue::NodeSet(tr_handles) = eval_plan(&tape, &tr_plan, &NavOptions::default())
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodeset");
+    };
+    assert_eq!(tr_handles.len(), 1);
+    let mut tr_out = Vec::new();
+    write_markdown_matches(
+        &tape,
+        &tr_handles,
+        facts.as_ref(),
+        &MarkdownWriteOptions::default(),
+        &mut tr_out,
+    )
+    .unwrap();
+    let ts = String::from_utf8(tr_out).unwrap();
+    assert!(ts.contains("| Name | Role |"), "missing header:\n{ts}");
+    assert!(ts.contains("| :--- | ---: |"), "missing align sep:\n{ts}");
+    assert!(ts.contains("| Bob | User |"), "missing row:\n{ts}");
+    assert!(!ts.contains("Alice"), "unexpected sibling row:\n{ts}");
+}
+
+#[test]
+fn markdown_structural_chunker_leaf_isolation_and_table_split() {
+    use stury::formats::markdown::{
+        BM25F_FIELD_B, BM25F_FIELD_WEIGHTS, BM25F_K1, FIELD_CODE_IDENTIFIERS, FIELD_DOC_TITLE,
+        FIELD_FRONTMATTER_TAGS, FIELD_HEADING_BREADCRUMB, FIELD_LINK_ANCHORS, FIELD_PROSE_BODY,
+        FIELD_SECTION_HEADING, FIELD_TABLE_HEADERS_CELLS, chunk_markdown_bytes_with_limit,
+    };
+
+    assert_eq!(BM25F_K1, 1.25);
+    assert_eq!(
+        BM25F_FIELD_WEIGHTS,
+        [4.0, 3.5, 3.2, 1.6, 1.5, 1.4, 1.3, 1.2, 1.0]
+    );
+    assert_eq!(
+        BM25F_FIELD_B,
+        [0.25, 0.00, 0.30, 0.20, 0.35, 0.40, 0.50, 0.30, 0.65]
+    );
+
+    let mut md = String::from(
+        "---\ntitle: Auth Guide\ntags: [\"#ops/k8s\"]\nauthor: alice\n---\n\nPreamble paragraph.\n\n# OAuth\nParent body only.\n\n## Parameters\nDirect child prose with [API Ref](https://example.com) and [[auth/tokens|Token Docs]].\n\n```rust\nlet myToken_v2 = parseHeader::run();\n```\n\n",
+    );
+    md.push_str("| Key | Value |\n| --- | --- |\n");
+    for i in 0..20 {
+        md.push_str(&format!(
+            "| param_{i:02} | description value number {i} |\n"
+        ));
+    }
+
+    let chunks = chunk_markdown_bytes_with_limit(md.as_bytes(), 220).unwrap();
+    // Level-0 preamble chunk exists.
+    assert_eq!(chunks[0].slug, "_preamble");
+    assert_eq!(chunks[0].level, 0);
+    assert!(chunks[0].fields[FIELD_PROSE_BODY].contains("Preamble paragraph."));
+
+    // Minimal-scope leaf isolation: parent `oauth` must not contain child prose.
+    let oauth = chunks.iter().find(|c| c.slug == "oauth").unwrap();
+    assert!(oauth.fields[FIELD_PROSE_BODY].contains("Parent body only."));
+    assert!(!oauth.fields[FIELD_PROSE_BODY].contains("Direct child prose"));
+
+    // 9-field population, hierarchical tag expansion, breadcrumb dedup, code identifier split.
+    let params: Vec<_> = chunks.iter().filter(|c| c.slug == "parameters").collect();
+    assert!(
+        params.len() >= 2,
+        "expected oversized table to split into multiple chunks"
+    );
+    let first_p = params[0];
+    assert_eq!(first_p.fields[FIELD_DOC_TITLE], "Auth Guide");
+    assert!(first_p.fields[FIELD_FRONTMATTER_TAGS].contains("ops"));
+    assert!(first_p.fields[FIELD_FRONTMATTER_TAGS].contains("ops/k8s"));
+    assert_eq!(first_p.fields[FIELD_SECTION_HEADING], "Parameters");
+    let bc_tokens: Vec<&str> = first_p.fields[FIELD_HEADING_BREADCRUMB]
+        .split_whitespace()
+        .collect();
+    assert!(bc_tokens.contains(&"OAuth"), "{bc_tokens:?}");
+    assert!(!bc_tokens.contains(&"Parameters"), "{bc_tokens:?}");
+    assert!(!bc_tokens.contains(&"Auth"), "{bc_tokens:?}");
+    assert!(first_p.fields[FIELD_LINK_ANCHORS].contains("API Ref"));
+    assert!(first_p.fields[FIELD_LINK_ANCHORS].contains("Token Docs"));
+    let code_chunk = params
+        .iter()
+        .find(|c| !c.fields[FIELD_CODE_IDENTIFIERS].is_empty())
+        .expect("expected code chunk");
+    assert!(code_chunk.fields[FIELD_CODE_IDENTIFIERS].contains("myToken_v2"));
+    assert!(code_chunk.fields[FIELD_CODE_IDENTIFIERS].contains("Token"));
+    assert!(code_chunk.fields[FIELD_CODE_IDENTIFIERS].contains("parseHeader::run"));
+
+    // Every split table segment repeats header + separator rows and retains dual spans.
+    let tbl_chunks: Vec<_> = params
+        .iter()
+        .filter(|c| !c.fields[FIELD_TABLE_HEADERS_CELLS].is_empty())
+        .collect();
+    assert!(
+        tbl_chunks.len() >= 2,
+        "expected at least 2 split table segments"
+    );
+    for tc in &tbl_chunks {
+        assert!(
+            tc.content.starts_with("| Key | Value |\n| --- | --- |\n"),
+            "{}",
+            tc.content
+        );
+        assert!(tc.chunk_byte_start >= tc.section_byte_start);
+        assert!(tc.chunk_byte_end <= tc.section_byte_end);
+        assert!(tc.chunk_line_start >= tc.section_line_start);
+        assert!(tc.chunk_line_end <= tc.section_line_end);
+        assert_eq!(tc.chunk_count as usize, params.len());
+    }
+}
+
+#[test]
+fn markdown_frontmatter_escapes_and_chunker_edge_cases() {
+    use stury::formats::markdown::{
+        BM25F_FIELD_NAMES, DEFAULT_MAX_CHUNK_BYTES, FIELD_DOC_TITLE, FIELD_FRONTMATTER_META,
+        FIELD_FRONTMATTER_TAGS, FIELD_PROSE_BODY, chunk_markdown_bytes,
+        chunk_markdown_bytes_with_limit,
+    };
+    use stury::ops::outline::{OutlineOptions, outline_bytes};
+
+    assert_eq!(BM25F_FIELD_NAMES[0], "doc_title");
+    assert_eq!(
+        BM25F_FIELD_NAMES[FIELD_FRONTMATTER_META],
+        "frontmatter_meta"
+    );
+    assert_eq!(DEFAULT_MAX_CHUNK_BYTES, 4800);
+
+    // JSON frontmatter with unknown UTF-8 escape `\\é`, standard escapes, comma inside string & array.
+    let json_fm_md = ";;;
+{\"title\": \"Caf\\é \\\"A, B\\\" \\u00e9\", \"tags\": [\"/ops/k8s\", \"a,b\"], \"owner\": \"alice\", \"meta\": {\"k1\": 1, \"k2\": 2}}
+;;;
+
+Intro line.
+
+# First
+Body text.
+";
+    let chunks = chunk_markdown_bytes(json_fm_md.as_bytes()).unwrap();
+    assert_eq!(chunks[0].slug, "_preamble");
+    assert_eq!(chunks[0].fields[FIELD_DOC_TITLE], "Café \"A, B\" é");
+    assert!(
+        chunks[0].fields[FIELD_FRONTMATTER_TAGS].contains("ops/k8s"),
+        "tags={}",
+        chunks[0].fields[FIELD_FRONTMATTER_TAGS]
+    );
+    assert!(
+        chunks[0].fields[FIELD_FRONTMATTER_TAGS].contains("ops"),
+        "leading slash tag should expand: {}",
+        chunks[0].fields[FIELD_FRONTMATTER_TAGS]
+    );
+    assert!(
+        chunks[0].fields[FIELD_FRONTMATTER_META].contains("owner:alice"),
+        "meta={}",
+        chunks[0].fields[FIELD_FRONTMATTER_META]
+    );
+
+    // Outline JSON frontmatter digest respects quotes/brackets when splitting commas.
+    let outline_opts = OutlineOptions {
+        budget_bytes: 512,
+        ..Default::default()
+    };
+    let rep = outline_bytes(
+        json_fm_md.as_bytes(),
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &outline_opts,
+    )
+    .unwrap();
+    let txt = rep.render_text(&outline_opts);
+    assert!(txt.contains("fm: {"), "{txt}");
+    assert!(txt.contains("tags:list[2]"), "{txt}");
+    assert!(txt.contains("meta:map[2]"), "{txt}");
+    assert!(
+        !txt.contains("B\\\""),
+        "should not split inside quotes: {txt}"
+    );
+
+    // Table view also decodes JSON frontmatter with `\\é` without panicking on char boundary.
+    #[cfg(feature = "__columnar")]
+    {
+        use stury::formats::markdown::{
+            MarkdownOptions, MarkdownTableOptions, MarkdownView, read_markdown_table_batches,
+        };
+        use stury::host::{InlineExecutor, NeverCancel, SliceReadAt};
+        use stury::model::columnar::ScalarValue;
+
+        let res = read_markdown_table_batches(
+            std::sync::Arc::new(SliceReadAt::new(json_fm_md.as_bytes())),
+            &MarkdownOptions::default(),
+            &MarkdownTableOptions {
+                view: MarkdownView::Sections,
+                ..Default::default()
+            },
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let dt_col = res.names.iter().position(|n| n == "doc_title").unwrap();
+        assert_eq!(
+            res.batches[0].columns[dt_col].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("Café \"A, B\" é"))
+        );
+    }
+
+    // BOM-prefixed headingless doc produces `_preamble` starting after the BOM.
+    let bom_md = "\u{FEFF}Hello BOM document.\n";
+    let bom_chunks = chunk_markdown_bytes(bom_md.as_bytes()).unwrap();
+    assert_eq!(bom_chunks.len(), 1);
+    assert_eq!(bom_chunks[0].slug, "_preamble");
+    assert_eq!(bom_chunks[0].chunk_byte_start, 3);
+    assert!(bom_chunks[0].fields[FIELD_PROSE_BODY].contains("Hello BOM"));
+
+    // Backtick fence rule: ```lang`extra is NOT a code fence per CommonMark §4.5.
+    let bt_md = "# Test\n```rust`inline\nnot code\n```\n";
+    let bt_chunks = chunk_markdown_bytes(bt_md.as_bytes()).unwrap();
+    assert!(
+        bt_chunks[0].fields[FIELD_PROSE_BODY].contains("not code"),
+        "expected prose, got {:?}",
+        bt_chunks[0].fields
+    );
+
+    // Setext multi-line heading sets body_line_start after heading underline.
+    let setext_md = "Title Line 1\nTitle Line 2\n============\nBody paragraph.\n";
+    let sx_chunks = chunk_markdown_bytes(setext_md.as_bytes()).unwrap();
+    assert_eq!(sx_chunks[0].section_line_start, 1);
+    assert_eq!(sx_chunks[0].chunk_line_start, 4);
+
+    // CRLF table split preserves exact byte offsets.
+    let mut crlf_md = String::from("# T\r\n| K | V |\r\n| --- | --- |\r\n");
+    for i in 0..8 {
+        crlf_md.push_str(&format!("| k{i} | value_{i:02} |\r\n"));
+    }
+    let crlf_chunks = chunk_markdown_bytes_with_limit(crlf_md.as_bytes(), 60).unwrap();
+    assert!(crlf_chunks.len() >= 2);
+    for c in &crlf_chunks {
+        let s = c.chunk_byte_start as usize;
+        let e = c.chunk_byte_end as usize;
+        assert!(e <= crlf_md.len());
+        assert!(crlf_md.is_char_boundary(s) && crlf_md.is_char_boundary(e));
+    }
+
+    // Oversized table header guard prevents amplification bomb (`O(input)` output).
+    let wide_hdr = format!("| {} |\n| --- |\n", "H".repeat(200));
+    let mut bomb_md = String::from("# Wide\n");
+    bomb_md.push_str(&wide_hdr);
+    for i in 0..20 {
+        bomb_md.push_str(&format!("| r{i} |\n"));
+    }
+    let bomb_chunks = chunk_markdown_bytes_with_limit(bomb_md.as_bytes(), 120).unwrap();
+    let total_out: usize = bomb_chunks.iter().map(|c| c.content.len()).sum();
+    assert!(
+        total_out <= bomb_md.len() + 64,
+        "oversized header amplified output: {total_out} vs {}",
+        bomb_md.len()
+    );
+
+    // Setext heading link attribution assigns link to the Setext section, not the prior section.
+    let setext_link_md =
+        "# Prev\nPlain text.\n\nHeading [link](https://example.com)\n---\nAfter.\n";
+    let idx = stury::formats::markdown::scan_markdown_bytes(
+        setext_link_md.as_bytes(),
+        &stury::formats::markdown::MarkdownOptions::default(),
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(idx.headings.len(), 2);
+    assert_eq!(idx.headings[0].link_count, 0);
+    assert_eq!(idx.headings[1].link_count, 1);
+}
+
+#[test]
+fn markdown_outline_scaling_tiny_budgets_and_max_depth() {
+    use stury::ops::outline::{OutlineOptions, outline_bytes};
+
+    // 1. 10,000 headings outline under tight 512-byte budget completes quickly and stays exact.
+    let mut huge = String::from("# Root\n\n");
+    for i in 0..10_000 {
+        huge.push_str(&format!("## S{i}\nText {i}.\n\n"));
+    }
+    let opts = OutlineOptions {
+        budget_bytes: 512,
+        ..Default::default()
+    };
+    let rep = outline_bytes(
+        huge.as_bytes(),
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &opts,
+    )
+    .unwrap();
+    let txt = rep.render_text(&opts);
+    assert!(txt.len() <= 512, "len {} > 512", txt.len());
+    assert!(rep.truncated);
+
+    // 2. budget == 0 and budget == 1 JSON outline guards.
+    let small = b"# One\nText.\n\n## Two\nMore.\n";
+    let rep_small = outline_bytes(
+        small,
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &OutlineOptions {
+            budget_bytes: 512,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let j0 = rep_small.render_json(&OutlineOptions {
+        budget_bytes: 0,
+        ..Default::default()
+    });
+    assert!(
+        j0.is_empty(),
+        "expected empty JSON for budget=0, got {j0:?}"
+    );
+    let j1 = rep_small.render_json(&OutlineOptions {
+        budget_bytes: 1,
+        ..Default::default()
+    });
+    assert_eq!(j1.len(), 1, "expected 1-byte JSON for budget=1, got {j1:?}");
+
+    // 3. max_depth filters individual children across skipped heading levels (H1 -> H3, H2).
+    let skipped = b"# Top\n\n### DeepFirst\nBody.\n\n## ShallowSecond\nBody.\n";
+    let md_opts = OutlineOptions {
+        budget_bytes: 2048,
+        max_depth: Some(2),
+        ..Default::default()
+    };
+    let md_rep = outline_bytes(
+        skipped,
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &md_opts,
+    )
+    .unwrap();
+    let md_txt = md_rep.render_text(&md_opts);
+    assert!(md_txt.contains("# Top"), "{md_txt}");
+    assert!(
+        md_txt.contains("## ShallowSecond"),
+        "skipped H3 before H2 must not hide H2:\n{md_txt}"
+    );
+    assert!(!md_txt.contains("### DeepFirst"), "{md_txt}");
+}
+
+#[cfg(feature = "query-nav")]
+#[test]
+fn markdown_write_matches_header_dedup_inlines_and_scalars() {
+    use stury::engine::nav::{NavOptions, NavValue, eval_plan};
+    use stury::formats::markdown::{MarkdownWriteOptions, write_markdown_matches};
+    use stury::lang::css;
+
+    let md = b"# Doc\n\nSee [link](https://example.com) and `code_tok`.\n\n| A | B |\n| --- | --- |\n| 1 |\n| 2 | 3 |\n";
+    let (tape, facts) = parse_markdown(md).unwrap();
+
+    // `thead tr` emits header + separator once, without duplicating header row as a body row.
+    let th_plan = css::compile("thead tr").unwrap();
+    let NavValue::NodeSet(th_h) = eval_plan(&tape, &th_plan, &NavOptions::default())
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodeset");
+    };
+    let mut out = Vec::new();
+    write_markdown_matches(
+        &tape,
+        &th_h,
+        facts.as_ref(),
+        &MarkdownWriteOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    let th_s = String::from_utf8(out).unwrap();
+    assert_eq!(th_s.matches("| A | B |").count(), 1, "dup header:\n{th_s}");
+
+    // `tr` emits header once and pads short body rows to header width.
+    let tr_plan = css::compile("tr").unwrap();
+    let NavValue::NodeSet(tr_h) = eval_plan(&tape, &tr_plan, &NavOptions::default())
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodeset");
+    };
+    let mut out = Vec::new();
+    write_markdown_matches(
+        &tape,
+        &tr_h,
+        facts.as_ref(),
+        &MarkdownWriteOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    let tr_s = String::from_utf8(out).unwrap();
+    assert_eq!(tr_s.matches("| A | B |").count(), 1, "dup header:\n{tr_s}");
+    assert!(tr_s.contains("| 1 |  |"), "expected padded row:\n{tr_s}");
+    assert!(tr_s.contains("| 2 | 3 |"), "{tr_s}");
+
+    // Inline matches `a` and `code` render Markdown syntax instead of empty output.
+    let a_plan = css::compile("a").unwrap();
+    let NavValue::NodeSet(a_h) = eval_plan(&tape, &a_plan, &NavOptions::default())
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodeset");
+    };
+    let mut out = Vec::new();
+    write_markdown_matches(
+        &tape,
+        &a_h,
+        facts.as_ref(),
+        &MarkdownWriteOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    let a_s = String::from_utf8(out).unwrap();
+    assert!(a_s.contains("[link](https://example.com)"), "{a_s}");
+
+    let c_plan = css::compile("code").unwrap();
+    let NavValue::NodeSet(c_h) = eval_plan(&tape, &c_plan, &NavOptions::default())
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodeset");
+    };
+    let mut out = Vec::new();
+    write_markdown_matches(
+        &tape,
+        &c_h,
+        facts.as_ref(),
+        &MarkdownWriteOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    let c_s = String::from_utf8(out).unwrap();
+    assert!(c_s.contains("`code_tok`"), "{c_s}");
+
+    // JSON scalar/object node matches emit output instead of silently dropping to 0 bytes.
+    #[cfg(feature = "fmt-json")]
+    {
+        use stury::formats::json;
+        use stury::lang::jsonpath;
+
+        let jtape = json::build(br#"{"a": "hello", "b": {"x": 1}}"#).unwrap();
+        let jp = jsonpath::compile("$.a").unwrap();
+        let NavValue::NodeSet(jh) = eval_plan(&jtape, &jp, &NavOptions::default())
+            .unwrap()
+            .value
+        else {
+            panic!("expected nodeset");
+        };
+        let mut out = Vec::new();
+        write_markdown_matches(
+            &jtape,
+            &jh,
+            None,
+            &MarkdownWriteOptions::default(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "hello\n");
+    }
+}
+
+#[test]
+fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
+    use stury::formats::markdown::{
+        FIELD_CODE_IDENTIFIERS, FIELD_FRONTMATTER_TAGS, FIELD_LINK_ANCHORS, chunk_markdown_bytes,
+    };
+    use stury::ops::outline::{OutlineOptions, outline_bytes};
+
+    // 1. Pathological unclosed brackets must stay O(N) with empty link_anchors.
+    let bomb_br = format!("# Links\n{}]\n", "[".repeat(50_000));
+    let br_chunks = chunk_markdown_bytes(bomb_br.as_bytes()).unwrap();
+    assert!(
+        br_chunks[0].fields[FIELD_LINK_ANCHORS].is_empty(),
+        "expected empty anchors for unclosed brackets"
+    );
+
+    let bomb_pa = format!("# Links\n{}] (\n", "[".repeat(50_000));
+    let pa_chunks = chunk_markdown_bytes(bomb_pa.as_bytes()).unwrap();
+    assert!(pa_chunks[0].fields[FIELD_LINK_ANCHORS].is_empty());
+
+    let bomb_pa2 = format!("# Links\n{}](", "[".repeat(50_000));
+    let pa2_chunks = chunk_markdown_bytes(bomb_pa2.as_bytes()).unwrap();
+    assert!(
+        pa2_chunks[0].fields[FIELD_LINK_ANCHORS].is_empty(),
+        "expected empty anchors when no closing ')' exists"
+    );
+
+    // 2. Deep hierarchical tag (2,000 segments) and many unique tags are capped cleanly.
+    let mut deep_tag = String::from("#deep");
+    for _ in 0..2_000 {
+        deep_tag.push_str("/a");
+    }
+    let deep_md = format!("# Tags\n{deep_tag}\n");
+    let deep_chunks = chunk_markdown_bytes(deep_md.as_bytes()).unwrap();
+    let tag_count = deep_chunks[0].fields[FIELD_FRONTMATTER_TAGS]
+        .split_whitespace()
+        .count();
+    assert_eq!(tag_count, 16, "hierarchical tag depth must cap at 16");
+
+    let mut many_tags = String::from("# Tags\n");
+    for i in 0..2_000 {
+        many_tags.push_str(&format!("#t{i:05} "));
+    }
+    many_tags.push('\n');
+    let many_chunks = chunk_markdown_bytes(many_tags.as_bytes()).unwrap();
+    assert!(
+        many_chunks[0].fields[FIELD_FRONTMATTER_TAGS].len() <= 4096,
+        "inline tags exceeded MAX_FM_FIELD_BYTES: {}",
+        many_chunks[0].fields[FIELD_FRONTMATTER_TAGS].len()
+    );
+
+    // 3. Leading whitespace before fenced code info string (` ``` rust `).
+    let fence_md = "# Code\n``` rust\nfn helloWorld() {}\n```\n";
+    let fence_chunks = chunk_markdown_bytes(fence_md.as_bytes()).unwrap();
+    assert!(
+        fence_chunks[0].fields[FIELD_CODE_IDENTIFIERS].starts_with("rust "),
+        "code_ids={:?}",
+        fence_chunks[0].fields[FIELD_CODE_IDENTIFIERS]
+    );
+
+    // 4. Outline frontmatter quotes NaN, inf, quoted numbers ("1.0"), and collapses newlines.
+    let fm_md = "---\na: NaN\nb: inf\nc: \"1.0\"\nd: 42\n---\n\nMulti\nLine\n====\nBody.\n";
+    let opts = OutlineOptions {
+        budget_bytes: 512,
+        ..Default::default()
+    };
+    let rep = outline_bytes(
+        fm_md.as_bytes(),
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &opts,
+    )
+    .unwrap();
+    let txt = rep.render_text(&opts);
+    assert!(txt.contains("a:\"NaN\""), "{txt}");
+    assert!(txt.contains("b:\"inf\""), "{txt}");
+    assert!(txt.contains("c:\"1.0\""), "{txt}");
+    assert!(txt.contains("d:42"), "{txt}");
+    assert!(
+        txt.contains("# Multi Line [L"),
+        "Setext heading newline should collapse to space:\n{txt}"
+    );
+
+    // 5. Shorter root heading retry succeeds when first (higher-priority) heading exceeds budget
+    // even without fold size.
+    let long_title = "LongRootHeadingThatIsTooWideForBudget";
+    let retry_md = format!(
+        "# {long_title}\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n| C | D |\n| - | - |\n| 3 | 4 |\n\n```rs\nfn a(){{}}\n```\n\n```rs\nfn b(){{}}\n```\n\n```rs\nfn c(){{}}\n```\n\n# Ok\nShort.\n"
+    );
+    let retry_opts = OutlineOptions {
+        budget_bytes: 56,
+        ..Default::default()
+    };
+    let retry_rep = outline_bytes(
+        retry_md.as_bytes(),
+        FormatId::Markdown,
+        &stury::ReadOptions::default(),
+        &retry_opts,
+    )
+    .unwrap();
+    let retry_txt = retry_rep.render_text(&retry_opts);
+    assert!(
+        retry_txt.len() <= 56,
+        "len {} > 56: {retry_txt:?}",
+        retry_txt.len()
+    );
+    assert!(
+        retry_txt.contains("# Ok"),
+        "expected shorter root heading to fit on retry:\n{retry_txt}"
     );
 }

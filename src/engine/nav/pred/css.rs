@@ -4,7 +4,11 @@
 
 use alloc::string::String;
 
-use crate::ir::nav::{AttrCase, AttrOp, CssPseudo, NameTest, NavDialect, NavPred};
+const MAX_CSS_REGEX_CACHE: usize = 64;
+
+use crate::ir::nav::{
+    AttrCase, AttrOp, CssPseudo, NameTest, NavDialect, NavPred, compile_css_regex,
+};
 use crate::model::NodeKind;
 
 use super::super::NavError;
@@ -289,12 +293,140 @@ pub(crate) fn eval_css_pseudo(
             Ok(is_element_disabled(ctx, handle)? == matches!(pseudo, CssPseudo::Disabled))
         }
         CssPseudo::Contains(sub) => {
-            let mut text = String::new();
+            ctx.css_text_buf.clear();
+            ctx.idx
+                .element_view(handle)
+                .collect_text(&mut ctx.css_text_buf);
+            Ok(ctx.css_text_buf.contains(sub.as_str()))
+        }
+        CssPseudo::IContains(sub) => {
+            ctx.css_text_buf.clear();
+            ctx.idx
+                .element_view(handle)
+                .collect_text(&mut ctx.css_text_buf);
+            Ok(contains_ci(&ctx.css_text_buf, sub))
+        }
+        CssPseudo::DirectContains(sub) => {
+            ctx.css_text_buf.clear();
+            super::super::index::collect_direct_text_skip_sections(
+                ctx.idx.tape(),
+                handle,
+                &mut ctx.css_text_buf,
+            );
+            Ok(ctx.css_text_buf.contains(sub.as_str()))
+        }
+        CssPseudo::DirectIContains(sub) => {
+            ctx.css_text_buf.clear();
+            super::super::index::collect_direct_text_skip_sections(
+                ctx.idx.tape(),
+                handle,
+                &mut ctx.css_text_buf,
+            );
+            Ok(contains_ci(&ctx.css_text_buf, sub))
+        }
+        CssPseudo::Matches {
+            pattern,
+            case_insensitive,
+            dot_all,
+            multiline,
+        } => {
+            let mut text = core::mem::take(&mut ctx.css_text_buf);
+            text.clear();
             ctx.idx.element_view(handle).collect_text(&mut text);
-            Ok(text.contains(sub.as_str()))
+            let res = eval_css_regex(ctx, &text, pattern, *case_insensitive, *dot_all, *multiline);
+            ctx.css_text_buf = text;
+            res
         }
         _ => eval_css_structural(ctx, handle, pseudo),
     }
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (hb, nb) = (haystack.as_bytes(), needle.as_bytes());
+        if hb.len() < nb.len() {
+            return false;
+        }
+        let lo = nb[0].to_ascii_lowercase();
+        let hi = nb[0].to_ascii_uppercase();
+        let end = hb.len() - nb.len() + 1;
+        let mut pos = 0usize;
+        while let Some(rel) = memchr::memchr2(lo, hi, &hb[pos..end]) {
+            let i = pos + rel;
+            if hb[i + 1..i + nb.len()].eq_ignore_ascii_case(&nb[1..]) {
+                return true;
+            }
+            pos = i + 1;
+        }
+        return false;
+    }
+    let h_lower = haystack.to_lowercase();
+    if needle
+        .chars()
+        .all(|c| c.to_lowercase().eq(core::iter::once(c)))
+    {
+        h_lower.contains(needle)
+    } else {
+        h_lower.contains(&needle.to_lowercase())
+    }
+}
+
+fn eval_css_regex(
+    ctx: &mut EvalCtx<'_, '_, '_>,
+    text: &str,
+    pattern: &str,
+    case_insensitive: bool,
+    dot_all: bool,
+    multiline: bool,
+) -> Result<bool, NavError> {
+    let flags = u8::from(case_insensitive) | (u8::from(dot_all) << 1) | (u8::from(multiline) << 2);
+    if let Some(idx) = ctx
+        .css_regex_cache
+        .iter()
+        .position(|(p, f, _)| *f == flags && p == pattern)
+    {
+        let Some(vm) = ctx.css_regex_cache[idx].2.as_ref() else {
+            return Err(NavError::TypeError("invalid regex in :matches()"));
+        };
+        let mut created = false;
+        let cache = ctx.css_regex_scratch.get_or_insert_with(|| {
+            created = true;
+            vm.create_cache()
+        });
+        if !created && ctx.css_regex_last_idx != Some(idx) {
+            cache.reset(vm);
+        }
+        ctx.css_regex_last_idx = Some(idx);
+        return Ok(vm.is_match(cache, text));
+    }
+    let Some(vm) = compile_css_regex(pattern, case_insensitive, dot_all, multiline) else {
+        if ctx.css_regex_cache.len() < MAX_CSS_REGEX_CACHE {
+            ctx.css_regex_cache
+                .push((String::from(pattern), flags, None));
+        }
+        return Err(NavError::TypeError("invalid regex in :matches()"));
+    };
+    let mut created = false;
+    let cache = ctx.css_regex_scratch.get_or_insert_with(|| {
+        created = true;
+        vm.create_cache()
+    });
+    if !created {
+        cache.reset(&vm);
+    }
+    let matched = vm.is_match(cache, text);
+    if ctx.css_regex_cache.len() < MAX_CSS_REGEX_CACHE {
+        let idx = ctx.css_regex_cache.len();
+        ctx.css_regex_cache
+            .push((String::from(pattern), flags, Some(vm)));
+        ctx.css_regex_last_idx = Some(idx);
+    } else {
+        ctx.css_regex_last_idx = None;
+    }
+    Ok(matched)
 }
 
 fn is_disabled_elem(idx: &TapeIndex<'_, '_>, h: u32, tag: &[u8]) -> bool {

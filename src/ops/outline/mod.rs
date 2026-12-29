@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "fmt-markdown")]
+mod markdown;
 mod render;
 #[cfg(feature = "__columnar")]
 mod table;
@@ -17,6 +19,10 @@ use crate::formats::dispatch::{ReadOptions, for_each_doc_tape};
 use crate::model::SourceError;
 use crate::model::format::{CapFlags, FormatId};
 
+#[cfg(feature = "fmt-markdown")]
+pub use markdown::{
+    MarkdownOutline, MarkdownOutlineLine, outline_markdown_bytes, outline_markdown_index,
+};
 #[cfg(feature = "__columnar")]
 pub use table::outline_batches;
 #[cfg(feature = "query-core")]
@@ -205,6 +211,9 @@ pub struct OutlineReport {
     pub omitted: u64,
     /// Whether any truncation occurred during collection.
     pub truncated: bool,
+    /// Dedicated 4-stage Markdown outline payload when produced for `FormatId::Markdown`.
+    #[cfg(feature = "fmt-markdown")]
+    pub md_outline: Option<MarkdownOutline>,
 }
 
 impl OutlineReport {
@@ -608,6 +617,10 @@ pub fn outline_bytes(
     opts: &OutlineOptions,
 ) -> Result<OutlineReport, OutlineError> {
     let flags = format.caps().flags;
+    #[cfg(feature = "fmt-markdown")]
+    if format == FormatId::Markdown {
+        return markdown::outline_markdown_bytes(bytes, opts);
+    }
     #[cfg(feature = "query-core")]
     if flags.contains(CapFlags::READ_TABLE)
         && matches!(
@@ -721,6 +734,8 @@ pub fn outline_bytes(
         columns: Vec::new(),
         omitted: 0,
         truncated: false,
+        #[cfg(feature = "fmt-markdown")]
+        md_outline: None,
     });
     rep.byte_len = Some(bytes.len() as u64);
     if flags.contains(CapFlags::MULTI_DOC) {
@@ -1497,6 +1512,8 @@ mod tests {
             columns: Vec::new(),
             omitted: 0,
             truncated: false,
+            #[cfg(feature = "fmt-markdown")]
+            md_outline: None,
         };
         assert!(rep.entries.is_empty() && rep.omitted == 0);
 
