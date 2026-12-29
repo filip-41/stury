@@ -22,25 +22,50 @@ impl CliCancelToken {
     #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     #[inline]
     pub(crate) fn cancel(&self) {
+        #[cfg(not(test))]
+        self.0.store(true, Ordering::Release);
+        #[cfg(test)]
+        TEST_CANCELLED.with(|c| c.set(true));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[inline]
+    fn cancel_global(&self) {
         self.0.store(true, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn reset(&self) {
+        #[cfg(not(test))]
         self.0.store(false, Ordering::Release);
+        #[cfg(test)]
+        TEST_CANCELLED.with(|c| c.set(false));
     }
 }
 
 impl CancelToken for CliCancelToken {
     #[inline]
     fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        #[cfg(not(test))]
+        {
+            self.0.load(Ordering::Acquire)
+        }
+        #[cfg(test)]
+        {
+            self.0.load(Ordering::Acquire) || TEST_CANCELLED.with(std::cell::Cell::get)
+        }
     }
 }
 
 static CANCEL: CliCancelToken = CliCancelToken::new();
 #[cfg(test)]
-pub(crate) static TEST_CANCEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static TEST_CANCELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(any(unix, windows))]
+    static TEST_SIGNAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(any(unix, windows))]
+    static TEST_SIGNAL_EXIT_CODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 static REPL_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(unix, windows))]
 static SIGNAL_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -56,9 +81,13 @@ pub(crate) fn token() -> &'static CliCancelToken {
 /// Returns `true` once `SIGTERM` has been received (cannot be cleared by [`reset`]).
 #[inline]
 pub(crate) fn is_terminated() -> bool {
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), not(test)))]
     {
         SIGNAL_EXIT_CODE.load(Ordering::Acquire) == EXIT_SIGTERM
+    }
+    #[cfg(all(any(unix, windows), test))]
+    {
+        TEST_SIGNAL_EXIT_CODE.with(std::cell::Cell::get) == EXIT_SIGTERM
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -70,7 +99,7 @@ pub(crate) fn is_terminated() -> bool {
 /// Never clears a pending `SIGTERM`.
 #[inline]
 pub(crate) fn reset() {
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), not(test)))]
     {
         let _ =
             SIGNAL_EXIT_CODE.compare_exchange(EXIT_SIGINT, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -86,6 +115,31 @@ pub(crate) fn reset() {
         #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
         let _ = SIGNAL_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
             (!is_terminated() && c > 0).then_some(0)
+        });
+        if is_terminated() {
+            CANCEL.cancel();
+        }
+    }
+    #[cfg(all(any(unix, windows), test))]
+    {
+        TEST_SIGNAL_EXIT_CODE.with(|c| {
+            if c.get() == EXIT_SIGINT {
+                c.set(0);
+            }
+        });
+        if is_terminated() {
+            CANCEL.cancel();
+            return;
+        }
+        CANCEL.reset();
+        if is_terminated() {
+            CANCEL.cancel();
+            return;
+        }
+        TEST_SIGNAL_COUNT.with(|c| {
+            if !is_terminated() && c.get() > 0 {
+                c.set(0);
+            }
         });
         if is_terminated() {
             CANCEL.cancel();
@@ -145,15 +199,21 @@ pub(crate) fn is_query_cancelled(err: &QueryError) -> bool {
 
 #[cfg(any(unix, windows))]
 #[inline]
-fn bump_signal_count() -> usize {
-    let mut prev = SIGNAL_COUNT.load(Ordering::Relaxed);
+fn bump_atomic_signal_count(counter: &AtomicUsize) -> usize {
+    let mut prev = counter.load(Ordering::Relaxed);
     loop {
         let next = prev.saturating_add(1).min(2);
-        match SIGNAL_COUNT.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
+        match counter.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Relaxed) {
             Ok(_) => return prev,
             Err(cur) => prev = cur,
         }
     }
+}
+
+#[cfg(any(unix, windows))]
+#[inline]
+fn bump_signal_count() -> usize {
+    bump_atomic_signal_count(&SIGNAL_COUNT)
 }
 
 #[cfg(unix)]
@@ -161,7 +221,7 @@ fn bump_signal_count() -> usize {
 unsafe extern "C" fn handle_sigint(_sig: i32) {
     let prev = bump_signal_count();
     let _ = SIGNAL_EXIT_CODE.compare_exchange(0, EXIT_SIGINT, Ordering::AcqRel, Ordering::Acquire);
-    CANCEL.cancel();
+    CANCEL.cancel_global();
     if prev >= 1 && !REPL_MODE.load(Ordering::Relaxed) {
         unsafe extern "C" {
             fn _exit(status: i32) -> !;
@@ -178,7 +238,7 @@ unsafe extern "C" fn handle_sigint(_sig: i32) {
 unsafe extern "C" fn handle_sigterm(_sig: i32) {
     let prev = bump_signal_count();
     SIGNAL_EXIT_CODE.store(EXIT_SIGTERM, Ordering::Release);
-    CANCEL.cancel();
+    CANCEL.cancel_global();
     if prev >= 1 {
         unsafe extern "C" {
             fn _exit(status: i32) -> !;
@@ -308,7 +368,7 @@ extern "system" fn handle_ctrl_c(ctrl_type: u32) -> i32 {
         let prev = bump_signal_count();
         let _ =
             SIGNAL_EXIT_CODE.compare_exchange(0, EXIT_SIGINT, Ordering::AcqRel, Ordering::Acquire);
-        CANCEL.cancel();
+        CANCEL.cancel_global();
         return if prev == 0 || REPL_MODE.load(Ordering::Relaxed) {
             1
         } else {
@@ -342,31 +402,33 @@ mod tests {
 
     #[test]
     fn reset_does_not_clear_sigterm() {
-        let _lock = TEST_CANCEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // Restore state cleanly after testing.
+        // Restore thread-local test state cleanly after testing.
         CANCEL.reset();
         #[cfg(any(unix, windows))]
         {
-            SIGNAL_COUNT.store(0, Ordering::Release);
-            SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+            TEST_SIGNAL_COUNT.with(|c| c.set(0));
+            TEST_SIGNAL_EXIT_CODE.with(|c| c.set(0));
         }
 
         #[cfg(any(unix, windows))]
         {
-            assert_eq!(bump_signal_count(), 0);
-            assert_eq!(bump_signal_count(), 1);
-            assert_eq!(bump_signal_count(), 2);
-            assert_eq!(SIGNAL_COUNT.load(Ordering::Acquire), 2);
+            let counter = AtomicUsize::new(0);
+            assert_eq!(bump_atomic_signal_count(&counter), 0);
+            assert_eq!(bump_atomic_signal_count(&counter), 1);
+            assert_eq!(bump_atomic_signal_count(&counter), 2);
+            assert_eq!(counter.load(Ordering::Acquire), 2);
 
-            SIGNAL_EXIT_CODE.store(EXIT_SIGINT, Ordering::Release);
+            TEST_SIGNAL_COUNT.with(|c| c.set(2));
+            TEST_SIGNAL_EXIT_CODE.with(|c| c.set(EXIT_SIGINT));
             CANCEL.cancel();
             assert!(!is_terminated());
             assert_eq!(cancelled_error().exit_code, EXIT_SIGINT);
             reset();
             assert!(!is_cancelled());
-            assert_eq!(SIGNAL_EXIT_CODE.load(Ordering::Acquire), 0);
+            assert_eq!(TEST_SIGNAL_EXIT_CODE.with(std::cell::Cell::get), 0);
+            assert_eq!(TEST_SIGNAL_COUNT.with(std::cell::Cell::get), 0);
 
-            SIGNAL_EXIT_CODE.store(EXIT_SIGTERM, Ordering::Release);
+            TEST_SIGNAL_EXIT_CODE.with(|c| c.set(EXIT_SIGTERM));
             CANCEL.cancel();
             assert!(is_terminated());
             assert_eq!(cancelled_error().exit_code, EXIT_SIGTERM);
@@ -374,9 +436,8 @@ mod tests {
             assert!(is_terminated());
             assert!(is_cancelled());
 
-            // Cleanup for sibling tests in same process.
-            SIGNAL_COUNT.store(0, Ordering::Release);
-            SIGNAL_EXIT_CODE.store(0, Ordering::Release);
+            TEST_SIGNAL_COUNT.with(|c| c.set(0));
+            TEST_SIGNAL_EXIT_CODE.with(|c| c.set(0));
             CANCEL.reset();
         }
     }

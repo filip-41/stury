@@ -3376,9 +3376,6 @@ mod tests {
                 }
             }
 
-            let _lock = cancel::TEST_CANCEL_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
             let _guard = GlobalCancelGuard;
             let no_deadline = DeadlineToken(None);
 

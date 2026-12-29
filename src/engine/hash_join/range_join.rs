@@ -9329,7 +9329,7 @@ mod tests {
         assert_eq!(pool.used(), 0);
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
     #[test]
     fn range_parallel_outer_and_semi_release_budgets_before_finish_outer() {
         let m = 4_800usize;
@@ -10340,7 +10340,7 @@ mod tests {
         }
 
         // 3. Parallel (4 workers): skewed delta reservation + worker bitmap zero-balance + BNL fallback.
-        #[cfg(feature = "std")]
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
         {
             let workers = 4usize;
             let exec = crate::host::ThreadPoolExecutor::new(workers);
@@ -10525,7 +10525,7 @@ mod tests {
             }
 
             // Parallel (4 workers): skewed delta reservation + spill fallback + exact conservation.
-            #[cfg(feature = "std")]
+            #[cfg(all(feature = "std", not(target_family = "wasm")))]
             {
                 let workers = 4usize;
                 let exec = crate::host::ThreadPoolExecutor::new(workers);

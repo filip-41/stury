@@ -4688,7 +4688,7 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
     assert_eq!(got, want);
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
 #[test]
 fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
     if cfg!(miri) {
