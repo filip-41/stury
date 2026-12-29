@@ -1,6 +1,6 @@
 {
   "name": "@stury/wasm",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Zero-WASI WebAssembly multi-format data engine, lossless CST editor, and query library (stury)",
   "license": "MIT",
   "type": "module",

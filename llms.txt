@@ -1,6 +1,6 @@
 # stury
 
-> `stury` (0.6.0, MIT) is a single-binary, offline-by-default Rust CLI and library for querying, validating, converting, diffing, merging, and losslessly editing structured data across 30 format IDs (23 format groups).
+> `stury` (0.7.0, MIT) is a single-binary, offline-by-default Rust CLI and library for querying, validating, converting, diffing, merging, and losslessly editing structured data across 30 format IDs (23 format groups).
 
 ## Key capabilities
 

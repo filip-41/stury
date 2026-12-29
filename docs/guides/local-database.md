@@ -1,6 +1,6 @@
 # Using `.dbsty/` as a local database and search store
 
-> **Experimental:** The `.dbsty/` on-disk wire format is experimental and is not frozen before `stury` 1.0. Format-breaking changes remain possible across `0.6.x` and early `1.x` releases. Keep source files or Parquet exports for long-term archival, and check [STABILITY.md](../../STABILITY.md) before upgrading.
+> **Experimental:** The `.dbsty/` on-disk wire format is experimental and is not frozen before `stury` 1.0. Format-breaking changes remain possible across `0.7.x` and early `1.x` releases. Keep source files or Parquet exports for long-term archival, and check [STABILITY.md](../../STABILITY.md) before upgrading.
 
 A `.dbsty/` directory is a local, crash-safe database built into `stury`. You can import CSV, NDJSON, Parquet, JSON, Arrow IPC, `.sty`, or Excel files into persistent tables, query and join them with SQL, add secondary and full-text search indexes, and export tables back out without running a separate database server.
 

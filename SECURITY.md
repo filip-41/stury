@@ -2,12 +2,12 @@
 
 ## Supported versions
 
-Security fixes ship on the latest `0.6.x` release line.
+Security fixes ship on the latest `0.7.x` release line.
 
 | Version | Supported |
 | --- | --- |
-| `0.6.x` (latest) | Yes |
-| `< 0.6` | No |
+| `0.7.x` (latest) | Yes |
+| `< 0.7` | No |
 
 ## Reporting a vulnerability
 

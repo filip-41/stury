@@ -8,7 +8,7 @@ Default features enable `std`, all built-in formats, lossless editing and diffin
 
 ```toml
 [dependencies]
-stury = "0.6"
+stury = "0.7"
 ```
 
 For smaller binaries, `no_std + alloc`, or WebAssembly targets, disable default features and turn on only what you use:
@@ -16,13 +16,13 @@ For smaller binaries, `no_std + alloc`, or WebAssembly targets, disable default 
 ```toml
 [dependencies]
 # JSON + lossless editing only (no_std + alloc compatible):
-stury = { version = "0.6", default-features = false, features = ["fmt-json", "cst"] }
+stury = { version = "0.7", default-features = false, features = ["fmt-json", "cst"] }
 
 # Typed JSON structs with zero-syn derive macros:
-stury = { version = "0.6", default-features = false, features = ["std", "derive"] }
+stury = { version = "0.7", default-features = false, features = ["std", "derive"] }
 
 # Opt-in serde bridge (serde is not in default features):
-stury = { version = "0.6", default-features = false, features = ["std", "fmt-json", "serde"] }
+stury = { version = "0.7", default-features = false, features = ["std", "fmt-json", "serde"] }
 ```
 
 See [Architecture](architecture.md#feature-matrix-no_std--alloc-and-webassembly) for the full feature table.

@@ -7,12 +7,12 @@
     "url": "https://github.com/filip-41/stury",
     "source": "github"
   },
-  "version": "0.6.0",
+  "version": "0.7.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "stury",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "transport": {
         "type": "stdio"
       },

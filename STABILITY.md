@@ -1,8 +1,8 @@
 # Stability policy
 
-`stury` `0.6.x` is pre-1.0. Starting with **`1.0.0`**, Semantic Versioning (`MAJOR.MINOR.PATCH`) will formally freeze the `stury` CLI (with `jq` as the default bare query language, configurable via `defaults.query_lang` in `stury.toml`), core parsers, query engines, lossless CST APIs, the public Rust facade (`stury::*`), and the versioned C99/C11 ABI (`STURY_ABI_VERSION`).
+`stury` `0.7.x` is pre-1.0. Starting with **`1.0.0`**, Semantic Versioning (`MAJOR.MINOR.PATCH`) will formally freeze the `stury` CLI (with `jq` as the default bare query language, configurable via `defaults.query_lang` in `stury.toml`), core parsers, query engines, lossless CST APIs, the public Rust facade (`stury::*`), and the versioned C99/C11 ABI (`STURY_ABI_VERSION`).
 
-The native `.sty` columnar container and `.dbsty/` MVCC database on-disk wire formats are **experimental** and are not covered by the initial `1.0.0` wire-format freeze until proven in external workloads. The sections below describe the compatibility contract maintained across `0.6.x` and guaranteed in `1.0.0`.
+The native `.sty` columnar container and `.dbsty/` MVCC database on-disk wire formats are **experimental** and are not covered by the initial `1.0.0` wire-format freeze until proven in external workloads. The sections below describe the compatibility contract maintained across `0.7.x` and guaranteed in `1.0.0`.
 
 ## Versioning guarantees (`1.x`)
 
@@ -44,7 +44,7 @@ Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input
 
 ### 6. Native on-disk formats (`.sty` and `.dbsty/`, experimental)
 
-The `.sty` single-file columnar container and `.dbsty/` embedded MVCC directory database on-disk wire formats are **experimental** and exempt from the initial `1.0.0` freeze until proven in external production workloads. Format-breaking adjustments remain possible across `0.6.x` and early `1.x` releases (announced clearly in [CHANGELOG.md](CHANGELOG.md)) before graduating to a frozen wire contract:
+The `.sty` single-file columnar container and `.dbsty/` embedded MVCC directory database on-disk wire formats are **experimental** and exempt from the initial `1.0.0` freeze until proven in external production workloads. Format-breaking adjustments remain possible across `0.7.x` and early `1.x` releases (announced clearly in [CHANGELOG.md](CHANGELOG.md)) before graduating to a frozen wire contract:
 
 - **`.sty` (`STYF v1.0`, experimental):** `MAJOR_VERSION = 1`, `MINOR_VERSION = 0`. Once frozen, forward compatibility will be governed by the 64-bit capability mask: bits `0..31` are mandatory reader capabilities (unknown required bits return `StyError::UnsupportedCapability`), and bits `32..63` are optional hints (safely skipped by older readers).
 - **`.dbsty/` (v1.0, experimental):** Superblock (`DBSTYSB1` v1), lock frame (`DBSTYLK1` v1), WAL (`WBTX`), Manifest (`MNFE` v1), CoW B+Tree (`DBPG`), and `.sidx` (`STYS` v1) wire formats reserve high ignorable-tag bits (`0x80` / `0x8000`) for future backward-compatible minor extensions once graduated from experimental status.

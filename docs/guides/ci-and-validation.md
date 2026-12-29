@@ -307,7 +307,7 @@ Sample outputs from `playground/files/project/`:
 
 ### GitHub Actions
 
-The official `filip-41/stury@v0.6.0` composite action downloads a verified release binary, adds `stury` to `PATH`, and runs your command. When you set `sarif-file` alongside the default `report: github`, the action both writes a SARIF v2.1.0 file and emits inline PR annotations in one pass.
+The official `filip-41/stury@v0.7.0` composite action downloads a verified release binary, adds `stury` to `PATH`, and runs your command. When you set `sarif-file` alongside the default `report: github`, the action both writes a SARIF v2.1.0 file and emits inline PR annotations in one pass.
 
 ```yaml
 name: Validate configs
@@ -328,7 +328,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Check configs and schemas
-        uses: filip-41/stury@v0.6.0
+        uses: filip-41/stury@v0.7.0
         with:
           command: check
           args: deploy/
@@ -385,7 +385,7 @@ validate-configs-junit:
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.6.0
+    rev: v0.7.0
     hooks:
       - id: stury-check
       - id: stury-fmt-check

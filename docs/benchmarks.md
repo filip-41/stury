@@ -1,6 +1,6 @@
 # Benchmarks
 
-All M5 Max measurements below were produced directly by the tracked [`bench/`](../bench/README.md) harness (`stury-bench`) on `0.6.0`, with output parity verified across every multi-tool case (on warmup for CLI cases).
+All M5 Max measurements below were produced directly by the tracked [`bench/`](../bench/README.md) harness (`stury-bench`) on `0.7.0`, with output parity verified across every multi-tool case (on warmup for CLI cases).
 
 - **Platform:** Apple M5 Max (`macos` / `aarch64` / `arm64-neon`), 18 logical CPUs
 - **Build:** `cargo build --release --bin stury` and `cargo build --release --manifest-path bench/Cargo.toml` (`lto = "fat"`, `codegen-units = 1`; release archives add PGO)

@@ -7,7 +7,7 @@
 ```sh
 mise use -g github:filip-41/stury@latest
 # or pinned in a project:
-mise use github:filip-41/stury@0.6.0
+mise use github:filip-41/stury@0.7.0
 # or via the ubi backend:
 mise use -g ubi:filip-41/stury
 ```

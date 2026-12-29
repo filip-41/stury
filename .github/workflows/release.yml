@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and package (e.g. v0.6.0); leave empty to run dry-run on the dispatched ref"
+        description: "Existing release tag to build and package (e.g. v0.7.0); leave empty to run dry-run on the dispatched ref"
         default: ""
 
 permissions:

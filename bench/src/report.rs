@@ -234,7 +234,7 @@ mod tests {
                 arch: "x86_64".to_owned(),
                 isa_tier: "x86-v3".to_owned(),
                 logical_cpus: 4,
-                stury_version: "0.6.0".to_owned(),
+                stury_version: "0.7.0".to_owned(),
                 hw_counters_available: false,
             },
             cases: vec![CaseRecord {

@@ -9,7 +9,7 @@ Enable through the `stury` crate:
 
 ```toml
 [dependencies]
-stury = { version = "0.6", features = ["derive"] }
+stury = { version = "0.7", features = ["derive"] }
 ```
 
 See [docs/guide.md](https://github.com/filip-41/stury/blob/main/docs/guide.md#typed-struct-codecs-derive-vs-serde) for usage examples.

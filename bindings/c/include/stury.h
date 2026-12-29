@@ -52,9 +52,9 @@ extern "C" {
 
 #define STURY_ABI_VERSION 1u
 #define STURY_VERSION_MAJOR 0u
-#define STURY_VERSION_MINOR 6u
+#define STURY_VERSION_MINOR 7u
 #define STURY_VERSION_PATCH 0u
-#define STURY_VERSION_STRING "0.6.0"
+#define STURY_VERSION_STRING "0.7.0"
 
 /* Returns the NUL-terminated library version string (matches STURY_VERSION_STRING). */
 STURY_API const char *stury_version(void);
