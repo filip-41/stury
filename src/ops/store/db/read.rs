@@ -1107,6 +1107,7 @@ impl ReadTx {
         Ok(())
     }
 
+    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
     pub(crate) fn lookup_pk_batch(
         &self,
         table: &str,
@@ -1151,6 +1152,7 @@ impl ReadTx {
             .materialize_batches(vfs, def, surviving, proj, cancel)
     }
 
+    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
     pub(crate) fn lookup_index_batch(
         &self,
         table: &str,
