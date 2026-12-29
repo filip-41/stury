@@ -99,14 +99,19 @@ pub fn render_markdown(report: &RunReport) -> String {
                 };
                 let ratio = match stury_ns {
                     Some(s_ns) if s_ns > 0.0 && e.median_ns > 0.0 => {
-                        if e.tool.starts_with("stury") && (e.median_ns - s_ns).abs() < 1e-9 {
-                            "1.00x".to_owned()
+                        if e.tool.starts_with("stury") {
+                            let r = e.median_ns / s_ns;
+                            if (e.median_ns - s_ns).abs() < 1e-9 {
+                                "1.00x".to_owned()
+                            } else {
+                                format!("{r:.2}x")
+                            }
                         } else {
                             let r = e.median_ns / s_ns;
                             if r >= 1.0 {
                                 format!("**{r:.2}x faster**")
                             } else {
-                                format!("{:.2}x (peer faster)", r)
+                                format!("{r:.2}x (peer faster)")
                             }
                         }
                     }
@@ -196,5 +201,74 @@ fn fmt_count(n: f64) -> String {
         format!("{:.1}K", n / 1e3)
     } else {
         format!("{:.0}", n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::HostInfo;
+
+    fn entry(tool: &str, median_ns: f64) -> ToolMeasurement {
+        ToolMeasurement {
+            tool: tool.to_owned(),
+            version: None,
+            rounds: 5,
+            iters_per_round: 1,
+            median_ns,
+            min_ns: median_ns,
+            p95_ns: median_ns,
+            round_ns: vec![median_ns],
+            throughput_mib_s: 0.0,
+            throughput_mb_s: 0.0,
+            peak_rss_bytes: None,
+            insns_per_iter: None,
+            insns_spread: None,
+            cycles_per_iter: None,
+            parity_digest: "ok".to_owned(),
+            output_bytes: None,
+        }
+    }
+
+    #[test]
+    fn stury_variants_never_labeled_peer_faster() {
+        let report = RunReport {
+            schema_version: 1,
+            kind: "cli".to_owned(),
+            timestamp: "unix:0".to_owned(),
+            host: HostInfo {
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                isa_tier: "x86-v3".to_owned(),
+                logical_cpus: 4,
+                stury_version: "0.6.0".to_owned(),
+                hw_counters_available: false,
+            },
+            cases: vec![CaseRecord {
+                suite: "cli_json".to_owned(),
+                case_id: "sample".to_owned(),
+                description: "sample".to_owned(),
+                input_bytes: 100,
+                parity: "ok".to_owned(),
+                extra_note: None,
+                entries: vec![
+                    entry("stury", 100.0),
+                    entry("stury-sq", 94.0),
+                    entry("stury-1t", 180.0),
+                    entry("jq", 80.0),
+                    entry("yq", 200.0),
+                ],
+            }],
+        };
+
+        let md = render_markdown(&report);
+        assert!(md.contains("|  | stury-sq | 94 ns | 94 ns | 94 ns | — | — | — | 0.94x |  |"));
+        assert!(md.contains("|  | stury-1t | 180 ns | 180 ns | 180 ns | — | — | — | 1.80x |  |"));
+        assert!(
+            md.contains("|  | jq | 80 ns | 80 ns | 80 ns | — | — | — | 0.80x (peer faster) |  |")
+        );
+        assert!(
+            md.contains("|  | yq | 200 ns | 200 ns | 200 ns | — | — | — | **2.00x faster** |  |")
+        );
     }
 }

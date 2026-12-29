@@ -1,6 +1,6 @@
 # stury Benchmark Harness (`stury-bench`)
 
-Standalone, reproducible multi-format library and CLI benchmark harness comparing `stury` against real external libraries and CLI tools across 23 format groups (30 `FormatId` variants), embedded storage, schemas, regex/PEG extraction, and lossless CST editing.
+Standalone, reproducible multi-format library and CLI benchmark harness comparing `stury` against real external libraries and CLI tools across `stury`'s format suite, embedded storage, compression codecs, schemas, regex/PEG extraction, and lossless CST editing.
 
 `bench/Cargo.toml` defines an isolated `[workspace]` so peer benchmark dependencies never affect the root `stury` workspace or `Cargo.lock`.
 
@@ -36,8 +36,9 @@ bench/target/release/stury-bench report --in bench/results/lib.json --md bench/r
 | --- | --- | --- |
 | `json` | Strict validate, tape/DOM build, `#[derive(SturyDecode)]`, zero-DOM serde bridge, NDJSON stream validate (1t & mt), columnar NDJSON aggregation | `yyjson`, `simd-json`, `sonic-rs`, `serde_json` |
 | `tabular` | CSV/TSV scan (1t & mt), Parquet/ORC/Avro/SQLite/logfmt decode, Arrow IPC decode, SQL Group-By, Hash Join, Window `ROW_NUMBER()` | `csv`, `parquet`, `arrow-ipc`, `apache-avro`, `orc-rust`, `rusqlite`, `tpt-logfmt-parse`, `logfmt` (+ `bench/py_bench.py` for Polars/PyArrow) |
-| `markup_config` | YAML, TOML, XML, HTML5 (parse + streaming rewrite), Markdown, Textproto, Protobuf wire, HCL, INI, Dotenv, `.properties`, Lua, JSONC, JSON5 | `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml`, `lol_html`, `comrak`, `pulldown-cmark`, `prost-reflect` (`protox`) |
-| `binary_sheet` | CBOR, MessagePack, OOXML `.xlsx`, OpenDocument `.ods` | `ciborium`, `rmp-serde`, `calamine` |
+| `markup_config` | YAML, TOML, XML, HTML5 (parse + streaming rewrite), Markdown, Textproto, HCL, INI, Dotenv, `.properties`, Lua, JSONC, JSON5 | `saphyr`, `serde_yaml_ng`, `toml`, `roxmltree`, `quick-xml`, `lol_html`, `comrak`, `pulldown-cmark`, `prost-reflect` (`protox`) |
+| `binary_sheet` | CBOR, MessagePack, Protobuf wire, OOXML `.xlsx`, OpenDocument `.ods` | `ciborium`, `rmp-serde`, `prost-reflect` (`protox`), `calamine` |
+| `compression` | Streaming decompression (`bz2`, `xz`, `gzip`, `zstd`, `lz4`) and compress/decompress round-trip (`gzip`, `zstd`, `lz4`) | — |
 | `regex_schema` | Log extraction (`~peg` vs regex), JSON Schema Draft 2020-12 Tier 1 & Tier 2 + Draft-06 validation | `regex`, `boon`, `jsonschema` |
 | `storage` | `.dbsty/` batch insert, PK point lookups, SQL scan, `.sidx` BM25F search; `.sty` vs Parquet vs Arrow IPC write, size, scan, and selective predicate pruning | `rusqlite` (SQLite WAL + FTS5), `parquet` |
 | `edit_diff` | Lossless CST edits (JSON, JSONC, YAML, TOML, XML, `edit_html_500`), semantic diff, RFC 6902 patch | — |
@@ -45,9 +46,10 @@ bench/target/release/stury-bench report --in bench/results/lib.json --md bench/r
 ### CLI Suites (`stury-bench cli`)
 
 - `cli_json`: JSON filter count, field extract, NDJSON filtered sum vs `jq`, `jaq`, `duckdb`, `dasel`, `mlr`, `yq`
-- `cli_tabular`: CSV count/Group-By, Parquet/ORC/Avro/SQLite Group-By/Join/Window, TSV filter count (1t & multi-thread) vs `duckdb`, `qsv`, `mlr`, `sqlite3`
-- `cli_markup_config`: YAML query, TOML validate/extract, XML XPath count, HTML/Markdown CSS selector & HTML render, Textproto query, Protobuf decode vs `yq`, `dasel`, `taplo`, `xmlstarlet`, `xmllint`, `htmlq`, `pandoc`, `protoc`
-- `cli_regex_log`: Access log 5xx count & native logfmt SQL count vs `rg` (ripgrep)
+- `cli_tabular`: CSV count/Group-By, Parquet/ORC/Avro/SQLite Group-By/Join/Window, TSV filter count, native logfmt SQL count (1t & multi-thread) vs `duckdb`, `qsv`, `mlr`, `sqlite3`
+- `cli_markup_config`: YAML query, TOML validate/extract, XML XPath count, HTML/Markdown CSS selector & HTML render, Textproto query vs `yq`, `dasel`, `taplo`, `xmlstarlet`, `xmllint`, `htmlq`, `pandoc`
+- `cli_binary`: Typed Protobuf wire decode to TextFormat vs `protoc`
+- `cli_regex_log`: Access log 5xx count & structured `--peg` extraction vs `rg` (ripgrep)
 - `cli_edit_diff`: Lossless YAML/JSON scalar edit vs `yq`, `jq`
 - `cli_db`: Embedded `.dbsty/` SQL aggregation vs `sqlite3`
 

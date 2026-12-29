@@ -25,11 +25,6 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[example]]
-name = "bench_json"
-path = "examples/bench_json.rs"
-required-features = ["std", "fmt-json"]
-
-[[example]]
 name = "find_first_key"
 path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]

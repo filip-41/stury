@@ -28,6 +28,7 @@ pub const ALL_CLI_SUITES: &[&str] = &[
     "cli_json",
     "cli_tabular",
     "cli_markup_config",
+    "cli_binary",
     "cli_regex_log",
     "cli_edit_diff",
     "cli_db",
@@ -934,102 +935,120 @@ pub fn run_cli_suites(
             cfg,
         )?);
 
-        // Phase 2 columnar & SQLite CLI queries
+        // 2k–2n. ORC, Avro, SQLite, and logfmt SQL CLI queries
         let orc_p = fixtures_dir.join("table.orc");
-        if orc_p.exists() {
-            let orc_len = file_len(&orc_p)?;
-            let orc_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) FROM _ GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&orc_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            }];
-            cases.push(run_cli_case(
-                "cli_tabular",
-                "orc_groupby_50k",
-                "ORC v0.12 SQL GROUP BY dept SUM(score) over 50k rows",
-                orc_len,
-                &orc_cmds,
-                cfg,
-            )?);
-        }
+        let orc_len = file_len(&orc_p)?;
+        let orc_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec![
+                "--sql".into(),
+                "SELECT dept, SUM(score) FROM input GROUP BY dept ORDER BY dept".into(),
+                "--to".into(),
+                "csv".into(),
+                p(&orc_p),
+            ],
+            stdin_file: None,
+            parity_mode: ParityMode::SortedTableHash,
+        }];
+        cases.push(run_cli_case(
+            "cli_tabular",
+            "orc_groupby_50k",
+            "ORC v0.12 SQL GROUP BY dept SUM(score) over 50k rows",
+            orc_len,
+            &orc_cmds,
+            cfg,
+        )?);
 
         let avro_p = fixtures_dir.join("table.avro");
-        if avro_p.exists() {
-            let avro_len = file_len(&avro_p)?;
-            let avro_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) FROM _ GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&avro_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            }];
-            cases.push(run_cli_case(
-                "cli_tabular",
-                "avro_groupby_50k",
-                "Avro OCF SQL GROUP BY dept SUM(score) over 50k rows",
-                avro_len,
-                &avro_cmds,
-                cfg,
-            )?);
-        }
+        let avro_len = file_len(&avro_p)?;
+        let avro_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec![
+                "--sql".into(),
+                "SELECT dept, SUM(score) FROM input GROUP BY dept ORDER BY dept".into(),
+                "--to".into(),
+                "csv".into(),
+                p(&avro_p),
+            ],
+            stdin_file: None,
+            parity_mode: ParityMode::SortedTableHash,
+        }];
+        cases.push(run_cli_case(
+            "cli_tabular",
+            "avro_groupby_50k",
+            "Avro OCF SQL GROUP BY dept SUM(score) over 50k rows",
+            avro_len,
+            &avro_cmds,
+            cfg,
+        )?);
 
         let sq_tbl = fixtures_dir.join("table.sqlite");
-        if sq_tbl.exists() {
-            let sq_len = file_len(&sq_tbl)?;
-            let mut sq_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
+        let sq_len = file_len(&sq_tbl)?;
+        let mut sq_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec![
+                "--sql".into(),
+                "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept".into(),
+                "--to".into(),
+                "csv".into(),
+                p(&sq_tbl),
+            ],
+            stdin_file: None,
+            parity_mode: ParityMode::SortedTableHash,
+        }];
+        if has_bin("sqlite3") {
+            sq_cmds.push(CmdSpec {
+                tool: "sqlite3",
+                program: "sqlite3".into(),
                 args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
+                    "-csv".into(),
+                    "-header".into(),
                     p(&sq_tbl),
+                    "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept;".into(),
                 ],
                 stdin_file: None,
                 parity_mode: ParityMode::SortedTableHash,
-            }];
-            if has_bin("sqlite3") {
-                sq_cmds.push(CmdSpec {
-                    tool: "sqlite3",
-                    program: "sqlite3".into(),
-                    args: vec![
-                        "-csv".into(),
-                        "-header".into(),
-                        p(&sq_tbl),
-                        "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept;".into(),
-                    ],
-                    stdin_file: None,
-                    parity_mode: ParityMode::SortedTableHash,
-                });
-            }
-            cases.push(run_cli_case(
-                "cli_tabular",
-                "sqlite_groupby_50k",
-                "SQLite 3 SQL GROUP BY dept SUM(score) over 50k rows (stury vs sqlite3)",
-                sq_len,
-                &sq_cmds,
-                cfg,
-            )?);
+            });
         }
+        cases.push(run_cli_case(
+            "cli_tabular",
+            "sqlite_groupby_50k",
+            "SQLite 3 SQL GROUP BY dept SUM(score) over 50k rows (stury vs sqlite3)",
+            sq_len,
+            &sq_cmds,
+            cfg,
+        )?);
+
+        let lf_p = fixtures_dir.join("app.logfmt");
+        let lf_len = file_len(&lf_p)?;
+        let lf_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec![
+                "--from".into(),
+                "logfmt".into(),
+                "--sql".into(),
+                "SELECT COUNT(*) FROM input WHERE status >= 500".into(),
+                p(&lf_p),
+            ],
+            stdin_file: None,
+            parity_mode: ParityMode::FirstInt,
+        }];
+        cases.push(run_cli_case(
+            "cli_tabular",
+            "logfmt_5xx_20k",
+            "Native logfmt SQL COUNT(*) WHERE status >= 500 across 20k lines",
+            lf_len,
+            &lf_cmds,
+            cfg,
+        )?);
     }
 
     // =========================================================================
-    // 3. CLI Markup & Config: YAML, TOML, XML, HTML
+    // 3. CLI Markup & Config: YAML, TOML, XML, HTML, Markdown, Textproto
     // =========================================================================
     if want("cli_markup_config") {
         eprintln!("[cli] running suite: cli_markup_config");
@@ -1215,125 +1234,125 @@ pub fn run_cli_suites(
         )?);
 
         let md_p = fixtures_dir.join("config.md");
-        if md_p.exists() {
-            let md_len = file_len(&md_p)?;
-            let md_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec!["--css".into(), "h2 text{}".into(), p(&md_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::LineCount,
-            }];
-            cases.push(run_cli_case(
-                "cli_markup_config",
-                "markdown_headings_500",
-                "Markdown CSS selector `h2 text{}` extraction (500 sections)",
-                md_len,
-                &md_cmds,
-                cfg,
-            )?);
+        let md_len = file_len(&md_p)?;
+        let md_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec!["--css".into(), "h2 text{}".into(), p(&md_p)],
+            stdin_file: None,
+            parity_mode: ParityMode::LineCount,
+        }];
+        cases.push(run_cli_case(
+            "cli_markup_config",
+            "markdown_headings_500",
+            "Markdown CSS selector `h2 text{}` extraction (500 sections)",
+            md_len,
+            &md_cmds,
+            cfg,
+        )?);
 
-            let mut md_html_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec!["fmt".into(), "--to".into(), "html".into(), p(&md_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::Contains("<h2"),
-            }];
-            if has_bin("pandoc") {
-                md_html_cmds.push(CmdSpec {
-                    tool: "pandoc",
-                    program: "pandoc".into(),
-                    args: vec![
-                        "-f".into(),
-                        "gfm".into(),
-                        "-t".into(),
-                        "html".into(),
-                        p(&md_p),
-                    ],
-                    stdin_file: None,
-                    parity_mode: ParityMode::Contains("<h2"),
-                });
-            }
-            cases.push(run_cli_case(
-                "cli_markup_config",
-                "markdown_to_html_500",
-                "Markdown GFM to HTML conversion over 500 sections (stury fmt vs pandoc)",
-                md_len,
-                &md_html_cmds,
-                cfg,
-            )?);
-        }
-
-        let tp_p = fixtures_dir.join("config.textproto");
-        if tp_p.exists() {
-            let tp_len = file_len(&tp_p)?;
-            let tp_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec!["--jq".into(), ".services | length".into(), p(&tp_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            }];
-            cases.push(run_cli_case(
-                "cli_markup_config",
-                "textproto_extract_1500",
-                "Textproto query `.services | length` (1,500 messages)",
-                tp_len,
-                &tp_cmds,
-                cfg,
-            )?);
-        }
-
-        let pb_p = fixtures_dir.join("logs.pb");
-        let proto_p = fixtures_dir.join("service.proto");
-        if pb_p.exists() && proto_p.exists() {
-            let pb_len = file_len(&pb_p)?;
-            let mut pb_cmds = vec![CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
+        let mut md_html_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec!["fmt".into(), "--to".into(), "html".into(), p(&md_p)],
+            stdin_file: None,
+            parity_mode: ParityMode::Contains("<h2"),
+        }];
+        if has_bin("pandoc") {
+            md_html_cmds.push(CmdSpec {
+                tool: "pandoc",
+                program: "pandoc".into(),
                 args: vec![
-                    "fmt".into(),
-                    "--from".into(),
-                    "protobuf".into(),
-                    "--proto".into(),
-                    p(&proto_p),
-                    "--proto-message".into(),
-                    "bench.LogBatch".into(),
-                    "--to".into(),
-                    "textproto".into(),
-                    p(&pb_p),
+                    "-f".into(),
+                    "gfm".into(),
+                    "-t".into(),
+                    "html".into(),
+                    p(&md_p),
                 ],
                 stdin_file: None,
-                parity_mode: ParityMode::LineCount,
-            }];
-            if has_bin("protoc") {
-                pb_cmds.push(CmdSpec {
-                    tool: "protoc",
-                    program: "protoc".into(),
-                    args: vec![
-                        "--decode=bench.LogBatch".into(),
-                        "-I".into(),
-                        p(fixtures_dir),
-                        "service.proto".into(),
-                    ],
-                    stdin_file: Some(pb_p.clone()),
-                    parity_mode: ParityMode::LineCount,
-                });
-            }
-            cases.push(run_cli_case(
-                "cli_markup_config",
-                "protobuf_decode_4000",
-                "Typed Protobuf wire decode to TextFormat over 4,000 records (stury vs protoc)",
-                pb_len,
-                &pb_cmds,
-                cfg,
-            )?);
+                parity_mode: ParityMode::Contains("<h2"),
+            });
         }
+        cases.push(run_cli_case(
+            "cli_markup_config",
+            "markdown_to_html_500",
+            "Markdown GFM to HTML conversion over 500 sections (stury fmt vs pandoc)",
+            md_len,
+            &md_html_cmds,
+            cfg,
+        )?);
+
+        let tp_p = fixtures_dir.join("config.textproto");
+        let tp_len = file_len(&tp_p)?;
+        let tp_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec!["--jq".into(), ".services | length".into(), p(&tp_p)],
+            stdin_file: None,
+            parity_mode: ParityMode::FirstInt,
+        }];
+        cases.push(run_cli_case(
+            "cli_markup_config",
+            "textproto_extract_1500",
+            "Textproto query `.services | length` (1,500 messages)",
+            tp_len,
+            &tp_cmds,
+            cfg,
+        )?);
     }
 
     // =========================================================================
-    // 4. CLI Regex / Log Extraction: stury vs rg (ripgrep)
+    // 4. CLI Binary Wire Formats: Protobuf typed wire decode (stury vs protoc)
+    // =========================================================================
+    if want("cli_binary") {
+        eprintln!("[cli] running suite: cli_binary");
+        let pb_p = fixtures_dir.join("logs.pb");
+        let proto_p = fixtures_dir.join("service.proto");
+        let pb_len = file_len(&pb_p)?;
+        let mut pb_cmds = vec![CmdSpec {
+            tool: "stury",
+            program: stury_path.clone(),
+            args: vec![
+                "fmt".into(),
+                "--from".into(),
+                "protobuf".into(),
+                "--proto".into(),
+                p(&proto_p),
+                "--proto-message".into(),
+                "bench.LogBatch".into(),
+                "--to".into(),
+                "textproto".into(),
+                p(&pb_p),
+            ],
+            stdin_file: None,
+            parity_mode: ParityMode::LineCount,
+        }];
+        if has_bin("protoc") {
+            pb_cmds.push(CmdSpec {
+                tool: "protoc",
+                program: "protoc".into(),
+                args: vec![
+                    "--decode=bench.LogBatch".into(),
+                    "-I".into(),
+                    p(fixtures_dir),
+                    "service.proto".into(),
+                ],
+                stdin_file: Some(pb_p.clone()),
+                parity_mode: ParityMode::LineCount,
+            });
+        }
+        cases.push(run_cli_case(
+            "cli_binary",
+            "protobuf_decode_4000",
+            "Typed Protobuf wire decode to TextFormat over 4,000 records (stury vs protoc)",
+            pb_len,
+            &pb_cmds,
+            cfg,
+        )?);
+    }
+
+    // =========================================================================
+    // 5. CLI Regex / Log Extraction: stury vs rg (ripgrep)
     // =========================================================================
     if want("cli_regex_log") {
         eprintln!("[cli] running suite: cli_regex_log");
@@ -1370,7 +1389,7 @@ pub fn run_cli_suites(
             cfg,
         )?);
 
-        // 4b. Structured PEG log extraction across all 35k lines (`stury -R --peg`)
+        // 5b. Structured PEG log extraction across all 35k lines (`stury -R --peg`)
         let peg_cmds = vec![CmdSpec {
             tool: "stury",
             program: stury_path.clone(),
@@ -1392,35 +1411,10 @@ pub fn run_cli_suites(
             &peg_cmds,
             cfg,
         )?);
-
-        // 4c. Native logfmt SQL 5xx count across 20k lines
-        let lf_p = fixtures_dir.join("app.logfmt");
-        let lf_len = file_len(&lf_p)?;
-        let lf_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--from".into(),
-                "logfmt".into(),
-                "--sql".into(),
-                "SELECT COUNT(*) FROM _ WHERE status >= 500".into(),
-                p(&lf_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        cases.push(run_cli_case(
-            "cli_regex_log",
-            "logfmt_5xx_20k",
-            "Native logfmt SQL COUNT(*) WHERE status >= 500 across 20k lines",
-            lf_len,
-            &lf_cmds,
-            cfg,
-        )?);
     }
 
     // =========================================================================
-    // 5. CLI Lossless Edit: stury edit vs yq / jq
+    // 6. CLI Lossless Edit: stury edit vs yq / jq
     // =========================================================================
     if want("cli_edit_diff") {
         eprintln!("[cli] running suite: cli_edit_diff");
@@ -1481,7 +1475,7 @@ pub fn run_cli_suites(
     }
 
     // =========================================================================
-    // 6. CLI Embedded DB: stury db + SQL vs sqlite3 CLI
+    // 7. CLI Embedded DB: stury db + SQL vs sqlite3 CLI
     // =========================================================================
     if want("cli_db") {
         eprintln!("[cli] running suite: cli_db");

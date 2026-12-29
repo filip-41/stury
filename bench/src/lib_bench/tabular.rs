@@ -24,19 +24,20 @@ use parquet::file::properties::WriterProperties;
 
 use stury::formats::arrow::{
     ArrowBatchWriter, ArrowField, ArrowFileSource, ArrowFormat, ArrowReadOptions, ArrowSchema,
-    ArrowType, ArrowUnionMode, ArrowWriteOptions,
+    ArrowType, ArrowUnionMode, ArrowWriteOptions, read_arrow_file,
 };
 use stury::formats::csv::{CsvOptions, read_csv_batches};
 use stury::formats::parquet::{
     CompressionCodec, ParquetBatchWriter, ParquetWriteOptions, read_parquet_batches,
 };
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ThreadPoolExecutor};
+use stury::lang::sql::TableSchema;
 use stury::model::columnar::{
     BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
     StringView, TimeUnit, ValidityBitmap, VectorBatch,
 };
 use stury::model::write::FormatBatchWriter;
-use stury::ops::query::{CsvTableSource, ParquetTableSource, QueryEngine};
+use stury::ops::query::{BatchTableSource, CsvTableSource, ParquetTableSource, QueryEngine};
 
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
@@ -642,7 +643,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 10. Apache Avro 1.11.1 OCF scan & score sum (50k rows): stury vs apache-avro
+    // 8. Apache Avro 1.11.1 OCF scan & score sum (50k rows): stury vs apache-avro
     {
         #[derive(serde::Deserialize)]
         #[serde(rename = "stury_row")]
@@ -707,7 +708,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 11. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows): stury vs orc-rust
+    // 9. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows): stury vs orc-rust
     {
         let orc_bytes =
             fs::read(fixtures_dir.join("table.orc")).map_err(|e| format!("read table.orc: {e}"))?;
@@ -779,7 +780,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 12. SQLite 3 table scan & score sum (50k rows): stury pure-Rust (1t & mt) vs rusqlite
+    // 10. SQLite 3 table scan & score sum (50k rows): stury pure-Rust (1t & mt) vs rusqlite
     {
         let sq_path = fixtures_dir.join("table.sqlite");
         let sq_bytes = fs::read(&sq_path).map_err(|e| format!("read table.sqlite: {e}"))?;
@@ -842,7 +843,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 13. Logfmt scan + status sum (20k lines): stury (columnar & streaming) vs tpt-logfmt-parse vs logfmt
+    // 11. Logfmt scan + status sum (20k lines): stury (columnar & streaming) vs tpt-logfmt-parse vs logfmt
     {
         struct LogfmtStatusSink<'a> {
             src: &'a [u8],
@@ -1017,67 +1018,40 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         });
     }
 
-    // 14. Phase 5 analytical SQL: multi-ref shared CTE, ASOF join, and stats/quantile aggs (50k rows)
+    // 12. Analytical SQL: multi-ref shared CTE, ASOF join, and stats/quantile aggs (50k rows)
     {
-        use std::sync::Arc;
-        use stury::lang::sql::TableSchema;
-        use stury::model::columnar::ScalarValue;
-        use stury::ops::query::{BatchTableSource, QueryEngine};
+        let trades_bytes = fs::read(fixtures_dir.join("trades_50k.arrow"))
+            .map_err(|e| format!("read trades_50k.arrow: {e}"))?;
+        let quotes_bytes = fs::read(fixtures_dir.join("quotes_50k.arrow"))
+            .map_err(|e| format!("read quotes_50k.arrow: {e}"))?;
+        let trades_len = trades_bytes.len() as u64;
+        let quotes_len = quotes_bytes.len() as u64;
 
-        const N: i64 = 50_000;
-        let trades_schema = TableSchema::from_pairs([
-            ("sym", LogicalType::Int64),
-            ("ts", LogicalType::Int64),
-            ("px", LogicalType::Float64),
-        ]);
-        let quotes_schema = TableSchema::from_pairs([
-            ("sym", LogicalType::Int64),
-            ("ts", LogicalType::Int64),
-            ("bid", LogicalType::Float64),
-        ]);
-
-        let t_sym: Vec<i64> = (0..N).map(|i| i % 8).collect();
-        let t_ts: Vec<i64> = (0..N).map(|i| i * 10 + 5).collect();
-        let t_px: Vec<f64> = (0..N)
-            .map(|i| 100.0 + ((i * 37) % 1000) as f64 * 0.25)
-            .collect();
-        let q_sym: Vec<i64> = (0..N).map(|i| i % 8).collect();
-        let q_ts: Vec<i64> = (0..N).map(|i| i * 10).collect();
-        let q_bid: Vec<f64> = (0..N)
-            .map(|i| 99.5 + ((i * 19) % 1000) as f64 * 0.25)
-            .collect();
-
-        let make_batches = |c0: &[i64], c1: &[i64], c2: &[f64]| -> Vec<VectorBatch<'static>> {
-            const CHUNK: usize = 2048;
-            let mut out = Vec::with_capacity(c0.len().div_ceil(CHUNK));
-            for (seq, s) in (0..c0.len()).step_by(CHUNK).enumerate() {
-                let e = (s + CHUNK).min(c0.len());
-                let cols = vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c0[s..e].to_vec())),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c1[s..e].to_vec())),
-                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(c2[s..e].to_vec())),
-                ];
-                out.push(VectorBatch::dense(cols, e - s, seq as u64));
-            }
-            out
+        let load_arrow_source = |bytes: Vec<u8>| -> Result<BatchTableSource, String> {
+            let rd: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
+            let (arrow_schema, batches) = read_arrow_file(
+                rd,
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .map_err(|e| format!("read arrow fixture: {e}"))?;
+            let first = batches
+                .first()
+                .ok_or_else(|| "empty arrow fixture".to_owned())?;
+            let schema = TableSchema::from_pairs(
+                arrow_schema
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (f.name.clone(), first.columns[i].logical_type.clone())),
+            );
+            Ok(BatchTableSource::new(schema, batches))
         };
 
         let eng = QueryEngine::new()
-            .with_table(
-                "trades",
-                Arc::new(BatchTableSource::new(
-                    trades_schema,
-                    make_batches(&t_sym, &t_ts, &t_px),
-                )),
-            )
-            .with_table(
-                "quotes",
-                Arc::new(BatchTableSource::new(
-                    quotes_schema,
-                    make_batches(&q_sym, &q_ts, &q_bid),
-                )),
-            );
-        let input_bytes = (N as u64) * 24;
+            .with_table("trades", Arc::new(load_arrow_source(trades_bytes)?))
+            .with_table("quotes", Arc::new(load_arrow_source(quotes_bytes)?));
 
         let cte_sql = "WITH base AS (SELECT sym, ts, px FROM trades WHERE px >= 120.0) \
                        SELECT b1.sym, COUNT(*) AS n, SUM(b1.px) AS s, \
@@ -1086,7 +1060,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let cte_entries = vec![measure_lib(
             "stury",
             Some(stury_ver),
-            input_bytes,
+            trades_len,
             cfg,
             || {
                 let res = eng.query_sql_serial(cte_sql).expect("shared cte sql");
@@ -1099,7 +1073,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             case_id: "sql_shared_cte_50k".into(),
             description:
                 "Multi-reference spooled CTE with GROUP BY + scalar subquery over 50k rows".into(),
-            input_bytes,
+            input_bytes: trades_len,
             parity: "ok".into(),
             extra_note: None,
             entries: cte_entries,
@@ -1112,7 +1086,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let asof_entries = vec![measure_lib(
             "stury",
             Some(stury_ver),
-            input_bytes * 2,
+            trades_len + quotes_len,
             cfg,
             || {
                 let res = eng.query_sql_serial(asof_sql).expect("asof join sql");
@@ -1129,7 +1103,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             suite: "tabular".into(),
             case_id: "sql_asof_join_50k".into(),
             description: "Keyed ASOF LEFT JOIN (50k x 50k) + GROUP BY sum".into(),
-            input_bytes: input_bytes * 2,
+            input_bytes: trades_len + quotes_len,
             parity: "ok".into(),
             extra_note: None,
             entries: asof_entries,
@@ -1140,7 +1114,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         let agg_entries = vec![measure_lib(
             "stury",
             Some(stury_ver),
-            input_bytes,
+            trades_len,
             cfg,
             || {
                 let res = eng
@@ -1153,7 +1127,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             suite: "tabular".into(),
             case_id: "sql_agg_stats_quantile_50k".into(),
             description: "Grouped STDDEV_SAMP + exact MEDIAN + ARG_MAX over 50k rows".into(),
-            input_bytes,
+            input_bytes: trades_len,
             parity: "ok".into(),
             extra_note: None,
             entries: agg_entries,

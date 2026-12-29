@@ -3006,7 +3006,6 @@ dependencies = [
  "comrak",
  "csv",
  "jsonschema",
- "lexopt",
  "libc",
  "logfmt",
  "lol_html",

@@ -31,7 +31,7 @@ pub struct HostInfo {
 /// One benchmark case (e.g., `json/validate/twitter`) containing measurements for `stury` and peers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaseRecord {
-    /// Logical suite name (e.g. `json`, `tabular`, `markup`, `binary`, `regex_schema`, `storage`, `edit_diff`).
+    /// Logical suite name (e.g. `json`, `tabular`, `markup_config`, `binary_sheet`, `compression`, `regex_schema`, `storage`, `edit_diff`).
     pub suite: String,
     /// Unique case identifier within the suite.
     pub case_id: String,

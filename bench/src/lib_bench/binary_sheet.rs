@@ -1,5 +1,5 @@
-//! Binary & spreadsheet library benchmarks (CBOR, MessagePack, XLSX, ODS) comparing
-//! `stury` against `ciborium`, `rmp-serde`, and `calamine`.
+//! Binary & spreadsheet library benchmarks (CBOR, MessagePack, Protobuf wire, XLSX, ODS)
+//! comparing `stury` against `ciborium`, `rmp-serde`, `prost-reflect`, and `calamine`.
 
 use std::fs;
 use std::io::Cursor;
@@ -10,6 +10,7 @@ use stury::formats::cbor;
 use stury::formats::msgpack;
 use stury::formats::sheet::{SheetReadOptions, SheetReader};
 
+use super::{compile_proto_message, tape_object_field_array_len};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
 
@@ -150,6 +151,49 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             case_id: "ods_read_4000".into(),
             description:
                 "OpenDocument .ods workbook read of 4,000 rows x 8 cols (stury vs calamine)".into(),
+            input_bytes: len,
+            parity,
+            extra_note: None,
+            entries,
+        });
+    }
+
+    // 5. Protobuf typed wire decode (4,000 log records): stury vs prost-reflect
+    {
+        let proto_src = fs::read_to_string(fixtures_dir.join("service.proto"))
+            .map_err(|e| format!("read service.proto: {e}"))?;
+        let schema = stury::formats::protobuf::parse_proto(&proto_src)
+            .map_err(|e| format!("parse service.proto: {e}"))?;
+        let batch_desc = compile_proto_message("service.proto", &proto_src, "bench.LogBatch")?;
+        let records_field = batch_desc
+            .get_field_by_name("records")
+            .ok_or_else(|| "missing bench.LogBatch.records field".to_owned())?;
+        let data =
+            fs::read(fixtures_dir.join("logs.pb")).map_err(|e| format!("read logs.pb: {e}"))?;
+        let len = data.len() as u64;
+
+        let mut entries = Vec::new();
+        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
+            let tape = stury::formats::protobuf::parse_wire_typed(&data, &schema, "bench.LogBatch")
+                .expect("stury protobuf wire");
+            ProbeOutcome::count(tape_object_field_array_len(&tape, b"records"))
+        }));
+        entries.push(measure_lib("prost-reflect", Some("0.16"), len, cfg, || {
+            let msg = prost_reflect::DynamicMessage::decode(batch_desc.clone(), data.as_slice())
+                .expect("prost-reflect decode");
+            let n = match msg.get_field(&records_field).as_ref() {
+                prost_reflect::Value::List(items) => items.len() as u64,
+                _ => 0,
+            };
+            ProbeOutcome::count(n)
+        }));
+        let parity = check_case_parity(&entries);
+        cases.push(CaseRecord {
+            suite: "binary_sheet".into(),
+            case_id: "protobuf_wire_4000".into(),
+            description:
+                "Typed Protocol Buffers wire binary decode of 4,000 records (stury vs prost-reflect)"
+                    .into(),
             input_bytes: len,
             parity,
             extra_note: None,

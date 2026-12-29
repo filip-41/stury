@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            jq ripgrep libxml2-utils xmlstarlet sqlite3 miller
+            jq ripgrep libxml2-utils xmlstarlet sqlite3 miller pandoc protobuf-compiler
           curl -fsSL https://install.duckdb.org | sh
           echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
           ARCH="$(uname -m)"
@@ -85,7 +85,7 @@ jobs:
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           set -euo pipefail
-          PKGS=(jq jaq yq dasel miller duckdb ripgrep xmlstarlet htmlq taplo qsv)
+          PKGS=(jq jaq yq dasel miller duckdb ripgrep xmlstarlet htmlq taplo qsv pandoc protobuf)
           brew install "${PKGS[@]}" || {
             for pkg in "${PKGS[@]}"; do
               brew install "$pkg" || true
@@ -97,7 +97,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          choco install -y --no-progress jq ripgrep sqlite yq || true
+          choco install -y --no-progress jq ripgrep sqlite yq pandoc protoc || true
 
       - name: Check bench crate formatting, clippy, and unit tests
         shell: bash
@@ -123,7 +123,7 @@ jobs:
           "bench/target/release/stury-bench${EXE}" fixtures
           "bench/target/release/stury-bench${EXE}" fixtures --check
 
-      - name: Run library peer benchmarks (all 62 cases)
+      - name: Run library peer benchmarks
         shell: bash
         run: |
           set -euo pipefail
@@ -138,7 +138,7 @@ jobs:
             --json "bench/results/lib-${{ matrix.label }}.json" \
             --md "bench/results/lib-${{ matrix.label }}.md"
 
-      - name: Run CLI peer benchmarks (all 23 cases)
+      - name: Run CLI peer benchmarks
         shell: bash
         run: |
           set -euo pipefail

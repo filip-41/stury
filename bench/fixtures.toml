@@ -1,5 +1,5 @@
 # Deterministic fixture manifest for stury-bench.
-# [generated] pins exact SHA-256 hashes for synthetic fixtures covering 23 format groups.
+# [generated] pins exact SHA-256 hashes for synthetic fixtures across all supported format families.
 # [[download]] pins external public corpora fetched on demand and verified by SHA-256.
 
 [generated]
@@ -38,6 +38,7 @@
 "nested_10k.parquet" = "f89b6cebe60d03d7fb0ca28f6146988e54f4874298533f903a1784fdc51945e1"
 "page.html" = "bfb0614c9fcdf7fb278ee45b44f70b29293e32728b1fb7f3d14e2a29aa256768"
 "page_edit_500.html" = "d41818d2292eb3db3f99b4bf2f8e69af1db7741119d040d5cac7371cd2acfcd7"
+"quotes_50k.arrow" = "0a9c550d4b098e3fcbdb6eae69bbb4b0cf0e12a8a3a068ab795cc86b2aa657af"
 "schema/catalog_dtd.xml" = "a086d9449d4a554240c9ac604bfb03247a12c662a534e7de718255158c0d559c"
 "schema/events.schema.json" = "0b506b13deb76953b86a9c0c661cfa1a7b6c25f9466c8e352be4ebea8f35a3c5"
 "schema/events_draft06.schema.json" = "50919f05245f36d5a467dd8729ff9d5d3efd5e67fbd7e396400e6b87d78af718"
@@ -55,6 +56,7 @@
 "table.tsv" = "84e73000c8a171990fcecee938390942d45990199f10c92547a4e82a96031b5f"
 "table_500k.csv" = "5934aff61eba47d840304effaa4503fb97784f159cb85fc692c054cdd998e571"
 "table_500k.parquet" = "49da37634fbaf1ddbf0fcc10b43aaeefba3b8d84dab317c4a3b57ad6902438dd"
+"trades_50k.arrow" = "fa3c5a84722c8884d631179be6b9cca5f9abc25a9216c5de077b0967b3bcd973"
 "workbook.ods" = "d29e64e55e6c3e24a1a9a5c423510a7c7f02e8a67f2b10e2b0502b4cd8331cab"
 "workbook.xlsx" = "23aa3670c2d010154ae4cda4ac247c1723fb241316001b3dac4292856711cae9"
 

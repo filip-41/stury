@@ -1,5 +1,5 @@
 //! Markup & config format library benchmarks (YAML, TOML, XML, HTML5, Markdown, Textproto,
-//! Protobuf wire, HCL, INI, Dotenv, Properties, Lua, streaming HTML5 rewrite, and cross-format
+//! HCL, INI, Dotenv, Properties, Lua, streaming HTML5 rewrite, and cross-format
 //! validated typed models) comparing `stury` against `saphyr`, `serde_yaml_ng`, `toml`,
 //! `roxmltree`, `quick-xml`, `lol_html`, `comrak`, `pulldown-cmark`, and `prost-reflect`.
 
@@ -13,6 +13,7 @@ use stury::model::typed_model::{IssueList, ValidationIssue};
 use stury::ops::html_rewrite::{HtmlRewriter, RewriterConfig};
 use stury::{FormatId, SturyDecode, SturyModel};
 
+use super::{compile_proto_message, fnv1a, tape_object_field_array_len};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
 
@@ -689,108 +690,5 @@ message ServiceFleet {
         });
     }
 
-    // 10. Protobuf typed wire decode (4,000 log records): stury vs prost-reflect
-    {
-        let proto_src = fs::read_to_string(fixtures_dir.join("service.proto"))
-            .map_err(|e| format!("read service.proto: {e}"))?;
-        let schema = stury::formats::protobuf::parse_proto(&proto_src)
-            .map_err(|e| format!("parse service.proto: {e}"))?;
-        let batch_desc = compile_proto_message("service.proto", &proto_src, "bench.LogBatch")?;
-        let records_field = batch_desc
-            .get_field_by_name("records")
-            .ok_or_else(|| "missing bench.LogBatch.records field".to_owned())?;
-        let data =
-            fs::read(fixtures_dir.join("logs.pb")).map_err(|e| format!("read logs.pb: {e}"))?;
-        let len = data.len() as u64;
-
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let tape = stury::formats::protobuf::parse_wire_typed(&data, &schema, "bench.LogBatch")
-                .expect("stury protobuf wire");
-            ProbeOutcome::count(tape_object_field_array_len(&tape, b"records"))
-        }));
-        entries.push(measure_lib("prost-reflect", Some("0.16"), len, cfg, || {
-            let msg = prost_reflect::DynamicMessage::decode(batch_desc.clone(), data.as_slice())
-                .expect("prost-reflect decode");
-            let n = match msg.get_field(&records_field).as_ref() {
-                prost_reflect::Value::List(items) => items.len() as u64,
-                _ => 0,
-            };
-            ProbeOutcome::count(n)
-        }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "protobuf_wire_4000".into(),
-            description:
-                "Typed Protocol Buffers wire binary decode of 4,000 records (stury vs prost-reflect)"
-                    .into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
-            entries,
-        });
-    }
-
     Ok(cases)
-}
-
-fn compile_proto_message(
-    file_name: &str,
-    proto_src: &str,
-    msg_name: &str,
-) -> Result<prost_reflect::MessageDescriptor, String> {
-    struct InMemoryResolver {
-        name: String,
-        source: String,
-    }
-    impl protox::file::FileResolver for InMemoryResolver {
-        fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
-            if name == self.name {
-                protox::file::File::from_source(name, &self.source)
-            } else {
-                Err(protox::Error::file_not_found(name))
-            }
-        }
-    }
-    let mut compiler = protox::Compiler::with_file_resolver(InMemoryResolver {
-        name: file_name.to_owned(),
-        source: proto_src.to_owned(),
-    });
-    compiler
-        .open_file(file_name)
-        .map_err(|e| format!("protox compile {file_name}: {e}"))?;
-    compiler
-        .descriptor_pool()
-        .get_message_by_name(msg_name)
-        .ok_or_else(|| format!("protox missing message `{msg_name}`"))
-}
-
-fn tape_object_field_array_len(tape: &stury::model::TreeTape<'_>, key: &[u8]) -> u64 {
-    let nodes = tape.nodes();
-    if nodes.is_empty() || nodes[0].kind() != Some(stury::model::NodeKind::Object) {
-        return 0;
-    }
-    let end = tape.next_sibling(0);
-    let mut idx = 1usize;
-    while idx < end {
-        let val_idx = idx + 1;
-        if val_idx >= end {
-            break;
-        }
-        if tape.raw_bytes(nodes[idx]) == Some(key) {
-            return tape.container_len(val_idx as u32).unwrap_or(0) as u64;
-        }
-        idx = tape.next_sibling(val_idx);
-    }
-    0
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
