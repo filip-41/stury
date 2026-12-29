@@ -2177,6 +2177,70 @@ fn left_join_unnest_uncorrelated_and_correlated_with_on_predicate() {
     );
 }
 
+#[cfg(feature = "fmt-json")]
+#[test]
+fn unnest_variant_arrays_from_json_handles_empty_null_scalars_and_ordinality() {
+    let json = br#"[
+        {"id": 1, "tags": ["a", "b"]},
+        {"id": 2, "tags": []},
+        {"id": 3, "tags": null},
+        {"id": 4, "tags": "not-an-array"},
+        {"id": 5, "tags": [10, "x"]}
+    ]"#;
+    let tape = stury::formats::json::build(json).unwrap();
+    let src = BatchTableSource::from_tree_tape(&tape).unwrap();
+    let eng = QueryEngine::new().with_primary(Arc::new(src));
+
+    let inner = eng
+        .query_sql_serial("SELECT id, tag FROM _, UNNEST(tags) AS u(tag) ORDER BY id, tag")
+        .unwrap();
+    assert_eq!(
+        inner.rows(),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("a".into())],
+            vec![ScalarValue::Int64(1), ScalarValue::Utf8("b".into())],
+            vec![ScalarValue::Int64(5), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(5), ScalarValue::Utf8("x".into())],
+        ]
+    );
+
+    let left_ord = eng
+        .query_sql_serial(
+            "SELECT id, tag, ord FROM _ \
+             LEFT JOIN UNNEST(tags) WITH ORDINALITY AS u(tag, ord) ON TRUE \
+             ORDER BY id, ord",
+        )
+        .unwrap();
+    assert_eq!(
+        left_ord.rows(),
+        vec![
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Int64(1),
+            ],
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8("b".into()),
+                ScalarValue::Int64(2),
+            ],
+            vec![ScalarValue::Int64(2), ScalarValue::Null, ScalarValue::Null],
+            vec![ScalarValue::Int64(3), ScalarValue::Null, ScalarValue::Null],
+            vec![ScalarValue::Int64(4), ScalarValue::Null, ScalarValue::Null],
+            vec![
+                ScalarValue::Int64(5),
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(1),
+            ],
+            vec![
+                ScalarValue::Int64(5),
+                ScalarValue::Utf8("x".into()),
+                ScalarValue::Int64(2),
+            ],
+        ]
+    );
+}
+
 #[test]
 fn set_op_union_intersect_order_limit_and_temporal_dedup() {
     let mk = |vals: &[i64]| {

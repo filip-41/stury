@@ -483,7 +483,7 @@ def _run_extra_sql_checks(env: Env, srv: ServeClient, repro: ReproRecorder, res:
             f.write('{"id":1,"val":10}\n{"id":2,"val":20}\n{"id":3,"val":30}\n')
         q = "SELECT COUNT(*) AS n, SUM(val) AS s FROM _"
         for cid, args in [
-            ("multifmt_csv", ["--infer", q, csv_p]),
+            ("multifmt_csv", [q, csv_p]),
             ("multifmt_ndjson", [q, ndjson_p]),
         ]:
             ok, out = _run_cli_sql_json(env, args)
@@ -640,10 +640,6 @@ def _run_ddl_strict_diff(
         ]
         for cid, fmt, payload, want_ok in multi_cases:
             args = ["check", "--from", fmt, "--schema", schema_path]
-            if fmt == "csv":
-                args.insert(1, "--infer")
-            elif cid.startswith("multi_"):
-                args.insert(1, "-s")
             rc, _, err_b = run_cli(env.stury_bin, args, input_bytes=payload, timeout=10.0)
             if (rc == 0) != want_ok:
                 rp = repro.save("sql", f"ddl:{cid}", "ddl_multi_mismatch", f"want_ok={want_ok} rc={rc} err={err_b.decode('utf-8','replace').strip()}")
@@ -656,7 +652,7 @@ def _run_ddl_strict_diff(
         fk_path = os.path.join(td, "fk.sql")
         with open(fk_path, "w", encoding="utf-8") as f:
             f.write(fk_ddl)
-        rc, _, err_b = run_cli(env.stury_bin, ["check", "--schema", fk_path, "--table", "children"], input_bytes=b'{"id":1,"pid":99}', timeout=10.0)
+        rc, _, err_b = run_cli(env.stury_bin, ["check", "--schema", fk_path], input_bytes=b'{"id":1,"pid":99}', timeout=10.0)
         if rc not in (0, 1):
             rp = repro.save("sql", "ddl:fk_parse", "ddl_fk_error", f"rc={rc} err={err_b.decode('utf-8','replace')}")
             res.note_failure("ddl:fk_parse", "ddl_fk_error", f"rc={rc}", rp)

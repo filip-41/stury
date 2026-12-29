@@ -29,8 +29,8 @@ use crate::ir::{
 };
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, CmpOp, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
-    OwnedBatch, PredicateOp, ScalarValue, ValidityBitmap, VectorBatch, cmp_decimal_vs_f64,
-    cmp_decimal128_exact, timestamp_to_nanos,
+    OwnedBatch, PredicateOp, ScalarValue, ValidityBitmap, VariantRef, VectorBatch,
+    cmp_decimal_vs_f64, cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
@@ -979,6 +979,7 @@ impl UnnestOp {
                 .map(|c| c.slice_row_typed_scalar(phys))
             {
                 Some(ScalarValue::List(xs)) => xs,
+                Some(ScalarValue::Variant(bytes)) => decode_variant_array_scalars(&bytes),
                 _ => Vec::new(),
             };
             if items.is_empty() {
@@ -1017,6 +1018,22 @@ impl UnnestOp {
             done,
         ))
     }
+}
+
+fn decode_variant_array_scalars(framed: &[u8]) -> Vec<ScalarValue> {
+    let Some((meta, raw)) = decode_variant_framed(framed) else {
+        return Vec::new();
+    };
+    let Some(VariantRef::Array(arr)) = VariantRef::decode(meta, raw) else {
+        return Vec::new();
+    };
+    (0..arr.len())
+        .filter_map(|i| {
+            let elem_raw = arr.get_raw(i)?;
+            let elem = VariantRef::decode(meta, elem_raw)?;
+            Some(elem.to_scalar(elem_raw, true))
+        })
+        .collect()
 }
 
 impl PushOperator for UnnestOp {

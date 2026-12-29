@@ -199,7 +199,7 @@ def _run_json_diff(env: Env, cases: int, rng: random.Random, repro: ReproRecorde
 def _run_json_dialects_diff(env: Env, repro: ReproRecorder, res: SuiteResult) -> None:
     # NDJSON
     nd_raw = b'{"a":1}\n{"b":2}\n[true,null]\n'
-    rc, out_b, err_b = run_cli(env.stury_bin, ["fmt", "--from", "ndjson", "--to", "json", "-c"], input_bytes=nd_raw)
+    rc, out_b, err_b = run_cli(env.stury_bin, ["fmt", "--from", "ndjson", "--to", "ndjson", "-c"], input_bytes=nd_raw)
     lines = [json.loads(ln) for ln in out_b.decode("utf-8", "replace").splitlines() if ln] if rc == 0 else []
     if rc != 0 or lines != [{"a": 1}, {"b": 2}, [True, None]]:
         rp = repro.save("parsers", "ndjson:basic", "ndjson_mismatch", f"rc={rc} lines={lines} err={err_b.decode('utf-8','replace')}")
