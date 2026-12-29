@@ -156,6 +156,22 @@ impl ValidityBitmap {
         self.len += 1;
     }
 
+    /// Removes the last row validity bit, keeping unused tail bits zeroed.
+    #[inline]
+    pub fn pop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        self.len -= 1;
+        let bit = self.len & 63;
+        if bit == 0 {
+            self.words.pop();
+        } else {
+            let last = self.words.len() - 1;
+            self.words[last] &= !(1u64 << bit);
+        }
+    }
+
     /// Resets the bitmap length to `0` while retaining allocated word capacity.
     #[inline]
     pub fn clear(&mut self) {
@@ -255,5 +271,34 @@ mod tests {
         assert!(!compacted.is_valid(1));
         assert!(compacted.is_valid(2));
         assert!(!compacted.is_valid(3));
+    }
+
+    #[test]
+    fn bitmap_pop_word_boundaries() {
+        let mut bm = ValidityBitmap::all_valid(0);
+        bm.pop();
+        assert_eq!(bm.len(), 0);
+        assert_eq!(bm.words().len(), 0);
+
+        for target in [1usize, 63, 64, 65] {
+            let mut bm = ValidityBitmap::all_valid(target);
+            if target > 1 {
+                bm.set_null(target - 2);
+            }
+            for expected_len in (0..target).rev() {
+                bm.pop();
+                assert_eq!(bm.len(), expected_len);
+                assert_eq!(bm.words().len(), expected_len.div_ceil(64));
+                if let Some(&last) = bm.words().last() {
+                    let rem = expected_len & 63;
+                    if rem != 0 {
+                        assert_eq!(last & !((1u64 << rem) - 1), 0);
+                    }
+                }
+            }
+            bm.pop();
+            assert_eq!(bm.len(), 0);
+            assert_eq!(bm.words().len(), 0);
+        }
     }
 }

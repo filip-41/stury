@@ -18,7 +18,11 @@ pub use parse::{
     validate_logfmt_with_bom, validate_logfmt_with_options,
 };
 #[cfg(feature = "__columnar")]
-pub use table::{LogfmtTableResult, read_logfmt_table_batches};
+pub use table::{
+    LogfmtProjectedCursor, LogfmtProjectedReader, LogfmtTableResult, read_logfmt_table_batches,
+    read_logfmt_table_batches_parallel, read_logfmt_table_batches_parallel_with_budget,
+    sniff_logfmt_schema, supports_raw_byte_predicate,
+};
 #[cfg(feature = "__columnar")]
 pub use write::LogfmtBatchWriter;
 pub use write::{LogfmtWriter, needs_quoting, write_logfmt_quoted};

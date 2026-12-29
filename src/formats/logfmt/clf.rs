@@ -5,12 +5,121 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::LogfmtMode;
 use super::parse::{QuotedDialect, QuotedSpan, decode_quoted_common, validate_utf8_ascii};
+use crate::kern::ClampedTier;
+use crate::kern::logfmt::{BlockCarry, classify_block_64, classify_tail_64};
 use crate::kern::write::find_json_escape_utf8;
 use crate::model::{
     DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction,
     ValidateSink, node_flags,
 };
+
+/// Result of one-time quote-masked prefix format sniffing for `LogfmtMode::Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetectedLogFormat {
+    /// Standard `logfmt` (`key=val` / bare keys).
+    Logfmt,
+    /// Apache/Nginx Common or Combined access log format.
+    ApacheClf,
+}
+
+/// Checks whether a line has an unquoted `=` using Stage-1 quote masking (zero false positives
+/// from `=` inside quoted HTTP query strings, Referer URLs, or User-Agent headers).
+fn line_has_unquoted_eq(line: &[u8], tier: ClampedTier) -> bool {
+    let mut carry = BlockCarry::default();
+    let mut off = 0usize;
+    while off + 64 <= line.len() {
+        let blk: &[u8; 64] = line[off..off + 64].try_into().unwrap();
+        let m = classify_block_64(blk, 64, &mut carry, tier);
+        if m.unq_eq != 0 {
+            return true;
+        }
+        off += 64;
+    }
+    if off < line.len() {
+        let m = classify_tail_64(&line[off..], &mut carry, tier);
+        if m.unq_eq != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Performs a one-time quote-masked prefix sniff over up to 4 KiB (up to 64 KiB when leading lines
+/// are comments or blanks; up to 8 non-empty content lines) to hoist `LogfmtMode::Auto` detection
+/// out of per-line inner loops. Strips a leading UTF-8 BOM only when `strip_bom` is `true`.
+#[must_use]
+pub(super) fn sniff_log_format_with_bom(
+    input: &[u8],
+    mode: LogfmtMode,
+    allow_comments: bool,
+    strip_bom: bool,
+) -> DetectedLogFormat {
+    match mode {
+        LogfmtMode::Logfmt => return DetectedLogFormat::Logfmt,
+        LogfmtMode::Clf => return DetectedLogFormat::ApacheClf,
+        LogfmtMode::Auto => {}
+    }
+    const INITIAL_SNIFF_LIMIT: usize = 4096;
+    const MAX_COMMENT_SNIFF_LIMIT: usize = 64 * 1024;
+    let limit = input.len().min(MAX_COMMENT_SNIFF_LIMIT);
+    let prefix = &input[..limit];
+    let mut pos = if strip_bom && prefix.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let tier = ClampedTier::detect();
+    let mut clf_votes = 0u32;
+    let mut logfmt_votes = 0u32;
+    let mut sampled = 0u32;
+
+    while pos < prefix.len() && sampled < 8 {
+        if sampled > 0 && pos >= INITIAL_SNIFF_LIMIT {
+            break;
+        }
+        let nl = memchr::memchr(b'\n', &prefix[pos..]).map_or(prefix.len(), |r| pos + r);
+        let raw_line = &prefix[pos..nl];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        pos = if nl < prefix.len() {
+            nl + 1
+        } else {
+            prefix.len()
+        };
+        let start = skip_hws(line, 0);
+        if start >= line.len() {
+            continue;
+        }
+        let trimmed = &line[start..];
+        if allow_comments && trimmed[0] == b'#' {
+            continue;
+        }
+        sampled += 1;
+        if line_has_unquoted_eq(trimmed, tier) {
+            logfmt_votes += 1;
+        } else if is_clf_line(trimmed) {
+            clf_votes += 1;
+        }
+    }
+
+    if clf_votes > logfmt_votes {
+        DetectedLogFormat::ApacheClf
+    } else {
+        DetectedLogFormat::Logfmt
+    }
+}
+
+/// Like [`sniff_log_format_with_bom`], stripping a leading UTF-8 BOM.
+#[cfg(feature = "__columnar")]
+#[must_use]
+pub(super) fn sniff_log_format(
+    input: &[u8],
+    mode: LogfmtMode,
+    allow_comments: bool,
+) -> DetectedLogFormat {
+    sniff_log_format_with_bom(input, mode, allow_comments, true)
+}
 
 /// Parsed fields of an Apache/Nginx Common (7-field) or Combined (9-field) access log line.
 #[derive(Debug, Clone, PartialEq, Eq)]

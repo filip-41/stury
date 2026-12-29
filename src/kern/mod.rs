@@ -5,6 +5,8 @@ pub(crate) mod crc32c;
 pub(crate) mod csv;
 #[cfg(feature = "fmt-json")]
 pub(crate) mod json;
+#[cfg(feature = "fmt-logfmt")]
+pub(crate) mod logfmt;
 #[cfg(feature = "fmt-markdown")]
 pub(crate) mod markdown;
 pub mod utf8;
@@ -17,7 +19,10 @@ pub(crate) use json::memchr_delim_with_tier;
 ///
 /// Maps a bitmask of delimiter/quote positions to an inside-region mask where each match toggles
 /// subsequent bits. Runs in 6 integer ops with zero SIMD-to-GPR transfer latency.
-#[cfg_attr(not(any(feature = "fmt-json", feature = "fmt-csv")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "fmt-json", feature = "fmt-csv", feature = "fmt-logfmt")),
+    allow(dead_code)
+)]
 #[inline(always)]
 #[must_use]
 pub(crate) const fn prefix_xor_u64(mut x: u64) -> u64 {
@@ -33,11 +38,11 @@ pub(crate) const fn prefix_xor_u64(mut x: u64) -> u64 {
 /// An [`IsaTier`] already clamped to the current CPU's supported capabilities.
 ///
 /// Constructing this once outside hot block loops avoids repeated runtime feature detection.
-#[cfg(any(feature = "fmt-csv", feature = "fmt-markdown"))]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-logfmt", feature = "fmt-markdown"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClampedTier(IsaTier);
 
-#[cfg(any(feature = "fmt-csv", feature = "fmt-markdown"))]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-logfmt", feature = "fmt-markdown"))]
 impl ClampedTier {
     /// Clamps `tier` once against the current CPU's capabilities.
     #[cfg(test)]
@@ -55,6 +60,13 @@ impl ClampedTier {
     }
 
     /// Returns the underlying verified-supported [`IsaTier`].
+    #[cfg_attr(
+        not(any(
+            feature = "fmt-csv",
+            all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri))
+        )),
+        allow(dead_code)
+    )]
     #[inline(always)]
     #[must_use]
     pub(crate) const fn get(self) -> IsaTier {

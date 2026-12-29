@@ -1112,7 +1112,7 @@ pub(crate) fn read_table_batches(
             })
         }
         #[cfg(feature = "fmt-logfmt")]
-        F::Logfmt => read_logfmt_table_batches(bytes, opts, cancel),
+        F::Logfmt => read_logfmt_table_batches(bytes, opts, exec, cancel),
         #[cfg(feature = "fmt-csv")]
         F::Csv | F::Tsv => {
             let (sh, bs) = fmts::csv::read_csv_batches(
@@ -1459,9 +1459,15 @@ pub(super) fn scan_json_stream_with_plan(
 fn read_logfmt_table_batches(
     bytes: &[u8],
     opts: &ReadOptions,
+    exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<TableBatches, SourceError> {
-    let res = fmts::logfmt::table::read_logfmt_table_batches(bytes, logfmt_options(opts), cancel)?;
+    let res = fmts::logfmt::table::read_logfmt_table_batches_parallel(
+        bytes,
+        logfmt_options(opts),
+        exec,
+        cancel,
+    )?;
     Ok(TableBatches {
         names: res.names,
         schema: res.schema,

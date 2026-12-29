@@ -404,6 +404,21 @@ impl<'src> BufferBackingList<'src> {
         }
     }
 
+    /// Removes and returns the last backing buffer, or `None` if empty.
+    #[inline]
+    pub fn pop(&mut self) -> Option<BufferBacking<'src>> {
+        match self {
+            Self::Empty => None,
+            Self::One(_) => {
+                let Self::One(buf) = core::mem::take(self) else {
+                    unreachable!()
+                };
+                Some(buf)
+            }
+            Self::Many(v) => v.pop(),
+        }
+    }
+
     /// Appends every buffer from `iter`.
     #[inline]
     pub fn extend<I: IntoIterator<Item = BufferBacking<'src>>>(&mut self, iter: I) {
@@ -659,5 +674,53 @@ mod tests {
         assert!(BufferBacking::from_foreign(too_big, Some(&acct)).is_none());
         assert_eq!(dropped2.load(Ordering::Acquire), 1);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn buffer_backing_list_pop_and_budget_release() {
+        let acct = Arc::new(TestBudget {
+            released: AtomicUsize::new(0),
+            drops: AtomicUsize::new(0),
+        });
+        let dyn_acct: Arc<dyn BudgetAccount> = Arc::clone(&acct) as Arc<dyn BudgetAccount>;
+
+        let mut list = BufferBackingList::new();
+        assert!(list.pop().is_none());
+
+        // Single buffer (`One`) -> pop -> `Empty` and releases budget.
+        let b0 = BufferBacking::from_vec_with_budget(alloc::vec![1u8; 16], Some(&dyn_acct))
+            .expect("reserve 16");
+        assert_eq!(list.push(b0), 0);
+        assert_eq!(list.len(), 1);
+        let popped0 = list.pop().expect("pop One");
+        assert!(list.is_empty());
+        assert!(list.pop().is_none());
+        assert_eq!(acct.released.load(Ordering::Relaxed), 0);
+        drop(popped0);
+        assert_eq!(acct.released.load(Ordering::Relaxed), 16);
+
+        // Multiple buffers (`Many`) -> pop back to 1 -> pop to 0 -> re-push cleanly.
+        let b1 = BufferBacking::from_vec_with_budget(alloc::vec![2u8; 24], Some(&dyn_acct))
+            .expect("reserve 24");
+        let b2 = BufferBacking::from_vec_with_budget(alloc::vec![3u8; 40], Some(&dyn_acct))
+            .expect("reserve 40");
+        assert_eq!(list.push(b1), 0);
+        assert_eq!(list.push(b2), 1);
+        assert_eq!(list.len(), 2);
+
+        let popped2 = list.pop().expect("pop Many[1]");
+        assert_eq!(popped2.len(), 40);
+        assert_eq!(list.len(), 1);
+        drop(popped2);
+        assert_eq!(acct.released.load(Ordering::Relaxed), 56);
+
+        let b3 = BufferBacking::from_vec(alloc::vec![4u8; 8]);
+        assert_eq!(list.push(b3), 1);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.pop().unwrap().len(), 8);
+        assert_eq!(list.pop().unwrap().len(), 24);
+        assert!(list.is_empty());
+        assert!(list.pop().is_none());
+        assert_eq!(acct.released.load(Ordering::Relaxed), 80);
     }
 }

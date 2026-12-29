@@ -8,10 +8,16 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::clf::{is_clf_line, parse_clf_line_into_sink};
+use super::clf::{
+    DetectedLogFormat, is_clf_line, parse_clf_line_into_sink, sniff_log_format_with_bom,
+};
 use super::{LogfmtMode, LogfmtOptions};
+use crate::kern::logfmt::{
+    BlockCarry, FastBlock64, classify_batch_64, classify_tail_64, slice_has_non_crlf_ctrl,
+};
 use crate::kern::utf8::{is_all_ascii, validate_utf8};
 use crate::kern::write::{find_json_escape_ascii, find_json_escape_utf8};
+use crate::kern::{ClampedTier, prefix_xor_u64};
 use crate::model::format::Duplicates;
 use crate::model::{
     DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction,
@@ -179,7 +185,7 @@ fn is_hws(b: u8) -> bool {
 }
 
 #[inline]
-fn is_blank_or_comment(line: &[u8], allow_comments: bool) -> bool {
+pub(super) fn is_blank_or_comment(line: &[u8], allow_comments: bool) -> bool {
     let Some(first) = line.iter().copied().find(|&b| !is_hws(b)) else {
         return true;
     };
@@ -819,13 +825,13 @@ fn close_obj<S: DemandSink>(
 
 /// Reusable lifetime-free duplicate-key lookup storing `(lo, len)` offsets into the active line:
 /// linear scan up to 32 keys, then a `BTreeMap` fallback (rebuilt per line via `clear()`).
-pub(crate) struct SeenKeys {
+struct SeenKeys {
     inline: Vec<(usize, usize, usize)>,
     map: Option<BTreeMap<Vec<u8>, usize>>,
 }
 
 impl SeenKeys {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             inline: Vec::new(),
             map: None,
@@ -833,7 +839,7 @@ impl SeenKeys {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         self.inline.clear();
         if let Some(m) = &mut self.map {
             m.clear();
@@ -873,7 +879,7 @@ impl SeenKeys {
 pub(crate) struct LineScratch {
     pub(crate) bytes: Vec<u8>,
     pairs: Vec<PairRef>,
-    pub(crate) seen: SeenKeys,
+    seen: SeenKeys,
 }
 
 impl LineScratch {
@@ -892,7 +898,7 @@ impl LineScratch {
 ///   `SkipSubtree` skips value callbacks while still strictly validating the value.
 /// - `Last` buffers one record line with reusable `SeenKeys`/`PairRef` vectors, enforces
 ///   `max_nodes` on unique keys, and then emits surviving pairs honoring all [`SinkAction`]s.
-fn parse_logfmt_line_into_sink<S: DemandSink>(
+pub(super) fn parse_logfmt_line_into_sink<S: DemandSink>(
     line: &[u8],
     base_off: usize,
     opts: LogfmtOptions,
@@ -1090,6 +1096,1023 @@ fn line_is_clf(line: &[u8], mode: LogfmtMode) -> bool {
     }
 }
 
+/// Compact 8-byte staged value descriptor packing byte length and token flags.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct RawValSpan {
+    /// Byte offset inside the active buffer (or morsel slice).
+    pub offset: u32,
+    /// bits `[28:0]` = byte len, bit 29 = `QUOTED`, bit 30 = `ESCAPED`, bit 31 = `BARE`.
+    pub meta: u32,
+}
+
+impl RawValSpan {
+    pub const LEN_MASK: u32 = 0x1FFF_FFFF;
+    pub const QUOTED: u32 = 1 << 29;
+    pub const ESCAPED: u32 = 1 << 30;
+    pub const BARE: u32 = 1 << 31;
+
+    #[inline(always)]
+    pub const fn new(offset: usize, len: usize, flags: u32) -> Self {
+        debug_assert!(offset <= u32::MAX as usize);
+        debug_assert!(len <= Self::LEN_MASK as usize);
+        debug_assert!((flags & Self::LEN_MASK) == 0);
+        Self {
+            offset: offset as u32,
+            meta: (len as u32) | flags,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn len(self) -> usize {
+        (self.meta & Self::LEN_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub const fn is_quoted(self) -> bool {
+        (self.meta & Self::QUOTED) != 0
+    }
+
+    #[inline(always)]
+    pub const fn has_escape(self) -> bool {
+        (self.meta & Self::ESCAPED) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_bare(self) -> bool {
+        (self.meta & Self::BARE) != 0
+    }
+
+    #[inline(always)]
+    pub const fn start(self) -> usize {
+        self.offset as usize
+    }
+
+    #[inline(always)]
+    pub const fn end(self) -> usize {
+        (self.offset as usize) + self.len()
+    }
+}
+
+/// Shifted 64-bit view across two adjacent 64-byte [`FastBlock64`] windows (strictly `shift < 64`).
+///
+/// Lowers to 4 branchless ALU instructions on ARM64 (`lsr` + `lsl #1` + `mvn` + `lsl` + `orr`)
+/// and exact zero-branch behavior for every `shift` in `0..=63` (note `(hi << 1) << 63 == 0`).
+#[inline(always)]
+const fn funnel64(lo: u64, hi: u64, shift: u32) -> u64 {
+    let s = shift & 63;
+    (lo >> s) | ((hi << 1) << (63 - s))
+}
+
+const LEX_BATCH_BLOCKS: usize = 16;
+
+/// Two-block 128-bit funnel lexer cursor backed by an L1-hot 16-block (1 KiB) batched Stage-1
+/// ring buffer (`classify_batch_64`).
+///
+/// Resolves >99% of `key=value` pairs inside a single register window without per-block function
+/// calls, while checking control bytes / unterminated quotes / non-ASCII once per 1 KiB batch.
+pub(super) struct FunnelLexer128<'a> {
+    buf: &'a [u8],
+    tier: ClampedTier,
+    carry: BlockCarry,
+    /// Pre-classified 48-byte full-block masks (`lo` = `ring[ridx]`, `hi` = `ring[ridx + 1]`).
+    /// Sized to `LEX_BATCH_BLOCKS + 2` so `ring[ridx]` and `ring[ridx + 1]` are always in-bounds
+    /// and zeroed at EOF without wraparound masking.
+    ring: [FastBlock64; LEX_BATCH_BLOCKS + 2],
+    /// Valid-lane masks for `lo` and `hi` (always `u64::MAX` except final tail / EOF).
+    vm_lo: u64,
+    vm_hi: u64,
+    /// Byte offset of `ring[ridx]` in `buf`.
+    block_base: usize,
+    /// Index of `lo` inside `ring` (`0..=rlen`).
+    ridx: usize,
+    /// Number of valid full/tail blocks currently populated in `ring` (excluding sentinels).
+    rlen: usize,
+    /// Byte offset where the next `classify_batch_64` refill should start.
+    refill_off: usize,
+    /// Current bit offset inside `lo` (`0..64`).
+    lane: u32,
+    /// Per-block anomaly bitmask (`bit i` set iff `ring[i]` has a control/quote anomaly).
+    anom_mask: u64,
+    /// Cached `(anom_mask & (3 << ridx)) != 0`, updated only on block transitions / refill / seek.
+    cur_anom: bool,
+    /// `true` if any batch scanned since the start of the current line contained a non-ASCII byte.
+    line_non_ascii: bool,
+    /// `true` if `buf` has reached EOF during refill.
+    at_eof_refill: bool,
+}
+
+impl<'a> FunnelLexer128<'a> {
+    #[inline]
+    pub(super) fn new(buf: &'a [u8], start: usize) -> Self {
+        let tier = ClampedTier::detect();
+        let mut lex = Self {
+            buf,
+            tier,
+            carry: BlockCarry::default(),
+            ring: [FastBlock64::default(); LEX_BATCH_BLOCKS + 2],
+            vm_lo: 0,
+            vm_hi: 0,
+            block_base: start,
+            ridx: 0,
+            rlen: 0,
+            refill_off: start,
+            lane: 0,
+            anom_mask: 0,
+            cur_anom: false,
+            line_non_ascii: false,
+            at_eof_refill: false,
+        };
+        lex.refill_batch(LEX_BATCH_BLOCKS);
+        lex.sync_vms();
+        lex
+    }
+
+    #[inline(always)]
+    fn sync_anom(&mut self) {
+        let ri = self.ridx.min(LEX_BATCH_BLOCKS);
+        self.cur_anom |= (self.anom_mask & (3u64 << ri)) != 0;
+    }
+
+    #[inline(always)]
+    fn sync_vms(&mut self) {
+        let b0 = self.block_base;
+        let len = self.buf.len();
+        self.vm_lo = if b0 >= len {
+            0
+        } else if len - b0 >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << (len - b0)) - 1
+        };
+        let b1 = b0.saturating_add(64);
+        self.vm_hi = if b1 >= len {
+            0
+        } else if len - b1 >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << (len - b1)) - 1
+        };
+    }
+
+    #[inline(never)]
+    fn refill_batch(&mut self, max_blocks: usize) {
+        let len = self.buf.len();
+        // Sticky-accumulate the outgoing batch's ASCII status into the current line before
+        // resetting `carry.non_ascii_acc` for the incoming batch so lines straddling a refill
+        // boundary never drop an earlier non-ASCII byte.
+        self.line_non_ascii |= !self.carry.is_all_ascii();
+        if self.refill_off >= len {
+            self.ring[0] = FastBlock64::default();
+            self.ring[1] = FastBlock64::default();
+            self.ridx = 0;
+            self.rlen = 0;
+            self.anom_mask = 0;
+            self.carry.non_ascii_acc = 0;
+            self.at_eof_refill = true;
+            return;
+        }
+        // Carry over the current `lo` block (`ring[ridx]`) into `ring[0]` so `ring[1]` receives
+        // the next block at `self.refill_off`.
+        let (dst_off, lo_anom, lo_non_ascii) = if self.rlen > 0 && self.ridx < self.rlen {
+            let la = (self.anom_mask >> self.ridx) & 1;
+            let lna = if self.carry.is_all_ascii() {
+                false
+            } else {
+                let end = self.block_base.saturating_add(64).min(len);
+                self.block_base < end && !is_all_ascii(&self.buf[self.block_base..end])
+            };
+            self.ring[0] = self.ring[self.ridx];
+            (1usize, la, lna)
+        } else {
+            (0usize, 0u64, false)
+        };
+        self.carry.non_ascii_acc = if lo_non_ascii { 0x80 } else { 0 };
+        let cap = max_blocks.min(LEX_BATCH_BLOCKS);
+        let rem = &self.buf[self.refill_off..];
+        let (filled, anom) = classify_batch_64(
+            rem,
+            &mut self.ring[dst_off..cap.max(dst_off)],
+            &mut self.carry,
+            self.tier,
+        );
+        self.refill_off += filled * 64;
+        let mut total = dst_off + filled;
+        let mut tail_bit = 0u64;
+        if total < cap && self.refill_off < len {
+            let prev_in_q = self.carry.prev_in_quote;
+            let tail = &self.buf[self.refill_off..];
+            let tm = classify_tail_64(tail, &mut self.carry, self.tier);
+            let bad_tail = if tm.bad_quote_nl != 0 {
+                true
+            } else if tm.has_ctrl {
+                let in_q = prefix_xor_u64(tm.unesc_quote) ^ prev_in_q;
+                slice_has_non_crlf_ctrl(tail, 0, tail.len(), in_q)
+            } else {
+                false
+            };
+            if bad_tail {
+                tail_bit = 1u64 << total;
+            }
+            self.ring[total] = FastBlock64 {
+                raw_quote: tm.raw_quote,
+                unesc_quote: tm.unesc_quote,
+                bs_mask: tm.bs_mask,
+                unq_ws: tm.unq_ws,
+                unq_nl: tm.unq_nl,
+                unq_eq: tm.unq_eq,
+            };
+            self.refill_off = len;
+            total += 1;
+            self.at_eof_refill = true;
+        } else if self.refill_off >= len {
+            self.at_eof_refill = true;
+        }
+        // Guarantee two zeroed sentinel slots past `total` so `lo = ring[ridx]` and
+        // `hi = ring[ridx + 1]` are always safe and zeroed at EOF.
+        self.ring[total] = FastBlock64::default();
+        self.ring[total + 1] = FastBlock64::default();
+        self.ridx = 0;
+        self.rlen = total;
+        self.anom_mask = lo_anom | (anom << dst_off) | tail_bit;
+        self.line_non_ascii |= !self.carry.is_all_ascii();
+        self.sync_anom();
+    }
+
+    /// Resets per-line non-ASCII tracking to the active batch's ASCII status at a line boundary.
+    #[inline(always)]
+    pub(super) fn begin_line(&mut self) {
+        self.line_non_ascii = !self.carry.is_all_ascii();
+    }
+
+    #[inline(always)]
+    pub(super) const fn pos(&self) -> usize {
+        self.block_base + self.lane as usize
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_eof(&self) -> bool {
+        self.pos() >= self.buf.len()
+    }
+
+    #[inline(always)]
+    pub(super) const fn is_all_ascii(&self) -> bool {
+        !self.line_non_ascii && self.carry.is_all_ascii()
+    }
+
+    #[inline(always)]
+    pub(super) const fn has_block_anomaly(&self) -> bool {
+        self.cur_anom
+    }
+
+    #[inline(always)]
+    fn lo(&self) -> &FastBlock64 {
+        let ri = self.ridx.min(LEX_BATCH_BLOCKS);
+        &self.ring[ri]
+    }
+    #[inline(always)]
+    fn hi(&self) -> &FastBlock64 {
+        let ri = self.ridx.min(LEX_BATCH_BLOCKS);
+        &self.ring[ri + 1]
+    }
+
+    #[inline(always)]
+    fn win_ws(&self) -> u64 {
+        funnel64(self.lo().unq_ws, self.hi().unq_ws, self.lane)
+    }
+    #[inline(always)]
+    pub(super) fn win_nl(&self) -> u64 {
+        funnel64(self.lo().unq_nl, self.hi().unq_nl, self.lane)
+    }
+    #[inline(always)]
+    fn win_vm(&self) -> u64 {
+        funnel64(self.vm_lo, self.vm_hi, self.lane)
+    }
+
+    #[inline(always)]
+    pub(super) fn advance(&mut self, step: u32) {
+        let nl = self.lane + step;
+        if nl < 64 {
+            self.lane = nl;
+        } else if nl < 128 && self.ridx + 2 < self.rlen && self.vm_hi == u64::MAX {
+            self.block_base += 64;
+            self.ridx += 1;
+            self.lane = nl - 64;
+            self.sync_anom();
+            if self.block_base + 128 > self.buf.len() {
+                self.sync_vms();
+            }
+        } else {
+            self.advance_slow(nl);
+        }
+    }
+
+    #[inline(never)]
+    fn advance_slow(&mut self, mut nl: u32) {
+        while nl >= 64 {
+            self.block_base += 64;
+            nl -= 64;
+            self.ridx += 1;
+            if self.ridx + 1 >= self.rlen && !self.at_eof_refill {
+                self.refill_batch(LEX_BATCH_BLOCKS);
+            } else if self.ridx > self.rlen {
+                self.ridx = self.rlen;
+            }
+            self.sync_anom();
+            self.sync_vms();
+        }
+        self.lane = nl;
+    }
+
+    /// Resets the cursor directly to an arbitrary byte offset `new_pos` (e.g. after a cold
+    /// fallback line). Uses a small 2-block refill to avoid 1 KiB re-scan amplification on
+    /// consecutive fallback lines.
+    #[inline(never)]
+    pub(super) fn seek(&mut self, new_pos: usize) {
+        self.carry.prev_odd_bs = 0;
+        self.carry.prev_in_quote = 0;
+        self.carry.non_ascii_acc = 0;
+        self.block_base = new_pos;
+        self.refill_off = new_pos;
+        self.ridx = 0;
+        self.rlen = 0;
+        self.lane = 0;
+        self.anom_mask = 0;
+        self.cur_anom = false;
+        self.line_non_ascii = false;
+        self.at_eof_refill = false;
+        self.refill_batch(2);
+        self.sync_vms();
+    }
+
+    /// Skips horizontal whitespace (`' '`, `'\t'`, `'\r'`) outside quotes.
+    #[inline(always)]
+    pub(super) fn skip_ws(&mut self) {
+        loop {
+            let ws = self.win_ws();
+            let vm = self.win_vm();
+            let d = ((!ws) & vm).trailing_zeros();
+            if d < 64 {
+                self.advance(d);
+                return;
+            }
+            if vm != u64::MAX {
+                self.advance(vm.count_ones());
+                return;
+            }
+            self.advance(64);
+            if self.cur_anom {
+                return;
+            }
+        }
+    }
+
+    /// Skips the current record through its terminating `'\n'` (or EOF if unterminated).
+    #[inline]
+    pub(super) fn skip_to_eol_and_consume(&mut self) {
+        loop {
+            let nl = self.win_nl();
+            if nl != 0 {
+                let d = nl.trailing_zeros();
+                self.advance(d + 1);
+                return;
+            }
+            let vm = self.win_vm();
+            if vm != u64::MAX {
+                self.advance(vm.count_ones());
+                return;
+            }
+            self.advance(64);
+        }
+    }
+
+    /// Reads the next `(key_start, key_len, val_span)` inside a single fused 64-byte funnel window
+    /// (5 `funnel64` calls and 1 `advance()` per unquoted pair).
+    #[inline(always)]
+    pub(super) fn next_pair_fast(&mut self) -> Result<Option<(usize, usize, RawValSpan)>, ()> {
+        let mut ri = self.ridx.min(LEX_BATCH_BLOCKS);
+        let mut lo = &self.ring[ri];
+        let mut hi = &self.ring[ri + 1];
+        let mut shift = self.lane;
+        let mut vm = funnel64(self.vm_lo, self.vm_hi, shift);
+        let mut ws = funnel64(lo.unq_ws, hi.unq_ws, shift);
+        if (ws & 1) != 0 {
+            let d_ws = ((!ws) & vm).trailing_zeros();
+            if d_ws < 64 {
+                self.advance(d_ws);
+            } else {
+                self.skip_ws();
+            }
+            if self.cur_anom {
+                return Err(());
+            }
+            ri = self.ridx.min(LEX_BATCH_BLOCKS);
+            lo = &self.ring[ri];
+            hi = &self.ring[ri + 1];
+            shift = self.lane;
+            vm = funnel64(self.vm_lo, self.vm_hi, shift);
+            ws = funnel64(lo.unq_ws, hi.unq_ws, shift);
+        }
+        let nl = funnel64(lo.unq_nl, hi.unq_nl, shift);
+        if (nl & 1) != 0 || (vm & 1) == 0 {
+            return Ok(None);
+        }
+        let eq = funnel64(lo.unq_eq, hi.unq_eq, shift);
+        if (eq & 1) != 0 {
+            return Err(());
+        }
+        let rq = funnel64(lo.raw_quote, hi.raw_quote, shift);
+        let klen = (eq | ws | nl | !vm).trailing_zeros();
+        if klen == 0 || klen >= 63 {
+            return Err(());
+        }
+        if (rq & ((1u64 << klen) - 1)) != 0 {
+            return Err(());
+        }
+        let k_start = self.pos();
+        if ((eq >> klen) & 1) == 0 {
+            let step = klen + u32::from(((ws >> klen) & 1) != 0);
+            self.advance(step);
+            if self.cur_anom {
+                return Err(());
+            }
+            return Ok(Some((
+                k_start,
+                klen as usize,
+                RawValSpan::new(k_start, 0, RawValSpan::BARE),
+            )));
+        }
+        let v_off = klen + 1;
+        let v_start = k_start + v_off as usize;
+        if ((rq >> v_off) & 1) == 0 {
+            let vlen = ((ws | nl | !vm) >> v_off).trailing_zeros();
+            let end_off = v_off + vlen;
+            if end_off >= 64 {
+                self.advance(v_off);
+                if self.cur_anom {
+                    return Err(());
+                }
+                let vs = self.read_value_fast()?;
+                return Ok(Some((k_start, klen as usize, vs)));
+            }
+            if vlen > 0 && ((rq >> v_off) & ((1u64 << vlen) - 1)) != 0 {
+                return Err(());
+            }
+            let step = end_off + u32::from(((ws >> end_off) & 1) != 0);
+            self.advance(step);
+            if self.cur_anom {
+                return Err(());
+            }
+            Ok(Some((
+                k_start,
+                klen as usize,
+                RawValSpan::new(v_start, vlen as usize, 0),
+            )))
+        } else {
+            if v_off >= 63 {
+                self.advance(v_off);
+                if self.cur_anom {
+                    return Err(());
+                }
+                let vs = self.read_value_fast()?;
+                return Ok(Some((k_start, klen as usize, vs)));
+            }
+            let uq = funnel64(lo.unesc_quote, hi.unesc_quote, shift);
+            let q_tail = uq >> (v_off + 1);
+            let vlen = q_tail.trailing_zeros();
+            let end_off = v_off + vlen + 2;
+            if end_off >= 64 {
+                self.advance(v_off);
+                if self.cur_anom {
+                    return Err(());
+                }
+                let vs = self.read_value_fast()?;
+                return Ok(Some((k_start, klen as usize, vs)));
+            }
+            if (((ws | nl | !vm) >> end_off) & 1) == 0 {
+                return Err(());
+            }
+            let bs = funnel64(lo.bs_mask, hi.bs_mask, shift);
+            let span_mask = if vlen == 0 {
+                0
+            } else {
+                ((1u64 << vlen) - 1) << (v_off + 1)
+            };
+            let esc_flag = if (bs & span_mask) != 0 {
+                RawValSpan::ESCAPED
+            } else {
+                0
+            };
+            let step = end_off + u32::from(((ws >> end_off) & 1) != 0);
+            self.advance(step);
+            if self.cur_anom {
+                return Err(());
+            }
+            Ok(Some((
+                k_start,
+                klen as usize,
+                RawValSpan::new(v_start + 1, vlen as usize, RawValSpan::QUOTED | esc_flag),
+            )))
+        }
+    }
+
+    /// Scans the next unquoted key inside a 64-byte funnel window.
+    #[cfg(feature = "__columnar")]
+    #[inline(always)]
+    pub(super) fn next_key_fast(&mut self) -> Result<Option<(usize, usize, bool)>, ()> {
+        let mut ri = self.ridx.min(LEX_BATCH_BLOCKS);
+        let mut lo = &self.ring[ri];
+        let mut hi = &self.ring[ri + 1];
+        let mut shift = self.lane;
+        let mut vm = funnel64(self.vm_lo, self.vm_hi, shift);
+        let mut ws = funnel64(lo.unq_ws, hi.unq_ws, shift);
+        if (ws & 1) != 0 {
+            let d_ws = ((!ws) & vm).trailing_zeros();
+            if d_ws < 64 {
+                self.advance(d_ws);
+            } else {
+                self.skip_ws();
+            }
+            if self.cur_anom {
+                return Err(());
+            }
+            ri = self.ridx.min(LEX_BATCH_BLOCKS);
+            lo = &self.ring[ri];
+            hi = &self.ring[ri + 1];
+            shift = self.lane;
+            vm = funnel64(self.vm_lo, self.vm_hi, shift);
+            ws = funnel64(lo.unq_ws, hi.unq_ws, shift);
+        }
+        let nl = funnel64(lo.unq_nl, hi.unq_nl, shift);
+        if (nl & 1) != 0 || (vm & 1) == 0 {
+            return Ok(None);
+        }
+        let eq = funnel64(lo.unq_eq, hi.unq_eq, shift);
+        if (eq & 1) != 0 {
+            return Err(());
+        }
+        let rq = funnel64(lo.raw_quote, hi.raw_quote, shift);
+        let klen = (eq | ws | nl | !vm).trailing_zeros();
+        if klen == 0 || klen >= 63 {
+            return Err(());
+        }
+        if (rq & ((1u64 << klen) - 1)) != 0 {
+            return Err(());
+        }
+        let k_start = self.pos();
+        let has_eq = ((eq >> klen) & 1) != 0;
+        let step = if has_eq {
+            klen + 1
+        } else {
+            klen + u32::from(((ws >> klen) & 1) != 0)
+        };
+        self.advance(step);
+        if self.cur_anom {
+            return Err(());
+        }
+        Ok(Some((k_start, klen as usize, has_eq)))
+    }
+
+    /// Skips an unprojected value immediately after `=` in a single `trailing_zeros()` jump,
+    /// returning `Err(())` if the value contains backslash escapes or crosses the 64-byte window.
+    #[cfg(feature = "__columnar")]
+    #[inline(always)]
+    pub(super) fn skip_value_fast(&mut self) -> Result<(), ()> {
+        let vs = self.read_value_fast()?;
+        if vs.has_escape() { Err(()) } else { Ok(()) }
+    }
+
+    /// Parses a value immediately after `=` inside the 64-byte window, returning `RawValSpan` and
+    /// fusing a single trailing space/tab.
+    #[inline(always)]
+    pub(super) fn read_value_fast(&mut self) -> Result<RawValSpan, ()> {
+        let ri = self.ridx.min(LEX_BATCH_BLOCKS);
+        let lo = &self.ring[ri];
+        let hi = &self.ring[ri + 1];
+        let shift = self.lane;
+        let vm = funnel64(self.vm_lo, self.vm_hi, shift);
+        let rq = funnel64(lo.raw_quote, hi.raw_quote, shift);
+        let ws = funnel64(lo.unq_ws, hi.unq_ws, shift);
+        let nl = funnel64(lo.unq_nl, hi.unq_nl, shift);
+        let v_start = self.pos();
+        if (rq & 1) == 0 {
+            let vlen = (ws | nl | !vm).trailing_zeros();
+            if vlen >= 64 {
+                return Err(());
+            }
+            if vlen > 0 && (rq & ((1u64 << vlen) - 1)) != 0 {
+                return Err(());
+            }
+            let step = vlen + u32::from(((ws >> vlen) & 1) != 0);
+            self.advance(step);
+            if self.cur_anom {
+                return Err(());
+            }
+            Ok(RawValSpan::new(v_start, vlen as usize, 0))
+        } else {
+            let uq = funnel64(lo.unesc_quote, hi.unesc_quote, shift);
+            let vlen = (uq >> 1).trailing_zeros();
+            let end_off = vlen + 2;
+            if end_off >= 64 {
+                return Err(());
+            }
+            if (((ws | nl | !vm) >> end_off) & 1) == 0 {
+                return Err(());
+            }
+            let bs = funnel64(lo.bs_mask, hi.bs_mask, shift);
+            let span_mask = if vlen == 0 {
+                0
+            } else {
+                ((1u64 << vlen) - 1) << 1
+            };
+            let esc_flag = if (bs & span_mask) != 0 {
+                RawValSpan::ESCAPED
+            } else {
+                0
+            };
+            let step = end_off + u32::from(((ws >> end_off) & 1) != 0);
+            self.advance(step);
+            if self.cur_anom {
+                return Err(());
+            }
+            Ok(RawValSpan::new(
+                v_start + 1,
+                vlen as usize,
+                RawValSpan::QUOTED | esc_flag,
+            ))
+        }
+    }
+}
+
+/// Loads up to 8 bytes at `buf[off..off+len]` as a masked little-endian `u64` (single load when
+/// `off + 8 <= buf.len()`).
+#[inline(always)]
+pub(super) fn load_u64_masked(buf: &[u8], off: usize, len: usize) -> u64 {
+    debug_assert!(len <= 8);
+    if off + 8 <= buf.len() {
+        let w = u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
+        if len == 8 {
+            w
+        } else {
+            w & ((1u64 << (len * 8)) - 1)
+        }
+    } else {
+        let mut raw = [0u8; 8];
+        raw[..len].copy_from_slice(&buf[off..off + len]);
+        u64::from_le_bytes(raw)
+    }
+}
+
+/// Fast single-pass classifier for unquoted `logfmt` scalars (`true`, `false`, `null`, or strict
+/// RFC 8259 decimal number). Returns `(NodeKind, extra_flags)`.
+#[inline(always)]
+pub(super) fn classify_unquoted_scalar(raw: &[u8]) -> (NodeKind, u16) {
+    let len = raw.len();
+    if len == 0 {
+        return (NodeKind::String, 0);
+    }
+    let b0 = raw[0];
+    match b0 {
+        b'0'..=b'9' | b'-' => {
+            // Every RFC 8259 JSON number ends with an ASCII digit (rejects ISO timestamps in 1 op).
+            if !raw[len - 1].is_ascii_digit() {
+                return (NodeKind::String, 0);
+            }
+            // Fast inline path for common short positive integers with no leading zero.
+            if (b'1'..=b'9').contains(&b0) && len <= 9 {
+                let mut ok = true;
+                for &b in &raw[1..] {
+                    if !b.is_ascii_digit() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return (NodeKind::Number, 0);
+                }
+            }
+            if is_strict_json_number(raw) {
+                let frac = if raw.iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) {
+                    node_flags::HAS_FRAC_OR_EXP
+                } else {
+                    0
+                };
+                (NodeKind::Number, frac)
+            } else {
+                (NodeKind::String, 0)
+            }
+        }
+        b't' if len == 4 && raw == b"true" => (NodeKind::True, 0),
+        b'f' if len == 5 && raw == b"false" => (NodeKind::False, 0),
+        b'n' if len == 4 && raw == b"null" => (NodeKind::Null, 0),
+        _ => (NodeKind::String, 0),
+    }
+}
+
+/// Streams the entire `input` record-by-record directly into `sink` using [`FunnelLexer128`] for
+/// `stream_logfmt_zero_dom` under `Duplicates::Last` (stack-staged up to 32 fields with a 64-bit
+/// 2-hash duplicate signature filter — zero heap allocation on normal lines).
+fn stream_fast_last<S: DemandSink>(
+    input: &[u8],
+    start: usize,
+    opts: LogfmtOptions,
+    sink: &mut S,
+    regs: &mut S::Regs,
+) -> Result<Option<usize>, ParseError> {
+    #[derive(Clone, Copy, Default)]
+    struct FastPair {
+        k_start: u32,
+        k_len: u32,
+        val: RawValSpan,
+    }
+
+    let mut lex = FunnelLexer128::new(input, start);
+    let mut pairs = [FastPair::default(); 32];
+    let mut sc: Option<LineScratch> = None;
+
+    while !lex.is_eof() {
+        lex.begin_line();
+        let line_start = lex.pos();
+        let mut fallback = lex.has_block_anomaly();
+        let mut content_start = line_start;
+        if !fallback {
+            // Fast skip leading horizontal whitespace.
+            lex.skip_ws();
+            fallback = lex.has_block_anomaly();
+            if !fallback && lex.is_eof() {
+                break;
+            }
+            if !fallback {
+                if (lex.win_nl() & 1) != 0 {
+                    lex.advance(1);
+                    continue;
+                }
+                if opts.allow_comments && input[lex.pos()] == b'#' {
+                    lex.skip_to_eol_and_consume();
+                    continue;
+                }
+                if opts.max_depth == 0 {
+                    return Err(ParseError::new(line_start, ParseErrorKind::DepthExceeded));
+                }
+                content_start = lex.pos();
+            }
+        }
+        let mut count = 0usize;
+        let mut seen_sig = 0u64;
+
+        if !fallback {
+            loop {
+                match lex.next_pair_fast() {
+                    Ok(Some((ks, kl, vs))) => {
+                        if vs.has_escape() {
+                            fallback = true;
+                            break;
+                        }
+                        let w0 = load_u64_masked(input, ks, kl.min(8));
+                        let h = w0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (kl as u64);
+                        let sig = (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63));
+                        let mut dup_idx = None;
+                        if (seen_sig & sig) == sig {
+                            for (i, p) in pairs[..count].iter().enumerate() {
+                                if p.k_len as usize == kl
+                                    && ((kl <= 8
+                                        && load_u64_masked(input, p.k_start as usize, kl) == w0)
+                                        || (kl > 8
+                                            && input[p.k_start as usize..p.k_start as usize + kl]
+                                                == input[ks..ks + kl]))
+                                {
+                                    dup_idx = Some(i);
+                                    break;
+                                }
+                            }
+                        }
+                        let entry = FastPair {
+                            k_start: ks as u32,
+                            k_len: kl as u32,
+                            val: vs,
+                        };
+                        if let Some(i) = dup_idx {
+                            pairs[i] = entry;
+                        } else if count < 32 {
+                            if opts.max_nodes > 0 && 1usize + (count + 1) * 2 > opts.max_nodes {
+                                fallback = true;
+                                break;
+                            }
+                            seen_sig |= sig;
+                            pairs[count] = entry;
+                            count += 1;
+                        } else {
+                            fallback = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(()) => {
+                        fallback = true;
+                        break;
+                    }
+                }
+                if lex.has_block_anomaly() {
+                    fallback = true;
+                    break;
+                }
+            }
+        }
+
+        if fallback {
+            let nl =
+                memchr::memchr(b'\n', &input[line_start..]).map_or(input.len(), |r| line_start + r);
+            let raw_line = &input[line_start..nl];
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if !is_blank_or_comment(line, opts.allow_comments) {
+                if opts.max_depth == 0 {
+                    return Err(ParseError::new(line_start, ParseErrorKind::DepthExceeded));
+                }
+                let line_sc = sc.get_or_insert_with(LineScratch::new);
+                let stopped = if line_is_clf(line, opts.mode) {
+                    parse_clf_line_into_sink(
+                        line,
+                        line_start,
+                        opts.max_nodes,
+                        &mut line_sc.bytes,
+                        sink,
+                        regs,
+                    )?
+                } else {
+                    parse_logfmt_line_into_sink(line, line_start, opts, line_sc, sink, regs)?
+                };
+                if let Some(off) = stopped {
+                    return Ok(Some(off));
+                }
+            }
+            let next_pos = if nl < input.len() {
+                nl + 1
+            } else {
+                input.len()
+            };
+            lex.seek(next_pos);
+            continue;
+        }
+
+        // Non-ASCII byte check: if any non-ASCII byte occurred in scanned blocks, verify UTF-8
+        // on this line; if invalid, delegate to scalar parser for exact error offset.
+        let mut line_end = lex.pos();
+        if line_end > content_start && input[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let ascii_line = lex.is_all_ascii() || is_all_ascii(&input[content_start..line_end]);
+        if !ascii_line && !validate_utf8(&input[content_start..line_end]) {
+            let nl =
+                memchr::memchr(b'\n', &input[line_start..]).map_or(input.len(), |r| line_start + r);
+            let line = input[line_start..nl]
+                .strip_suffix(b"\r")
+                .unwrap_or(&input[line_start..nl]);
+            let line_sc = sc.get_or_insert_with(LineScratch::new);
+            let stopped = parse_logfmt_line_into_sink(line, line_start, opts, line_sc, sink, regs)?;
+            if let Some(off) = stopped {
+                return Ok(Some(off));
+            }
+            lex.seek(if nl < input.len() {
+                nl + 1
+            } else {
+                input.len()
+            });
+            continue;
+        }
+
+        // Emit staged line into `sink` honoring every `SinkAction`.
+        let (r, o_act) = sink.on_open(*regs, line_start as u64, NodeKind::Object, NodeRole::Value);
+        *regs = r;
+        let emit_line = match o_act {
+            SinkAction::Continue => true,
+            SinkAction::SkipSubtree | SinkAction::SkipRestOfContainer => false,
+            SinkAction::Stop => return Ok(Some(line_start)),
+            SinkAction::Abort => {
+                return Err(ParseError::new(line_start, ParseErrorKind::SinkAborted));
+            }
+        };
+        if emit_line {
+            for p in &pairs[..count] {
+                let kflags = if ascii_line
+                    || is_all_ascii(
+                        &input[p.k_start as usize..p.k_start as usize + p.k_len as usize],
+                    ) {
+                    node_flags::PURE_ASCII
+                } else {
+                    0
+                };
+                let (r, k_act) = sink.on_scalar(
+                    *regs,
+                    u64::from(p.k_start),
+                    p.k_len,
+                    NodeKind::String,
+                    NodeRole::Key,
+                    kflags,
+                );
+                *regs = r;
+                match k_act {
+                    SinkAction::Continue => {}
+                    SinkAction::SkipSubtree => continue,
+                    SinkAction::SkipRestOfContainer => break,
+                    SinkAction::Stop => return Ok(Some(p.k_start as usize)),
+                    SinkAction::Abort => {
+                        return Err(ParseError::new(
+                            p.k_start as usize,
+                            ParseErrorKind::SinkAborted,
+                        ));
+                    }
+                }
+                let vs = p.val;
+                let (vkind, vflags) = if vs.is_bare() {
+                    (NodeKind::True, 0)
+                } else if vs.is_quoted() || !opts.typed_scalars {
+                    let vf = if ascii_line || is_all_ascii(&input[vs.start()..vs.end()]) {
+                        node_flags::PURE_ASCII
+                    } else {
+                        0
+                    };
+                    (NodeKind::String, vf)
+                } else {
+                    let raw = &input[vs.start()..vs.end()];
+                    let (k, extra) = classify_unquoted_scalar(raw);
+                    let vf = if matches!(k, NodeKind::True | NodeKind::False | NodeKind::Null) {
+                        0
+                    } else if ascii_line || is_all_ascii(raw) {
+                        node_flags::PURE_ASCII | extra
+                    } else {
+                        extra
+                    };
+                    (k, vf)
+                };
+                let (r, v_act) =
+                    if matches!(vkind, NodeKind::True | NodeKind::False | NodeKind::Null) {
+                        sink.on_scalar(*regs, u64::from(p.k_start), 0, vkind, NodeRole::Value, 0)
+                    } else {
+                        sink.on_scalar(
+                            *regs,
+                            u64::from(vs.offset),
+                            vs.len() as u32,
+                            vkind,
+                            NodeRole::Value,
+                            vflags,
+                        )
+                    };
+                *regs = r;
+                match v_act {
+                    SinkAction::Continue => {}
+                    SinkAction::SkipSubtree => {
+                        debug_assert!(
+                            false,
+                            "DemandSink returned SkipSubtree from on_scalar(Value)"
+                        );
+                    }
+                    SinkAction::SkipRestOfContainer => break,
+                    SinkAction::Stop => {
+                        let vend = if vs.is_bare() {
+                            p.k_start as usize + p.k_len as usize
+                        } else if vs.is_quoted() {
+                            vs.end() + 1
+                        } else {
+                            vs.end()
+                        };
+                        return Ok(Some(vend));
+                    }
+                    SinkAction::Abort => {
+                        return Err(ParseError::new(
+                            p.k_start as usize,
+                            ParseErrorKind::SinkAborted,
+                        ));
+                    }
+                }
+            }
+            let (r, c_act) = sink.on_close(*regs, line_end as u64, NodeKind::Object);
+            *regs = r;
+            match c_act {
+                SinkAction::Continue | SinkAction::SkipRestOfContainer => {}
+                SinkAction::SkipSubtree => {
+                    debug_assert!(false, "DemandSink returned SkipSubtree from on_close");
+                }
+                SinkAction::Stop => return Ok(Some(line_end)),
+                SinkAction::Abort => {
+                    return Err(ParseError::new(line_end, ParseErrorKind::SinkAborted));
+                }
+            }
+        }
+        if (lex.win_nl() & 1) != 0 {
+            lex.advance(1);
+        }
+    }
+    Ok(None)
+}
+
 /// Shared CRLF-normalizing line iterator skipping blank and optional `#` comment lines, stripping
 /// a leading UTF-8 BOM only when `strip_bom` is `true`, and enforcing `opts.max_depth > 0`.
 fn for_each_content_line<'a, E: From<ParseError>>(
@@ -1144,7 +2167,25 @@ pub fn stream_logfmt_zero_dom_with_bom<S: DemandSink>(
 ) -> Result<usize, ParseError> {
     let mut regs = sink.init_regs();
     let mut stopped_at = None;
-    let res = {
+    let start = if strip_bom && input.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
+    let detected = sniff_log_format_with_bom(input, opts.mode, opts.allow_comments, strip_bom);
+    let res = if detected == DetectedLogFormat::Logfmt
+        && opts.duplicates == Duplicates::Last
+        && input.len() <= u32::MAX as usize
+        && start < input.len()
+    {
+        match stream_fast_last(input, start, opts, sink, &mut regs) {
+            Ok(s) => {
+                stopped_at = s;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    } else {
         let mut sc = LineScratch::new();
         for_each_content_line(input, opts, strip_bom, |pos, line| {
             let stopped = if line_is_clf(line, opts.mode) {
@@ -1323,7 +2364,7 @@ pub fn inspect_logfmt(input: &[u8], opts: LogfmtOptions) -> Result<LogfmtSummary
                     sum.logfmt_records += 1;
                 }
                 if sum.records <= 64 {
-                    let pairs = parse_logfmt_record_pairs(line, pos, opts)?;
+                    let pairs = parse_logfmt_record_pairs_with_bom(line, pos, opts, false)?;
                     for p in pairs {
                         let ty = match p.value {
                             LogfmtValue::Null => "null",
@@ -1364,9 +2405,21 @@ pub fn parse_logfmt_record_pairs(
     base_off: usize,
     opts: LogfmtOptions,
 ) -> Result<Vec<LogfmtPair>, SourceError> {
-    let (bom_len, line) = line
-        .strip_prefix(b"\xEF\xBB\xBF")
-        .map_or((0usize, line), |r| (3usize, r));
+    parse_logfmt_record_pairs_with_bom(line, base_off, opts, true)
+}
+
+pub(super) fn parse_logfmt_record_pairs_with_bom(
+    line: &[u8],
+    base_off: usize,
+    opts: LogfmtOptions,
+    strip_bom: bool,
+) -> Result<Vec<LogfmtPair>, SourceError> {
+    let (bom_len, line) = if strip_bom {
+        line.strip_prefix(b"\xEF\xBB\xBF")
+            .map_or((0usize, line), |r| (3usize, r))
+    } else {
+        (0usize, line)
+    };
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if is_blank_or_comment(line, opts.allow_comments) {
         return Ok(Vec::new());
@@ -1465,8 +2518,7 @@ pub fn parse_logfmt_record_pairs(
 /// [`ScalarValue`], requiring `f64::is_finite()` before selecting `LogicalType::Float64` so
 /// overflowing exponents (e.g. `1e999`) stay exact strings instead of silently becoming `inf`.
 #[cfg(feature = "__columnar")]
-#[allow(dead_code)]
-pub(crate) fn classify_logfmt_number(
+pub(super) fn classify_logfmt_number(
     raw: &str,
     has_frac_or_exp: bool,
 ) -> (
@@ -1488,4 +2540,270 @@ pub(crate) fn classify_logfmt_number(
         return (LT::Float64, SV::Float64(v));
     }
     (LT::Utf8, SV::Utf8(String::from(raw)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlagCollectSink {
+        flags: Vec<(NodeRole, u16)>,
+    }
+
+    impl DemandSink for FlagCollectSink {
+        type Regs = ();
+        fn init_regs(&mut self) {}
+        fn finish_regs(&mut self, (): ()) {}
+        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
+            ((), SinkAction::Continue)
+        }
+        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
+            ((), SinkAction::Continue)
+        }
+        fn on_scalar(
+            &mut self,
+            (): (),
+            _: u64,
+            _: u32,
+            _: NodeKind,
+            role: NodeRole,
+            flags: u16,
+        ) -> ((), SinkAction) {
+            self.flags.push((role, flags & node_flags::PURE_ASCII));
+            ((), SinkAction::Continue)
+        }
+        fn on_scalar_bytes(
+            &mut self,
+            (): (),
+            _: &[u8],
+            _: NodeKind,
+            role: NodeRole,
+            flags: u16,
+        ) -> ((), SinkAction) {
+            self.flags.push((role, flags & node_flags::PURE_ASCII));
+            ((), SinkAction::Continue)
+        }
+    }
+
+    fn scalar_reference_ascii_flags(input: &[u8]) -> Vec<(NodeRole, u16)> {
+        let mut sink = FlagCollectSink { flags: Vec::new() };
+        let mut sc = LineScratch::new();
+        let opts = LogfmtOptions::default();
+        let mut pos = 0usize;
+        while pos < input.len() {
+            let nl = memchr::memchr(b'\n', &input[pos..]).map_or(input.len(), |r| pos + r);
+            let raw_line = &input[pos..nl];
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if !is_blank_or_comment(line, opts.allow_comments) {
+                parse_logfmt_line_into_sink(line, pos, opts, &mut sc, &mut sink, &mut ()).unwrap();
+            }
+            pos = if nl < input.len() {
+                nl + 1
+            } else {
+                input.len()
+            };
+        }
+        sink.flags
+    }
+
+    #[test]
+    fn funnel_lexer_recovers_pure_ascii_after_early_utf8_and_straddling_boundaries() {
+        // 1. Early UTF-8 line in batch 0 followed by > 2 KiB of pure ASCII recovers `is_all_ascii`
+        //    after the 1 KiB refill boundary.
+        let mut buf = Vec::new();
+        buf.extend_from_slice("msg=caf\u{e9} id=0\n".as_bytes());
+        for i in 1..160usize {
+            let line = alloc::format!("msg=pure_ascii_row_{i:03} id={i}\n");
+            buf.extend_from_slice(line.as_bytes());
+        }
+        assert!(buf.len() > 2048);
+
+        let mut lex = FunnelLexer128::new(&buf, 0);
+        let mut saw_non_ascii = false;
+        let mut saw_recovered_ascii = false;
+        while !lex.is_eof() {
+            lex.begin_line();
+            let line_start = lex.pos();
+            while lex.next_pair_fast().unwrap().is_some() {}
+            if line_start == 0 {
+                assert!(!lex.is_all_ascii(), "batch 0 contains UTF-8");
+                saw_non_ascii = true;
+            } else if line_start >= 1024 {
+                assert!(
+                    lex.is_all_ascii(),
+                    "pure-ASCII fast path must recover after 1 KiB refill (line_start={line_start})"
+                );
+                saw_recovered_ascii = true;
+            }
+            if (lex.win_nl() & 1) != 0 {
+                lex.advance(1);
+            }
+        }
+        assert!(saw_non_ascii && saw_recovered_ascii);
+
+        // Verify exact PURE_ASCII flag parity across the entire stream.
+        let mut fast_sink = FlagCollectSink { flags: Vec::new() };
+        stream_logfmt_zero_dom(&buf, LogfmtOptions::default(), &mut fast_sink).unwrap();
+        assert_eq!(fast_sink.flags, scalar_reference_ascii_flags(&buf));
+
+        // 2. Single line straddling the 1 KiB refill boundary via fast-path pairs (< 60 B each):
+        //    valid UTF-8 sits in block 14 (bytes ~910) while the remaining pairs extend past byte
+        //    1024 in pure ASCII. `lex.is_all_ascii()` MUST stay `false` at EOL of the straddling
+        //    line, then recover to `true` on the next pure-ASCII line!
+        let mut straddle = Vec::new();
+        while straddle.len() < 900 {
+            straddle.extend_from_slice(b"pad=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        }
+        let straddle_start = straddle.len();
+        straddle.extend_from_slice("k0=caf\u{e9}".as_bytes());
+        for j in 1..=12usize {
+            straddle.extend_from_slice(alloc::format!(" p{j:02}=ascii_val_{j:02}").as_bytes());
+        }
+        straddle.push(b'\n');
+        let after_straddle_start = straddle.len();
+        assert!(straddle_start < 960 && after_straddle_start > 1088);
+        for i in 0..40usize {
+            straddle.extend_from_slice(alloc::format!("after=row_{i:02} ok=1\n").as_bytes());
+        }
+        let mut slex = FunnelLexer128::new(&straddle, 0);
+        let mut checked_straddle = false;
+        let mut checked_after = false;
+        while !slex.is_eof() {
+            slex.begin_line();
+            let ls = slex.pos();
+            while slex.next_pair_fast().unwrap().is_some() {}
+            if ls == straddle_start {
+                assert!(
+                    !slex.is_all_ascii(),
+                    "straddling line with UTF-8 before 1 KiB refill must NOT report all-ASCII at EOL"
+                );
+                checked_straddle = true;
+            } else if ls == after_straddle_start {
+                assert!(
+                    slex.is_all_ascii(),
+                    "pure-ASCII line immediately after straddling line must recover fast path"
+                );
+                checked_after = true;
+            }
+            if (slex.win_nl() & 1) != 0 {
+                slex.advance(1);
+            }
+        }
+        assert!(checked_straddle && checked_after);
+
+        let mut fast_s = FlagCollectSink { flags: Vec::new() };
+        stream_logfmt_zero_dom(&straddle, LogfmtOptions::default(), &mut fast_s).unwrap();
+        assert_eq!(fast_s.flags, scalar_reference_ascii_flags(&straddle));
+
+        // 3. Same fast-path straddling geometry with INVALID UTF-8 (`0xFF`) before the refill
+        //    boundary: must NOT skip UTF-8 validation when subsequent refilled blocks are pure ASCII.
+        let mut bad_straddle = Vec::new();
+        while bad_straddle.len() < 900 {
+            bad_straddle.extend_from_slice(b"pad=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        }
+        bad_straddle.extend_from_slice(b"k0=");
+        let bad_val_off = bad_straddle.len();
+        bad_straddle.extend_from_slice(b"bad");
+        bad_straddle.push(0xFF);
+        for j in 1..=12usize {
+            bad_straddle.extend_from_slice(alloc::format!(" p{j:02}=ascii_val_{j:02}").as_bytes());
+        }
+        bad_straddle.push(b'\n');
+        let mut sink_err = ValidateSink;
+        let err = stream_logfmt_zero_dom(&bad_straddle, LogfmtOptions::default(), &mut sink_err)
+            .unwrap_err();
+        assert_eq!(err.kind, ParseErrorKind::InvalidUtf8);
+        assert_eq!(err.offset, bad_val_off as u64);
+
+        // 4. UTF-8 byte inside the carried-over `lo` block (bytes 960..1024) where the new line
+        //    starts inside `lo` and the following 1 KiB batch is pure ASCII.
+        let mut lo_utf8 = Vec::new();
+        while lo_utf8.len() + 33 <= 976 {
+            lo_utf8.extend_from_slice(b"pad=bbbbbbbbbbbbbbbbbbbbbbbbbbbb\n");
+        }
+        while lo_utf8.len() < 980 {
+            lo_utf8.push(b' ');
+        }
+        lo_utf8.extend_from_slice("k=z\u{e9}ro tail=ascii_after_lo_block\n".as_bytes());
+        for i in 0..80usize {
+            lo_utf8.extend_from_slice(alloc::format!("clean=row_{i:02} n={i}\n").as_bytes());
+        }
+        let mut fast_lo = FlagCollectSink { flags: Vec::new() };
+        stream_logfmt_zero_dom(&lo_utf8, LogfmtOptions::default(), &mut fast_lo).unwrap();
+        assert_eq!(fast_lo.flags, scalar_reference_ascii_flags(&lo_utf8));
+    }
+
+    #[test]
+    fn funnel_lexer_crlf_tail_stays_on_fast_path_and_flags_bad_cr() {
+        // 1. Short `< 64`-byte CRLF input stays completely anomaly-free.
+        let short_crlf = b"a=1 b=2\r\nc=3 d=\"ok\"\r\n";
+        assert!(short_crlf.len() < 64);
+        let mut lex = FunnelLexer128::new(short_crlf, 0);
+        assert!(
+            !lex.has_block_anomaly(),
+            "clean CRLF tail must stay on the fast path"
+        );
+        while !lex.is_eof() {
+            lex.begin_line();
+            while lex.next_pair_fast().unwrap().is_some() {}
+            assert!(!lex.has_block_anomaly());
+            if (lex.win_nl() & 1) != 0 {
+                lex.advance(1);
+            }
+        }
+        validate_logfmt(short_crlf).unwrap();
+
+        // 2. Multi-block input with `\r\n` straddling byte 63/64 and a clean CRLF `< 64`-byte tail.
+        let mut straddle_crlf = Vec::new();
+        straddle_crlf.extend_from_slice(b"k=");
+        straddle_crlf.extend_from_slice(&[b'a'; 61]);
+        assert_eq!(straddle_crlf.len(), 63);
+        straddle_crlf.extend_from_slice(b"\r\nnext=val\r\n");
+        let mut lex2 = FunnelLexer128::new(&straddle_crlf, 0);
+        while !lex2.is_eof() {
+            lex2.begin_line();
+            assert!(!lex2.has_block_anomaly());
+            while lex2.next_pair_fast().unwrap().is_some() {}
+            assert!(!lex2.has_block_anomaly());
+            if (lex2.win_nl() & 1) != 0 {
+                lex2.advance(1);
+            }
+        }
+        validate_logfmt(&straddle_crlf).unwrap();
+
+        // 3. Quoted string spanning block 0 -> tail (`prev_in_quote == u64::MAX` entering tail)
+        //    closing before clean `\r\n` in the tail.
+        let mut quoted_span = Vec::new();
+        quoted_span.extend_from_slice(b"pad=");
+        quoted_span.extend_from_slice(&[b'p'; 48]);
+        quoted_span.extend_from_slice(b" msg=\"hello_across_block_end\"\r\n");
+        // Opening quote is at byte 57 (< 64) and closing quote is at byte 80 (> 64).
+        assert_eq!(quoted_span[57], b'"');
+        assert_eq!(quoted_span[80], b'"');
+        let mut lex3 = FunnelLexer128::new(&quoted_span, 0);
+        assert!(!lex3.has_block_anomaly());
+        assert!(lex3.next_pair_fast().unwrap().is_some());
+        assert!(lex3.next_pair_fast().unwrap().is_some());
+        assert!(!lex3.has_block_anomaly());
+        validate_logfmt(&quoted_span).unwrap();
+
+        // 4. Bare `\r`, trailing `\r`, quoted `\r`, quoted `\r\n`, and quoted `\t` in `< 64`-byte
+        //    tails MUST still flag `has_block_anomaly()`.
+        let bad_tails: &[&[u8]] = &[
+            b"a=1\rb=2\r\n",
+            b"a=1\r",
+            b"a=\"x\ry\"\r\n",
+            b"a=\"x\r\ny\"\r\n",
+            b"a=\"x\ty\"\r\n",
+        ];
+        for &case in bad_tails {
+            assert!(case.len() < 64);
+            let bad_lex = FunnelLexer128::new(case, 0);
+            assert!(
+                bad_lex.has_block_anomaly(),
+                "expected anomaly for tail {:?}",
+                core::str::from_utf8(case)
+            );
+        }
+    }
 }

@@ -2705,25 +2705,6 @@ impl LogfmtTableSource {
 }
 
 #[cfg(feature = "fmt-logfmt")]
-const MAX_LOGFMT_LINE_BYTES: usize = 16 * 1024 * 1024;
-
-#[cfg(feature = "fmt-logfmt")]
-fn logfmt_val_to_typed_scalar(
-    v: crate::formats::logfmt::LogfmtValue,
-) -> (LogicalType, ScalarValue) {
-    use crate::formats::logfmt::LogfmtValue as LV;
-    match v {
-        LV::Null => (LogicalType::Null, ScalarValue::Null),
-        LV::Bool(b) => (LogicalType::Bool, ScalarValue::Bool(b)),
-        LV::Number(s) => {
-            let has_frac_or_exp = s.contains(['.', 'e', 'E']);
-            crate::formats::logfmt::parse::classify_logfmt_number(&s, has_frac_or_exp)
-        }
-        LV::String(s) => (LogicalType::Utf8, ScalarValue::Utf8(s)),
-    }
-}
-
-#[cfg(feature = "fmt-logfmt")]
 fn sniff_logfmt_schema(
     reader: &dyn crate::host::ReadAt,
     opts: crate::formats::logfmt::LogfmtOptions,
@@ -2743,731 +2724,34 @@ fn sniff_logfmt_schema(
         })?;
         &owned_buf
     };
-    let mut names: Vec<String> = Vec::new();
-    let mut tys: Vec<LogicalType> = Vec::new();
-    let mut pos = if slice.starts_with(b"\xEF\xBB\xBF") {
-        3
-    } else {
-        0
-    };
-    let mut sampled = 0usize;
-    let mut has_gt_2p53: Vec<bool> = Vec::new();
-    while pos < slice.len() && sampled < 64 {
-        let nl = memchr::memchr(b'\n', &slice[pos..]).map_or(slice.len(), |r| pos + r);
-        let line = &slice[pos..nl];
-        let pairs = crate::formats::logfmt::parse_logfmt_record_pairs(line, pos, opts)
-            .map_err(EngineError::Source)?;
-        if !pairs.is_empty() {
-            sampled += 1;
-            for p in pairs {
-                let (ty, sv) = logfmt_val_to_typed_scalar(p.value);
-                let gt_2p53 = matches!(sv, ScalarValue::Int64(v) if v.unsigned_abs() > (1u64 << 53))
-                    || matches!(sv, ScalarValue::UInt64(v) if v > (1u64 << 53));
-                if let Some(idx) = names.iter().position(|n| n == &p.key) {
-                    if gt_2p53 {
-                        has_gt_2p53[idx] = true;
-                    }
-                    let widened = widen_logical_type(&tys[idx], &ty);
-                    tys[idx] = if widened == LogicalType::Float64 && has_gt_2p53[idx] {
-                        LogicalType::Variant
-                    } else {
-                        widened
-                    };
-                } else {
-                    names.push(p.key);
-                    tys.push(ty);
-                    has_gt_2p53.push(gt_2p53);
-                }
-            }
-        }
-        pos = if nl < slice.len() {
-            nl + 1
-        } else {
-            slice.len()
-        };
-    }
-    for t in &mut tys {
-        if *t == LogicalType::Null {
-            *t = LogicalType::Utf8;
-        }
-    }
+    let (names, tys) =
+        crate::formats::logfmt::sniff_logfmt_schema(slice, opts).map_err(EngineError::Source)?;
     Ok(TableSchema::from_pairs(names.into_iter().zip(tys)))
 }
 
 #[cfg(feature = "fmt-logfmt")]
-struct LogfmtMorselSource {
-    reader: Arc<dyn crate::host::ReadAt>,
-    opts: crate::formats::logfmt::LogfmtOptions,
-    proj_names: Vec<String>,
-    proj_map: alloc::collections::BTreeMap<String, usize>,
-    proj_schema: Vec<LogicalType>,
-    max_rows: Option<usize>,
-}
+struct LogfmtDynSource(crate::formats::logfmt::LogfmtProjectedReader);
 
 #[cfg(feature = "fmt-logfmt")]
-struct LogfmtMorselCursor<'a> {
-    src: &'a LogfmtMorselSource,
-    offset: u64,
-    total: u64,
-    carry: Vec<u8>,
-    carry_pos: usize,
-    rows_emitted: usize,
-    batch_seq: u64,
-    started: bool,
-}
+struct LogfmtDynCursor<'a>(crate::formats::logfmt::LogfmtProjectedCursor<'a>);
 
 #[cfg(feature = "fmt-logfmt")]
-fn is_compatible_for_schema(target: &LogicalType, actual: &LogicalType, sv: &ScalarValue) -> bool {
-    if *actual == LogicalType::Null || target == actual {
-        return true;
-    }
-    match (target, actual) {
-        (LogicalType::Variant, _) => true,
-        // Logfmt scalars stringify losslessly when the sampled column type is Utf8.
-        (
-            LogicalType::Utf8,
-            LogicalType::Bool | LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Float64,
-        ) => true,
-        (
-            LogicalType::Decimal {
-                precision,
-                scale: 0,
-            },
-            LogicalType::Int64,
-        ) => *precision >= 19,
-        (
-            LogicalType::Decimal {
-                precision,
-                scale: 0,
-            },
-            LogicalType::UInt64,
-        ) => *precision >= 20,
-        (LogicalType::Float64, LogicalType::Int64) => {
-            matches!(sv, ScalarValue::Int64(v) if v.unsigned_abs() <= (1u64 << 53))
-        }
-        (LogicalType::Float64, LogicalType::UInt64) => {
-            matches!(sv, ScalarValue::UInt64(v) if *v <= (1u64 << 53))
-        }
-        _ => false,
-    }
-}
-
-#[cfg(feature = "fmt-logfmt")]
-enum LogfmtColBuilder {
-    I64 {
-        vals: Vec<i64>,
-        valid: crate::model::columnar::ValidityBitmap,
-    },
-    U64 {
-        vals: Vec<u64>,
-        valid: crate::model::columnar::ValidityBitmap,
-    },
-    F64 {
-        vals: Vec<f64>,
-        valid: crate::model::columnar::ValidityBitmap,
-    },
-    Bool {
-        vals: Vec<u8>,
-        valid: crate::model::columnar::ValidityBitmap,
-    },
-    Utf8 {
-        views: Vec<crate::model::columnar::StringView>,
-        valid: crate::model::columnar::ValidityBitmap,
-        buf: Vec<u8>,
-        buf_idx: u32,
-    },
-    Other {
-        ty: LogicalType,
-        vals: Vec<ScalarValue>,
-    },
-}
-
-#[cfg(feature = "fmt-logfmt")]
-impl LogfmtColBuilder {
-    fn new(ty: &LogicalType, cap: usize, buf_idx: u32) -> Self {
-        use crate::model::columnar::ValidityBitmap;
-        match ty {
-            LogicalType::Int64 => Self::I64 {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::UInt64 => Self::U64 {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::Float64 => Self::F64 {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::Bool => Self::Bool {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::Utf8 => Self::Utf8 {
-                views: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-                buf: Vec::new(),
-                buf_idx,
-            },
-            other => Self::Other {
-                ty: other.clone(),
-                vals: Vec::with_capacity(cap),
-            },
-        }
-    }
-
+impl DynMorselCursor<'static> for LogfmtDynCursor<'_> {
     #[inline]
-    fn push_null(&mut self) {
-        match self {
-            Self::I64 { vals, valid } => {
-                vals.push(0);
-                valid.push(false);
-            }
-            Self::U64 { vals, valid } => {
-                vals.push(0);
-                valid.push(false);
-            }
-            Self::F64 { vals, valid } => {
-                vals.push(0.0);
-                valid.push(false);
-            }
-            Self::Bool { vals, valid } => {
-                vals.push(0);
-                valid.push(false);
-            }
-            Self::Utf8 { views, valid, .. } => {
-                views.push(crate::model::columnar::StringView::EMPTY);
-                valid.push(false);
-            }
-            Self::Other { vals, .. } => vals.push(ScalarValue::Null),
-        }
-    }
-
-    fn finish(self) -> Result<ColumnVector<'static>, SourceError> {
-        use crate::model::columnar::{BufferBacking, ColumnData};
-        match self {
-            Self::I64 { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vals),
-                    validity,
-                ))
-            }
-            Self::U64 { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok(ColumnVector::with_validity(
-                    LogicalType::UInt64,
-                    ColumnData::FlatU64(vals),
-                    validity,
-                ))
-            }
-            Self::F64 { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(vals),
-                    validity,
-                ))
-            }
-            Self::Bool { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Bool,
-                    ColumnData::FlatBool(vals),
-                    validity,
-                ))
-            }
-            Self::Utf8 {
-                views, valid, buf, ..
-            } => {
-                use crate::model::columnar::BufferBackingList;
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                let buffers = if buf.is_empty() {
-                    BufferBackingList::Empty
-                } else {
-                    BufferBackingList::One(BufferBacking::from_vec(buf))
-                };
-                Ok(ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::StringView { views, buffers },
-                    validity,
-                ))
-            }
-            Self::Other { ty, vals } => ColumnVector::try_from_scalars(ty, &vals)
-                .ok_or_else(|| SourceError::new("logfmt", SourceErrorKind::OutOfMemory, "oom")),
-        }
-    }
-}
-
-#[cfg(feature = "fmt-logfmt")]
-impl LogfmtMorselCursor<'_> {
-    #[inline]
-    fn find_col(&self, key: &[u8]) -> Option<usize> {
-        if self.src.proj_names.len() <= 16 {
-            self.src.proj_names.iter().position(|n| n.as_bytes() == key)
-        } else {
-            let ks = core::str::from_utf8(key).ok()?;
-            self.src.proj_map.get(ks).copied()
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn drain_chunk_into_batch(
-        &self,
-        slice: &[u8],
-        base_file_off: usize,
-        strip_bom: bool,
-        builders: &mut [LogfmtColBuilder],
-        nrows: &mut usize,
-        max_batch: usize,
-        cancel: &dyn CancelToken,
-    ) -> Result<usize, SourceError> {
-        use crate::model::columnar::StringView;
-        use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
-        use crate::model::{DemandSink, NodeKind as NK, NodeRole, SinkAction, node_flags};
-
-        struct ProjSink<'a, 'b> {
-            cursor: &'a LogfmtMorselCursor<'b>,
-            src: &'a [u8],
-            base_file_off: usize,
-            builders: &'a mut [LogfmtColBuilder],
-            nrows: &'a mut usize,
-            max_batch: usize,
-            cancel: &'a dyn CancelToken,
-            pending_col: Option<usize>,
-            row_start_off: u64,
-            err: Option<SourceError>,
-        }
-
-        impl ProjSink<'_, '_> {
-            fn set_err(&mut self, e: SourceError) -> SinkAction {
-                self.err = Some(e);
-                SinkAction::Abort
-            }
-
-            fn drift_err(&mut self, ci: usize, actual: &str) -> SinkAction {
-                let target = &self.cursor.src.proj_schema[ci];
-                let name = &self.cursor.src.proj_names[ci];
-                let foff = self.base_file_off as u64 + self.row_start_off;
-                self.set_err(
-                    SourceError::new(
-                        "logfmt",
-                        SourceErrorKind::TypeMismatch,
-                        alloc::format!(
-                            "column '{name}' drifted from {target:?} to {actual} at byte {foff}"
-                        ),
-                    )
-                    .with_offset(foff),
-                )
-            }
-
-            #[inline]
-            fn write_val(&mut self, kind: NK, raw: &[u8], flags: u16) -> SinkAction {
-                let Some(ci) = self.pending_col.take() else {
-                    return SinkAction::Continue;
-                };
-                if kind == NK::Null {
-                    return SinkAction::Continue;
-                }
-                let ri = *self.nrows - 1;
-                match &mut self.builders[ci] {
-                    LogfmtColBuilder::I64 { vals, valid } => {
-                        if kind == NK::Number
-                            && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
-                            && let Some(v) = parse_i64_fast(raw)
-                        {
-                            vals[ri] = v;
-                            valid.set_valid(ri);
-                            return SinkAction::Continue;
-                        }
-                        self.drift_err(
-                            ci,
-                            if kind == NK::Number {
-                                "number"
-                            } else {
-                                "non-int64"
-                            },
-                        )
-                    }
-                    LogfmtColBuilder::U64 { vals, valid } => {
-                        if kind == NK::Number
-                            && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
-                            && let Ok(s) = core::str::from_utf8(raw)
-                            && let Ok(v) = s.parse::<u64>()
-                        {
-                            vals[ri] = v;
-                            valid.set_valid(ri);
-                            return SinkAction::Continue;
-                        }
-                        self.drift_err(
-                            ci,
-                            if kind == NK::Number {
-                                "number"
-                            } else {
-                                "non-uint64"
-                            },
-                        )
-                    }
-                    LogfmtColBuilder::F64 { vals, valid } => {
-                        if kind == NK::Number {
-                            if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
-                                if let Some(v) = parse_i64_fast(raw) {
-                                    if v.unsigned_abs() <= (1u64 << 53) {
-                                        vals[ri] = v as f64;
-                                        valid.set_valid(ri);
-                                        return SinkAction::Continue;
-                                    }
-                                    return self.drift_err(ci, "Int64(>2^53)");
-                                }
-                                if let Ok(s) = core::str::from_utf8(raw)
-                                    && let Ok(v) = s.parse::<u64>()
-                                {
-                                    if v <= (1u64 << 53) {
-                                        vals[ri] = v as f64;
-                                        valid.set_valid(ri);
-                                        return SinkAction::Continue;
-                                    }
-                                    return self.drift_err(ci, "UInt64(>2^53)");
-                                }
-                            } else if let Some(v) = parse_f64_fast(raw)
-                                && v.is_finite()
-                            {
-                                vals[ri] = v;
-                                valid.set_valid(ri);
-                                return SinkAction::Continue;
-                            }
-                        }
-                        self.drift_err(
-                            ci,
-                            if kind == NK::Number {
-                                "overflow"
-                            } else {
-                                "non-float64"
-                            },
-                        )
-                    }
-                    LogfmtColBuilder::Bool { vals, valid } => match kind {
-                        NK::True => {
-                            vals[ri] = 1;
-                            valid.set_valid(ri);
-                            SinkAction::Continue
-                        }
-                        NK::False => {
-                            vals[ri] = 0;
-                            valid.set_valid(ri);
-                            SinkAction::Continue
-                        }
-                        _ => self.drift_err(ci, "non-bool"),
-                    },
-                    LogfmtColBuilder::Utf8 {
-                        views,
-                        valid,
-                        buf,
-                        buf_idx,
-                    } => {
-                        let bytes: &[u8] = match kind {
-                            NK::True => b"true",
-                            NK::False => b"false",
-                            _ => raw,
-                        };
-                        let view = if bytes.len() <= 12 {
-                            StringView::new_inline(bytes)
-                        } else {
-                            let offset = match u32::try_from(buf.len()) {
-                                Ok(o) if o <= i32::MAX as u32 => o,
-                                _ => {
-                                    return self.set_err(SourceError::new(
-                                        "logfmt",
-                                        SourceErrorKind::OutOfMemory,
-                                        "string batch buffer exceeded 2 GiB",
-                                    ));
-                                }
-                            };
-                            buf.extend_from_slice(bytes);
-                            match StringView::try_new_outline(bytes, *buf_idx, offset) {
-                                Some(v) => v,
-                                None => {
-                                    return self.set_err(SourceError::new(
-                                        "logfmt",
-                                        SourceErrorKind::OutOfMemory,
-                                        "string view overflow",
-                                    ));
-                                }
-                            }
-                        };
-                        views[ri] = view;
-                        valid.set_valid(ri);
-                        SinkAction::Continue
-                    }
-                    LogfmtColBuilder::Other { ty, vals } => {
-                        let (vty, sv) = match kind {
-                            NK::True => (LogicalType::Bool, ScalarValue::Bool(true)),
-                            NK::False => (LogicalType::Bool, ScalarValue::Bool(false)),
-                            NK::Number => {
-                                let s = core::str::from_utf8(raw).unwrap_or("0");
-                                crate::formats::logfmt::parse::classify_logfmt_number(
-                                    s,
-                                    (flags & node_flags::HAS_FRAC_OR_EXP) != 0,
-                                )
-                            }
-                            _ => (
-                                LogicalType::Utf8,
-                                ScalarValue::Utf8(core::str::from_utf8(raw).unwrap_or("").into()),
-                            ),
-                        };
-                        if !is_compatible_for_schema(ty, &vty, &sv) {
-                            return self.drift_err(ci, alloc::format!("{vty:?}").as_str());
-                        }
-                        vals[ri] = coerce_scalar_to_type(ty, sv);
-                        SinkAction::Continue
-                    }
-                }
-            }
-        }
-
-        impl DemandSink for ProjSink<'_, '_> {
-            type Regs = ();
-            fn init_regs(&mut self) {}
-            fn finish_regs(&mut self, (): ()) {}
-            fn on_open(&mut self, (): (), lo: u64, _: NK, _: NodeRole) -> ((), SinkAction) {
-                if *self.nrows >= self.max_batch {
-                    return ((), SinkAction::Stop);
-                }
-                if self.cancel.is_cancelled() {
-                    return (
-                        (),
-                        self.set_err(SourceError::new(
-                            "logfmt",
-                            SourceErrorKind::Cancelled,
-                            "cancelled",
-                        )),
-                    );
-                }
-                self.row_start_off = lo;
-                for b in self.builders.iter_mut() {
-                    b.push_null();
-                }
-                *self.nrows += 1;
-                ((), SinkAction::Continue)
-            }
-            fn on_close(&mut self, (): (), _: u64, _: NK) -> ((), SinkAction) {
-                ((), SinkAction::Continue)
-            }
-            fn on_scalar(
-                &mut self,
-                (): (),
-                lo: u64,
-                len: u32,
-                kind: NK,
-                role: NodeRole,
-                flags: u16,
-            ) -> ((), SinkAction) {
-                let s = lo as usize;
-                let raw = self.src.get(s..s + len as usize).unwrap_or(&[]);
-                if role == NodeRole::Key {
-                    if let Some(ci) = self.cursor.find_col(raw) {
-                        self.pending_col = Some(ci);
-                        ((), SinkAction::Continue)
-                    } else {
-                        ((), SinkAction::SkipSubtree)
-                    }
-                } else {
-                    ((), self.write_val(kind, raw, flags))
-                }
-            }
-            fn on_scalar_bytes(
-                &mut self,
-                (): (),
-                bytes: &[u8],
-                kind: NK,
-                role: NodeRole,
-                flags: u16,
-            ) -> ((), SinkAction) {
-                if role == NodeRole::Key {
-                    if let Some(ci) = self.cursor.find_col(bytes) {
-                        self.pending_col = Some(ci);
-                        ((), SinkAction::Continue)
-                    } else {
-                        ((), SinkAction::SkipSubtree)
-                    }
-                } else {
-                    ((), self.write_val(kind, bytes, flags))
-                }
-            }
-        }
-
-        let mut sink = ProjSink {
-            cursor: self,
-            src: slice,
-            base_file_off,
-            builders,
-            nrows,
-            max_batch,
-            cancel,
-            pending_col: None,
-            row_start_off: 0,
-            err: None,
-        };
-        let res = crate::formats::logfmt::stream_logfmt_zero_dom_with_bom(
-            slice,
-            self.src.opts,
-            strip_bom,
-            &mut sink,
-        );
-        if let Some(e) = sink.err {
-            return Err(e);
-        }
-        res.map_err(|mut e| {
-            e.offset = e.offset.saturating_add(base_file_off as u64);
-            let mut s = SourceError::from(e);
-            s.format = "logfmt";
-            s
-        })
-    }
-}
-
-#[cfg(feature = "fmt-logfmt")]
-impl DynMorselCursor<'static> for LogfmtMorselCursor<'_> {
     fn next_batch(
         &mut self,
         out: &mut OwnedBatch,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
-        use crate::model::columnar::BATCH_SIZE;
-        if self.src.max_rows.is_some_and(|m| self.rows_emitted >= m) {
-            return Ok(false);
-        }
-        let max_batch = self
-            .src
-            .max_rows
-            .map_or(BATCH_SIZE, |m| (m - self.rows_emitted).min(BATCH_SIZE));
-        let mut builders: Vec<LogfmtColBuilder> = self
-            .src
-            .proj_schema
-            .iter()
-            .map(|ty| LogfmtColBuilder::new(ty, max_batch, 0))
-            .collect();
-        let mut nrows = 0usize;
-
-        // Zero-copy fast path when `reader.as_slice()` is available.
-        if let Some(full) = self.src.reader.as_slice() {
-            let start = self.offset as usize;
-            if start < full.len() {
-                let strip_bom = !self.started;
-                self.started = true;
-                let consumed = self.drain_chunk_into_batch(
-                    &full[start..],
-                    start,
-                    strip_bom,
-                    &mut builders,
-                    &mut nrows,
-                    max_batch,
-                    cancel,
-                )?;
-                self.offset = (start + consumed) as u64;
-            }
-        } else {
-            let mut chunk = [0u8; 64 * 1024];
-            while nrows < max_batch {
-                if cancel.is_cancelled() {
-                    return Err(SourceError::new(
-                        "logfmt",
-                        SourceErrorKind::Cancelled,
-                        "cancelled",
-                    ));
-                }
-                let unread = &self.carry[self.carry_pos..];
-                if let Some(rel_nl) = memchr::memrchr(b'\n', unread) {
-                    let base_off = self.offset.saturating_sub(unread.len() as u64) as usize;
-                    let end = self.carry_pos + rel_nl + 1;
-                    let consumed = self.drain_chunk_into_batch(
-                        &self.carry[self.carry_pos..end],
-                        base_off,
-                        false,
-                        &mut builders,
-                        &mut nrows,
-                        max_batch,
-                        cancel,
-                    )?;
-                    self.carry_pos += consumed;
-                    continue;
-                }
-                if self.offset >= self.total {
-                    if !unread.is_empty() {
-                        let base_off = self.offset.saturating_sub(unread.len() as u64) as usize;
-                        let consumed = self.drain_chunk_into_batch(
-                            unread,
-                            base_off,
-                            false,
-                            &mut builders,
-                            &mut nrows,
-                            max_batch,
-                            cancel,
-                        )?;
-                        self.carry_pos += consumed;
-                    }
-                    break;
-                }
-                if self.carry_pos > 0 {
-                    let rem = self.carry.len() - self.carry_pos;
-                    self.carry.copy_within(self.carry_pos.., 0);
-                    self.carry.truncate(rem);
-                    self.carry_pos = 0;
-                }
-                if self.carry.len() > MAX_LOGFMT_LINE_BYTES {
-                    return Err(SourceError::new(
-                        "logfmt",
-                        SourceErrorKind::OutOfMemory,
-                        "logfmt line exceeds maximum buffered length",
-                    )
-                    .with_offset(self.offset.saturating_sub(self.carry.len() as u64)));
-                }
-                let want = (self.total - self.offset).min(chunk.len() as u64) as usize;
-                self.src
-                    .reader
-                    .read_exact_at(self.offset, &mut chunk[..want])
-                    .map_err(|e| {
-                        SourceError::new("logfmt", SourceErrorKind::Io(e), "read failed")
-                    })?;
-                self.offset += want as u64;
-                let slice = if !self.started && chunk[..want].starts_with(b"\xEF\xBB\xBF") {
-                    &chunk[3..want]
-                } else {
-                    &chunk[..want]
-                };
-                self.started = true;
-                self.carry.extend_from_slice(slice);
-            }
-        }
-
-        if nrows == 0 {
-            return Ok(false);
-        }
-        let mut columns = Vec::with_capacity(builders.len());
-        for b in builders {
-            columns.push(b.finish()?);
-        }
-        *out = OwnedBatch {
-            columns,
-            sel: None,
-            raw_len: nrows,
-            batch_seq: self.batch_seq,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        self.batch_seq += 1;
-        self.rows_emitted += nrows;
-        Ok(true)
+        self.0.next_batch(out, cancel)
     }
 }
 
 #[cfg(feature = "fmt-logfmt")]
-impl DynMorselSource<'static> for LogfmtMorselSource {
+impl DynMorselSource<'static> for LogfmtDynSource {
     #[inline]
     fn schema(&self) -> &[LogicalType] {
-        &self.proj_schema
+        self.0.schema()
     }
     #[inline]
     fn suggested_parallelism(&self) -> usize {
@@ -3477,16 +2761,7 @@ impl DynMorselSource<'static> for LogfmtMorselSource {
     where
         'static: 'a,
     {
-        Box::new(LogfmtMorselCursor {
-            src: self,
-            offset: 0,
-            total: self.reader.len(),
-            carry: Vec::new(),
-            carry_pos: 0,
-            rows_emitted: 0,
-            batch_seq: 0,
-            started: false,
-        })
+        Box::new(LogfmtDynCursor(self.0.new_cursor()))
     }
 }
 
@@ -3501,7 +2776,7 @@ impl TableSource for LogfmtTableSource {
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
         dynamic_filter: Option<Arc<DynamicFilterSlot>>,
-        _budget: Option<Arc<dyn BudgetAccount>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
         _exec: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
@@ -3511,28 +2786,42 @@ impl TableSource for LogfmtTableSource {
             || (0..self.table_schema.columns.len()).collect(),
             <[usize]>::to_vec,
         );
-        let mut proj_names = Vec::with_capacity(cols.len());
-        let mut proj_map = alloc::collections::BTreeMap::new();
-        for (dst, c) in cols.into_iter().enumerate() {
-            let name = self.table_schema.columns[c].name.clone();
-            proj_map.insert(name.clone(), dst);
-            proj_names.push(name);
+        let proj_names: Vec<String> = cols
+            .into_iter()
+            .map(|c| self.table_schema.columns[c].name.clone())
+            .collect();
+        let mut raw_preds = Vec::new();
+        let mut residual_preds = Vec::new();
+        for p in predicates {
+            if crate::formats::logfmt::supports_raw_byte_predicate(p, &proj_schema) {
+                raw_preds.push(p.clone());
+            } else {
+                residual_preds.push(p.clone());
+            }
         }
-        let src: Box<dyn DynMorselSource<'static>> = Box::new(LogfmtMorselSource {
-            reader: Arc::clone(&self.reader),
-            opts: self.opts,
+        let reader_inner = crate::formats::logfmt::LogfmtProjectedReader::new(
+            Arc::clone(&self.reader),
+            self.opts,
             proj_names,
-            proj_map,
             proj_schema,
-            max_rows: self.max_rows,
-        });
+            raw_preds,
+            self.max_rows,
+        )
+        .with_budget(budget);
+        let raw_active = reader_inner.pushes_raw_predicates();
+        let src: Box<dyn DynMorselSource<'static>> = Box::new(LogfmtDynSource(reader_inner));
         let slots: Vec<_> = dynamic_filter.into_iter().collect();
-        if predicates.is_empty() && slots.is_empty() {
+        let outer_preds = if raw_active {
+            residual_preds
+        } else {
+            predicates.to_vec()
+        };
+        if outer_preds.is_empty() && slots.is_empty() {
             Ok(src)
         } else {
             Ok(Box::new(FilteredDynSource {
                 inner: src,
-                predicates: predicates.to_vec(),
+                predicates: outer_preds,
                 slots,
             }))
         }
@@ -4278,6 +3567,407 @@ level=info status=200 ms=5.0 msg=\"fast\"
         match bom_err {
             EngineError::Source(s) => assert_eq!(s.offset, Some(err_off as u64)),
             other => panic!("expected Source error, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    #[test]
+    fn logfmt_table_source_raw_predicates_with_dynamic_filter_slot() {
+        use crate::model::columnar::{CmpOp, PredicateOp};
+
+        let data = b"\
+id=1 service=auth status=200
+id=2 service=auth status=503
+id=3 service=pay status=500
+id=4 service=pay status=204
+id=5 service=auth status=502
+id=6 service=edge status=504
+"
+        .to_vec();
+        let src = Arc::new(LogfmtTableSource::from_bytes(data).unwrap());
+
+        // 1. Raw-pushable predicate (`status >= 500`) alongside a populated `DynamicFilterSlot`
+        //    (`service = "auth"`). `raw_len == 4` proves raw-byte pushdown ran inside
+        //    `LogfmtProjectedReader` while `len() == 2` proves `FilteredDynSource` applied the
+        //    dynamic filter slot on top without re-filtering the raw predicate.
+        let dyn_slot = Arc::new(DynamicFilterSlot::new());
+        dyn_slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
+            col: 1,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("auth"))),
+        }])));
+        let raw_preds = [ScanPredicate {
+            col: 2,
+            op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
+        }];
+        let ms = src
+            .open_source(
+                Some(&[0, 1, 2]),
+                &raw_preds,
+                Some(Arc::clone(&dyn_slot)),
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur = ms.new_cursor();
+        let mut batch = VectorBatch::new_with_schema(ms.schema(), 0);
+        assert!(cur.next_batch(&mut batch, &NeverCancel).unwrap());
+        assert_eq!(
+            batch.raw_len, 4,
+            "status >= 500 must be pushed into LogfmtProjectedReader even with DynamicFilterSlot"
+        );
+        assert_eq!(batch.len(), 2);
+        let surviving: Vec<(i64, String, i64)> = (0..batch.len())
+            .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
+            .map(|r| {
+                let id = match batch.columns[0].slice_row_typed_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected id: {other:?}"),
+                };
+                let svc = match batch.columns[1].slice_row_typed_scalar(r) {
+                    ScalarValue::Utf8(s) => s,
+                    other => panic!("unexpected service: {other:?}"),
+                };
+                let st = match batch.columns[2].slice_row_typed_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected status: {other:?}"),
+                };
+                (id, svc, st)
+            })
+            .collect();
+        assert_eq!(
+            surviving,
+            vec![
+                (2, String::from("auth"), 503),
+                (5, String::from("auth"), 502),
+            ]
+        );
+        assert!(!cur.next_batch(&mut batch, &NeverCancel).unwrap());
+
+        // 2. Non-raw-pushable predicate (`InList`) alongside a `DynamicFilterSlot` falls back to
+        //    `FilteredDynSource` for both the static predicate and the slot.
+        let dyn_slot2 = Arc::new(DynamicFilterSlot::new());
+        dyn_slot2.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
+            col: 2,
+            op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
+        }])));
+        let non_raw_preds = [ScanPredicate {
+            col: 0,
+            op: PredicateOp::InList(vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(3),
+                ScalarValue::Int64(4),
+            ]),
+        }];
+        let ms2 = src
+            .open_source(
+                Some(&[0, 1, 2]),
+                &non_raw_preds,
+                Some(dyn_slot2),
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur2 = ms2.new_cursor();
+        let mut batch2 = VectorBatch::new_with_schema(ms2.schema(), 0);
+        assert!(cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
+        assert_eq!(batch2.raw_len, 6);
+        let ids2: Vec<i64> = (0..batch2.len())
+            .map(|i| batch2.sel.as_ref().map_or(i, |s| s[i] as usize))
+            .map(|r| match batch2.columns[0].slice_row_typed_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids2, vec![2, 3]);
+        assert!(!cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
+
+        // 3. End-to-end SQL INNER JOIN with `WHERE status >= 500` driving dynamic filter pushdown
+        //    onto `LogfmtTableSource`.
+        let allowed = Arc::new(
+            BatchTableSource::from_rows(
+                TableSchema::from_pairs([("service", LogicalType::Utf8)]),
+                &[
+                    vec![ScalarValue::Utf8(String::from("auth"))],
+                    vec![ScalarValue::Utf8(String::from("edge"))],
+                ],
+            )
+            .unwrap(),
+        );
+        let join_rows = QueryEngine::new()
+            .with_table("logs", src)
+            .with_table("svc", allowed)
+            .query_sql_serial(
+                "SELECT l.id, l.service, l.status FROM logs l \
+                 INNER JOIN svc s ON l.service = s.service \
+                 WHERE l.status >= 500 ORDER BY l.id",
+            )
+            .unwrap()
+            .rows();
+        assert_eq!(
+            join_rows,
+            vec![
+                vec![
+                    ScalarValue::Int64(2),
+                    ScalarValue::Utf8(String::from("auth")),
+                    ScalarValue::Int64(503),
+                ],
+                vec![
+                    ScalarValue::Int64(5),
+                    ScalarValue::Utf8(String::from("auth")),
+                    ScalarValue::Int64(502),
+                ],
+                vec![
+                    ScalarValue::Int64(6),
+                    ScalarValue::Utf8(String::from("edge")),
+                    ScalarValue::Int64(504),
+                ],
+            ]
+        );
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    #[test]
+    fn logfmt_table_source_partial_static_pushdown_with_mixed_predicates() {
+        use crate::model::columnar::{CmpOp, PredicateOp};
+
+        let data = b"\
+id=1 service=auth status=200
+id=2 service=auth status=503
+id=3 service=pay status=500
+id=4 service=pay status=204
+id=5 service=auth status=502
+id=6 service=edge status=504
+"
+        .to_vec();
+        let src = Arc::new(LogfmtTableSource::from_bytes(data.clone()).unwrap());
+        let mixed_preds = [
+            ScanPredicate {
+                col: 2,
+                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
+            },
+            ScanPredicate {
+                col: 0,
+                op: PredicateOp::InList(vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(5),
+                ]),
+            },
+        ];
+
+        // 1. Mixed static predicates without DynamicFilterSlot: `status >= 500` is pushed into
+        //    `LogfmtProjectedReader` (`raw_len == 4`), while `id IN (1,2,3,5)` runs residually in
+        //    `FilteredDynSource` (`len() == 3`: ids 2, 3, 5).
+        let ms = src
+            .open_source(
+                Some(&[0, 1, 2]),
+                &mixed_preds,
+                None,
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur = ms.new_cursor();
+        let mut batch = VectorBatch::new_with_schema(ms.schema(), 0);
+        assert!(cur.next_batch(&mut batch, &NeverCancel).unwrap());
+        assert_eq!(
+            batch.raw_len, 4,
+            "raw-pushable Cmp(Ge, 500) must run inside LogfmtProjectedReader even when mixed with InList"
+        );
+        let ids1: Vec<i64> = (0..batch.len())
+            .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
+            .map(|r| match batch.columns[0].slice_row_typed_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids1, vec![2, 3, 5]);
+        assert!(!cur.next_batch(&mut batch, &NeverCancel).unwrap());
+
+        // 2. Mixed static predicates alongside a `DynamicFilterSlot` (`service = "auth"`):
+        //    `raw_len == 4` (raw pushdown) and `len() == 2` (ids 2, 5 after InList + slot).
+        let dyn_slot = Arc::new(DynamicFilterSlot::new());
+        dyn_slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
+            col: 1,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("auth"))),
+        }])));
+        let ms2 = src
+            .open_source(
+                Some(&[0, 1, 2]),
+                &mixed_preds,
+                Some(Arc::clone(&dyn_slot)),
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur2 = ms2.new_cursor();
+        let mut batch2 = VectorBatch::new_with_schema(ms2.schema(), 0);
+        assert!(cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
+        assert_eq!(batch2.raw_len, 4);
+        let ids2: Vec<i64> = (0..batch2.len())
+            .map(|i| batch2.sel.as_ref().map_or(i, |s| s[i] as usize))
+            .map(|r| match batch2.columns[0].slice_row_typed_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids2, vec![2, 5]);
+        assert!(!cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
+
+        // 3. When `raw_active` is `false` (e.g. `Duplicates::Refuse`), ALL static predicates
+        //    (both `Cmp(Ge, 500)` and `InList`) plus the `DynamicFilterSlot` run in
+        //    `FilteredDynSource` without losing the raw-pushable predicate.
+        let src_refuse = Arc::new(
+            LogfmtTableSource::from_read_at_with_options(
+                read_at_vec(data.clone()),
+                crate::formats::logfmt::LogfmtOptions {
+                    duplicates: crate::model::format::Duplicates::Refuse,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let ms3 = src_refuse
+            .open_source(
+                Some(&[0, 1, 2]),
+                &mixed_preds,
+                Some(dyn_slot),
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur3 = ms3.new_cursor();
+        let mut batch3 = VectorBatch::new_with_schema(ms3.schema(), 0);
+        assert!(cur3.next_batch(&mut batch3, &NeverCancel).unwrap());
+        assert_eq!(batch3.raw_len, 6);
+        let ids3: Vec<i64> = (0..batch3.len())
+            .map(|i| batch3.sel.as_ref().map_or(i, |s| s[i] as usize))
+            .map(|r| match batch3.columns[0].slice_row_typed_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids3, vec![2, 5]);
+        assert!(!cur3.next_batch(&mut batch3, &NeverCancel).unwrap());
+
+        // 4. `with_max_rows(3)` pre-filter row-cap parity under partial pushdown vs
+        //    `Duplicates::Refuse`: only the first 3 scanned rows (`id=1,2,3`) are considered,
+        //    yielding `[2, 3]` (not `[2, 3, 5]`), with `raw_len == 2` vs `3`.
+        let src_capped = Arc::new(
+            LogfmtTableSource::from_bytes(data.clone())
+                .unwrap()
+                .with_max_rows(3),
+        );
+        let src_refuse_capped = Arc::new(
+            LogfmtTableSource::from_read_at_with_options(
+                read_at_vec(data),
+                crate::formats::logfmt::LogfmtOptions {
+                    duplicates: crate::model::format::Duplicates::Refuse,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_max_rows(3),
+        );
+        let extract_ids = |batch: &VectorBatch<'_>| -> Vec<i64> {
+            (0..batch.len())
+                .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
+                .map(|r| match batch.columns[0].slice_row_typed_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected id: {other:?}"),
+                })
+                .collect()
+        };
+        let ms_cap = src_capped
+            .open_source(
+                Some(&[0, 1, 2]),
+                &mixed_preds,
+                None,
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur_cap = ms_cap.new_cursor();
+        let mut batch_cap = VectorBatch::new_with_schema(ms_cap.schema(), 0);
+        assert!(cur_cap.next_batch(&mut batch_cap, &NeverCancel).unwrap());
+        assert_eq!(batch_cap.raw_len, 2);
+        let ids_cap = extract_ids(&batch_cap);
+        assert!(!cur_cap.next_batch(&mut batch_cap, &NeverCancel).unwrap());
+
+        let ms_refuse_cap = src_refuse_capped
+            .open_source(
+                Some(&[0, 1, 2]),
+                &mixed_preds,
+                None,
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+        let mut cur_refuse_cap = ms_refuse_cap.new_cursor();
+        let mut batch_refuse_cap = VectorBatch::new_with_schema(ms_refuse_cap.schema(), 0);
+        assert!(
+            cur_refuse_cap
+                .next_batch(&mut batch_refuse_cap, &NeverCancel)
+                .unwrap()
+        );
+        assert_eq!(batch_refuse_cap.raw_len, 3);
+        let ids_refuse_cap = extract_ids(&batch_refuse_cap);
+        assert!(
+            !cur_refuse_cap
+                .next_batch(&mut batch_refuse_cap, &NeverCancel)
+                .unwrap()
+        );
+        assert_eq!(ids_cap, vec![2, 3]);
+        assert_eq!(ids_cap, ids_refuse_cap);
+
+        // 5. `TypeMismatch` parity when a row dropped by the raw-pushed predicate (`status=200`)
+        //    has a drifted residual-predicate column (`id=oops`).
+        let drift_head = "id=1 service=auth status=503\n";
+        let drift_data =
+            alloc::format!("{drift_head}status=200 id=oops service=auth\n").into_bytes();
+        let drift_schema = src.table_schema();
+        for dup in [
+            crate::model::format::Duplicates::Last,
+            crate::model::format::Duplicates::First,
+            crate::model::format::Duplicates::Refuse,
+        ] {
+            let drift_src = Arc::new(LogfmtTableSource::from_read_at_with_schema(
+                read_at_vec(drift_data.clone()),
+                drift_schema.clone(),
+                crate::formats::logfmt::LogfmtOptions {
+                    duplicates: dup,
+                    ..Default::default()
+                },
+            ));
+            let ms_drift = drift_src
+                .open_source(
+                    Some(&[0, 1, 2]),
+                    &mixed_preds,
+                    None,
+                    None,
+                    &InlineExecutor,
+                    &NeverCancel,
+                )
+                .unwrap();
+            let mut cur_drift = ms_drift.new_cursor();
+            let mut batch_drift = VectorBatch::new_with_schema(ms_drift.schema(), 0);
+            let err = cur_drift
+                .next_batch(&mut batch_drift, &NeverCancel)
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                crate::model::SourceErrorKind::TypeMismatch,
+                "dup={dup:?}"
+            );
+            assert_eq!(err.offset, Some(drift_head.len() as u64), "dup={dup:?}");
         }
     }
 
