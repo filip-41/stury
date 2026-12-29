@@ -1081,6 +1081,99 @@ fn css_html_mode_class_id_optgroup_disabled_and_custom_plan_invariants() {
             .is_empty()
     );
 
+    // `[*|HREF]` folds ASCII case for unnamespaced attributes on HTML elements, while keeping
+    // namespaced attributes (`xlink:href`) case-sensitive.
+    let ns_attr_xml = r#"<root xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="a1" href="/x"/>
+        <a id="a2" xlink:href="/y"/>
+    </root>"#;
+    let ns_attr_cst = parse_xml(ns_attr_xml);
+    let (ns_attr_tape, _, _) = project_xml_tape(&ns_attr_cst).unwrap();
+    assert_eq!(
+        elem_ids(
+            &ns_attr_tape,
+            &eval_nodes(&ns_attr_tape, &css::compile("[*|HREF]").unwrap()).unwrap()
+        ),
+        vec!["a1"]
+    );
+    assert_eq!(
+        elem_ids(
+            &ns_attr_tape,
+            &eval_nodes(&ns_attr_tape, &css::compile("[*|href]").unwrap()).unwrap()
+        ),
+        vec!["a1", "a2"]
+    );
+
+    // `[*|type="TEXT"]` folds value case only for unnamespaced HTML attributes, keeping
+    // namespaced attributes (`xlink:type="text"`) case-sensitive, and stays case-sensitive
+    // when `html_mode: false` even on XHTML elements.
+    let ns_type_xml = r#"<root xmlns:xlink="http://www.w3.org/1999/xlink">
+        <a id="a1" xlink:type="text"/>
+        <input id="i1" type="text"/>
+        <input xmlns="http://www.w3.org/1999/xhtml" id="x1" type="text"/>
+    </root>"#;
+    let ns_type_cst = parse_xml(ns_type_xml);
+    let (ns_type_tape, _, _) = project_xml_tape(&ns_type_cst).unwrap();
+    assert_eq!(
+        elem_ids(
+            &ns_type_tape,
+            &eval_nodes(&ns_type_tape, &css::compile(r#"[*|type="TEXT"]"#).unwrap()).unwrap()
+        ),
+        vec!["i1", "x1"]
+    );
+    assert_eq!(
+        elem_ids(
+            &ns_type_tape,
+            &eval_nodes(
+                &ns_type_tape,
+                &css::compile_with_options(r#"[*|type="TEXT"]"#, &xml_opts).unwrap()
+            )
+            .unwrap()
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        elem_ids(
+            &ns_type_tape,
+            &eval_nodes(&ns_type_tape, &css::compile(r#"[*|type="text"]"#).unwrap()).unwrap()
+        ),
+        vec!["a1", "i1", "x1"]
+    );
+
+    // `html|DIV` matches XHTML `<div>` case-insensitively while `|DIV` stays case-sensitive.
+    let html_ns_xml = r#"<root>
+        <div id="h1" xmlns="http://www.w3.org/1999/xhtml"/>
+        <div id="n1"/>
+    </root>"#;
+    let html_ns_cst = parse_xml(html_ns_xml);
+    let (html_ns_tape, _, _) = project_xml_tape(&html_ns_cst).unwrap();
+    let html_ns_opts = css::CssOptions {
+        namespaces: vec![(
+            String::from("html"),
+            String::from("http://www.w3.org/1999/xhtml"),
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        elem_ids(
+            &html_ns_tape,
+            &eval_nodes(
+                &html_ns_tape,
+                &css::compile_with_options("html|DIV", &html_ns_opts).unwrap()
+            )
+            .unwrap()
+        ),
+        vec!["h1"]
+    );
+    assert!(
+        eval_nodes(
+            &html_ns_tape,
+            &css::compile_with_options("|DIV", &html_ns_opts).unwrap()
+        )
+        .unwrap()
+        .is_empty()
+    );
+
     // `<option>` inside `<optgroup disabled>` matches `:disabled` and not `:enabled`.
     assert_eq!(
         elem_ids(
@@ -1587,5 +1680,51 @@ fn nav_languages_host_cross_language_embeds_and_guardrails() {
     assert!(
         err.is_err() || err.unwrap().error.is_some(),
         "deep alternating embed must fail"
+    );
+}
+
+#[test]
+fn xpath_namespace_qname_never_matches() {
+    let plan = xpath::compile("//root/namespace::xml:foo").unwrap();
+    assert!(matches!(
+        plan.ops.last(),
+        Some(NavOp::Step {
+            axis: NavAxis::Namespace,
+            test: NodeTest::Text,
+        })
+    ));
+    let cst = parse_xml(r#"<root xmlns:foo="urn:x"/>"#);
+    let (tape, _, _) = project_xml_tape(&cst).unwrap();
+    assert!(eval_nodes(&tape, &plan).unwrap().is_empty());
+    assert_eq!(
+        eval_nodes(&tape, &xpath::compile("//root/namespace::xml").unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        eval_nodes(&tape, &xpath::compile("//root/namespace::foo").unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        eval_nodes(
+            &tape,
+            &xpath::compile_with_options(
+                "//root/namespace::p:*",
+                &xpath::XPathOptions {
+                    namespaces: vec![(String::from("p"), String::from("urn:x"))],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        parse_xml_cst(SourceBuf::from_utf8(br#"<root xmlns:xml:foo="urn:x"/>"#.to_vec()).unwrap())
+            .is_err()
     );
 }

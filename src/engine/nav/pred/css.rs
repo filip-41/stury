@@ -153,16 +153,24 @@ pub(crate) fn eval_attr_match(
         return false;
     };
     let is_html = allow_html_fold && elem_allows_html_ci(elem, html_mode);
-    let fold_name = is_html && !nt.ns_any && nt.ns_uri.is_none();
+    let can_fold_name = is_html && nt.ascii_ci && nt.ns_uri.is_none();
     let fc = tape.first_content(handle);
     for cur in (handle as usize + 2..fc.saturating_sub(1)).step_by(2) {
         let (k_node, v_node) = (nodes[cur], nodes[cur + 1]);
+        if nt.hash16 != 0 {
+            let nh = k_node.name_hash16();
+            if nh != 0 && nh != nt.hash16 {
+                continue;
+            }
+        }
+        let uri = (can_fold_name && nt.ns_any).then(|| attr_ns_uri(tape, handle, (cur + 1) as u32));
+        let fold_name = uri.map_or(can_fold_name, <[u8]>::is_empty);
         if match_name_test(
             k_node,
             || tape.raw_bytes(k_node).unwrap_or(b""),
             nt,
             fold_name,
-            || attr_ns_uri(tape, handle, (cur + 1) as u32),
+            || uri.unwrap_or_else(|| attr_ns_uri(tape, handle, (cur + 1) as u32)),
         ) {
             if op == AttrOp::Exists {
                 return true;
@@ -170,7 +178,7 @@ pub(crate) fn eval_attr_match(
             let fold_val = match case {
                 AttrCase::Sensitive => false,
                 AttrCase::Insensitive => true,
-                AttrCase::HtmlAuto => is_html && is_html_ci_attr(name.as_bytes()),
+                AttrCase::HtmlAuto => fold_name && is_html_ci_attr(name.as_bytes()),
             };
             if match_attr_value(
                 tape.raw_bytes(v_node).unwrap_or(b""),
@@ -222,7 +230,7 @@ pub(crate) fn match_attr_value(val: &[u8], want: &[u8], op: AttrOp, ci: bool) ->
 }
 
 #[inline]
-fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
+pub(crate) fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
     if a == 0 {
         return index == b;
     }

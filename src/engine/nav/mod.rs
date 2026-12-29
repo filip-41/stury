@@ -18,6 +18,8 @@ mod eval;
 mod index;
 mod iregexp;
 mod pred;
+#[allow(unused_imports)]
+pub(crate) use pred::{is_html_ci_attr, match_attr_value, matches_an_plus_b};
 
 use alloc::format;
 use alloc::string::String;

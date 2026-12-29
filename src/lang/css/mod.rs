@@ -20,6 +20,8 @@ use crate::lang::{
     scan_trailing_embeds,
 };
 
+const HTML_NS_URI: &str = "http://www.w3.org/1999/xhtml";
+
 #[inline]
 const fn is_css_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C)
@@ -262,12 +264,36 @@ fn compile_complex(c: &Complex, opts: &CssOptions, rooted: bool) -> NavPlan {
     css_plan(ops, opts)
 }
 
+fn fold_balanced<F>(mut items: Vec<NavPred>, combine: F, empty: NavPred) -> NavPred
+where
+    F: Fn(Box<NavPred>, Box<NavPred>) -> NavPred,
+{
+    if items.is_empty() {
+        return empty;
+    }
+    while items.len() > 1 {
+        let mut next = Vec::with_capacity(items.len().div_ceil(2));
+        let mut it = items.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                next.push(combine(Box::new(a), Box::new(b)));
+            } else {
+                next.push(a);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
+}
+
 fn compound_to_pred(c: &Compound) -> NavPred {
-    c.preds
-        .iter()
-        .fold(NavPred::NodeTest(c.elem.clone()), |acc, p| {
-            NavPred::And(Box::new(acc), Box::new(p.clone()))
-        })
+    if c.preds.is_empty() {
+        return NavPred::NodeTest(c.elem.clone());
+    }
+    let mut items = Vec::with_capacity(c.preds.len() + 1);
+    items.push(NavPred::NodeTest(c.elem.clone()));
+    items.extend(c.preds.iter().cloned());
+    fold_balanced(items, NavPred::And, NavPred::Bool(true))
 }
 
 fn complex_to_pred(c: &Complex, opts: &CssOptions) -> NavPred {
@@ -307,10 +333,8 @@ fn complex_to_pred(c: &Complex, opts: &CssOptions) -> NavPred {
 }
 
 fn list_to_pred(list: &[Complex], opts: &CssOptions) -> NavPred {
-    list.iter()
-        .map(|c| complex_to_pred(c, opts))
-        .reduce(|a, b| NavPred::Or(Box::new(a), Box::new(b)))
-        .unwrap_or(NavPred::Bool(false))
+    let items = list.iter().map(|c| complex_to_pred(c, opts)).collect();
+    fold_balanced(items, NavPred::Or, NavPred::Bool(false))
 }
 
 struct Parser<'a> {
@@ -346,24 +370,31 @@ impl<'a> Parser<'a> {
         ch
     }
 
+    fn skip_comments(&mut self) {
+        while self.peek() == Some(b'/') && self.bytes.get(self.pos + 1) == Some(&b'*') {
+            self.pos += 2;
+            while self.pos + 1 < self.bytes.len()
+                && !(self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/')
+            {
+                self.pos += 1;
+            }
+            self.pos = (self.pos + 2).min(self.bytes.len());
+        }
+    }
+
     fn skip_ws(&mut self) -> bool {
-        let start = self.pos;
+        let mut saw_ws = false;
         while let Some(b) = self.peek() {
             if is_css_ws(b) {
+                saw_ws = true;
                 self.pos += 1;
             } else if b == b'/' && self.bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos += 2;
-                while self.pos + 1 < self.bytes.len()
-                    && !(self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/')
-                {
-                    self.pos += 1;
-                }
-                self.pos = (self.pos + 2).min(self.bytes.len());
+                self.skip_comments();
             } else {
                 break;
             }
         }
-        self.pos > start
+        saw_ws
     }
 
     fn parse_selector_list(&mut self, rel: bool) -> Result<Vec<Complex>, CompileError> {
@@ -428,7 +459,7 @@ impl<'a> Parser<'a> {
                 .is_some_and(|b| b.is_ascii_alphabetic() || b >= 0x80)
         {
             let (ns_uri, ns_any, local) = self.parse_qname(true)?;
-            let fold = self.opts.html_mode && (ns_any || ns_uri.is_none());
+            let fold = self.opts.html_mode && (ns_any || ns_uri.as_deref() == Some(HTML_NS_URI));
             Some(NodeTest::element(ns_uri, ns_any, local, fold))
         } else {
             None
@@ -436,6 +467,9 @@ impl<'a> Parser<'a> {
         let mut preds = Vec::new();
         while let Some(c) = self.peek() {
             match c {
+                b'/' if self.bytes.get(self.pos + 1) == Some(&b'*') => {
+                    self.skip_comments();
+                }
                 b'.' => {
                     self.pos += 1;
                     preds.push(NavPred::Class(self.parse_ident()?));
@@ -564,7 +598,7 @@ impl<'a> Parser<'a> {
             (op, val, case)
         };
         self.expect_byte(b']', "expected ']'")?;
-        let fold = self.opts.html_mode && !ns_any && ns_uri.is_none();
+        let fold = self.opts.html_mode && (ns_any || ns_uri.is_none());
         Ok(NavPred::AttrMatch {
             name: NameTest::new(ns_uri, ns_any, Some(name_str), fold),
             op,
@@ -603,29 +637,31 @@ impl<'a> Parser<'a> {
                     p
                 }
             }
-            "has" => self
-                .parse_selector_list(true)?
-                .iter()
-                .map(|c| NavPred::RelativeHas {
-                    scope: match c.leading {
-                        Some(Comb::Child) => HasScope::Child,
-                        Some(Comb::Next) => HasScope::NextSibling,
-                        Some(Comb::Subseq) => HasScope::SubsequentSibling,
-                        _ => HasScope::Descendant,
-                    },
-                    sub: compile_complex(c, self.opts, false),
-                })
-                .reduce(|a, b| NavPred::Or(Box::new(a), Box::new(b)))
-                .unwrap_or(NavPred::Bool(false)),
+            "has" => {
+                let items = self
+                    .parse_selector_list(true)?
+                    .iter()
+                    .map(|c| NavPred::RelativeHas {
+                        scope: match c.leading {
+                            Some(Comb::Child) => HasScope::Child,
+                            Some(Comb::Next) => HasScope::NextSibling,
+                            Some(Comb::Subseq) => HasScope::SubsequentSibling,
+                            _ => HasScope::Descendant,
+                        },
+                        sub: compile_complex(c, self.opts, false),
+                    })
+                    .collect();
+                fold_balanced(items, NavPred::Or, NavPred::Bool(false))
+            }
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                 let (a, b) = self.parse_an_plus_b()?;
                 let from_end = lower.starts_with("nth-last-");
                 if lower.ends_with("-of-type") {
                     NavPred::CssPseudo(CssPseudo::NthOfType { a, b, from_end })
                 } else {
+                    let before = self.pos;
                     self.skip_ws();
-                    let of_filter = self
-                        .peek_word_ci(b"of")
+                    let of_filter = (self.pos > before && self.peek_word_ci(b"of"))
                         .then(|| {
                             self.pos += 2;
                             self.skip_ws();
@@ -709,8 +745,10 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let a = sign * num.unwrap_or(1);
+        let after_n = self.pos;
         self.skip_ws();
         let Some(b_sign) = self.eat_sign() else {
+            self.pos = after_n;
             return Ok((a, 0));
         };
         self.skip_ws();
@@ -748,12 +786,25 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 return Ok(out);
             }
-            let ch = if b == b'\\' {
-                self.parse_escape()?
+            if matches!(b, b'\n' | b'\r' | 0x0C) {
+                return Err(self.syn("unescaped newline in CSS string"));
+            }
+            if b == b'\\' {
+                match self.bytes.get(self.pos + 1).copied() {
+                    Some(b'\n' | 0x0C) => {
+                        self.pos += 2;
+                        continue;
+                    }
+                    Some(b'\r') => {
+                        self.pos += 2 + usize::from(self.bytes.get(self.pos + 2) == Some(&b'\n'));
+                        continue;
+                    }
+                    _ => out.push(self.parse_escape()?),
+                }
             } else {
-                self.next_char()
-            };
-            out.push(ch);
+                let ch = self.next_char();
+                out.push(ch);
+            }
         }
         Err(self.syn("unterminated CSS string"))
     }
@@ -761,6 +812,9 @@ impl<'a> Parser<'a> {
     fn parse_escape(&mut self) -> Result<char, CompileError> {
         self.pos += 1;
         let b = self.peek().ok_or_else(|| self.syn("unterminated escape"))?;
+        if matches!(b, b'\n' | b'\r' | 0x0C) {
+            return Err(self.syn("invalid newline escape in CSS"));
+        }
         if !b.is_ascii_hexdigit() {
             return Ok(self.next_char());
         }
@@ -780,5 +834,105 @@ impl<'a> Parser<'a> {
         Ok(char::from_u32(val)
             .filter(|&c| c != '\0')
             .unwrap_or('\u{FFFD}'))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn css_comments_nth_of_strings_namespaces_and_balanced_lists() {
+        // Comments must not act as descendant combinators.
+        let p = compile("a/*c*/.cls").unwrap();
+        assert_eq!(p.ops.len(), 3);
+        assert!(matches!(
+            p.ops[1],
+            NavOp::Step {
+                axis: NavAxis::Descendant,
+                ..
+            }
+        ));
+        assert!(matches!(&p.ops[2], NavOp::Filter(NavPred::Class(c)) if c == "cls"));
+        assert!(compile("div/*c*/span").is_err());
+
+        // `:nth-child(An+B of S)` requires whitespace or a comment separator before `of`.
+        assert!(compile(":nth-child(2n of .a)").is_ok());
+        assert!(compile(":nth-child(2nof .a)").is_err());
+        assert!(compile(":nth-child(2of .a)").is_err());
+        assert!(compile(":nth-child(2n+1of .a)").is_err());
+        assert!(compile(":nth-child(2n/*c*/of .a)").is_ok());
+        assert!(compile(":nth-child(2n /*c*/ of .a)").is_ok());
+
+        // Unescaped newlines in strings fail; backslash-newline is line continuation in strings
+        // and a syntax error in escapes outside strings.
+        assert!(compile("[a=\"x\ny\"]").is_err());
+        assert!(compile("[a=\"x\ry\"]").is_err());
+        assert!(compile("[a=\"x\x0Cy\"]").is_err());
+        assert!(compile(".\\\na").is_err());
+        assert!(compile(".\\\ra").is_err());
+        assert!(compile(".\\\x0Ca").is_err());
+        for src in [
+            "[a=\"x\\\ny\"]",
+            "[a=\"x\\\r\ny\"]",
+            "[a=\"x\\\ry\"]",
+            "[a=\"x\\\x0Cy\"]",
+        ] {
+            let cont = compile(src).unwrap();
+            assert!(
+                matches!(
+                    cont.ops.last(),
+                    Some(NavOp::Filter(NavPred::AttrMatch { value, .. })) if value == "xy"
+                ),
+                "line continuation case: {src:?}"
+            );
+        }
+
+        // HTML case folding for `html|DIV` and `[*|HREF]`.
+        let opts = CssOptions {
+            namespaces: vec![(String::from("html"), String::from(HTML_NS_URI))],
+            ..CssOptions::default()
+        };
+        let html_div = compile_with_options("html|DIV", &opts).unwrap();
+        assert!(matches!(
+            &html_div.ops[1],
+            NavOp::Step { test: NodeTest::Element(nt), .. } if nt.ascii_ci
+        ));
+        let any_href = compile_with_options("[*|HREF]", &opts).unwrap();
+        assert!(matches!(
+            &any_href.ops[2],
+            NavOp::Filter(NavPred::AttrMatch { name, .. }) if name.ns_any && name.ascii_ci
+        ));
+
+        // Balanced reduction avoids stack overflow on 50k items inside `:is(...)`.
+        let mut big = String::with_capacity(100_016);
+        big.push_str(":is(a");
+        for _ in 1..50_000 {
+            big.push_str(",a");
+        }
+        big.push(')');
+        let big_plan = compile(&big).expect("50k :is() must compile without stack overflow");
+        assert!(!big_plan.ops.is_empty());
+
+        // Balanced folding in `compound_to_pred` and `:has(...)`.
+        let mut big_compound = String::with_capacity(100_016);
+        big_compound.push_str(":is(div");
+        for _ in 0..50_000 {
+            big_compound.push_str(".a");
+        }
+        big_compound.push(')');
+        let big_compound_plan =
+            compile(&big_compound).expect("50k compound preds must compile without stack overflow");
+        assert!(!big_compound_plan.ops.is_empty());
+
+        let mut big_has = String::with_capacity(100_016);
+        big_has.push_str(":has(a");
+        for _ in 1..50_000 {
+            big_has.push_str(",a");
+        }
+        big_has.push(')');
+        let big_has_plan =
+            compile(&big_has).expect("50k :has() items must compile without stack overflow");
+        assert!(!big_has_plan.ops.is_empty());
     }
 }

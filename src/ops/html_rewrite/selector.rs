@@ -9,11 +9,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::formats::html::atoms::{Namespace, TagAtom};
+use crate::engine::nav::{is_html_ci_attr, match_attr_value, matches_an_plus_b};
+use crate::formats::html::atoms::{
+    Namespace, TagAtom, adjust_foreign_attr, adjust_svg_attr_name, adjust_svg_tag_name,
+};
 use crate::formats::html::tokenizer::is_html_ws;
 use crate::ir::nav::{
-    AttrCase, AttrOp, CssPseudo, DisplaySuffix, NameTest, NavAxis, NavOp, NavPlan, NavPred,
-    NodeTest,
+    AttrCase, AttrOp, CssPseudo, DisplaySuffix, NavAxis, NavOp, NavPlan, NavPred, NodeTest,
 };
 use crate::lang::css::{CssOptions, compile_with_options};
 
@@ -22,21 +24,6 @@ use super::{OpenFrame, RewriterError};
 
 const MAX_SELECTOR_PARTS: usize = 64;
 const MAX_SELECTOR_DEPTH: usize = 32;
-
-/// HTML Living Standard §4.16.3: 46 HTML attribute names matching ASCII case-insensitively.
-const HTML_CI_ATTRS: &str = "\
-accept accept-charset align alink axis bgcolor charset checked clear codetype color compact \
-declare defer dir direction disabled enctype face frame hreflang http-equiv lang language link \
-media method multiple nohref noresize noshade nowrap readonly rel rev rules scope scrolling \
-selected shape target text type valign valuetype vlink";
-
-#[inline]
-fn is_html_ci_attr(name: &[u8]) -> bool {
-    (3..=14).contains(&name.len())
-        && HTML_CI_ATTRS
-            .split(' ')
-            .any(|s| s.as_bytes().eq_ignore_ascii_case(name))
-}
 
 #[inline]
 fn bad_sel(msg: impl Into<String>) -> RewriterError {
@@ -84,15 +71,8 @@ impl TagFilter {
 
     fn insert_node_test(&mut self, nt: &CompiledNodeTest) {
         match nt {
-            CompiledNodeTest::Any
-            | CompiledNodeTest::Element {
-                atom: None,
-                local: None,
-                ..
-            } => self.any = true,
-            CompiledNodeTest::Element {
-                atom: Some(atom), ..
-            } => {
+            CompiledNodeTest::Any => self.any = true,
+            CompiledNodeTest::Atom { atom, .. } => {
                 let idx = *atom as usize;
                 if idx < 128 {
                     self.atoms[idx >> 6] |= 1u64 << (idx & 63);
@@ -100,25 +80,30 @@ impl TagFilter {
                     self.any = true;
                 }
             }
-            CompiledNodeTest::Element {
-                atom: None,
-                local: Some(_),
-                ..
-            } => self.custom = true,
+            CompiledNodeTest::Custom { .. } => self.custom = true,
             CompiledNodeTest::Never => {}
         }
+    }
+}
+
+const NS_HTML: u8 = 1 << 0;
+const NS_SVG: u8 = 1 << 1;
+const NS_MATHML: u8 = 1 << 2;
+
+#[inline(always)]
+const fn elem_ns_bit(ns: Namespace) -> u8 {
+    match ns {
+        Namespace::Html => NS_HTML,
+        Namespace::Svg => NS_SVG,
+        Namespace::MathMl => NS_MATHML,
     }
 }
 
 #[derive(Debug, Clone)]
 enum CompiledNodeTest {
     Any,
-    Element {
-        ns_mask: u8,
-        atom: Option<TagAtom>,
-        local: Option<Box<str>>,
-        ascii_ci: bool,
-    },
+    Atom { atom: TagAtom, ns_mask: u8 },
+    Custom { lower: Box<str>, ns_mask: u8 },
     Never,
 }
 
@@ -127,46 +112,30 @@ impl CompiledNodeTest {
         match nt {
             NodeTest::Any | NodeTest::Node => Self::Any,
             NodeTest::Element(name) => {
-                let ns_mask = if name.ns_any {
-                    0b111
-                } else {
-                    match name.ns_uri.as_deref() {
-                        Some("http://www.w3.org/1999/xhtml") => 0b001,
-                        Some("http://www.w3.org/2000/svg") => 0b010,
-                        Some("http://www.w3.org/1998/Math/MathML") => 0b100,
-                        _ => 0,
-                    }
-                };
-                if ns_mask == 0 {
+                if !name.ns_any {
                     return Self::Never;
                 }
                 let Some(ref w) = name.local else {
-                    return Self::Element {
-                        ns_mask,
-                        atom: None,
-                        local: None,
-                        ascii_ci: name.ascii_ci,
-                    };
+                    return Self::Any;
                 };
+                let has_upper = w.bytes().any(|b| b.is_ascii_uppercase());
+                let mut ns_mask = NS_HTML;
+                if !has_upper {
+                    ns_mask |= NS_MATHML;
+                }
+                if adjust_svg_tag_name(w.as_bytes()).map_or(!has_upper, |adj| w.as_str() == adj) {
+                    ns_mask |= NS_SVG;
+                }
                 let atom = TagAtom::from_ascii_ci(w.as_bytes());
                 if atom != TagAtom::Other {
-                    if !name.ascii_ci && w.as_bytes() != atom.as_bytes() {
-                        Self::Never
-                    } else {
-                        Self::Element {
-                            ns_mask,
-                            atom: Some(atom),
-                            local: None,
-                            ascii_ci: name.ascii_ci,
-                        }
-                    }
+                    Self::Atom { atom, ns_mask }
                 } else {
-                    Self::Element {
-                        ns_mask,
-                        atom: None,
-                        local: Some(Box::from(w.as_str())),
-                        ascii_ci: name.ascii_ci,
-                    }
+                    let lower = if has_upper {
+                        w.to_ascii_lowercase().into_boxed_str()
+                    } else {
+                        Box::from(w.as_str())
+                    };
+                    Self::Custom { lower, ns_mask }
                 }
             }
             _ => Self::Never,
@@ -180,10 +149,40 @@ enum Combinator {
     Child,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CompiledPseudo {
+    Root,
+    FirstChild,
+    NthChild { a: i32, b: i32 },
+    Checked,
+    Disabled,
+    Enabled,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledPred {
+    Bool(bool),
+    Not(Box<CompiledPred>),
+    And(Box<CompiledPred>, Box<CompiledPred>),
+    Or(Box<CompiledPred>, Box<CompiledPred>),
+    NodeTest(CompiledNodeTest),
+    Class(Box<str>),
+    Id(Box<str>),
+    AttrMatch {
+        local: Box<str>,
+        op: AttrOp,
+        value: Box<str>,
+        case: AttrCase,
+        ns_any: bool,
+    },
+    Pseudo(CompiledPseudo),
+    Ancestors(Box<[(Option<Combinator>, Compound)]>),
+}
+
 #[derive(Debug, Clone)]
 struct Compound {
     elem: CompiledNodeTest,
-    preds: Vec<NavPred>,
+    preds: Vec<CompiledPred>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,7 +202,6 @@ pub(super) enum AttrsRef<'a> {
         raw: &'a [u8],
         dec: &'a [u8],
         spans: &'a [AttrSpan],
-        preserve_case: bool,
     },
     Owned(&'a [(String, String)]),
 }
@@ -211,29 +209,11 @@ pub(super) enum AttrsRef<'a> {
 impl<'a> AttrsRef<'a> {
     #[inline]
     fn get_ci(self, name: &str) -> Option<&'a [u8]> {
-        self.get_matching(name, true)
-    }
-
-    #[inline]
-    fn get_matching(self, name: &str, ascii_ci: bool) -> Option<&'a [u8]> {
         let nb = name.as_bytes();
         match self {
-            Self::Spans {
-                raw,
-                dec,
-                spans,
-                preserve_case,
-            } => {
+            Self::Spans { raw, dec, spans } => {
                 for s in spans {
-                    let k = s.name_bytes(raw, dec);
-                    let eq = if ascii_ci {
-                        k.eq_ignore_ascii_case(nb)
-                    } else if !preserve_case && s.has_upper_name {
-                        bytes_eq_lower_lhs(k, nb)
-                    } else {
-                        k == nb
-                    };
-                    if eq {
+                    if s.name_bytes(raw, dec).eq_ignore_ascii_case(nb) {
                         return Some(s.val_bytes(raw, dec));
                     }
                 }
@@ -241,8 +221,28 @@ impl<'a> AttrsRef<'a> {
             }
             Self::Owned(attrs) => attrs
                 .iter()
-                .find(|(k, _)| bytes_eq(k.as_bytes(), nb, ascii_ci))
+                .find(|(k, _)| k.as_bytes().eq_ignore_ascii_case(nb))
                 .map(|(_, v)| v.as_bytes()),
+        }
+    }
+
+    #[inline]
+    fn any_matching(
+        self,
+        name: &str,
+        ns: Namespace,
+        ns_any: bool,
+        mut pred: impl FnMut(&'a [u8]) -> bool,
+    ) -> bool {
+        let nb = name.as_bytes();
+        match self {
+            Self::Spans { raw, dec, spans } => spans.iter().any(|s| {
+                attr_name_matches_ns(s.name_bytes(raw, dec), nb, ns, ns_any)
+                    && pred(s.val_bytes(raw, dec))
+            }),
+            Self::Owned(attrs) => attrs.iter().any(|(k, v)| {
+                attr_name_matches_ns(k.as_bytes(), nb, ns, ns_any) && pred(v.as_bytes())
+            }),
         }
     }
 }
@@ -274,6 +274,11 @@ pub(super) fn compile_streaming_selector(
             "CSS display suffixes are not supported in streaming HTML rewriter",
         ));
     }
+    if plan.has_embeds || !plan.post_embeds_slice().is_empty() {
+        return Err(bad_sel(
+            "cross-language embeds are not supported in streaming HTML rewriter",
+        ));
+    }
     let plans = match plan.ops.as_slice() {
         [NavOp::Union(subs)] => subs.as_slice(),
         _ => core::slice::from_ref(&plan),
@@ -301,28 +306,33 @@ pub(super) fn compile_streaming_selector(
     })
 }
 
-fn pred_needs_any_attr(pred: &NavPred) -> bool {
+fn pred_needs_any_attr(pred: &CompiledPred) -> bool {
     match pred {
-        NavPred::Class(_)
-        | NavPred::Id(_)
-        | NavPred::AttrMatch { .. }
-        | NavPred::CssPseudo(CssPseudo::Checked | CssPseudo::Disabled | CssPseudo::Enabled)
-        | NavPred::Query { .. } => true,
-        NavPred::Not(inner) => pred_needs_any_attr(inner),
-        NavPred::And(a, b) | NavPred::Or(a, b) => pred_needs_any_attr(a) || pred_needs_any_attr(b),
+        CompiledPred::Class(_)
+        | CompiledPred::Id(_)
+        | CompiledPred::AttrMatch { .. }
+        | CompiledPred::Pseudo(
+            CompiledPseudo::Checked | CompiledPseudo::Disabled | CompiledPseudo::Enabled,
+        ) => true,
+        CompiledPred::Ancestors(parts) => parts
+            .iter()
+            .any(|(_, c)| c.preds.iter().any(pred_needs_any_attr)),
+        CompiledPred::Not(inner) => pred_needs_any_attr(inner),
+        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
+            pred_needs_any_attr(a) || pred_needs_any_attr(b)
+        }
         _ => false,
     }
 }
 
-fn pred_needs_ancestor_attr(pred: &NavPred) -> bool {
+fn pred_needs_ancestor_attr(pred: &CompiledPred) -> bool {
     match pred {
-        NavPred::CssPseudo(CssPseudo::Disabled | CssPseudo::Enabled) => true,
-        NavPred::Query { plan, .. } => plan.ops.iter().any(|op| match op {
-            NavOp::Filter(inner) => pred_needs_any_attr(inner),
-            _ => false,
-        }),
-        NavPred::Not(inner) => pred_needs_ancestor_attr(inner),
-        NavPred::And(a, b) | NavPred::Or(a, b) => {
+        CompiledPred::Pseudo(CompiledPseudo::Disabled | CompiledPseudo::Enabled) => true,
+        CompiledPred::Ancestors(parts) => parts
+            .iter()
+            .any(|(_, c)| c.preds.iter().any(pred_needs_any_attr)),
+        CompiledPred::Not(inner) => pred_needs_ancestor_attr(inner),
+        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
             pred_needs_ancestor_attr(a) || pred_needs_ancestor_attr(b)
         }
         _ => false,
@@ -351,8 +361,8 @@ fn lower_complex_plan(plan: &NavPlan) -> Result<ComplexSelector, RewriterError> 
     for op in ops {
         match op {
             NavOp::Filter(pred) => {
-                validate_pred(pred)?;
-                parts.last_mut().expect("part").1.preds.push(pred.clone());
+                let compiled = compile_pred(pred)?;
+                parts.last_mut().expect("part").1.preds.push(compiled);
             }
             NavOp::Step {
                 axis: axis @ (NavAxis::Descendant | NavAxis::Child),
@@ -397,44 +407,85 @@ fn lower_complex_plan(plan: &NavPlan) -> Result<ComplexSelector, RewriterError> 
     Ok(ComplexSelector(parts))
 }
 
-fn validate_pred(pred: &NavPred) -> Result<(), RewriterError> {
+fn compile_pred(pred: &NavPred) -> Result<CompiledPred, RewriterError> {
     match pred {
-        NavPred::Bool(_)
-        | NavPred::Class(_)
-        | NavPred::Id(_)
-        | NavPred::AttrMatch { .. }
-        | NavPred::NodeTest(_)
-        | NavPred::CssPseudo(
-            CssPseudo::Root
-            | CssPseudo::FirstChild
-            | CssPseudo::Checked
-            | CssPseudo::Disabled
-            | CssPseudo::Enabled
-            | CssPseudo::NthChild {
+        NavPred::Bool(b) => Ok(CompiledPred::Bool(*b)),
+        NavPred::Class(c) => Ok(CompiledPred::Class(Box::from(c.as_str()))),
+        NavPred::Id(id) => Ok(CompiledPred::Id(Box::from(id.as_str()))),
+        NavPred::AttrMatch {
+            name,
+            op,
+            value,
+            case,
+        } => {
+            let (None, Some(local)) = (name.ns_uri.as_ref(), name.local.as_deref()) else {
+                return Ok(CompiledPred::Bool(false));
+            };
+            Ok(CompiledPred::AttrMatch {
+                local: Box::from(local),
+                op: *op,
+                value: Box::from(value.as_str()),
+                case: *case,
+                ns_any: name.ns_any,
+            })
+        }
+        NavPred::NodeTest(nt) => Ok(CompiledPred::NodeTest(CompiledNodeTest::from_nav(nt))),
+        NavPred::CssPseudo(p) => Ok(CompiledPred::Pseudo(match p {
+            CssPseudo::Root => CompiledPseudo::Root,
+            CssPseudo::FirstChild => CompiledPseudo::FirstChild,
+            CssPseudo::Checked => CompiledPseudo::Checked,
+            CssPseudo::Disabled => CompiledPseudo::Disabled,
+            CssPseudo::Enabled => CompiledPseudo::Enabled,
+            CssPseudo::NthChild {
+                a,
+                b,
                 from_end: false,
                 of_filter: None,
-                ..
-            },
-        ) => Ok(()),
-        NavPred::Not(inner) => validate_pred(inner),
-        NavPred::And(a, b) | NavPred::Or(a, b) => {
-            validate_pred(a)?;
-            validate_pred(b)
-        }
+            } => CompiledPseudo::NthChild { a: *a, b: *b },
+            _ => {
+                return Err(bad_sel(
+                    "pseudo-class requires lookahead or unbounded sibling state in streaming HTML rewriter",
+                ));
+            }
+        })),
+        NavPred::Not(inner) => Ok(CompiledPred::Not(Box::new(compile_pred(inner)?))),
+        NavPred::And(a, b) => Ok(CompiledPred::And(
+            Box::new(compile_pred(a)?),
+            Box::new(compile_pred(b)?),
+        )),
+        NavPred::Or(a, b) => Ok(CompiledPred::Or(
+            Box::new(compile_pred(a)?),
+            Box::new(compile_pred(b)?),
+        )),
         NavPred::Query { plan, .. } => {
-            let mut steps = 0usize;
+            let mut rev: Vec<(Combinator, Compound)> = Vec::new();
             for op in &plan.ops {
                 match op {
                     NavOp::Step {
-                        axis: NavAxis::Parent | NavAxis::Ancestor,
-                        ..
+                        axis: axis @ (NavAxis::Parent | NavAxis::Ancestor),
+                        test,
                     } => {
-                        steps += 1;
-                        if steps >= MAX_SELECTOR_PARTS {
+                        if rev.len() + 1 >= MAX_SELECTOR_PARTS {
                             return Err(bad_sel("nested selector exceeds maximum depth"));
                         }
+                        rev.push((
+                            if *axis == NavAxis::Parent {
+                                Combinator::Child
+                            } else {
+                                Combinator::Descendant
+                            },
+                            Compound {
+                                elem: CompiledNodeTest::from_nav(test),
+                                preds: Vec::new(),
+                            },
+                        ));
                     }
-                    NavOp::Filter(inner) => validate_pred(inner)?,
+                    NavOp::Filter(inner) => {
+                        let compiled = compile_pred(inner)?;
+                        if let Some((_, comp)) = rev.last_mut() {
+                            comp.preds.push(compiled);
+                        }
+                    }
                     _ => {
                         return Err(bad_sel(
                             "sibling combinator inside :is()/:not() is not supported in streaming HTML rewriter",
@@ -442,11 +493,24 @@ fn validate_pred(pred: &NavPred) -> Result<(), RewriterError> {
                     }
                 }
             }
-            Ok(())
+            if rev.is_empty() {
+                return Ok(CompiledPred::Bool(true));
+            }
+            let mut forward = Vec::with_capacity(rev.len() + 1);
+            let mut pending = None;
+            for (comb, comp) in rev.into_iter().rev() {
+                forward.push((pending, comp));
+                pending = Some(comb);
+            }
+            forward.push((
+                pending,
+                Compound {
+                    elem: CompiledNodeTest::Any,
+                    preds: Vec::new(),
+                },
+            ));
+            Ok(CompiledPred::Ancestors(forward.into_boxed_slice()))
         }
-        NavPred::CssPseudo(_) => Err(bad_sel(
-            "pseudo-class requires lookahead or unbounded sibling state in streaming HTML rewriter",
-        )),
         NavPred::RelativeHas { .. } => Err(bad_sel(
             ":has() pseudo-class is not supported in streaming HTML rewriter",
         )),
@@ -456,184 +520,164 @@ fn validate_pred(pred: &NavPred) -> Result<(), RewriterError> {
     }
 }
 
-#[inline(always)]
-const fn ns_bit(ns: Namespace) -> u8 {
-    1u8 << (ns as u8)
-}
-
-#[inline(always)]
-fn bytes_eq(a: &[u8], b: &[u8], ci: bool) -> bool {
-    if ci {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
-}
-
 #[inline]
-fn bytes_eq_lower_lhs(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.to_ascii_lowercase() == y)
-}
-
-#[inline]
-fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
-    if a == 0 {
-        return index == b;
+fn attr_name_matches_ns(raw_name: &[u8], want: &[u8], ns: Namespace, ns_any: bool) -> bool {
+    if matches!(ns, Namespace::Svg | Namespace::MathMl) {
+        if (5..=13).contains(&raw_name.len()) && matches!(raw_name[0], b'x' | b'X') {
+            let mut low = [0u8; 16];
+            for (dst, &b) in low.iter_mut().zip(raw_name) {
+                *dst = b.to_ascii_lowercase();
+            }
+            if let Some((adj, _)) = adjust_foreign_attr(&low[..raw_name.len()]) {
+                let local = adj.split_once(':').map_or(adj, |(_, l)| l);
+                return ns_any && want == local.as_bytes();
+            }
+        }
+        if !raw_name.eq_ignore_ascii_case(want) {
+            return false;
+        }
+        return match ns {
+            Namespace::Svg => match adjust_svg_attr_name(raw_name) {
+                Some(adj) => want == adj.as_bytes(),
+                None => !want.iter().any(u8::is_ascii_uppercase),
+            },
+            Namespace::MathMl => {
+                if raw_name.eq_ignore_ascii_case(b"definitionurl") {
+                    want == b"definitionURL"
+                } else {
+                    !want.iter().any(u8::is_ascii_uppercase)
+                }
+            }
+            Namespace::Html => unreachable!(),
+        };
     }
-    let (d, a) = (i64::from(index) - i64::from(b), i64::from(a));
-    !((d < 0 && a > 0) || (d > 0 && a < 0)) && d % a == 0
+    raw_name.eq_ignore_ascii_case(want)
 }
 
 #[inline(always)]
 fn match_compiled_node_test(nt: &CompiledNodeTest, elem: &ElementView<'_>) -> bool {
     match nt {
         CompiledNodeTest::Any => true,
-        CompiledNodeTest::Element {
-            ns_mask,
-            atom,
-            local,
-            ascii_ci,
-        } => {
-            if (*ns_mask & ns_bit(elem.ns)) == 0 {
-                return false;
-            }
-            if let Some(want_atom) = *atom {
-                elem.atom == want_atom
-            } else if let Some(w) = local.as_deref() {
-                elem.atom == TagAtom::Other && bytes_eq(elem.tag_lower, w.as_bytes(), *ascii_ci)
-            } else {
-                true
-            }
+        CompiledNodeTest::Atom { atom, ns_mask } => {
+            elem.atom == *atom && (*ns_mask & elem_ns_bit(elem.ns)) != 0
+        }
+        CompiledNodeTest::Custom { lower, ns_mask } => {
+            elem.atom == TagAtom::Other
+                && (*ns_mask & elem_ns_bit(elem.ns)) != 0
+                && elem.tag_lower == lower.as_bytes()
         }
         CompiledNodeTest::Never => false,
     }
 }
 
 fn match_attr_pred(
-    nt: &NameTest,
+    attr_name: &str,
     op: AttrOp,
     want: &str,
     case: AttrCase,
+    ns_any: bool,
     elem: &ElementView<'_>,
 ) -> bool {
-    let (None, Some(attr_name)) = (nt.ns_uri.as_ref(), nt.local.as_deref()) else {
-        return false;
-    };
-    let Some(vb) = elem.attrs.get_matching(attr_name, nt.ascii_ci) else {
-        return false;
-    };
     let ci = match case {
         AttrCase::Sensitive => false,
         AttrCase::Insensitive => true,
         AttrCase::HtmlAuto => elem.ns == Namespace::Html && is_html_ci_attr(attr_name.as_bytes()),
     };
-    let nb = want.as_bytes();
-    match op {
-        AttrOp::Exists => true,
-        AttrOp::Eq => bytes_eq(vb, nb, ci),
-        AttrOp::Includes => {
-            !nb.is_empty()
-                && !nb.iter().copied().any(is_html_ws)
-                && vb.split(|&b| is_html_ws(b)).any(|w| bytes_eq(w, nb, ci))
-        }
-        AttrOp::DashMatch => {
-            bytes_eq(vb, nb, ci)
-                || (vb.len() > nb.len()
-                    && vb[nb.len()] == b'-'
-                    && bytes_eq(&vb[..nb.len()], nb, ci))
-        }
-        AttrOp::Prefix => {
-            !nb.is_empty() && vb.len() >= nb.len() && bytes_eq(&vb[..nb.len()], nb, ci)
-        }
-        AttrOp::Suffix => {
-            !nb.is_empty() && vb.len() >= nb.len() && bytes_eq(&vb[vb.len() - nb.len()..], nb, ci)
-        }
-        AttrOp::Substring => {
-            !nb.is_empty()
-                && vb.len() >= nb.len()
-                && vb.windows(nb.len()).any(|w| bytes_eq(w, nb, ci))
-        }
-    }
+    elem.attrs.any_matching(attr_name, elem.ns, ns_any, |vb| {
+        match_attr_value(vb, want.as_bytes(), op, ci)
+    })
 }
 
 fn is_element_disabled(elem: &ElementView<'_>, ancestors: &[OpenFrame]) -> bool {
-    elem.attrs.get_ci("disabled").is_some()
-        || (elem.atom == TagAtom::Option
-            && ancestors.last().is_some_and(|p| {
-                p.atom == TagAtom::Optgroup && find_attr(&p.attrs, "disabled").is_some()
-            }))
-        || ancestors.iter().enumerate().rev().any(|(i, anc)| {
-            anc.atom == TagAtom::Fieldset
+    if elem.attrs.get_ci("disabled").is_some() {
+        return true;
+    }
+    if elem.atom == TagAtom::Option {
+        return ancestors.last().is_some_and(|p| {
+            p.ns == Namespace::Html
+                && p.atom == TagAtom::Optgroup
+                && find_attr(&p.attrs, "disabled").is_some()
+        });
+    }
+    if matches!(
+        elem.atom,
+        TagAtom::Button | TagAtom::Input | TagAtom::Select | TagAtom::Textarea
+    ) {
+        return ancestors.iter().enumerate().rev().any(|(i, anc)| {
+            anc.ns == Namespace::Html
+                && anc.atom == TagAtom::Fieldset
                 && find_attr(&anc.attrs, "disabled").is_some()
                 && !ancestors
                     .get(i + 1)
                     .map_or(elem.is_first_legend, |c| c.is_first_legend)
-        })
+        });
+    }
+    false
 }
 
-fn match_pseudo(pseudo: &CssPseudo, elem: &ElementView<'_>, ancestors: &[OpenFrame]) -> bool {
+fn match_pseudo(pseudo: CompiledPseudo, elem: &ElementView<'_>, ancestors: &[OpenFrame]) -> bool {
     match pseudo {
-        CssPseudo::Root => ancestors.is_empty(),
-        CssPseudo::FirstChild => elem.child_index == 1,
-        CssPseudo::NthChild {
-            a,
-            b,
-            from_end: false,
-            of_filter: None,
-        } => matches_an_plus_b(elem.child_index as i32, *a, *b),
-        CssPseudo::Checked => match elem.atom {
-            TagAtom::Option => elem.attrs.get_ci("selected").is_some(),
-            TagAtom::Input => {
-                let ty = elem.attrs.get_ci("type").unwrap_or(b"");
-                (ty.eq_ignore_ascii_case(b"checkbox") || ty.eq_ignore_ascii_case(b"radio"))
-                    && elem.attrs.get_ci("checked").is_some()
+        CompiledPseudo::Root => ancestors.is_empty(),
+        CompiledPseudo::FirstChild => elem.child_index == 1,
+        CompiledPseudo::NthChild { a, b } => matches_an_plus_b(elem.child_index as i32, a, b),
+        CompiledPseudo::Checked => {
+            if elem.ns != Namespace::Html {
+                return false;
             }
-            _ => false,
-        },
-        CssPseudo::Disabled | CssPseudo::Enabled => {
-            matches!(
-                elem.atom,
-                TagAtom::Button
-                    | TagAtom::Input
-                    | TagAtom::Select
-                    | TagAtom::Textarea
-                    | TagAtom::Optgroup
-                    | TagAtom::Option
-                    | TagAtom::Fieldset
-            ) && (is_element_disabled(elem, ancestors) == matches!(pseudo, CssPseudo::Disabled))
+            match elem.atom {
+                TagAtom::Option => elem.attrs.get_ci("selected").is_some(),
+                TagAtom::Input => {
+                    let ty = elem.attrs.get_ci("type").unwrap_or(b"");
+                    (ty.eq_ignore_ascii_case(b"checkbox") || ty.eq_ignore_ascii_case(b"radio"))
+                        && elem.attrs.get_ci("checked").is_some()
+                }
+                _ => false,
+            }
         }
-        _ => false,
+        CompiledPseudo::Disabled | CompiledPseudo::Enabled => {
+            elem.ns == Namespace::Html
+                && matches!(
+                    elem.atom,
+                    TagAtom::Button
+                        | TagAtom::Input
+                        | TagAtom::Select
+                        | TagAtom::Textarea
+                        | TagAtom::Optgroup
+                        | TagAtom::Option
+                        | TagAtom::Fieldset
+                )
+                && (is_element_disabled(elem, ancestors)
+                    == matches!(pseudo, CompiledPseudo::Disabled))
+        }
     }
 }
 
 #[inline]
-fn match_pred(pred: &NavPred, elem: &ElementView<'_>, ancestors: &[OpenFrame]) -> bool {
+fn match_pred(pred: &CompiledPred, elem: &ElementView<'_>, ancestors: &[OpenFrame]) -> bool {
     match pred {
-        NavPred::Bool(b) => *b,
-        NavPred::Not(inner) => !match_pred(inner, elem, ancestors),
-        NavPred::And(a, b) => match_pred(a, elem, ancestors) && match_pred(b, elem, ancestors),
-        NavPred::Or(a, b) => match_pred(a, elem, ancestors) || match_pred(b, elem, ancestors),
-        NavPred::NodeTest(nt) => {
-            let compiled = CompiledNodeTest::from_nav(nt);
-            match_compiled_node_test(&compiled, elem)
-        }
-        NavPred::Class(want) => {
+        CompiledPred::Bool(b) => *b,
+        CompiledPred::Not(inner) => !match_pred(inner, elem, ancestors),
+        CompiledPred::And(a, b) => match_pred(a, elem, ancestors) && match_pred(b, elem, ancestors),
+        CompiledPred::Or(a, b) => match_pred(a, elem, ancestors) || match_pred(b, elem, ancestors),
+        CompiledPred::NodeTest(nt) => match_compiled_node_test(nt, elem),
+        CompiledPred::Class(want) => {
             let wb = want.as_bytes();
             !wb.is_empty()
+                && !wb.iter().copied().any(is_html_ws)
                 && elem.attrs.get_ci("class").is_some_and(|c| {
                     c == wb || (c.len() > wb.len() && c.split(|&b| is_html_ws(b)).any(|t| t == wb))
                 })
         }
-        NavPred::Id(want) => elem.attrs.get_ci("id") == Some(want.as_bytes()),
-        NavPred::AttrMatch {
-            name,
+        CompiledPred::Id(want) => elem.attrs.get_ci("id") == Some(want.as_bytes()),
+        CompiledPred::AttrMatch {
+            local,
             op,
             value,
             case,
-        } => match_attr_pred(name, *op, value, *case, elem),
-        NavPred::CssPseudo(p) => match_pseudo(p, elem, ancestors),
-        NavPred::Query { plan, .. } => match_reverse_ancestor_plan(plan, ancestors),
-        _ => false,
+            ns_any,
+        } => match_attr_pred(local, *op, value, *case, *ns_any, elem),
+        CompiledPred::Pseudo(p) => match_pseudo(*p, elem, ancestors),
+        CompiledPred::Ancestors(forward) => match_ancestors(forward, ancestors),
     }
 }
 
@@ -641,53 +685,6 @@ fn match_pred(pred: &NavPred, elem: &ElementView<'_>, ancestors: &[OpenFrame]) -
 fn match_compound(comp: &Compound, elem: &ElementView<'_>, ancestors: &[OpenFrame]) -> bool {
     match_compiled_node_test(&comp.elem, elem)
         && comp.preds.iter().all(|p| match_pred(p, elem, ancestors))
-}
-
-/// Evaluates reverse `Parent`/`Ancestor` plans produced by `lang::css` for complex selectors inside
-/// `:is()`, `:where()`, and `:not()`.
-fn match_reverse_ancestor_plan(plan: &NavPlan, ancestors: &[OpenFrame]) -> bool {
-    let mut rev: Vec<(Combinator, Compound)> = Vec::new();
-    for op in &plan.ops {
-        match op {
-            NavOp::Step {
-                axis: axis @ (NavAxis::Parent | NavAxis::Ancestor),
-                test,
-            } => rev.push((
-                if *axis == NavAxis::Parent {
-                    Combinator::Child
-                } else {
-                    Combinator::Descendant
-                },
-                Compound {
-                    elem: CompiledNodeTest::from_nav(test),
-                    preds: Vec::new(),
-                },
-            )),
-            NavOp::Filter(pred) => {
-                if let Some((_, comp)) = rev.last_mut() {
-                    comp.preds.push(pred.clone());
-                }
-            }
-            _ => return false,
-        }
-    }
-    if rev.is_empty() {
-        return true;
-    }
-    let mut forward = Vec::with_capacity(rev.len() + 1);
-    let mut pending = None;
-    for (comb, comp) in rev.into_iter().rev() {
-        forward.push((pending, comp));
-        pending = Some(comb);
-    }
-    forward.push((
-        pending,
-        Compound {
-            elem: CompiledNodeTest::Any,
-            preds: Vec::new(),
-        },
-    ));
-    match_ancestors(&forward, ancestors)
 }
 
 /// Iterative O(P * D) ancestor matcher: splits the selector into maximal `>` child-chains

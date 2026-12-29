@@ -179,6 +179,7 @@ fn tokenize_with_depth(
                     | Tok::Num(_)
                     | Tok::Str(_)
                     | Tok::Name(_)
+                    | Tok::Embed(_)
             )
         )
     };
@@ -365,12 +366,24 @@ impl<'a> Parser<'a> {
     /// `<`/`<=`/`>`/`>=` < `+`/`-` < `*`/`div`/`mod`).
     fn parse_prec(&mut self, min_prec: u8) -> Result<NavPred, CompileError> {
         let mut lhs = self.parse_unary()?;
+        let base_depth = self.depth;
         while let Some((prec, kind)) = self.peek().and_then(binop_info) {
             if prec < min_prec {
                 break;
             }
+            self.depth += 1;
+            if self.depth > self.opts.max_depth {
+                self.depth = base_depth;
+                return Err(self.depth_err());
+            }
             self.pos += 1;
-            let rhs = self.parse_prec(prec + 1)?;
+            let rhs = match self.parse_prec(prec + 1) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth = base_depth;
+                    return Err(e);
+                }
+            };
             lhs = match kind {
                 BinOp::Or => NavPred::Or(Box::new(lhs), Box::new(rhs)),
                 BinOp::And => NavPred::And(Box::new(lhs), Box::new(rhs)),
@@ -379,6 +392,7 @@ impl<'a> Parser<'a> {
                 BinOp::Arith(a) => NavPred::Arith(a, Box::new(lhs), Box::new(rhs)),
             };
         }
+        self.depth = base_depth;
         Ok(lhs)
     }
 
@@ -390,22 +404,28 @@ impl<'a> Parser<'a> {
                 return Err(self.depth_err());
             }
         }
-        let first = self.parse_path()?;
-        let mut expr = if self.eat(Tok::Pipe) {
-            let mut branches = vec![
-                pred_to_plan(first, self.off())?,
-                pred_to_plan(self.parse_path()?, self.off())?,
-            ];
-            while self.eat(Tok::Pipe) {
-                branches.push(pred_to_plan(self.parse_path()?, self.off())?);
+        let base_depth = self.depth;
+        self.depth += neg_count;
+        let res = (|| {
+            let first = self.parse_path()?;
+            if self.eat(Tok::Pipe) {
+                let mut branches = vec![
+                    pred_to_plan(first, self.off())?,
+                    pred_to_plan(self.parse_path()?, self.off())?,
+                ];
+                while self.eat(Tok::Pipe) {
+                    branches.push(pred_to_plan(self.parse_path()?, self.off())?);
+                }
+                Ok(qpred(NavPlan::with_ops(
+                    NavDialect::XPath,
+                    vec![NavOp::Union(branches)],
+                )))
+            } else {
+                Ok(first)
             }
-            qpred(NavPlan::with_ops(
-                NavDialect::XPath,
-                vec![NavOp::Union(branches)],
-            ))
-        } else {
-            first
-        };
+        })();
+        self.depth = base_depth;
+        let mut expr = res?;
         for _ in 0..neg_count {
             expr = NavPred::Neg(Box::new(expr));
         }
@@ -628,11 +648,18 @@ impl<'a> Parser<'a> {
             self.expect(Tok::RParen, "expected ')'")?;
             return Ok(t);
         }
-        self.pos += 1;
         if axis == NavAxis::Namespace {
+            if let Some((pfx, _)) = name.split_once(':') {
+                self.resolve_prefix(pfx)?;
+                self.pos += 1;
+                // Namespace nodes have no namespace URI, so prefixed QNames always select empty.
+                return Ok(NodeTest::Text);
+            }
+            self.pos += 1;
             return Ok(NodeTest::Namespace((name != "*").then_some(name)));
         }
         if name == "*" {
+            self.pos += 1;
             return Ok(if axis == NavAxis::Attribute {
                 NodeTest::attr(None, true, None, false)
             } else {
@@ -646,6 +673,7 @@ impl<'a> Parser<'a> {
             ),
             None => (None, Some(name)),
         };
+        self.pos += 1;
         Ok(if axis == NavAxis::Attribute {
             NodeTest::attr(ns_uri, false, local, false)
         } else {
@@ -693,6 +721,9 @@ fn uses_context_pos_or_last(pred: &NavPred) -> bool {
         | NavPred::Or(a, b)
         | NavPred::Arith(_, a, b)
         | NavPred::CmpXPath(_, a, b) => uses_context_pos_or_last(a) || uses_context_pos_or_last(b),
+        NavPred::Embed {
+            target: Some(t), ..
+        } => uses_context_pos_or_last(t),
         _ => false,
     }
 }
@@ -820,6 +851,8 @@ fn resolve_func(name: &str, off: usize) -> Result<(XPathFunc, u8, u8), CompileEr
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     #[test]
@@ -846,7 +879,13 @@ mod tests {
         ));
 
         // Position-dependent predicates must keep DescendantOrSelf + Child semantics.
-        for q in ["//item[1]", "//item[position() = 1]", "//item[last()]"] {
+        for q in [
+            "//item[1]",
+            "//item[position() = 1]",
+            "//item[last()]",
+            "//item[~sq(position()){.} = 1]",
+            "//item[~sq(last()){.} = 1]",
+        ] {
             let p = compile(q).unwrap();
             assert!(
                 matches!(
@@ -859,5 +898,60 @@ mod tests {
                 "expected DescendantOrSelf for {q}"
             );
         }
+    }
+
+    #[test]
+    fn xpath_embed_operators_namespace_and_depth_limit() {
+        for q in ["~sq{.x} and ~sq{.y}", "~sq{.x} * 2", "~sq{.x} div 2"] {
+            assert!(compile(q).is_ok(), "expected valid XPath for {q}");
+        }
+
+        assert!(compile("namespace::a:b").is_err());
+        assert!(compile("namespace::a:*").is_err());
+        assert!(compile("namespace::xml:foo").is_ok());
+        assert!(compile("namespace::foo").is_ok());
+        assert!(compile("namespace::*").is_ok());
+
+        let mut chain = String::from("//a[1");
+        for _ in 0..50_000 {
+            chain.push_str("+1");
+        }
+        chain.push(']');
+        let err = compile(&chain).expect_err("50k chain must hit depth limit");
+        assert_eq!(err.kind, CompileErrorKind::Depth);
+
+        let nested_neg = format!("{}({}(1))", "-".repeat(127), "-".repeat(126));
+        let err = compile(&nested_neg).expect_err("nested unary negations must hit depth limit");
+        assert_eq!(err.kind, CompileErrorKind::Depth);
+
+        // Unbound prefix error offset points at `a:b`, not the next token.
+        let ns_err = compile("namespace::a:b").expect_err("unbound prefix must fail");
+        assert_eq!(ns_err.offset, "namespace::".len());
+        let el_err = compile("//a:b/c").expect_err("unbound prefix must fail");
+        assert_eq!(el_err.offset, 2);
+
+        // `parse_unary` restores depth across sibling operands.
+        let sibling_neg = format!("{}1 + {}1", "-".repeat(100), "-".repeat(100));
+        assert!(compile(&sibling_neg).is_ok());
+
+        // `self.depth + neg_count` carries into later `|` union branches (both parenthesized and
+        // direct inside `parse_unary`'s `|` loop).
+        let union_neg = format!(
+            "{}(a | {}b{})",
+            "-".repeat(120),
+            "(".repeat(16),
+            ")".repeat(16)
+        );
+        let err = compile(&union_neg).expect_err("union branch must hit depth limit");
+        assert_eq!(err.kind, CompileErrorKind::Depth);
+
+        let direct_union_neg = format!(
+            "{}a | {}b{}",
+            "-".repeat(120),
+            "(".repeat(16),
+            ")".repeat(16)
+        );
+        let err = compile(&direct_union_neg).expect_err("direct union branch must hit depth limit");
+        assert_eq!(err.kind, CompileErrorKind::Depth);
     }
 }

@@ -13,8 +13,9 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::formats::html::atoms::{
-    Namespace, TagAtom, html_start_ns, is_font_breakout_attr, is_html_integration_encoding,
-    is_mathml_text_integration_point, is_special_foreign, is_svg_html_integration, meta,
+    Namespace, TagAtom, adjust_svg_tag_name, html_start_ns, is_font_breakout_attr,
+    is_html_integration_encoding, is_mathml_text_integration_point, is_special_foreign,
+    is_svg_html_integration, meta,
 };
 use crate::formats::html::tokenizer::{is_script_delim_tag, is_tag_delimiter};
 use crate::formats::html::write::{
@@ -134,6 +135,7 @@ type Insertion = (String, ContentType);
 #[derive(Debug, Default)]
 pub struct RewriterElement {
     tag_name: String,
+    emit_tag_name: String,
     attrs: Vec<(String, String)>,
     attr_pool: Vec<(String, String)>,
     orig_attr_count: usize,
@@ -142,6 +144,7 @@ pub struct RewriterElement {
     self_closing: bool,
     in_foreign: bool,
     dirty_tag: bool,
+    tag_name_changed: bool,
     before: Vec<Insertion>,
     after: Vec<Insertion>,
     prepend: Vec<Insertion>,
@@ -184,12 +187,14 @@ impl RewriterElement {
     fn reset_for_reuse(&mut self, is_void: bool, self_closing: bool, in_foreign: bool) {
         self.attr_pool.append(&mut self.attrs);
         self.tag_name.clear();
+        self.emit_tag_name.clear();
         self.orig_attr_count = 0;
         self.raw_append_only = false;
         self.is_void = is_void;
         self.self_closing = self_closing;
         self.in_foreign = in_foreign;
         self.dirty_tag = false;
+        self.tag_name_changed = false;
         self.before.clear();
         self.after.clear();
         self.prepend.clear();
@@ -204,7 +209,7 @@ impl RewriterElement {
     crate::model::ref_getters! {
         /// Returns the element's current lowercased tag name.
         fn tag_name -> &str = |s| &s.tag_name;
-        /// Returns `true` if this element is a standard HTML5 void element.
+        /// Returns `true` if this element is an HTML5 void or obsolete void-serialized element.
         fn is_void -> bool = |s| s.is_void;
         /// Returns `true` if the start tag ended with `/>`.
         fn is_self_closing -> bool = |s| s.self_closing;
@@ -220,7 +225,9 @@ impl RewriterElement {
         }
         self.tag_name.clear();
         self.tag_name.push_str(name);
+        self.emit_tag_name.clear();
         self.dirty_tag = true;
+        self.tag_name_changed = true;
         self.raw_append_only = false;
     }
 
@@ -523,7 +530,6 @@ pub struct HtmlRewriter<'h, W: ByteWrite> {
     tag_lower_buf: String,
     tag_out: Vec<u8>,
     scratch_el: RewriterElement,
-    ended: bool,
 }
 
 impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
@@ -557,7 +563,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             tag_lower_buf: String::new(),
             tag_out: Vec::new(),
             scratch_el: RewriterElement::default(),
-            ended: false,
         }
     }
 
@@ -599,9 +604,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
 
     /// Feeds the next chunk of HTML bytes into the streaming rewriter.
     pub fn write(&mut self, mut chunk: &[u8]) -> Result<(), RewriterError> {
-        if self.ended {
-            return Err(RewriterError::AlreadyEnded);
-        }
         if chunk.is_empty() {
             return Ok(());
         }
@@ -636,7 +638,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                 chunk = &chunk[consumed - old_len..];
             } else {
                 self.carry.drain(..consumed);
-                self.shift_pending(consumed);
                 chunk = &chunk[take..];
             }
         }
@@ -660,10 +661,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
 
     /// Flushes remaining buffered bytes and returns the underlying sink.
     pub fn end(mut self) -> Result<W, RewriterError> {
-        if self.ended {
-            return Err(RewriterError::AlreadyEnded);
-        }
-        self.ended = true;
         if !self.carry.is_empty() {
             let consumed = self.step_pending_carry(true)?;
             let tail = core::mem::take(&mut self.carry);
@@ -693,18 +690,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
     #[inline(always)]
     fn in_noscript_html(&self) -> bool {
         self.open_noscript_html > 0
-    }
-
-    fn shift_pending(&mut self, consumed: usize) {
-        match &mut self.pending {
-            PendingScan::Delim(_, off) | PendingScan::Tag { offset: off, .. } => {
-                *off = off.saturating_sub(consumed);
-            }
-            PendingScan::None
-            | PendingScan::Start
-            | PendingScan::BangPrefix
-            | PendingScan::RawPrefix => {}
-        }
     }
 
     fn step_pending_carry(&mut self, is_eof: bool) -> Result<Option<usize>, RewriterError> {
@@ -1408,9 +1393,8 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             self.root_elem_count = self.root_elem_count.saturating_add(1);
             (self.root_elem_count, false)
         };
-        let is_void = !is_foreign_elem && atom.is_void();
-        let closes =
-            (!is_foreign_elem && atom.is_serialize_void()) || (is_foreign_elem && self_closing);
+        let is_void = !is_foreign_elem && atom.is_serialize_void();
+        let closes = is_void || (is_foreign_elem && self_closing);
 
         let cur_tag_bytes = if atom != TagAtom::Other {
             atom.as_bytes()
@@ -1432,7 +1416,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                     raw,
                     dec: &self.attr_dec,
                     spans: &self.attr_spans,
-                    preserve_case,
                 },
                 ns: elem_ns,
                 child_index,
@@ -1484,6 +1467,15 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         el.reset_for_reuse(is_void, self_closing, is_foreign_elem);
         el.tag_name
             .push_str(core::str::from_utf8(cur_tag_bytes).expect("utf8 tag"));
+        if preserve_case {
+            if elem_ns == Namespace::Svg
+                && let Some(adj) = adjust_svg_tag_name(cur_tag_bytes)
+            {
+                el.emit_tag_name.push_str(adj);
+            } else if let Ok(s) = core::str::from_utf8(name_raw) {
+                el.emit_tag_name.push_str(s);
+            }
+        }
         el.raw_append_only = can_append_raw && !escape_attr_angle;
         self.fill_element_attrs(&mut el, raw, preserve_case);
         el.orig_attr_count = el.attrs.len();
@@ -1534,11 +1526,13 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                     self.sink.write_all(&self.tag_out)?;
                 }
             }
-            if !el.prepend.is_empty() {
-                write_insertions(&mut self.sink, &el.prepend)?;
-            }
-            if let Some(ref inner) = el.inner_override {
-                write_insertions(&mut self.sink, core::slice::from_ref(inner))?;
+            if !closes {
+                if !el.prepend.is_empty() {
+                    write_insertions(&mut self.sink, &el.prepend)?;
+                }
+                if let Some(ref inner) = el.inner_override {
+                    write_insertions(&mut self.sink, core::slice::from_ref(inner))?;
+                }
             }
         }
         if closes {
@@ -1546,7 +1540,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                 write_insertions(&mut self.sink, &el.after)?;
             }
         } else {
-            let renamed_tag = (el.dirty_tag && el.tag_name.as_bytes() != cur_tag_bytes)
+            let renamed_tag = (!el.removed && el.tag_name_changed)
                 .then(|| Box::<str>::from(el.tag_name.as_str()));
             let custom_tag = (atom == TagAtom::Other)
                 .then(|| Box::<str>::from(core::str::from_utf8(cur_tag_bytes).expect("utf8 tag")));
@@ -1641,11 +1635,11 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             }
         }
         for (i, f) in self.stack.iter().enumerate().rev() {
-            if f.ns == Namespace::Html && f.matches_tag(atom, custom_lower) {
-                return Some(i);
-            }
             if is_special_foreign(f.ns, f.atom) {
                 return None;
+            }
+            if f.ns == Namespace::Html && f.matches_tag(atom, custom_lower) {
+                return Some(i);
             }
         }
         None
@@ -1786,8 +1780,13 @@ fn write_rebuilt_start_tag(
     el: &RewriterElement,
     escape_attr_angle: bool,
 ) -> Result<(), RewriterError> {
+    let tag = if el.emit_tag_name.is_empty() {
+        el.tag_name.as_bytes()
+    } else {
+        el.emit_tag_name.as_bytes()
+    };
     out.push(b'<');
-    out.extend_from_slice(el.tag_name.as_bytes());
+    out.extend_from_slice(tag);
     for (k, v) in &el.attrs {
         out.push(b' ');
         out.extend_from_slice(k.as_bytes());
@@ -2750,8 +2749,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_preserved_fuzz_regressions_chunk_invariant() {
-        // Exact preserved fuzz regression payloads from `test/fuzz/regressions/html_rewrite/`.
+    fn malformed_tag_and_end_tag_chunk_invariance() {
         const REGRESSIONS: &[(&str, &[u8])] = &[
             (
                 "ampersand_in_tag_name",
@@ -2829,5 +2827,442 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chunked_raw_end_tag_buffer_limits_foreign_desc_and_svg_casing() {
+        // Two-chunk raw end tag must not double-shift pending tag offset.
+        let run_raw_end = |chunks: &[&[u8]]| -> String {
+            let mut rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+            rw.on_element("p.x", |el| {
+                el.set_attribute("data-hit", "1");
+                Ok(())
+            })
+            .unwrap();
+            for c in chunks {
+                rw.write(c).unwrap();
+            }
+            String::from_utf8(rw.end().unwrap()).unwrap()
+        };
+        let c1 = b"<script><!--<a<";
+        let c2 = b"/script a=\"\"\" b=\"1><img src=x>><p class=\"x\">HI</p>";
+        let mut combined = Vec::with_capacity(c1.len() + c2.len());
+        combined.extend_from_slice(c1);
+        combined.extend_from_slice(c2);
+        let expected_raw_end = run_raw_end(&[&combined]);
+        assert_eq!(run_raw_end(&[c1, c2]), expected_raw_end);
+        // Three-chunk variant where double-shifting `offset` re-scans the opening quote of `a="x`.
+        let tc1 = b"<script><!--<a<";
+        let tc2 = b"/script a=\"x";
+        let tc3 = b"><p class=\"x\">HI</p>\"><p class=\"y\">OK</p>";
+        let mut tcombined = Vec::with_capacity(tc1.len() + tc2.len() + tc3.len());
+        tcombined.extend_from_slice(tc1);
+        tcombined.extend_from_slice(tc2);
+        tcombined.extend_from_slice(tc3);
+        let want_tc = run_raw_end(&[&tcombined]);
+        assert_eq!(run_raw_end(&[tc1, tc2, tc3]), want_tc);
+        assert!(!want_tc.contains("data-hit"));
+
+        // Tight max_buffer_bytes (0 and 1, plus comment/CDATA delimiter boundaries) must return
+        // BufferExceeded without OOB panic in `scan_gt_inc` / `scan_delim_inc`.
+        for cap in [0usize, 1] {
+            for input in [&b"<?"[..], b"</>", b"<!--", b"<svg><![CDATA["] {
+                let mut rw = HtmlRewriter::new(
+                    RewriterConfig {
+                        max_buffer_bytes: cap,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                );
+                assert_eq!(rw.write(input), Err(RewriterError::BufferExceeded));
+            }
+        }
+        for (cap, input) in [(5usize, &b"<!--ab"[..]), (9, b"<svg><![CDATA[x")] {
+            let mut rw = HtmlRewriter::new(
+                RewriterConfig {
+                    max_buffer_bytes: cap,
+                    ..Default::default()
+                },
+                Vec::new(),
+            );
+            assert_eq!(rw.write(input), Err(RewriterError::BufferExceeded));
+        }
+        let mut comment_edge = HtmlRewriter::new(
+            RewriterConfig {
+                max_buffer_bytes: 5,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        comment_edge.write(b"<!--a").unwrap();
+        assert_eq!(comment_edge.write(b"b"), Err(RewriterError::BufferExceeded));
+
+        // WHATWG §13.2.6.4.7: special foreign elements are hard barriers for HTML-mode end tags,
+        // preventing mXSS sanitizer-bypass mismatches inside `<svg><desc><span></desc><style>...`.
+        let mxss = rewrite_html(
+            b"<svg><desc><span></desc><style><!--</style><img src=x onerror=alert(1)>--></style></svg>",
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("img", |el| {
+                    el.remove();
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mxss_s = String::from_utf8(mxss).unwrap();
+        assert!(
+            !mxss_s.contains("<img"),
+            "expected <img> stripped: {mxss_s}"
+        );
+        assert!(
+            !mxss_s.contains("onerror"),
+            "expected onerror stripped: {mxss_s}"
+        );
+
+        // Rebuilt SVG start tag preserves camelCase spelling when not renamed.
+        let svg_case = rewrite_html(
+            b"<svg><linearGradient id=\"g\"></linearGradient><foreignObject id=\"f\"></foreignObject></svg>",
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("linearGradient", |el| {
+                    el.set_attribute("id", "g2");
+                    Ok(())
+                })?;
+                rw.on_element("foreignObject", |el| {
+                    el.set_attribute("id", "f2");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(svg_case).unwrap(),
+            "<svg><linearGradient id=\"g2\"></linearGradient><foreignObject id=\"f2\"></foreignObject></svg>"
+        );
+
+        // Renaming an SVG camelCase tag to its lowercase spelling also rewrites the closing tag.
+        let svg_renamed = rewrite_html(
+            b"<svg><linearGradient></linearGradient></svg>",
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("linearGradient", |el| {
+                    el.set_tag_name("lineargradient");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(svg_renamed).unwrap(),
+            "<svg><lineargradient></lineargradient></svg>"
+        );
+
+        // Void and obsolete void elements ignore inner mutations and report is_void() == true.
+        let void_out = rewrite_html(
+            b"<img src=\"x\"><param name=\"p\">",
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("img, param", |el| {
+                    assert!(el.is_void());
+                    el.prepend("[p]", ContentType::Text);
+                    el.set_inner_content("[i]", ContentType::Text);
+                    el.append("[a]", ContentType::Text);
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(void_out).unwrap(),
+            "<img src=\"x\"><param name=\"p\">"
+        );
+
+        // Escaped whitespace in `.class` must not match, and `:checked`/`:disabled` respect HTML ns
+        // and `<option>` rules.
+        let sel_out = rewrite_html(
+            br#"<div class="foo bar"></div><a href="/x" class="hit"></a><svg><input type="checkbox" checked></svg><fieldset disabled><select><option id="o1">1</option></select></fieldset><select><optgroup disabled><option id="o2">2</option></optgroup></select>"#,
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element(r".foo\ bar", |el| {
+                    el.set_attribute("data-bad-ws", "1");
+                    Ok(())
+                })?;
+                rw.on_element("a/*c*/.hit[*|HREF]", |el| {
+                    el.set_attribute("data-ok", "1");
+                    Ok(())
+                })?;
+                rw.on_element("input:checked", |el| {
+                    el.set_attribute("data-svg-checked", "1");
+                    Ok(())
+                })?;
+                rw.on_element("option:disabled", |el| {
+                    el.set_attribute("data-dis", "1");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(sel_out).unwrap(),
+            r#"<div class="foo bar"></div><a href="/x" class="hit" data-ok="1"></a><svg><input type="checkbox" checked></svg><fieldset disabled><select><option id="o1">1</option></select></fieldset><select><optgroup disabled><option id="o2" data-dis="1">2</option></optgroup></select>"#
+        );
+
+        // Foreign SVG/MathML attribute names follow HTML5 canonical DOM names; HTML stays ASCII-CI.
+        let svg_out = rewrite_html(
+            br#"<svg viewbox="0 0 10 10"><image ONERROR="alert(1)"/></svg><math definitionurl="u"></math><div viewBox="1"></div>"#,
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("[VIEWBOX]", |el| {
+                    el.set_attribute("data-ci", "1");
+                    Ok(())
+                })?;
+                rw.on_element("[viewBox]", |el| {
+                    el.set_attribute("data-exact", "1");
+                    Ok(())
+                })?;
+                rw.on_element("[onerror]", |el| {
+                    el.set_attribute("data-onerr", "1");
+                    Ok(())
+                })?;
+                rw.on_element("[ONERROR]", |el| {
+                    el.set_attribute("data-onerr-up", "1");
+                    Ok(())
+                })?;
+                rw.on_element("[definitionURL]", |el| {
+                    el.set_attribute("data-def", "1");
+                    Ok(())
+                })?;
+                rw.on_element("[definitionurl]", |el| {
+                    el.set_attribute("data-def-lo", "1");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(svg_out).unwrap(),
+            r#"<svg viewbox="0 0 10 10" data-exact="1"><image ONERROR="alert(1)" data-onerr="1" /></svg><math definitionurl="u" data-def="1"></math><div viewbox="1" data-ci="1" data-exact="1"></div>"#
+        );
+
+        // Self-closing foreign elements ignore inner mutations while emitting before/after.
+        let foreign_sc = rewrite_html(b"<svg><rect/></svg>", RewriterConfig::default(), |rw| {
+            rw.on_element("rect", |el| {
+                el.before("[b]", ContentType::Text);
+                el.prepend("[p]", ContentType::Text);
+                el.set_inner_content("[i]", ContentType::Text);
+                el.append("[a]", ContentType::Text);
+                el.after("[e]", ContentType::Text);
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(foreign_sc).unwrap(),
+            "<svg>[b]<rect/>[e]</svg>"
+        );
+
+        // Comment between type selectors must not become descendant combinator.
+        let mut rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+        assert!(matches!(
+            rw.on_element("div/*c*/span", |_| Ok(())),
+            Err(RewriterError::InvalidSelector(_))
+        ));
+
+        // Cross-language trailing and bare embeds are rejected by the streaming HTML rewriter.
+        assert!(matches!(
+            rw.on_element("div ~sq{.x}", |_| Ok(())),
+            Err(RewriterError::InvalidSelector(_))
+        ));
+        assert!(matches!(
+            rw.on_element("~sq{.x}", |_| Ok(())),
+            Err(RewriterError::InvalidSelector(_))
+        ));
+
+        // Ancestor `AttrsRef::Owned` matching (`any_matching` + `:is()` + `pred_needs_ancestor_attr`),
+        // reversed dual-attribute order, SVG `*|type` case sensitivity, foreign/MathML/custom-tag
+        // element casing, and explicit null-namespace `|div` rejection in HTML5.
+        let foreign_extra = rewrite_html(
+            concat!(
+                r#"<svg xml:lang="en" viewBox="0 0 10 10">"#,
+                r#"<a xlink:href="javascript:alert(1)" href="https://safe.example"></a>"#,
+                r#"<a xlink:type="text"></a>"#,
+                r#"<rect/><linearGradient></linearGradient><foreignObject></foreignObject><my-widget></my-widget>"#,
+                r#"</svg>"#,
+                r#"<math xml:lang="fr"><mi>x</mi></math>"#,
+                r#"<div><my-widget></my-widget></div>"#,
+            )
+            .as_bytes(),
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element(r#"svg[*|lang="en"] a"#, |el| {
+                    el.set_attribute("data-svg-anc", "1");
+                    Ok(())
+                })?;
+                rw.on_element(r#"math[*|lang="fr"] mi"#, |el| {
+                    el.set_attribute("data-math-anc", "1");
+                    Ok(())
+                })?;
+                rw.on_element(r#"svg[viewBox="0 0 10 10"] a"#, |el| {
+                    el.set_attribute("data-vb-anc", "1");
+                    Ok(())
+                })?;
+                rw.on_element(r#"a:is(svg[*|lang="en"] > a)"#, |el| {
+                    el.set_attribute("data-is-anc", "1");
+                    Ok(())
+                })?;
+                rw.on_element(r#"a[*|href="https://safe.example"]"#, |el| {
+                    el.set_attribute("data-safe-href", "1");
+                    Ok(())
+                })?;
+                rw.on_element(r#"[*|type="TEXT"]"#, |el| {
+                    el.set_attribute("data-type-upper", "1");
+                    Ok(())
+                })?;
+                rw.on_element(r#"[*|type="text"]"#, |el| {
+                    el.set_attribute("data-type-lower", "1");
+                    Ok(())
+                })?;
+                rw.on_element("RECT, lineargradient, foreignobject, SVG, MATH, MI", |el| {
+                    el.set_attribute("data-case-bad", "1");
+                    Ok(())
+                })?;
+                rw.on_element("rect, linearGradient, foreignObject, svg, math, mi", |el| {
+                    el.set_attribute("data-case-ok", "1");
+                    Ok(())
+                })?;
+                rw.on_element("MY-WIDGET", |el| {
+                    el.set_attribute("data-widget-up", "1");
+                    Ok(())
+                })?;
+                rw.on_element("my-widget", |el| {
+                    el.set_attribute("data-widget-lo", "1");
+                    Ok(())
+                })?;
+                rw.on_element("|div, |*", |el| {
+                    el.set_attribute("data-null-ns", "1");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(foreign_extra).unwrap(),
+            concat!(
+                r#"<svg xml:lang="en" viewBox="0 0 10 10" data-case-ok="1">"#,
+                r#"<a xlink:href="javascript:alert(1)" href="https://safe.example" data-svg-anc="1" data-vb-anc="1" data-is-anc="1" data-safe-href="1"></a>"#,
+                r#"<a xlink:type="text" data-svg-anc="1" data-vb-anc="1" data-is-anc="1" data-type-lower="1"></a>"#,
+                r#"<rect data-case-ok="1" /><linearGradient data-case-ok="1"></linearGradient><foreignObject data-case-ok="1"></foreignObject><my-widget data-widget-lo="1"></my-widget>"#,
+                r#"</svg>"#,
+                r#"<math xml:lang="fr" data-case-ok="1"><mi data-math-anc="1" data-case-ok="1">x</mi></math>"#,
+                r#"<div><my-widget data-widget-up="1" data-widget-lo="1"></my-widget></div>"#,
+            )
+        );
+
+        // Foreign HTML5 adjusted attrs match only `*|local` (case-sensitive local name), not null-ns
+        // `[local]`, `[prefix\:local]`, or `*|LOCAL`. Unadjusted foreign attrs and HTML attrs stay
+        // in null namespace and remain ASCII-CI in HTML.
+        let foreign_adj = rewrite_html(
+            concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:lang="en" xml:space="preserve" foo:bar="1">"#,
+                r#"<a xlink:href="x"></a><a XLINK:HREF="y"></a>"#,
+                r#"<a id="dual" href="https://safe.example" xlink:href="javascript:alert(1)"></a>"#,
+                r#"</svg>"#,
+                r#"<math xml:lang="fr"></math>"#,
+                r#"<div xlink:href="x" xmlns="x"></div>"#,
+                r#"<input type="text"><svg><a id="t" type="text"></a></svg>"#,
+            )
+            .as_bytes(),
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("svg[*|xmlns][*|xlink][*|lang][*|space]", |el| {
+                    el.set_attribute("data-adj-any", "1");
+                    Ok(())
+                })?;
+                rw.on_element("svg[xmlns], svg[xml\\:lang], svg[xml\\:space], svg[xmlns\\:xlink]", |el| {
+                    el.set_attribute("data-adj-bad", "1");
+                    Ok(())
+                })?;
+                rw.on_element("svg[foo\\:bar]", |el| {
+                    el.set_attribute("data-unadj", "1");
+                    Ok(())
+                })?;
+                rw.on_element("svg a[*|href=\"x\"]", |el| {
+                    el.set_attribute("data-xlink-lo", "1");
+                    Ok(())
+                })?;
+                rw.on_element("svg a[*|href=\"y\"]", |el| {
+                    el.set_attribute("data-xlink-up", "1");
+                    Ok(())
+                })?;
+                rw.on_element("svg a[href=\"x\"], svg a[xlink\\:href], svg a[*|HREF]", |el| {
+                    el.set_attribute("data-xlink-bad", "1");
+                    Ok(())
+                })?;
+                rw.on_element("a[*|href^=\"javascript:\"]", |el| {
+                    el.set_attribute("data-js", "1");
+                    Ok(())
+                })?;
+                rw.on_element("math[*|lang=\"fr\"]", |el| {
+                    el.set_attribute("data-math-lang", "1");
+                    Ok(())
+                })?;
+                rw.on_element("div[xlink\\:href=\"x\"][xmlns=\"x\"]", |el| {
+                    el.set_attribute("data-html-lit", "1");
+                    Ok(())
+                })?;
+                rw.on_element("div[*|href]", |el| {
+                    el.set_attribute("data-html-bad", "1");
+                    Ok(())
+                })?;
+                rw.on_element("[type=\"TEXT\"]", |el| {
+                    el.set_attribute("data-type-ci", "1");
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(foreign_adj).unwrap(),
+            concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xml:lang="en" xml:space="preserve" foo:bar="1" data-adj-any="1" data-unadj="1">"#,
+                r#"<a xlink:href="x" data-xlink-lo="1"></a><a XLINK:HREF="y" data-xlink-up="1"></a>"#,
+                r#"<a id="dual" href="https://safe.example" xlink:href="javascript:alert(1)" data-js="1"></a>"#,
+                r#"</svg>"#,
+                r#"<math xml:lang="fr" data-math-lang="1"></math>"#,
+                r#"<div xlink:href="x" xmlns="x" data-html-lit="1"></div>"#,
+                r#"<input type="text" data-type-ci="1"><svg><a id="t" type="text"></a></svg>"#,
+            )
+        );
+
+        // `set_tag_name` combined with `remove()` and `remove_and_keep_content()`.
+        let renamed_rm = rewrite_html(
+            b"<div id=\"a\"><span>drop</span></div><div id=\"b\"><b>keep</b></div>",
+            RewriterConfig::default(),
+            |rw| {
+                rw.on_element("#a", |el| {
+                    el.set_tag_name("section");
+                    el.remove();
+                    Ok(())
+                })?;
+                rw.on_element("#b", |el| {
+                    el.set_tag_name("article");
+                    el.remove_and_keep_content();
+                    Ok(())
+                })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(renamed_rm).unwrap(), "<b>keep</b>");
     }
 }

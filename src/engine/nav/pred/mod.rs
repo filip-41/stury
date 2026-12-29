@@ -13,6 +13,8 @@ use crate::model::{Node, NodeKind, NodeRole, node_ns};
 use super::index::{TapeIndex, attr_ns_uri, elem_ns_uri, elem_tag_qname, is_vns, prev_node_bytes};
 
 pub(crate) use css::eval_css_pred_single;
+#[allow(unused_imports)]
+pub(crate) use css::{is_html_ci_attr, match_attr_value, matches_an_plus_b};
 pub(crate) use jsonpath::{eval_json_pred, json_array_nth, match_json_key};
 pub(crate) use xpath::{XPathVal, eval_xpath_expr, eval_xpath_pred};
 

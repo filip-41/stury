@@ -49,6 +49,10 @@ impl AttrSpan {
 }
 
 pub(super) fn scan_gt_inc(buf: &[u8], off: &mut usize, is_eof: bool) -> Option<usize> {
+    if *off >= buf.len() {
+        *off = buf.len();
+        return is_eof.then_some(buf.len());
+    }
     if let Some(rel) = memchr::memchr(b'>', &buf[*off..]) {
         *off += rel + 1;
         return Some(*off);
@@ -65,6 +69,10 @@ pub(super) fn scan_delim_inc(
     d2: Option<&[u8]>,
     is_eof: bool,
 ) -> Option<usize> {
+    if *off >= buf.len() {
+        *off = buf.len();
+        return is_eof.then_some(buf.len());
+    }
     let max_len = d2.map_or(d1.len(), |b| d1.len().max(b.len()));
     let mut cur = *off;
     while let Some(rel) = memchr::memchr(needle, &buf[cur..]) {
