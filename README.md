@@ -279,17 +279,19 @@ Representative highlights from [`bench/`](bench/README.md) (`Apple M5 Max`, `aar
 
 | Workload | `stury` | Peer tools / crates | Speedup |
 | --- | ---: | --- | ---: |
-| CLI JSON filter & count (`logs.json`) | **3.20 ms** | `jaq` 14.13 ms · `jq` 18.62 ms · `yq` 48.24 ms | **4.42×–15.08×** |
-| CLI NDJSON filter & sum | **3.12 ms** (`--sql`) · **17.14 ms** (`--jq`) | `jaq` 21.31 ms · `jq` 30.23 ms · `duckdb` 39.60 ms · `mlr` 81.22 ms | **6.82×–26.00×** (`--jq`: **1.24×–1.76×**) |
-| CLI CSV / Parquet `GROUP BY` sum (500k rows) | **7.19 / 3.51 ms** (`5.22 / 5.23 GB/s`) | `duckdb` 52.83 / 22.92 ms · `mlr` 227.37 ms | **6.53×–31.61×** |
-| CLI Parquet Join + `GROUP BY` (500k rows) | **4.23 ms** (`4.35 GB/s`) | `duckdb` 23.83 ms | **5.64×** |
-| CLI YAML / TOML / XML / HTML | **2.10–3.68 ms** | `yq` 15.11 ms · `taplo` 19.62 ms · `xmllint` 5.50 ms · `htmlq` 14.48 ms | **2.15×–9.33×** |
-| CLI lossless edit (YAML / JSON) | **2.25 / 1.61 ms** | `yq` 11.37 ms · `jq` 3.82 ms | **2.37×–5.06×** |
-| Lib JSON validate / DOM build (`logs`..`canada`) | **3.87–10.52 / 3.48–8.30 GB/s** | `yyjson` · `simd-json` · `sonic-rs` · `serde_json` | **1.39×–11.61×** |
-| Lib typed decode (`SturyDecode` / `SturyModel`) | **1.35 ms / 673.1 µs** | `sonic-rs` 1.76 ms · `serde_json` 2.50 ms · `serde_yaml_ng` 2.84 ms | **1.30×–4.21×** |
-| Lib Arrow IPC / Parquet read & prune | **165.0 µs / 1.24 ms / 46.9 µs** | `arrow-ipc` · `parquet-rs` | **1.88×–10.00×** |
-| Lib streaming HTML5 rewrite / XLSX / schema | **370.7 µs / 1.62 ms / 865–1,170 µs** | `lol_html` · `calamine` · `jsonschema` · `boon` | **1.23×–3.80×** |
-| Lib `.dbsty/` *(Experimental)* lookup / SQL / BM25F | **28.2 / 55.8 / 29.7 µs** | `sqlite3-wal` · `sqlite3-fts5` | **1.54×–4.03×** |
+| CLI JSON filter & count (`logs.json`) | **3.63 ms** | `jaq` 14.25 ms · `jq` 19.65 ms · `yq` 48.27 ms | **3.93×–13.30×** |
+| CLI NDJSON filter & sum | **3.35 ms** (`--sql`) · **17.78 ms** (`--jq`) | `jaq` 20.83 ms · `jq` 29.72 ms · `duckdb` 38.47 ms · `mlr` 80.40 ms | **6.22×–24.03×** (`--jq`: **1.17×–1.67×**) |
+| CLI CSV / Parquet `GROUP BY` sum (500k rows) | **7.86 / 3.47 ms** (`4.78 / 5.30 GB/s`) | `duckdb` 51.84 / 20.69 ms · `mlr` 225.83 ms | **5.96×–28.75×** |
+| CLI Parquet Join + `GROUP BY` (500k rows) | **4.11 ms** (`4.47 GB/s`) | `duckdb` 22.10 ms | **5.38×** |
+| CLI SQLite / Protobuf / Markdown | **3.34 / 6.43 / 3.10 ms** | `sqlite3` 10.94 ms · `protoc` 35.46 ms · `pandoc` 137.95 ms | **3.28×–44.45×** |
+| CLI YAML / TOML / XML / HTML | **2.30–3.87 ms** | `yq` 14.61 ms · `taplo` 19.44 ms · `xmllint` 5.30 ms · `htmlq` 14.06 ms | **1.77×–8.44×** |
+| CLI lossless edit (YAML / JSON) | **2.43 / 1.76 ms** | `yq` 10.69 ms · `jq` 3.49 ms | **1.98×–4.39×** |
+| Lib JSON validate / DOM build (`logs`..`canada`) | **4.08–11.05 / 3.66–8.92 GB/s** | `yyjson` · `simd-json` · `sonic-rs` · `serde_json` | **1.41×–11.62×** |
+| Lib typed decode (`SturyDecode` / `SturyModel`) | **1.28 ms / 667.2 µs** | `sonic-rs` 1.65 ms · `serde_json` 2.37 ms · `serde_yaml_ng` 2.62 ms | **1.29×–3.93×** |
+| Lib SQLite / ORC / Avro / Logfmt scan | **207.7 µs / 138.6 µs / 2.72 ms / 1.87 ms** | `rusqlite` · `orc-rust` · `apache-avro` · `tpt-logfmt-parse` | **1.18×–11.32×** |
+| Lib Arrow IPC / Parquet read & prune | **158.5 µs / 1.08 ms / 42.8 µs** | `arrow-ipc` · `parquet-rs` | **1.85×–10.17×** |
+| Lib streaming HTML5 / Markdown / XLSX / schema | **349.8 / 147.7 µs / 1.47 ms / 855–1,140 µs** | `lol_html` · `pulldown-cmark` · `calamine` · `jsonschema` · `boon` | **1.22×–4.07×** |
+| Lib `.dbsty/` *(Experimental)* lookup / SQL / BM25F | **26.2 / 51.2 / 31.4 µs** | `sqlite3-wal` · `sqlite3-fts5` | **1.69×–4.16×** |
 
 ### Trade-offs
 
