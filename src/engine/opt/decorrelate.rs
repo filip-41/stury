@@ -210,6 +210,7 @@ fn push_delim_for_corr(
         id: delim_id,
         cols: corr,
         types: &c_tys,
+        delim_ctes: &[],
     };
     let (ur, delim_out) = push_delim_get(plan, inner, ds)?;
     Ok((delim_id, ur, delim_out))
@@ -1097,11 +1098,19 @@ fn lower_dependent_join(
     Ok(dj)
 }
 
+#[derive(Clone)]
+struct DelimCteInfo {
+    cte_id: u32,
+    delim_cols: Vec<usize>,
+    schema: Vec<LogicalType>,
+}
+
 #[derive(Clone, Copy)]
 struct DelimSpec<'a> {
     id: u32,
     cols: &'a [usize],
     types: &'a [LogicalType],
+    delim_ctes: &'a [DelimCteInfo],
 }
 
 impl DelimSpec<'_> {
@@ -1269,8 +1278,8 @@ fn push_delim_through_join(
     let k = ds.cols.len();
     let old_ll = plan.node(left).map_or(0, |n| n.output_schema.len());
     let old_rl = plan.node(right).map_or(0, |n| n.output_schema.len());
-    let lh = plan_has_outer_col(plan, left);
-    let rh = plan_has_outer_col(plan, right);
+    let lh = plan_needs_delim(plan, left, ds.delim_ctes);
+    let rh = plan_needs_delim(plan, right, ds.delim_ctes);
     let res_h = spec
         .residual
         .as_ref()
@@ -1733,6 +1742,60 @@ fn push_delim_get(
             let delim = col_exprs(plan, in_dc);
             Ok(ds.project(plan, rid, proj, delim, meta, dialect))
         }
+        PlanOp::WithCte { cte_id, def, body } => {
+            let mut next_ctes: Vec<DelimCteInfo> = ds
+                .delim_ctes
+                .iter()
+                .filter(|c| c.cte_id != cte_id)
+                .cloned()
+                .collect();
+            let ndef = if plan_needs_delim(plan, def, ds.delim_ctes) {
+                let (nd, def_dc) = push_delim_get(plan, def, ds)?;
+                let def_schema = plan
+                    .node(nd)
+                    .map(|n| n.output_schema.clone())
+                    .unwrap_or_default();
+                next_ctes.push(DelimCteInfo {
+                    cte_id,
+                    delim_cols: def_dc,
+                    schema: def_schema,
+                });
+                nd
+            } else {
+                def
+            };
+            let body_ds = DelimSpec {
+                delim_ctes: &next_ctes,
+                ..ds
+            };
+            let (nb, dc) = push_delim_get(plan, body, body_ds)?;
+            let wid = add_like(
+                plan,
+                nb,
+                dialect,
+                PlanOp::WithCte {
+                    cte_id,
+                    def: ndef,
+                    body: nb,
+                },
+            );
+            Ok((wid, dc))
+        }
+        PlanOp::SharedCteScan { cte_id } => {
+            if let Some(info) = ds.delim_ctes.iter().rev().find(|c| c.cte_id == cte_id) {
+                let (_, mut nm) = meta;
+                nm.extend(ds.names());
+                let sid = plan.add_named_node(
+                    dialect,
+                    PlanOp::SharedCteScan { cte_id },
+                    info.schema.clone(),
+                    nm,
+                );
+                Ok((sid, info.delim_cols.clone()))
+            } else {
+                Ok(cross_with_delim(plan, node_id, dialect, ds))
+            }
+        }
         _ => Ok(cross_with_delim(plan, node_id, dialect, ds)),
     }
 }
@@ -1836,9 +1899,18 @@ fn expr_has_outer_col(arena: &ExprArena, e: ExprId) -> bool {
 }
 
 fn plan_has_outer_col(plan: &PlanArena, id: PlanId) -> bool {
+    plan_needs_delim(plan, id, &[])
+}
+
+fn plan_needs_delim(plan: &PlanArena, id: PlanId, delim_ctes: &[DelimCteInfo]) -> bool {
     let Some(node) = plan.node(id) else {
         return false;
     };
+    if let PlanOp::SharedCteScan { cte_id } = node.op
+        && delim_ctes.iter().any(|c| c.cte_id == cte_id)
+    {
+        return true;
+    }
     if node
         .op
         .try_visit_exprs(plan.exprs(), &mut |a, e, _| {
@@ -1852,9 +1924,23 @@ fn plan_has_outer_col(plan: &PlanArena, id: PlanId) -> bool {
     {
         return true;
     }
+    if let PlanOp::WithCte { cte_id, def, body } = node.op {
+        if plan_needs_delim(plan, def, delim_ctes) {
+            return true;
+        }
+        if delim_ctes.iter().any(|c| c.cte_id == cte_id) {
+            let filtered: Vec<DelimCteInfo> = delim_ctes
+                .iter()
+                .filter(|c| c.cte_id != cte_id)
+                .cloned()
+                .collect();
+            return plan_needs_delim(plan, body, &filtered);
+        }
+        return plan_needs_delim(plan, body, delim_ctes);
+    }
     let mut child_hit = false;
     node.op
-        .for_each_child(|c| child_hit |= plan_has_outer_col(plan, c));
+        .for_each_child(|c| child_hit |= plan_needs_delim(plan, c, delim_ctes));
     child_hit
 }
 

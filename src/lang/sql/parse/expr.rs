@@ -468,35 +468,25 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_interval_lit(&mut self) -> Result<FrameInterval, SqlError> {
-        let (mut months, mut days, mut nanos) = (0i32, 0i32, 0i64);
-        let mut add = |off: usize, unit: &str, count: i64| {
-            add_interval_unit(unit, count, &mut months, &mut days, &mut nanos)
-                .map_err(|m| SqlError::new(off, CompileErrorKind::Syntax, m))
-        };
         if let Tok::Str(s) = &self.cur().kind {
             let raw = s.clone();
             self.pos += 1;
-            let toks: Vec<&str> = raw.split_whitespace().collect();
-            if toks.is_empty() {
+            let mut toks = raw.split_whitespace();
+            let Some(first) = toks.next() else {
                 return Err(self.err_here("empty INTERVAL literal"));
-            }
-            if toks.len() == 1 {
-                let c: i64 = toks[0]
+            };
+            if toks.next().is_none() {
+                let c: i64 = first
                     .parse()
                     .map_err(|_| self.err_here("invalid INTERVAL numeric value"))?;
                 let (u, _) = self.parse_ident()?;
-                add(self.offset(), &u, c)?;
-            } else if !toks.len().is_multiple_of(2) {
-                return Err(self.err_here("malformed INTERVAL literal"));
-            } else {
-                for pair in toks.as_chunks::<2>().0 {
-                    let c: i64 = pair[0]
-                        .parse()
-                        .map_err(|_| self.err_here("invalid INTERVAL numeric component"))?;
-                    add(self.offset(), pair[1], c)?;
-                }
+                let mut iv = FrameInterval::default();
+                iv.add_unit(&u, c)
+                    .map_err(|m| SqlError::new(self.offset(), CompileErrorKind::Syntax, m))?;
+                return Ok(iv);
             }
-            return Ok(FrameInterval::new(months, days, nanos));
+            return FrameInterval::parse_str(&raw)
+                .map_err(|m| SqlError::new(self.offset(), CompileErrorKind::Syntax, m));
         }
         let sign = if self.eat(Tok::Minus) { -1i64 } else { 1 };
         let Tok::Int(n) = self.cur().kind else {
@@ -504,8 +494,13 @@ impl<'a> Parser<'a> {
         };
         self.pos += 1;
         let (unit, _) = self.parse_ident()?;
-        add(self.offset(), &unit, n * sign)?;
-        Ok(FrameInterval::new(months, days, nanos))
+        let count = n
+            .checked_mul(sign)
+            .ok_or_else(|| self.err_here("interval overflow"))?;
+        let mut iv = FrameInterval::default();
+        iv.add_unit(&unit, count)
+            .map_err(|m| SqlError::new(self.offset(), CompileErrorKind::Syntax, m))?;
+        Ok(iv)
     }
 
     fn parse_sql_type(&mut self) -> Result<LogicalType, SqlError> {
@@ -569,39 +564,4 @@ impl<'a> Parser<'a> {
 enum InfixOp {
     Bin(BinaryOp),
     Concat,
-}
-
-fn clamp_i32(v: i64) -> i32 {
-    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
-}
-
-fn add_interval_unit(
-    unit: &str,
-    count: i64,
-    months: &mut i32,
-    days: &mut i32,
-    nanos: &mut i64,
-) -> Result<(), &'static str> {
-    let (m, d, ns) = match unit.to_ascii_lowercase().as_str() {
-        "year" | "years" | "y" => (12, 0, 0),
-        "quarter" | "quarters" => (3, 0, 0),
-        "month" | "months" | "mon" => (1, 0, 0),
-        "week" | "weeks" | "w" => (0, 7, 0),
-        "day" | "days" | "d" => (0, 1, 0),
-        "hour" | "hours" | "h" => (0, 0, 3_600_000_000_000i64),
-        "minute" | "minutes" | "min" | "m" => (0, 0, 60_000_000_000),
-        "second" | "seconds" | "sec" | "s" => (0, 0, 1_000_000_000),
-        "millisecond" | "milliseconds" | "ms" => (0, 0, 1_000_000),
-        "microsecond" | "microseconds" | "us" => (0, 0, 1_000),
-        "nanosecond" | "nanoseconds" | "ns" => (0, 0, 1),
-        _ => return Err("unknown INTERVAL unit"),
-    };
-    if m != 0 {
-        *months = months.saturating_add(clamp_i32(count.saturating_mul(m)));
-    } else if d != 0 {
-        *days = days.saturating_add(clamp_i32(count.saturating_mul(d)));
-    } else {
-        *nanos = nanos.saturating_add(count.saturating_mul(ns));
-    }
-    Ok(())
 }

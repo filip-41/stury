@@ -19,9 +19,14 @@ use super::{AliasedExpr, Binder, BoundCol, Scope, sem, unbounded_rows_frame};
 
 const AGG_NAMES: &str = "\
 count sum avg mean min max approx_count_distinct approx_distinct \
-approx_quantile approx_percentile approx_quantile_rel grouping";
+approx_quantile approx_percentile approx_quantile_rel grouping \
+string_agg array_agg list arg_min arg_max any_value \
+bool_and every bool_or bit_and bit_or bit_xor \
+stddev stddev_samp stddev_pop var_samp variance var_pop \
+median quantile_cont quantile_disc";
 
-const ARG_WIN_FNS: &str = "count avg sum min max first_value last_value nth_value lag lead";
+const ARG_WIN_FNS: &str = "count avg mean sum min max first_value last_value nth_value lag lead";
+const FRAMED_AGG_WIN_FNS: &str = "count avg mean sum min max";
 
 const MAX_GROUPING_SETS: usize = 4096;
 
@@ -60,6 +65,13 @@ fn sum_output_type(arg_ty: &LogicalType) -> LogicalType {
             scale: *scale,
         },
         _ => LogicalType::Float64,
+    }
+}
+
+fn bit_output_type(arg_ty: &LogicalType) -> LogicalType {
+    match arg_ty.unwrap_dict() {
+        t @ (LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64) => t.clone(),
+        _ => LogicalType::Int64,
     }
 }
 
@@ -121,21 +133,25 @@ fn collect_win_exprs(
             return false;
         }
         if let ExprKind::Call {
+            name,
             distinct,
             filter,
             over: Some(ov),
             ..
         } = &e.kind
         {
+            let lname = name.to_ascii_lowercase();
             if *distinct {
                 err = Some(sem(
                     e.offset,
                     "DISTINCT is not supported in window functions",
                 ));
-            } else if filter.is_some() {
+            } else if filter.is_some() && !FRAMED_AGG_WIN_FNS.split(' ').any(|f| f == lname) {
                 err = Some(sem(
                     e.offset,
-                    "FILTER clause is not supported on window functions",
+                    format!(
+                        "FILTER clause is not supported on non-aggregate window function '{name}'"
+                    ),
                 ));
             } else {
                 match resolve_window_clause(ov, named, e.offset) {
@@ -426,7 +442,135 @@ impl<'a> Binder<'a> {
         if lname == "count" && *star && filter.is_none() && !*distinct {
             return Ok((AggOp::CountStar, LogicalType::Int64));
         }
+        // Explicit `filter_col` for aggregates that must NOT lower FILTER via CASE WHEN
+        // (ARRAY_AGG preserves explicit NULLs; ARG_MIN/ARG_MAX must never let filtered rows win).
+        if matches!(lname.as_str(), "array_agg" | "list") {
+            if *distinct {
+                return Err(sem(
+                    offset,
+                    format!("DISTINCT is not supported for aggregate '{name}'"),
+                ));
+            }
+            if *star || args.len() != 1 {
+                return Err(sem(
+                    offset,
+                    format!("aggregate '{lname}' requires 1 argument"),
+                ));
+            }
+            let (arg_eid, arg_ty) = self.bind_expr(&args[0], in_scope)?;
+            let col_i = pre_exprs.len();
+            pre_exprs.push(arg_eid);
+            pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), arg_ty.clone()));
+            let filter_col = if let Some(flt) = filter {
+                let (mut f_id, f_ty) = self.bind_expr(flt, in_scope)?;
+                if !matches!(f_ty.unwrap_dict(), LogicalType::Bool | LogicalType::Null) {
+                    f_id = self.plan.exprs_mut().cast(f_id, LogicalType::Bool);
+                }
+                let fi = pre_exprs.len();
+                pre_exprs.push(f_id);
+                pre_cols.push(BoundCol::bare(format!("_agg_flt_{ai}"), LogicalType::Bool));
+                Some(fi)
+            } else {
+                None
+            };
+            return Ok((
+                AggOp::ArrayAgg {
+                    col: col_i,
+                    filter_col,
+                },
+                LogicalType::List(alloc::boxed::Box::new(arg_ty.unwrap_dict().clone())),
+            ));
+        }
+        if matches!(lname.as_str(), "arg_min" | "arg_max") {
+            if *distinct {
+                return Err(sem(
+                    offset,
+                    format!("DISTINCT is not supported for aggregate '{name}'"),
+                ));
+            }
+            if *star || args.len() != 2 {
+                return Err(sem(
+                    offset,
+                    format!("aggregate '{lname}' requires 2 arguments (val, ord)"),
+                ));
+            }
+            let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
+            let (ord_eid, ord_ty) = self.bind_expr(&args[1], in_scope)?;
+            let val_i = pre_exprs.len();
+            pre_exprs.push(val_eid);
+            pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), val_ty.clone()));
+            let ord_i = pre_exprs.len();
+            pre_exprs.push(ord_eid);
+            pre_cols.push(BoundCol::bare(format!("_agg_ord_{ai}"), ord_ty));
+            let filter_col = if let Some(flt) = filter {
+                let (mut f_id, f_ty) = self.bind_expr(flt, in_scope)?;
+                if !matches!(f_ty.unwrap_dict(), LogicalType::Bool | LogicalType::Null) {
+                    f_id = self.plan.exprs_mut().cast(f_id, LogicalType::Bool);
+                }
+                let fi = pre_exprs.len();
+                pre_exprs.push(f_id);
+                pre_cols.push(BoundCol::bare(format!("_agg_flt_{ai}"), LogicalType::Bool));
+                Some(fi)
+            } else {
+                None
+            };
+            let op = if lname == "arg_max" {
+                AggOp::ArgMax {
+                    val: val_i,
+                    ord: ord_i,
+                    filter_col,
+                }
+            } else {
+                AggOp::ArgMin {
+                    val: val_i,
+                    ord: ord_i,
+                    filter_col,
+                }
+            };
+            return Ok((op, val_ty.unwrap_dict().clone()));
+        }
+        if lname == "string_agg" {
+            if *distinct {
+                return Err(sem(
+                    offset,
+                    "DISTINCT is not supported for aggregate 'string_agg'",
+                ));
+            }
+            if *star || args.len() != 2 {
+                return Err(sem(
+                    offset,
+                    "aggregate 'string_agg' requires 2 arguments (val, sep)",
+                ));
+            }
+            let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
+            let (sep_eid, sep_ty) = self.bind_expr(&args[1], in_scope)?;
+            let eff = if let Some(flt) = filter {
+                let (f_id, _) = self.bind_expr(flt, in_scope)?;
+                self.plan.exprs_mut().case_expr(&[(f_id, val_eid)], None)
+            } else {
+                val_eid
+            };
+            let val_i = pre_exprs.len();
+            pre_exprs.push(eff);
+            pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), val_ty));
+            let sep_i = pre_exprs.len();
+            pre_exprs.push(sep_eid);
+            pre_cols.push(BoundCol::bare(format!("_agg_sep_{ai}"), sep_ty));
+            return Ok((
+                AggOp::StringAgg {
+                    col: val_i,
+                    sep: sep_i,
+                },
+                LogicalType::Utf8,
+            ));
+        }
         let (arg_eid, arg_ty) = if *star {
+            if lname != "count" {
+                return Err(sem(
+                    offset,
+                    format!("'*' is only supported for COUNT(*) (not '{name}')"),
+                ));
+            }
             (
                 self.plan.exprs_mut().lit_expr(ScalarValue::Int64(1)),
                 LogicalType::Int64,
@@ -450,6 +594,46 @@ impl<'a> Binder<'a> {
             return Ok(res);
         }
         match (lname.as_str(), *distinct) {
+            ("any_value", false) => Ok((AggOp::AnyValue(pi), arg_ty.unwrap_dict().clone())),
+            ("bool_and" | "every", false) => Ok((AggOp::BoolAnd(pi), LogicalType::Bool)),
+            ("bool_or", false) => Ok((AggOp::BoolOr(pi), LogicalType::Bool)),
+            ("bit_and", false) => Ok((AggOp::BitAnd(pi), bit_output_type(&arg_ty))),
+            ("bit_or", false) => Ok((AggOp::BitOr(pi), bit_output_type(&arg_ty))),
+            ("bit_xor", false) => Ok((AggOp::BitXor(pi), bit_output_type(&arg_ty))),
+            ("stddev" | "stddev_samp", false) => Ok((AggOp::StddevSamp(pi), LogicalType::Float64)),
+            ("stddev_pop", false) => Ok((AggOp::StddevPop(pi), LogicalType::Float64)),
+            ("var_samp" | "variance", false) => Ok((AggOp::VarSamp(pi), LogicalType::Float64)),
+            ("var_pop", false) => Ok((AggOp::VarPop(pi), LogicalType::Float64)),
+            ("median", false) => Ok((AggOp::Median(pi), LogicalType::Float64)),
+            ("quantile_cont", false) => {
+                let q = args
+                    .get(1)
+                    .and_then(extract_const_f64)
+                    .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                    .ok_or_else(|| {
+                        sem(
+                            offset,
+                            "QUANTILE_CONT requires a constant quantile q in [0.0, 1.0]",
+                        )
+                    })?;
+                Ok((AggOp::QuantileCont { col: pi, q }, LogicalType::Float64))
+            }
+            ("quantile_disc", false) => {
+                let q = args
+                    .get(1)
+                    .and_then(extract_const_f64)
+                    .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                    .ok_or_else(|| {
+                        sem(
+                            offset,
+                            "QUANTILE_DISC requires a constant quantile q in [0.0, 1.0]",
+                        )
+                    })?;
+                Ok((
+                    AggOp::QuantileDisc { col: pi, q },
+                    arg_ty.unwrap_dict().clone(),
+                ))
+            }
             ("approx_count_distinct" | "approx_distinct", _) => {
                 Ok((AggOp::ApproxCountDistinct(pi), LogicalType::Int64))
             }
@@ -815,6 +999,23 @@ impl<'a> Binder<'a> {
         };
         cur = self.add_project(cur, proj_exprs, &proj_scope);
 
+        let expanded_all: Vec<OrderByItem>;
+        let eff_order_by = if let Some((descending, nulls_first)) = sel.order_by_all {
+            expanded_all = (1..=visible_count)
+                .map(|pos| OrderByItem {
+                    expr: SqlExpr {
+                        kind: ExprKind::Lit(ScalarValue::Int64(pos as i64)),
+                        offset: 0,
+                    },
+                    descending,
+                    nulls_first,
+                })
+                .collect();
+            &expanded_all[..]
+        } else {
+            order_by
+        };
+
         match &sel.distinct {
             DistinctClause::None => {}
             DistinctClause::All => cur = self.add_distinct(cur, &proj_scope),
@@ -822,7 +1023,7 @@ impl<'a> Binder<'a> {
                 let on_cols = distinct_on_cols.unwrap_or_default();
                 let (win_keys, extra_exprs, extra_cols) = self.resolve_order_keys(
                     &proj_scope,
-                    order_by,
+                    eff_order_by,
                     &hidden_order_cols,
                     visible_count,
                 )?;
@@ -854,7 +1055,8 @@ impl<'a> Binder<'a> {
         cur = self.apply_order_limit(
             cur,
             &proj_scope,
-            order_by,
+            eff_order_by,
+            None,
             sel.limit,
             sel.offset,
             &hidden_order_cols,
@@ -884,6 +1086,7 @@ impl<'a> Binder<'a> {
             args,
             star,
             null_treatment: nt,
+            filter,
             ..
         } = &call_expr.kind
         else {
@@ -907,6 +1110,20 @@ impl<'a> Binder<'a> {
             return Ok(pair);
         }
         if lname == "count" && *star {
+            if let Some(flt) = filter {
+                let (f_id, _) = self.bind_expr(flt, scope)?;
+                let one = self.plan.exprs_mut().lit_expr(ScalarValue::Int64(1));
+                let ce = self.plan.exprs_mut().case_expr(&[(f_id, one)], None);
+                let col = super::expr::materialize_col(
+                    &self.plan,
+                    ce,
+                    LogicalType::Int64,
+                    scope,
+                    extra_exprs,
+                    extra_cols,
+                );
+                return Ok((WindowOp::Count(col), LogicalType::Int64));
+            }
             return Ok((WindowOp::CountStar, LogicalType::Int64));
         }
         if !ARG_WIN_FNS.split(' ').any(|f| f == lname) {
@@ -918,10 +1135,25 @@ impl<'a> Binder<'a> {
                 format!("window function '{name}' requires an argument"),
             )
         })?;
-        let (col, ty) = self.bind_and_materialize(arg, scope, extra_exprs, extra_cols)?;
+        let (col, ty) = if let Some(flt) = filter {
+            let (f_id, _) = self.bind_expr(flt, scope)?;
+            let (a_id, a_ty) = self.bind_expr(arg, scope)?;
+            let ce = self.plan.exprs_mut().case_expr(&[(f_id, a_id)], None);
+            let col = super::expr::materialize_col(
+                &self.plan,
+                ce,
+                a_ty.clone(),
+                scope,
+                extra_exprs,
+                extra_cols,
+            );
+            (col, a_ty)
+        } else {
+            self.bind_and_materialize(arg, scope, extra_exprs, extra_cols)?
+        };
         Ok(match lname.as_str() {
             "count" => (WindowOp::Count(col), LogicalType::Int64),
-            "avg" => (WindowOp::Avg(col), LogicalType::Float64),
+            "avg" | "mean" => (WindowOp::Avg(col), LogicalType::Float64),
             "sum" => (WindowOp::Sum(col), sum_output_type(&ty)),
             "min" => (WindowOp::Min(col), ty),
             "max" => (WindowOp::Max(col), ty),

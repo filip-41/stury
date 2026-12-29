@@ -3033,7 +3033,8 @@ fn multi_ref_cte_isolation_and_exponential_cte_cap() {
         .unwrap();
     assert_eq!(self_join.rows(), Vec::<Vec<ScalarValue>>::new());
 
-    // Exponentially branching CTE chain must be bounded cleanly.
+    // With `WithCte` + `SharedCteScan` spooling, a 20-step branching CTE DAG compiles in O(N)
+    // nodes with zero exponential cloning blowup (1 `Scan[sales]`, 20 `WithCte`s).
     let mut sql = String::from("WITH c0 AS (SELECT id FROM sales)");
     for i in 1..=20 {
         sql.push_str(&format!(
@@ -3042,7 +3043,34 @@ fn multi_ref_cte_isolation_and_exponential_cte_cap() {
         ));
     }
     sql.push_str(" SELECT id FROM c20");
-    let err = eng.compile_sql(&sql).unwrap_err();
+    let compiled = eng.compile_sql(&sql).unwrap();
+    let with_ctes = compiled
+        .optimized
+        .plan
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.op, PlanOp::WithCte { .. }))
+        .count();
+    let scans = compiled
+        .optimized
+        .plan
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.op, PlanOp::Scan { .. }))
+        .count();
+    assert_eq!(with_ctes, 20);
+    assert_eq!(scans, 1);
+
+    // Deeper branching CTE chain exceeding `max_depth = 128` still fails cleanly with Depth error.
+    let mut deep_sql = String::from("WITH c0 AS (SELECT id FROM sales)");
+    for i in 1..=200 {
+        deep_sql.push_str(&format!(
+            ", c{i} AS (SELECT id FROM c{p} UNION ALL SELECT id FROM c{p})",
+            p = i - 1
+        ));
+    }
+    deep_sql.push_str(" SELECT id FROM c200");
+    let err = eng.compile_sql(&deep_sql).unwrap_err();
     assert!(
         matches!(
             err,
@@ -4835,11 +4863,22 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
     assert_eq!(max_sum.rows(), vec![vec![dec(81)]]);
 
     // P0-2: FILTER (WHERE ...) and DISTINCT on window calls must error cleanly, never silently drop.
+    // Phase 5: framed window aggregate FILTER (WHERE ...) succeeds; non-aggregate FILTER and DISTINCT still error.
+    let flt_sum = eng
+        .query_sql_serial("SELECT sum(x) FILTER (WHERE x > 20) OVER () FROM t")
+        .unwrap();
+    assert_eq!(
+        flt_sum.rows(),
+        vec![
+            vec![ScalarValue::Decimal128 {
+                value: 81,
+                precision: 38,
+                scale: 0,
+            }];
+            4
+        ]
+    );
     for (sql, needle) in [
-        (
-            "SELECT sum(x) FILTER (WHERE x > 20) OVER () FROM t",
-            "FILTER",
-        ),
         ("SELECT count(DISTINCT x) OVER () FROM t", "DISTINCT"),
         (
             "SELECT row_number() FILTER (WHERE x > 0) OVER (ORDER BY id) FROM t",
@@ -5036,7 +5075,8 @@ fn deep_cte_chain_diamond_and_huge_max_depth_are_bounded_without_stack_overflow(
     .unwrap();
     let _opt_deep = optimize_plan(compiled_deep.plan, &OptimizerConfig::default()).unwrap();
 
-    // P1-5: 10-step exponential CTE diamond fails fast under CTE expansion cap.
+    // Multi-reference CTE spooling (`WithCte` + `SharedCteScan`) handles the 10-step diamond
+    // DAG in O(N) plan nodes with zero exponential cloning blowup (`2^10 = 1024`).
     let mut dia10 = String::from("WITH c0 AS (SELECT 1 AS a)");
     for i in 1..=10 {
         use std::fmt::Write as _;
@@ -5048,14 +5088,8 @@ fn deep_cte_chain_diamond_and_huge_max_depth_are_bounded_without_stack_overflow(
         );
     }
     dia10.push_str(" SELECT a FROM c10");
-    let dia_err = eng_default
-        .query_sql_serial(&dia10)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        dia_err.contains("limit") || dia_err.contains("depth"),
-        "expected CTE expansion limit error on dia10, got: {dia_err}"
-    );
+    let dia_res = eng_default.query_sql_serial(&dia10).unwrap();
+    assert_eq!(dia_res.rows(), vec![vec![ScalarValue::Int64(1024)]]);
 }
 
 fn range_join_cell(v: ScalarValue) -> String {
@@ -5712,4 +5746,1324 @@ fn sql_per_row_scalar_embeds_all_languages_and_guards() {
             .is_err(),
         "deep SQL->PEG->SQL cycle must hit MAX_EMBED_DEPTH"
     );
+}
+
+#[test]
+fn phase5_sql_aggregates_filter_and_column_pruning() {
+    let schema = TableSchema::from_pairs([
+        ("unused1", LogicalType::Utf8),
+        ("grp", LogicalType::Utf8),
+        ("unused2", LogicalType::Int64),
+        ("val", LogicalType::Utf8),
+        ("num", LogicalType::Float64),
+        ("ord", LogicalType::Int64),
+        ("flag", LogicalType::Bool),
+        ("bits", LogicalType::Int64),
+        ("sep", LogicalType::Utf8),
+    ]);
+    let rows = vec![
+        vec![
+            ScalarValue::Utf8("x".into()),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(99),
+            ScalarValue::Utf8("one".into()),
+            ScalarValue::Float64(2.0),
+            ScalarValue::Int64(10),
+            ScalarValue::Bool(true),
+            ScalarValue::Int64(0b1101),
+            ScalarValue::Utf8(",".into()),
+        ],
+        vec![
+            ScalarValue::Utf8("y".into()),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(88),
+            ScalarValue::Null,
+            ScalarValue::Float64(4.0),
+            ScalarValue::Int64(5),
+            ScalarValue::Bool(true),
+            ScalarValue::Int64(0b1011),
+            ScalarValue::Utf8(",".into()),
+        ],
+        vec![
+            ScalarValue::Utf8("z".into()),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(77),
+            ScalarValue::Utf8("filtered".into()),
+            ScalarValue::Float64(4.0),
+            ScalarValue::Int64(1),
+            ScalarValue::Bool(false),
+            ScalarValue::Int64(0b0111),
+            ScalarValue::Utf8(",".into()),
+        ],
+        vec![
+            ScalarValue::Utf8("w".into()),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(66),
+            ScalarValue::Utf8("four".into()),
+            ScalarValue::Float64(4.0),
+            ScalarValue::Int64(20),
+            ScalarValue::Bool(true),
+            ScalarValue::Int64(0b1111),
+            ScalarValue::Utf8(",".into()),
+        ],
+        vec![
+            ScalarValue::Utf8("q".into()),
+            ScalarValue::Utf8("a".into()),
+            ScalarValue::Int64(55),
+            ScalarValue::Utf8("five".into()),
+            ScalarValue::Float64(6.0),
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Utf8(",".into()),
+        ],
+    ];
+    let eng = QueryEngine::new().with_primary(Arc::new(
+        BatchTableSource::from_rows(schema, &rows).unwrap(),
+    ));
+
+    // Verify STRING_AGG, ARRAY_AGG with FILTER preserving explicit NULL, ARG_MIN/ARG_MAX with FILTER masking ord,
+    // ANY_VALUE, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR, STDDEV/VAR, MEDIAN/QUANTILE_CONT/QUANTILE_DISC.
+    let res = eng
+        .query_sql_serial(
+            "SELECT grp, \
+                    STRING_AGG(val, sep), \
+                    ARRAY_AGG(val) FILTER (WHERE flag = true), \
+                    ARG_MIN(val, ord) FILTER (WHERE flag = true), \
+                    ARG_MAX(val, ord) FILTER (WHERE flag = true), \
+                    ANY_VALUE(val), \
+                    BOOL_AND(flag), \
+                    BOOL_OR(flag), \
+                    BIT_AND(bits), \
+                    BIT_OR(bits), \
+                    BIT_XOR(bits), \
+                    VAR_POP(num), \
+                    VAR_SAMP(num), \
+                    STDDEV_POP(num), \
+                    STDDEV_SAMP(num), \
+                    MEDIAN(num), \
+                    QUANTILE_CONT(num, 0.25), \
+                    QUANTILE_DISC(num, 0.0), \
+                    QUANTILE_DISC(num, 1.0) \
+             FROM input GROUP BY grp",
+        )
+        .unwrap();
+    let r = &res.rows()[0];
+    assert_eq!(r[0], ScalarValue::Utf8("a".into()));
+    assert_eq!(r[1], ScalarValue::Utf8("one,filtered,four,five".into()));
+    // Explicit NULL kept in ARRAY_AGG even with FILTER!
+    assert_eq!(
+        r[2],
+        ScalarValue::List(vec![
+            ScalarValue::Utf8("one".into()),
+            ScalarValue::Null,
+            ScalarValue::Utf8("four".into()),
+        ])
+    );
+    // Row with ord=1 has flag=false so MUST NOT win ARG_MIN; ord=5 (val=NULL) wins!
+    assert_eq!(r[3], ScalarValue::Null);
+    assert_eq!(r[4], ScalarValue::Utf8("four".into()));
+    assert_eq!(r[5], ScalarValue::Utf8("one".into()));
+    assert_eq!(r[6], ScalarValue::Bool(false));
+    assert_eq!(r[7], ScalarValue::Bool(true));
+    assert_eq!(r[8], ScalarValue::Int64(0b0001));
+    assert_eq!(r[9], ScalarValue::Int64(0b1111));
+    assert_eq!(r[10], ScalarValue::Int64(0b1101 ^ 0b1011 ^ 0b0111 ^ 0b1111));
+    let ScalarValue::Float64(vp) = r[11] else {
+        panic!()
+    };
+    let ScalarValue::Float64(vs) = r[12] else {
+        panic!()
+    };
+    let ScalarValue::Float64(sp) = r[13] else {
+        panic!()
+    };
+    let ScalarValue::Float64(ss) = r[14] else {
+        panic!()
+    };
+    assert!((vp - 1.6).abs() < 1e-9);
+    assert!((vs - 2.0).abs() < 1e-9);
+    assert!((sp - 1.6f64.sqrt()).abs() < 1e-9);
+    assert!((ss - 2.0f64.sqrt()).abs() < 1e-9);
+    assert_eq!(r[15], ScalarValue::Float64(4.0));
+    assert_eq!(r[16], ScalarValue::Float64(4.0));
+    assert_eq!(r[17], ScalarValue::Float64(2.0));
+    assert_eq!(r[18], ScalarValue::Float64(6.0));
+
+    // Empty / all-NULL semantics
+    let empty_res = eng
+        .query_sql_serial(
+            "SELECT STRING_AGG(val, ','), ARRAY_AGG(val), BOOL_AND(flag), BOOL_OR(flag), \
+                    BIT_AND(bits), STDDEV_SAMP(num), VAR_POP(num), MEDIAN(num), QUANTILE_DISC(num, 0.5) \
+             FROM input WHERE ord = 999",
+        )
+        .unwrap();
+    assert!(
+        empty_res.rows()[0]
+            .iter()
+            .all(|v| matches!(v, ScalarValue::Null))
+    );
+
+    // Single-row *_SAMP returns NULL
+    let one_res = eng
+        .query_sql_serial("SELECT STDDEV_SAMP(num), VAR_SAMP(num), STDDEV_POP(num), VAR_POP(num) FROM input WHERE ord = 10")
+        .unwrap();
+    assert_eq!(
+        one_res.rows()[0],
+        vec![
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Float64(0.0),
+            ScalarValue::Float64(0.0),
+        ]
+    );
+}
+
+#[test]
+fn phase5_window_filter_accepts_aggregates_and_rejects_ranking() {
+    let eng = sample_sales_engine();
+    let res = eng
+        .query_sql_serial(
+            "SELECT id, \
+                    SUM(amount) FILTER (WHERE region = 'us') OVER (ORDER BY id) AS us_sum, \
+                    COUNT(*) FILTER (WHERE region = 'eu') OVER (ORDER BY id) AS eu_cnt, \
+                    MAX(amount) FILTER (WHERE dept = 'eng') OVER () AS eng_max \
+             FROM sales ORDER BY id",
+        )
+        .unwrap();
+    let dec = |v: i128| ScalarValue::Decimal128 {
+        value: v,
+        precision: 38,
+        scale: 0,
+    };
+    assert_eq!(res.rows().len(), 5);
+    assert_eq!(res.rows()[0][1], dec(100));
+    assert_eq!(res.rows()[1][1], dec(100));
+    assert_eq!(res.rows()[1][2], ScalarValue::Int64(1));
+    assert_eq!(res.rows()[4][1], dec(550));
+    assert_eq!(res.rows()[4][2], ScalarValue::Int64(2));
+    assert_eq!(res.rows()[0][3], ScalarValue::Int64(200));
+
+    for bad in [
+        "SELECT ROW_NUMBER() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT DENSE_RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT PERCENT_RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT CUME_DIST() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT LAG(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT LEAD(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT FIRST_VALUE(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT LAST_VALUE(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        "SELECT NTH_VALUE(amount, 1) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+    ] {
+        assert!(eng.query_sql_serial(bad).is_err(), "must reject: {bad}");
+    }
+}
+
+#[test]
+fn phase5_regexp_and_time_bucket_functions() {
+    let schema = TableSchema::from_pairs([
+        ("s", LogicalType::Utf8),
+        ("pat", LogicalType::Utf8),
+        (
+            "ts",
+            LogicalType::Timestamp64 {
+                unit: stury::model::columnar::TimeUnit::Microsecond,
+                tz_id: 0,
+            },
+        ),
+    ]);
+    let rows = vec![
+        vec![
+            ScalarValue::Utf8("Hello-123-World-456".into()),
+            ScalarValue::Utf8("[0-9]+".into()),
+            ScalarValue::Timestamp64 {
+                ticks: (10 * 60 + 42) * 1_000_000,
+                tz_id: 0,
+                unit: stury::model::columnar::TimeUnit::Microsecond,
+            },
+        ],
+        vec![
+            ScalarValue::Utf8("abc".into()),
+            ScalarValue::Utf8("[0-9]+".into()),
+            ScalarValue::Timestamp64 {
+                ticks: (14 * 60 + 59) * 1_000_000,
+                tz_id: 0,
+                unit: stury::model::columnar::TimeUnit::Microsecond,
+            },
+        ],
+    ];
+    let eng = QueryEngine::new().with_primary(Arc::new(
+        BatchTableSource::from_rows(schema, &rows).unwrap(),
+    ));
+
+    let res = eng
+        .query_sql_serial(
+            "SELECT regexp_matches(s, 'hello', 'i'), \
+                    regexp_replace(s, '[0-9]+', 'X'), \
+                    regexp_replace(s, '[0-9]+', '[$0]', 'g'), \
+                    regexp_extract(s, '([0-9]+)-([A-Za-z]+)', 2), \
+                    regexp_split_to_array(s, '-'), \
+                    regexp_matches(s, pat), \
+                    strftime(time_bucket('5 minutes', ts), '%H:%M:%S') \
+             FROM input",
+        )
+        .unwrap();
+    assert_eq!(res.rows()[0][0], ScalarValue::Bool(true));
+    assert_eq!(
+        res.rows()[0][1],
+        ScalarValue::Utf8("Hello-X-World-456".into())
+    );
+    assert_eq!(
+        res.rows()[0][2],
+        ScalarValue::Utf8("Hello-[123]-World-[456]".into())
+    );
+    assert_eq!(res.rows()[0][3], ScalarValue::Utf8("World".into()));
+    assert_eq!(
+        res.rows()[0][4],
+        ScalarValue::List(vec![
+            ScalarValue::Utf8("Hello".into()),
+            ScalarValue::Utf8("123".into()),
+            ScalarValue::Utf8("World".into()),
+            ScalarValue::Utf8("456".into()),
+        ])
+    );
+    assert_eq!(res.rows()[0][5], ScalarValue::Bool(true));
+    assert_eq!(res.rows()[0][6], ScalarValue::Utf8("00:10:00".into()));
+    assert_eq!(res.rows()[1][0], ScalarValue::Bool(false));
+    assert_eq!(res.rows()[1][5], ScalarValue::Bool(false));
+    assert_eq!(res.rows()[1][6], ScalarValue::Utf8("00:10:00".into()));
+
+    // Month bucket & date_bucket
+    let tb = eng
+        .query_sql_serial(
+            "SELECT strftime(time_bucket('1 month', TIMESTAMP '2024-03-19 12:34:56'), '%Y-%m-%d'), \
+                    strftime(time_bucket('1 day', DATE '2024-03-19'), '%Y-%m-%d')",
+        )
+        .unwrap();
+    assert_eq!(
+        tb.rows(),
+        vec![vec![
+            ScalarValue::Utf8("2024-03-01".into()),
+            ScalarValue::Utf8("2024-03-19".into()),
+        ]]
+    );
+
+    // Invalid regex, nest_limit DoS, and invalid time_bucket interval rejected loudly
+    assert!(
+        eng.query_sql_serial("SELECT regexp_matches('a', '[unclosed')")
+            .is_err()
+    );
+    let deep_re = format!("{}a{}", "(".repeat(40), ")".repeat(40));
+    assert!(
+        eng.query_sql_serial(&format!("SELECT regexp_matches('a', '{deep_re}')"))
+            .is_err()
+    );
+    assert!(
+        eng.query_sql_serial("SELECT time_bucket('0 seconds', DATE '2024-01-01')")
+            .is_err()
+    );
+    assert!(
+        eng.query_sql_serial("SELECT time_bucket('-5 minutes', DATE '2024-01-01')")
+            .is_err()
+    );
+}
+
+#[test]
+fn phase5_generate_series_streaming_bounds_and_temporal() {
+    let eng = QueryEngine::new();
+    // Positive & negative steps
+    let r = eng
+        .query_sql_serial("SELECT i FROM generate_series(1, 5, 2) AS g(i)")
+        .unwrap();
+    assert_eq!(
+        r.rows(),
+        vec![
+            vec![ScalarValue::Int64(1)],
+            vec![ScalarValue::Int64(3)],
+            vec![ScalarValue::Int64(5)],
+        ]
+    );
+    let rneg = eng
+        .query_sql_serial("SELECT i FROM generate_series(5, 1, -2) AS g(i)")
+        .unwrap();
+    assert_eq!(
+        rneg.rows(),
+        vec![
+            vec![ScalarValue::Int64(5)],
+            vec![ScalarValue::Int64(3)],
+            vec![ScalarValue::Int64(1)],
+        ]
+    );
+    // i64::MAX boundary without overflow
+    let rmax = eng
+        .query_sql_serial(&format!(
+            "SELECT i FROM generate_series({}, {}, 2) AS g(i)",
+            i64::MAX - 2,
+            i64::MAX
+        ))
+        .unwrap();
+    assert_eq!(
+        rmax.rows(),
+        vec![
+            vec![ScalarValue::Int64(i64::MAX - 2)],
+            vec![ScalarValue::Int64(i64::MAX)],
+        ]
+    );
+    // NULL yields 0 rows
+    let rnull = eng
+        .query_sql_serial("SELECT i FROM generate_series(1, NULL) AS g(i)")
+        .unwrap();
+    assert!(rnull.rows().is_empty());
+    // Step 0 rejected loudly
+    assert!(
+        eng.query_sql_serial("SELECT * FROM generate_series(1, 5, 0)")
+            .is_err()
+    );
+    // Streaming > BATCH_SIZE (5000 rows)
+    let rbig = eng
+        .query_sql_serial("SELECT COUNT(*), MIN(i), MAX(i) FROM generate_series(1, 5000) AS g(i)")
+        .unwrap();
+    assert_eq!(
+        rbig.rows(),
+        vec![vec![
+            ScalarValue::Int64(5000),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(5000),
+        ]]
+    );
+    // Month-anchored calendar stepping (Jan 31 -> Feb 29 -> Mar 31)
+    let rdate = eng
+        .query_sql_serial(
+            "SELECT strftime(d, '%Y-%m-%d') FROM generate_series(DATE '2024-01-31', DATE '2024-03-31', '1 month') AS g(d)",
+        )
+        .unwrap();
+    assert_eq!(
+        rdate.rows(),
+        vec![
+            vec![ScalarValue::Utf8("2024-01-31".into())],
+            vec![ScalarValue::Utf8("2024-02-29".into())],
+            vec![ScalarValue::Utf8("2024-03-31".into())],
+        ]
+    );
+}
+
+#[test]
+fn phase5_union_by_name_order_by_all_and_select_rename() {
+    let eng = sample_sales_engine();
+
+    // UNION [ALL] BY NAME with case-insensitive alignment & left-then-right-only order & widening
+    let u = eng
+        .query_sql_serial(
+            "SELECT 1 AS a, 2 AS b UNION ALL BY NAME SELECT 3.5 AS A, 9 AS c ORDER BY ALL",
+        )
+        .unwrap();
+    assert_eq!(u.column_names, ["a", "b", "c"]);
+    assert_eq!(
+        u.rows(),
+        vec![
+            vec![
+                ScalarValue::Float64(1.0),
+                ScalarValue::Int64(2),
+                ScalarValue::Null,
+            ],
+            vec![
+                ScalarValue::Float64(3.5),
+                ScalarValue::Null,
+                ScalarValue::Int64(9),
+            ],
+        ]
+    );
+
+    // Duplicate names in UNION BY NAME rejected
+    assert!(
+        eng.query_sql_serial("SELECT 1 AS a, 2 AS A UNION BY NAME SELECT 3 AS a")
+            .is_err()
+    );
+    assert!(
+        eng.query_sql_serial("SELECT 1 AS a UNION BY NAME SELECT 2 AS b, 3 AS B")
+            .is_err()
+    );
+
+    // strict_string_number_cmp honored in UNION BY NAME
+    let strict_opts = QueryOptions {
+        sql: SqlOptions {
+            strict_string_number_cmp: true,
+            ..SqlOptions::default()
+        },
+        ..QueryOptions::default()
+    };
+    assert!(
+        QueryEngine::new()
+            .with_options(strict_opts)
+            .query_sql_serial("SELECT 1 AS a UNION ALL BY NAME SELECT 'hi' AS a")
+            .is_err()
+    );
+
+    // SELECT * EXCLUDE -> REPLACE -> RENAME
+    let rn = eng
+        .query_sql_serial(
+            "SELECT * EXCLUDE (region) REPLACE (amount * 2 AS amount) RENAME (dept AS department, amount AS doubled) \
+             FROM sales ORDER BY ALL DESC LIMIT 2",
+        )
+        .unwrap();
+    assert_eq!(rn.column_names, ["id", "department", "doubled"]);
+    assert_eq!(
+        rn.rows(),
+        vec![
+            vec![
+                ScalarValue::Int64(5),
+                ScalarValue::Utf8("ops".into()),
+                ScalarValue::Int64(600),
+            ],
+            vec![
+                ScalarValue::Int64(4),
+                ScalarValue::Utf8("sales".into()),
+                ScalarValue::Int64(100),
+            ],
+        ]
+    );
+
+    // ORDER BY ALL after GROUP BY and with DISTINCT
+    let gba = eng
+        .query_sql_serial("SELECT dept, SUM(amount) AS total FROM sales GROUP BY dept ORDER BY ALL")
+        .unwrap();
+    assert_eq!(gba.rows()[0][0], ScalarValue::Utf8("eng".into()));
+    assert_eq!(gba.rows()[1][0], ScalarValue::Utf8("ops".into()));
+    assert_eq!(gba.rows()[2][0], ScalarValue::Utf8("sales".into()));
+
+    let dist = eng
+        .query_sql_serial("SELECT DISTINCT dept FROM sales ORDER BY ALL DESC")
+        .unwrap();
+    assert_eq!(
+        dist.rows(),
+        vec![
+            vec![ScalarValue::Utf8("sales".into())],
+            vec![ScalarValue::Utf8("ops".into())],
+            vec![ScalarValue::Utf8("eng".into())],
+        ]
+    );
+
+    // Reject ORDER BY ALL, x
+    assert!(
+        eng.query_sql_serial("SELECT id FROM sales ORDER BY ALL, id")
+            .is_err()
+    );
+
+    // Reject RENAME errors: excluded col, missing col, duplicate old, case-insensitive collision
+    assert!(
+        eng.query_sql_serial("SELECT * EXCLUDE (region) RENAME (region AS r) FROM sales")
+            .is_err()
+    );
+    assert!(
+        eng.query_sql_serial("SELECT * RENAME (nope AS x) FROM sales")
+            .is_err()
+    );
+    assert!(
+        eng.query_sql_serial("SELECT * RENAME (dept AS d1, DEPT AS d2) FROM sales")
+            .is_err()
+    );
+    assert!(
+        eng.query_sql_serial("SELECT * RENAME (dept AS REGION) FROM sales")
+            .is_err()
+    );
+}
+
+#[test]
+fn phase5_review_edge_cases_and_regressions() {
+    use stury::model::columnar::{ColumnData, ColumnVector, DictKeys, TimeUnit, VectorBatch};
+
+    let eng = sample_sales_engine();
+
+    // 1. SELECT * RENAME swaps, chains, and JOIN with untouched duplicate column names
+    let swap = eng
+        .query_sql_serial(
+            "SELECT * EXCLUDE (id, amount) RENAME (dept AS region, region AS dept) \
+             FROM sales ORDER BY id LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(swap.column_names, ["region", "dept"]);
+    assert_eq!(
+        swap.rows(),
+        vec![vec![
+            ScalarValue::Utf8("eng".into()),
+            ScalarValue::Utf8("us".into()),
+        ]]
+    );
+
+    let chain = eng
+        .query_sql_serial(
+            "SELECT * EXCLUDE (id, amount) RENAME (dept AS region, region AS loc) \
+             FROM sales ORDER BY id LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(chain.column_names, ["region", "loc"]);
+    assert_eq!(
+        chain.rows(),
+        vec![vec![
+            ScalarValue::Utf8("eng".into()),
+            ScalarValue::Utf8("us".into()),
+        ]]
+    );
+
+    let t1 = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("a", LogicalType::Int64)]),
+        &[vec![ScalarValue::Int64(1), ScalarValue::Int64(10)]],
+    )
+    .unwrap();
+    let t2 = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("b", LogicalType::Int64)]),
+        &[vec![ScalarValue::Int64(1), ScalarValue::Int64(20)]],
+    )
+    .unwrap();
+    let jeng = QueryEngine::new()
+        .with_table("t1", Arc::new(t1))
+        .with_table("t2", Arc::new(t2));
+    let jrn = jeng
+        .query_sql_serial("SELECT * RENAME (a AS a2) FROM t1 JOIN t2 ON t1.id = t2.id")
+        .unwrap();
+    assert_eq!(jrn.column_names, ["id", "a2", "id", "b"]);
+    assert_eq!(
+        jrn.rows(),
+        vec![vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(20),
+        ]]
+    );
+    assert!(
+        jeng.query_sql_serial("SELECT * RENAME (id AS id2) FROM t1 JOIN t2 ON t1.id = t2.id")
+            .is_err(),
+        "ambiguous RENAME target on JOIN must error"
+    );
+    assert!(
+        jeng.query_sql_serial("SELECT * RENAME (a AS id) FROM t1 JOIN t2 ON t1.id = t2.id")
+            .is_err(),
+        "RENAME colliding with untouched JOIN column must error"
+    );
+
+    // 2. ORDER BY ALL honored inside SELECT DISTINCT ON (...)
+    let don_all = eng
+        .query_sql_serial("SELECT DISTINCT ON (dept) dept, amount FROM sales ORDER BY ALL DESC")
+        .unwrap();
+    assert_eq!(
+        don_all.rows(),
+        vec![
+            vec![ScalarValue::Utf8("sales".into()), ScalarValue::Int64(150)],
+            vec![ScalarValue::Utf8("ops".into()), ScalarValue::Int64(300)],
+            vec![ScalarValue::Utf8("eng".into()), ScalarValue::Int64(200)],
+        ]
+    );
+
+    // 3. UNION BY NAME rejected inside WITH RECURSIVE
+    assert!(
+        eng.query_sql_serial(
+            "WITH RECURSIVE r(n) AS (SELECT 1 AS n UNION ALL BY NAME SELECT n + 1 AS n FROM r WHERE n < 3) SELECT * FROM r"
+        )
+        .is_err()
+    );
+
+    // 4. MEAN window function with FILTER
+    let mean_win = eng
+        .query_sql_serial(
+            "SELECT id, MEAN(amount) FILTER (WHERE region = 'us') OVER (ORDER BY id) \
+             FROM sales ORDER BY id LIMIT 3",
+        )
+        .unwrap();
+    assert_eq!(
+        mean_win.rows(),
+        vec![
+            vec![ScalarValue::Int64(1), ScalarValue::Float64(100.0)],
+            vec![ScalarValue::Int64(2), ScalarValue::Float64(100.0)],
+            vec![ScalarValue::Int64(3), ScalarValue::Float64(125.0)],
+        ]
+    );
+
+    // 5. ARRAY_AGG / ARG_MIN / ARG_MAX Variant FILTER + arity / star rejection
+    let v_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([
+            ("v", LogicalType::Int64),
+            ("ord", LogicalType::Int64),
+            ("vf", LogicalType::Variant),
+        ]),
+        &[
+            vec![
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(1),
+                ScalarValue::Bool(false),
+            ],
+            vec![
+                ScalarValue::Int64(20),
+                ScalarValue::Int64(2),
+                ScalarValue::Bool(true),
+            ],
+            vec![
+                ScalarValue::Int64(30),
+                ScalarValue::Int64(3),
+                ScalarValue::Bool(true),
+            ],
+        ],
+    )
+    .unwrap();
+    let veng = QueryEngine::new().with_table("vt", Arc::new(v_tbl));
+    let vres = veng
+        .query_sql_serial(
+            "SELECT ARRAY_AGG(v) FILTER (WHERE vf), ARG_MIN(v, ord) FILTER (WHERE vf), ARG_MAX(v, ord) FILTER (WHERE vf) FROM vt",
+        )
+        .unwrap();
+    assert_eq!(
+        vres.rows(),
+        vec![vec![
+            ScalarValue::List(vec![ScalarValue::Int64(20), ScalarValue::Int64(30)]),
+            ScalarValue::Int64(20),
+            ScalarValue::Int64(30),
+        ]]
+    );
+    assert!(
+        veng.query_sql_serial("SELECT ARRAY_AGG(*) FROM vt")
+            .is_err()
+    );
+    assert!(
+        veng.query_sql_serial("SELECT ARRAY_AGG(v, ord) FROM vt")
+            .is_err()
+    );
+    assert!(veng.query_sql_serial("SELECT SUM(*) FROM vt").is_err());
+
+    // 6. time_bucket with INTERVAL literal, '1 h', '0 hours 1 day', dynamic interval col, Timestamp origin
+    let tb_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([
+            ("iv", LogicalType::Utf8),
+            ("d", LogicalType::Date32),
+            (
+                "ts",
+                LogicalType::Timestamp64 {
+                    unit: TimeUnit::Microsecond,
+                    tz_id: 0,
+                },
+            ),
+        ]),
+        &[vec![
+            ScalarValue::Utf8("1 day".into()),
+            ScalarValue::Date32(19_801), // 2024-03-19
+            ScalarValue::Timestamp64 {
+                ticks: 19_801 * 86_400_000_000 + (12 * 60 + 7) * 60_000_000,
+                tz_id: 0,
+                unit: TimeUnit::Microsecond,
+            },
+        ]],
+    )
+    .unwrap();
+    let tb_eng = QueryEngine::new().with_table("tb", Arc::new(tb_tbl));
+    let tb_res = tb_eng
+        .query_sql_serial(
+            "SELECT strftime(time_bucket(INTERVAL '5 minutes', ts), '%H:%M:%S'), \
+                    time_bucket('1 h', d), \
+                    time_bucket('0 hours 1 day', d), \
+                    time_bucket(iv, d), \
+                    time_bucket('1 day', d, TIMESTAMP '2024-03-19 06:00:00') \
+             FROM tb",
+        )
+        .unwrap();
+    assert_eq!(
+        tb_res.schema,
+        vec![
+            LogicalType::Utf8,
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Microsecond,
+                tz_id: 0,
+            },
+            LogicalType::Date32,
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Microsecond,
+                tz_id: 0,
+            },
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Microsecond,
+                tz_id: 0,
+            },
+        ]
+    );
+    assert_eq!(tb_res.rows()[0][0], ScalarValue::Utf8("12:05:00".into()));
+    assert_eq!(tb_res.rows()[0][2], ScalarValue::Date32(19_801));
+    assert!(matches!(
+        tb_res.rows()[0][1],
+        ScalarValue::Timestamp64 { .. }
+    ));
+    assert!(matches!(
+        tb_res.rows()[0][3],
+        ScalarValue::Timestamp64 { .. }
+    ));
+    assert!(matches!(
+        tb_res.rows()[0][4],
+        ScalarValue::Timestamp64 { .. }
+    ));
+
+    // 7. generate_series rejects sub-microsecond, net-zero, and mixed-sign temporal intervals
+    for bad_step in [
+        "'500 nanoseconds'",
+        "'1 day -24 hours'",
+        "'1 day -25 hours'",
+    ] {
+        let q = format!(
+            "SELECT * FROM generate_series(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-02 00:00:00', {bad_step})"
+        );
+        assert!(
+            eng.query_sql_serial(&q).is_err(),
+            "must reject step {bad_step}"
+        );
+    }
+    let gs_ts_null = eng
+        .query_sql_serial(
+            "SELECT * FROM generate_series(TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-02 00:00:00', NULL)",
+        )
+        .unwrap();
+    assert!(gs_ts_null.rows().is_empty());
+    assert_eq!(
+        gs_ts_null.schema,
+        vec![LogicalType::Timestamp64 {
+            unit: TimeUnit::Microsecond,
+            tz_id: 0,
+        }]
+    );
+    let gs_d_null = eng
+        .query_sql_serial(
+            "SELECT * FROM generate_series(DATE '2024-01-01', DATE '2024-01-02', NULL)",
+        )
+        .unwrap();
+    assert!(gs_d_null.rows().is_empty());
+    assert_eq!(gs_d_null.schema, vec![LogicalType::Date32]);
+    let gs_f64_edge = eng
+        .query_sql_serial("SELECT x FROM generate_series(1e308, 1e308, 1e308) AS g(x)")
+        .unwrap();
+    assert_eq!(gs_f64_edge.rows(), vec![vec![ScalarValue::Float64(1e308)]]);
+
+    // 8. regexp_split_to_array empty match after non-empty match & regexp_extract out-of-range group
+    let rx = eng
+        .query_sql_serial(
+            "SELECT regexp_split_to_array('a,b', ',*'), \
+                    regexp_split_to_array('abc', ''), \
+                    regexp_extract('abc', '(a)(z)?', 2), \
+                    regexp_extract('xyz', '(a)(b)', 2)",
+        )
+        .unwrap();
+    assert_eq!(
+        rx.rows(),
+        vec![vec![
+            ScalarValue::List(vec![
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Utf8("b".into()),
+            ]),
+            ScalarValue::List(vec![
+                ScalarValue::Utf8("a".into()),
+                ScalarValue::Utf8("b".into()),
+                ScalarValue::Utf8("c".into()),
+            ]),
+            ScalarValue::Utf8("".into()),
+            ScalarValue::Utf8("".into()),
+        ]]
+    );
+    assert!(
+        eng.query_sql_serial("SELECT regexp_extract('abc', '(a)', 2)")
+            .is_err(),
+        "out-of-range capture group must error"
+    );
+
+    // 9. UNION ALL BY NAME with missing List, Struct, Binary, and Dict columns
+    let st_ty = LogicalType::Struct(Arc::from(
+        vec![(Box::<str>::from("k"), LogicalType::Int64)].into_boxed_slice(),
+    ));
+    let dict_ty = LogicalType::Dict {
+        key_bits: 16,
+        value_type: Box::new(LogicalType::Utf8),
+    };
+    let dict_vals = Arc::new(
+        ColumnVector::try_from_scalars(LogicalType::Utf8, &[ScalarValue::Utf8("tag".into())])
+            .unwrap(),
+    );
+    let dict_col = ColumnVector::new(
+        dict_ty.clone(),
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(vec![0]),
+            values: dict_vals,
+        },
+    );
+    let complex_batch = VectorBatch::dense(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+            ColumnVector::try_from_scalars(
+                LogicalType::List(Box::new(LogicalType::Int64)),
+                &[ScalarValue::List(vec![ScalarValue::Int64(7)])],
+            )
+            .unwrap(),
+            ColumnVector::try_from_scalars(
+                st_ty.clone(),
+                &[ScalarValue::Struct(vec![(
+                    Box::from("k"),
+                    ScalarValue::Int64(9),
+                )])],
+            )
+            .unwrap(),
+            ColumnVector::try_from_scalars(
+                LogicalType::Binary,
+                &[ScalarValue::Binary(vec![0xDE, 0xAD])],
+            )
+            .unwrap(),
+            dict_col,
+        ],
+        1,
+        0,
+    );
+    let complex_schema = TableSchema::from_pairs([
+        ("id", LogicalType::Int64),
+        ("xs", LogicalType::List(Box::new(LogicalType::Int64))),
+        ("st", st_ty),
+        ("bin", LogicalType::Binary),
+        ("d", dict_ty),
+    ]);
+    let complex_tbl = BatchTableSource::new(complex_schema, vec![complex_batch]);
+    let simple_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("id", LogicalType::Int64)]),
+        &[vec![ScalarValue::Int64(2)]],
+    )
+    .unwrap();
+    let ueng = QueryEngine::new()
+        .with_table("c", Arc::new(complex_tbl))
+        .with_table("s", Arc::new(simple_tbl));
+    let ures = ueng
+        .query_sql_serial("SELECT * FROM c UNION ALL BY NAME SELECT * FROM s ORDER BY id")
+        .unwrap();
+    assert_eq!(ures.rows().len(), 2);
+    assert_eq!(
+        ures.rows()[0],
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::List(vec![ScalarValue::Int64(7)]),
+            ScalarValue::Struct(vec![(Box::from("k"), ScalarValue::Int64(9))]),
+            ScalarValue::Binary(vec![0xDE, 0xAD]),
+            ScalarValue::Utf8("tag".into()),
+        ]
+    );
+    assert_eq!(
+        ures.rows()[1],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Null,
+            ScalarValue::Null,
+        ]
+    );
+
+    // Also test UNION ALL BY NAME with ARRAY_AGG missing from one branch
+    let uarr = eng
+        .query_sql_serial(
+            "SELECT dept, ARRAY_AGG(id) AS ids FROM sales GROUP BY dept \
+             UNION ALL BY NAME \
+             SELECT 'empty' AS dept \
+             ORDER BY dept",
+        )
+        .unwrap();
+    assert_eq!(uarr.rows()[0][0], ScalarValue::Utf8("empty".into()));
+    assert_eq!(uarr.rows()[0][1], ScalarValue::Null);
+
+    // 10. BIT_AND / BIT_OR / BIT_XOR over UInt64 with bit 63 set in SQL
+    let hi = 1u64 << 63;
+    let u64_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("u", LogicalType::UInt64)]),
+        &[
+            vec![ScalarValue::UInt64(u64::MAX)],
+            vec![ScalarValue::UInt64(hi)],
+        ],
+    )
+    .unwrap();
+    let u64_eng = QueryEngine::new().with_table("u64t", Arc::new(u64_tbl));
+    let bres = u64_eng
+        .query_sql_serial("SELECT BIT_AND(u), BIT_OR(u), BIT_XOR(u) FROM u64t")
+        .unwrap();
+    assert_eq!(
+        bres.rows(),
+        vec![vec![
+            ScalarValue::UInt64(hi),
+            ScalarValue::UInt64(u64::MAX),
+            ScalarValue::UInt64(u64::MAX ^ hi),
+        ]]
+    );
+}
+
+#[test]
+fn phase5_generate_series_try_and_dict_agg_regressions() {
+    use stury::engine::{EvalErrorCode, eval_expr_arena, eval_expr_arena_capturing};
+    use stury::ir::FrameInterval;
+    use stury::lang::sql::{SqlCatalog, compile_sql};
+    use stury::model::columnar::{
+        ColumnData, ColumnVector, DictKeys, TimeUnit, ValidityBitmap, VectorBatch,
+    };
+
+    let eng = sample_sales_engine();
+
+    // 1. Float64 generate_series monotonicity guard at precision limits
+    let gs_2p53 = eng
+        .query_sql_serial(
+            "SELECT x FROM generate_series(9007199254740992.0, 9007199254740992.0, 0.5) AS g(x)",
+        )
+        .unwrap();
+    assert_eq!(
+        gs_2p53.rows(),
+        vec![vec![ScalarValue::Float64(9_007_199_254_740_992.0)]]
+    );
+    let gs_1e20 = eng
+        .query_sql_serial("SELECT x FROM generate_series(1e20, 1e20, 1e-10) AS g(x)")
+        .unwrap();
+    assert_eq!(gs_1e20.rows(), vec![vec![ScalarValue::Float64(1e20)]]);
+    let gs_neg_2p53 = eng
+        .query_sql_serial(
+            "SELECT x FROM generate_series(-9007199254740992.0, -9007199254740992.0, -0.5) AS g(x)",
+        )
+        .unwrap();
+    assert_eq!(
+        gs_neg_2p53.rows(),
+        vec![vec![ScalarValue::Float64(-9_007_199_254_740_992.0)]]
+    );
+
+    // 2. TRY(...) / ErrorPolicy::Capture & try_peel in regexp_* and time_bucket
+    let ts_2024 = ScalarValue::Timestamp64 {
+        ticks: 19_723 * 86_400_000_000,
+        tz_id: 0,
+        unit: TimeUnit::Microsecond,
+    };
+    let batch_1 = VectorBatch::dense(
+        vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![1]),
+        )],
+        1,
+        0,
+    );
+    let mut a = ExprArena::new();
+    let null_e = a.lit_expr(ScalarValue::Null);
+    let s_abc = a.lit_expr(ScalarValue::Utf8("abc".into()));
+    let pat_a = a.lit_expr(ScalarValue::Utf8("(a)".into()));
+    let pat_bad = a.lit_expr(ScalarValue::Utf8("[bad".into()));
+    let rep_x = a.lit_expr(ScalarValue::Utf8("x".into()));
+    let neg_one = a.lit_expr(ScalarValue::Int64(-1));
+    let iv_neg_str = a.lit_expr(ScalarValue::Utf8("-1 day".into()));
+    let iv_neg_lit = a.interval_expr(FrameInterval::from_days(-1));
+    let iv_sub_us = a.lit_expr(ScalarValue::Utf8("1 second 500 nanoseconds".into()));
+    let ts_lit = a.lit_expr(ts_2024);
+
+    let re_ext_neg = a.call(BuiltinId::RegexpExtract, &[s_abc, pat_a, neg_one]);
+    let try_ext = a.try_catch(re_ext_neg, null_e);
+    let re_mat_bad = a.call(BuiltinId::RegexpMatches, &[s_abc, pat_bad]);
+    let try_mat = a.try_catch(re_mat_bad, null_e);
+    let re_rep_bad = a.call(BuiltinId::RegexpReplace, &[s_abc, pat_bad, rep_x]);
+    let try_rep = a.try_catch(re_rep_bad, null_e);
+    let re_spl_bad = a.call(BuiltinId::RegexpSplitToArray, &[s_abc, pat_bad]);
+    let try_spl = a.try_catch(re_spl_bad, null_e);
+    let tb_neg_str = a.call(BuiltinId::TimeBucket, &[iv_neg_str, ts_lit]);
+    let try_tb_str = a.try_catch(tb_neg_str, null_e);
+    let tb_neg_iv = a.call(BuiltinId::TimeBucket, &[iv_neg_lit, ts_lit]);
+    let try_tb_iv = a.try_catch(tb_neg_iv, null_e);
+    let tb_sub_us = a.call(BuiltinId::TimeBucket, &[iv_sub_us, ts_lit]);
+    let try_tb_sub_us = a.try_catch(tb_sub_us, null_e);
+
+    for expr in [
+        try_ext,
+        try_mat,
+        try_rep,
+        try_spl,
+        try_tb_str,
+        try_tb_iv,
+        try_tb_sub_us,
+    ] {
+        let col = eval_expr_arena(&batch_1, &a, expr, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(col.slice_row_typed_scalar(0), ScalarValue::Null);
+    }
+
+    // Dynamic column containing valid and invalid regex '[bad' under TRY(...)
+    let dyn_batch = VectorBatch::dense(
+        vec![
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &[
+                    ScalarValue::Utf8("abc".into()),
+                    ScalarValue::Utf8("abc".into()),
+                ],
+            )
+            .unwrap(),
+            ColumnVector::try_from_scalars(
+                LogicalType::Utf8,
+                &[
+                    ScalarValue::Utf8("(a)".into()),
+                    ScalarValue::Utf8("[bad".into()),
+                ],
+            )
+            .unwrap(),
+        ],
+        2,
+        0,
+    );
+    let c0 = a.col(ColId(0));
+    let c1 = a.col(ColId(1));
+    let one = a.lit_expr(ScalarValue::Int64(1));
+
+    let dyn_mat_call = a.call(BuiltinId::RegexpMatches, &[c0, c1]);
+    let try_dyn_mat = a.try_catch(dyn_mat_call, null_e);
+    let out_mat = eval_expr_arena(&dyn_batch, &a, try_dyn_mat, EvalDialect::Sql3vl).unwrap();
+    assert_eq!(out_mat.slice_row_typed_scalar(0), ScalarValue::Bool(true));
+    assert_eq!(out_mat.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    let dyn_rep_call = a.call(BuiltinId::RegexpReplace, &[c0, c1, rep_x]);
+    let try_dyn_rep = a.try_catch(dyn_rep_call, null_e);
+    let out_rep = eval_expr_arena(&dyn_batch, &a, try_dyn_rep, EvalDialect::Sql3vl).unwrap();
+    assert_eq!(
+        out_rep.slice_row_typed_scalar(0),
+        ScalarValue::Utf8("xbc".into())
+    );
+    assert_eq!(out_rep.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    let dyn_ext_call = a.call(BuiltinId::RegexpExtract, &[c0, c1, one]);
+    let try_dyn_ext = a.try_catch(dyn_ext_call, null_e);
+    let out_ext = eval_expr_arena(&dyn_batch, &a, try_dyn_ext, EvalDialect::Sql3vl).unwrap();
+    assert_eq!(
+        out_ext.slice_row_typed_scalar(0),
+        ScalarValue::Utf8("a".into())
+    );
+    assert_eq!(out_ext.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    let dyn_spl_call = a.call(BuiltinId::RegexpSplitToArray, &[c0, c1]);
+    let (cap_spl, cap_spl_err) =
+        eval_expr_arena_capturing(&dyn_batch, &a, dyn_spl_call, EvalDialect::Sql3vl).unwrap();
+    assert_eq!(
+        cap_spl.slice_row_typed_scalar(0),
+        ScalarValue::List(vec![
+            ScalarValue::Utf8("".into()),
+            ScalarValue::Utf8("bc".into()),
+        ])
+    );
+    assert_eq!(cap_spl.slice_row_typed_scalar(1), ScalarValue::Null);
+    assert_eq!(cap_spl_err.code_at(0), None);
+    assert_eq!(cap_spl_err.code_at(1), Some(EvalErrorCode::InvalidCast));
+    let try_dyn_spl = a.try_catch(dyn_spl_call, null_e);
+    let out_spl = eval_expr_arena(&dyn_batch, &a, try_dyn_spl, EvalDialect::Sql3vl).unwrap();
+    assert!(out_spl.is_valid(0));
+    assert_eq!(out_spl.slice_row_typed_scalar(1), ScalarValue::Null);
+
+    // Dictionary peeling (`try_peel`) with unreferenced poison '[bad' pattern
+    let dict_pat_vals = Arc::new(
+        ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8("^a".into()),
+                ScalarValue::Utf8("[bad".into()),
+            ],
+        )
+        .unwrap(),
+    );
+    let dict_pat_col = ColumnVector::new(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(LogicalType::Utf8),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(vec![0; 16]),
+            values: dict_pat_vals,
+        },
+    );
+    let peel_batch = VectorBatch::dense(vec![dict_pat_col], 16, 0);
+    let peel_call = a.call(BuiltinId::RegexpMatches, &[s_abc, c0]);
+    let peel_out = eval_expr_arena(&peel_batch, &a, peel_call, EvalDialect::Sql3vl).unwrap();
+    assert_eq!(peel_out.slice_row_typed_scalar(0), ScalarValue::Bool(true));
+
+    // SQL-level TRY_CAST around failing regex/time_bucket calls
+    let rx_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([
+            ("id", LogicalType::Int64),
+            ("s", LogicalType::Utf8),
+            ("pat", LogicalType::Utf8),
+        ]),
+        &[
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8("abc".into()),
+                ScalarValue::Utf8("^a".into()),
+            ],
+            vec![
+                ScalarValue::Int64(2),
+                ScalarValue::Utf8("abc".into()),
+                ScalarValue::Utf8("[bad".into()),
+            ],
+        ],
+    )
+    .unwrap();
+    let rx_eng = QueryEngine::new().with_table("rx", Arc::new(rx_tbl));
+    let try_sql = rx_eng
+        .query_sql_serial(
+            "SELECT TRY_CAST(regexp_extract('abc', '(a)', -1) AS VARCHAR), \
+                    TRY_CAST(regexp_matches('abc', '[bad') AS BOOLEAN), \
+                    TRY_CAST(time_bucket('-1 day', TIMESTAMP '2024-01-01 00:00:00') AS TIMESTAMP), \
+                    TRY_CAST(regexp_matches(s, pat) AS BOOLEAN) \
+             FROM rx ORDER BY id",
+        )
+        .unwrap();
+    assert_eq!(
+        try_sql.rows(),
+        vec![
+            vec![
+                ScalarValue::Null,
+                ScalarValue::Null,
+                ScalarValue::Null,
+                ScalarValue::Bool(true),
+            ],
+            vec![
+                ScalarValue::Null,
+                ScalarValue::Null,
+                ScalarValue::Null,
+                ScalarValue::Null,
+            ],
+        ]
+    );
+
+    // 3 & 5. Bind-time rejection of numeric generate_series with INTERVAL step + checked_neg overflow
+    let empty_cat = SqlCatalog::new();
+    for bad_gs in [
+        "SELECT * FROM generate_series(1, 5, INTERVAL '1 day')",
+        "SELECT * FROM generate_series(1, NULL, INTERVAL '1 day')",
+        "SELECT * FROM generate_series(1.0, 5.0, INTERVAL '1 day')",
+        "SELECT * FROM generate_series(DATE '2024-01-01', DATE '2024-01-02', -INTERVAL '-2147483648 days')",
+    ] {
+        assert!(
+            compile_sql(bad_gs, &empty_cat).is_err(),
+            "must reject at bind time: {bad_gs}"
+        );
+    }
+    let gs_neg_iv = eng
+        .query_sql_serial(
+            "SELECT * FROM generate_series(DATE '2024-01-03', DATE '2024-01-01', -INTERVAL '1 day')",
+        )
+        .unwrap();
+    assert_eq!(gs_neg_iv.rows().len(), 3);
+
+    // 4. Binder unwraps LogicalType::Dict for ARRAY_AGG / ARG_MIN / ARG_MAX / ANY_VALUE / QUANTILE_DISC
+    let dict_ty = LogicalType::Dict {
+        key_bits: 16,
+        value_type: Box::new(LogicalType::Utf8),
+    };
+    let d_vals = Arc::new(
+        ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8("alpha".into()),
+                ScalarValue::Utf8("beta".into()),
+            ],
+        )
+        .unwrap(),
+    );
+    let d_batch = VectorBatch::dense(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
+            ColumnVector::new(
+                dict_ty.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(vec![0, 1]),
+                    values: d_vals,
+                },
+            ),
+        ],
+        2,
+        0,
+    );
+    let dict_tbl = BatchTableSource::new(
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("d", dict_ty)]),
+        vec![d_batch],
+    );
+    let plain_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("d", LogicalType::Utf8)]),
+        &[vec![
+            ScalarValue::Int64(3),
+            ScalarValue::Utf8("gamma".into()),
+        ]],
+    )
+    .unwrap();
+    let deng = QueryEngine::new()
+        .with_table("dt", Arc::new(dict_tbl))
+        .with_table("pt", Arc::new(plain_tbl));
+
+    let ua = deng
+        .query_sql_serial(
+            "SELECT ARRAY_AGG(d) AS xs FROM dt UNION ALL SELECT ARRAY_AGG(d) AS xs FROM pt",
+        )
+        .unwrap();
+    assert_eq!(
+        ua.schema,
+        vec![LogicalType::List(Box::new(LogicalType::Utf8))]
+    );
+    assert_eq!(
+        ua.rows(),
+        vec![
+            vec![ScalarValue::List(vec![
+                ScalarValue::Utf8("alpha".into()),
+                ScalarValue::Utf8("beta".into()),
+            ])],
+            vec![ScalarValue::List(vec![ScalarValue::Utf8("gamma".into())])],
+        ]
+    );
+
+    let ubn = deng
+        .query_sql_serial(
+            "SELECT ARRAY_AGG(d) AS xs, ARG_MIN(d, id) AS mn, ARG_MAX(d, id) AS mx, \
+                    ANY_VALUE(d) AS av, QUANTILE_DISC(d, 0.5) AS qd \
+             FROM dt \
+             UNION ALL BY NAME \
+             SELECT 'pad' AS tag",
+        )
+        .unwrap();
+    assert_eq!(
+        ubn.schema,
+        vec![
+            LogicalType::List(Box::new(LogicalType::Utf8)),
+            LogicalType::Utf8,
+            LogicalType::Utf8,
+            LogicalType::Utf8,
+            LogicalType::Utf8,
+            LogicalType::Utf8,
+        ]
+    );
+    assert_eq!(ubn.rows().len(), 2);
+    assert_eq!(ubn.rows()[0][1], ScalarValue::Utf8("alpha".into()));
+    assert_eq!(ubn.rows()[0][2], ScalarValue::Utf8("beta".into()));
+    assert_eq!(ubn.rows()[1][0], ScalarValue::Null);
+    assert_eq!(ubn.rows()[1][5], ScalarValue::Utf8("pad".into()));
+
+    // 6. time_bucket rejects sub-microsecond nanoseconds
+    assert!(
+        eng.query_sql_serial(
+            "SELECT time_bucket('1 second 500 nanoseconds', TIMESTAMP '2024-01-01 00:00:00')"
+        )
+        .is_err()
+    );
+    assert!(
+        eng.query_sql_serial(
+            "SELECT time_bucket(INTERVAL '1 second 500 nanoseconds', TIMESTAMP '2024-01-01 00:00:00')"
+        )
+        .is_err()
+    );
+
+    // 7. Cast of Constant(Null) preserves src.absent() bitmap
+    let mut abs_bm = ValidityBitmap::all_null(2);
+    abs_bm.set_valid(1);
+    let const_null_with_abs = ColumnVector::with_validity_and_absent(
+        LogicalType::Null,
+        ColumnData::Constant {
+            value: ScalarValue::Null,
+            len: 2,
+        },
+        Some(ValidityBitmap::all_null(2)),
+        Some(Box::new(abs_bm)),
+    );
+    let abs_batch = VectorBatch::dense(vec![const_null_with_abs], 2, 0);
+    let cast_i64 = a.cast(c0, LogicalType::Int64);
+    let cast_out = eval_expr_arena(&abs_batch, &a, cast_i64, EvalDialect::Sq).unwrap();
+    assert!(!cast_out.is_valid(0) && !cast_out.is_absent(0));
+    assert!(!cast_out.is_valid(1) && cast_out.is_absent(1));
 }

@@ -116,27 +116,41 @@ fn merge_partial_run_group(
         {
             gid
         } else {
-            let over_budget =
-                !key_store.is_empty() && key_res.set_usage(key_store.estimated_bytes()).is_err();
+            let cur_bytes = key_store.estimated_bytes() + agg_states.estimated_bytes();
+            let over_budget = !key_store.is_empty() && key_res.set_usage(cur_bytes).is_err();
             if key_store.len() >= out_chunk_rows || over_budget {
                 flush_pending(&mut key_store, &mut key_res, &mut agg_states, &mut on_batch)?;
             }
             let rid = key_store.append_row(batch, phys)?;
-            let need = key_store.estimated_bytes();
+            let gid = (key_store.len() - 1) as u32;
+            agg_states.push_empty_group();
+            let need = key_store.estimated_bytes() + agg_states.estimated_bytes();
             if key_res.set_usage(need).is_err() && !track_bufs {
                 let avail = budget.spillable_headroom();
                 let _ = key_res.set_usage(need.min(avail));
             }
-            let gid = (key_store.len() - 1) as u32;
-            agg_states.push_empty_group();
             cur_group = Some((rid, gid));
             gid
         };
+        let before_agg_bytes = agg_states.estimated_bytes();
         agg_states.merge_partial_columns(
             &batch.columns[1 + n_keys..],
             Some(&[phys as u32]),
             &[gid],
         )?;
+        let after_agg_bytes = agg_states.estimated_bytes();
+        if after_agg_bytes != before_agg_bytes {
+            let total_bytes = key_store.estimated_bytes() + after_agg_bytes;
+            if let Err(e) = key_res.set_usage(total_bytes) {
+                if track_bufs && (key_store.len() == 1 || after_agg_bytes > budget.limit()) {
+                    return Err(e);
+                }
+                if !track_bufs {
+                    let avail = budget.spillable_headroom();
+                    let _ = key_res.set_usage(total_bytes.min(avail));
+                }
+            }
+        }
         rheap.advance_root(&mut cursors)?;
     }
 

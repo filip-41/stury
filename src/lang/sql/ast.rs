@@ -28,9 +28,11 @@ pub(super) enum Stmt {
 pub(super) struct SetOpStmt {
     pub kind: SetOpKind,
     pub all: bool,
+    pub by_name: bool,
     pub left: Stmt,
     pub right: Stmt,
     pub order_by: Vec<OrderByItem>,
+    pub order_by_all: Option<(bool, Option<bool>)>,
     pub limit: Option<usize>,
     pub offset: usize,
 }
@@ -62,6 +64,7 @@ pub(super) struct SelectStmt {
     pub windows: Vec<NamedWindow>,
     pub qualify: Option<SqlExpr>,
     pub order_by: Vec<OrderByItem>,
+    pub order_by_all: Option<(bool, Option<bool>)>,
     pub limit: Option<usize>,
     pub offset: usize,
 }
@@ -73,6 +76,7 @@ pub(super) enum SelectItem {
         table: Option<String>,
         exclude: Vec<String>,
         replace: Vec<(SqlExpr, String)>,
+        rename: Vec<(String, String, usize)>,
     },
 }
 
@@ -82,6 +86,7 @@ impl SelectItem {
             table,
             exclude: Vec::new(),
             replace: Vec::new(),
+            rename: Vec::new(),
         }
     }
 }
@@ -125,9 +130,11 @@ pub(super) struct OrderByItem {
 
 #[derive(Debug, Clone)]
 pub(super) enum TableFactor {
-    Table(String, Vec<String>),
+    /// `(name, path, is_str_literal)`.
+    Table(String, Vec<String>, bool),
     Subquery(Box<Stmt>, bool),
     Values(Vec<Vec<SqlExpr>>),
+    GenerateSeries(Vec<SqlExpr>),
     Unnest(SqlExpr, bool),
     Embed(String, String, Option<Box<Stmt>>),
     Pivot(Box<PivotStmt>),
@@ -150,6 +157,7 @@ pub(super) enum TableRef {
         cross: bool,
         on: Option<SqlExpr>,
         using: Vec<String>,
+        asof_tolerance: Option<SqlExpr>,
         offset: usize,
     },
 }

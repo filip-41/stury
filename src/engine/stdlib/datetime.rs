@@ -445,6 +445,27 @@ pub(super) fn try_eval_view(
             }
             us_scalar(add_interval_timestamp_us(us, iv), as_date)
         }
+        B::TimeBucket => {
+            let iv = match intervals.first().copied().flatten() {
+                Some(iv) => iv,
+                None => FrameInterval::parse_str(view_req_str(args[0])?)
+                    .map_err(|_| EvalErrorCode::InvalidCast)?,
+            };
+            let us = view_req_us(args[1])?;
+            let origin_us = args
+                .get(2)
+                .map(|&v| view_req_us(v))
+                .transpose()?
+                .unwrap_or(0);
+            let bucket_us = compute_time_bucket(iv, us, origin_us)?;
+            let origin_is_date_or_absent = args
+                .get(2)
+                .is_none_or(|&v| matches!(unbox_view(v), ValueView::Date32(_)));
+            let as_date = matches!(unbox_view(args[1]), ValueView::Date32(_))
+                && origin_is_date_or_absent
+                && iv.nanos == 0;
+            us_scalar(bucket_us, as_date)
+        }
         _ => return Ok(None),
     }))
 }
@@ -1066,6 +1087,156 @@ fn interval_from_unit(unit: &str, cnt: i64) -> Option<FrameInterval> {
     })
 }
 
+fn validate_time_bucket_interval(iv: FrameInterval) -> Result<(), &'static str> {
+    if iv.is_negative() || (iv.months == 0 && iv.days == 0 && iv.nanos == 0) {
+        return Err("time_bucket interval must be positive");
+    }
+    if iv.nanos % 1_000 != 0 {
+        return Err("time_bucket interval cannot have sub-microsecond precision");
+    }
+    Ok(())
+}
+
+fn compute_time_bucket(iv: FrameInterval, us: i64, origin_us: i64) -> Result<i64, EvalErrorCode> {
+    if validate_time_bucket_interval(iv).is_err() {
+        return Err(EvalErrorCode::InvalidCast);
+    }
+    if iv.months > 0 {
+        if iv.days != 0 || iv.nanos != 0 {
+            return Err(EvalErrorCode::InvalidCast);
+        }
+        let step_m = i64::from(iv.months);
+        let (ts_days, _, _, _, _) = split_us(us);
+        let (orig_days, oh, omi, os, omicro) = split_us(origin_us);
+        let (ty, tm, _) = civil_from_days(ts_days);
+        let (oy, om, od) = civil_from_days(orig_days);
+        let ts_m = ty * 12 + i64::from(tm - 1);
+        let orig_m = oy * 12 + i64::from(om - 1);
+        let mut bucket_m = orig_m + (ts_m - orig_m).div_euclid(step_m) * step_m;
+        let to_us = |bm: i64| -> Result<i64, EvalErrorCode> {
+            let by = bm.div_euclid(12);
+            let bmo = (bm.rem_euclid(12) + 1) as u32;
+            let bd = od.min(days_in_month(by, bmo));
+            let days = i64::try_from(days_from_civil_i128(by, i64::from(bmo), i64::from(bd)))
+                .map_err(|_| EvalErrorCode::Overflow)?;
+            checked_compose_us_i64(days, oh, omi, os, omicro).ok_or(EvalErrorCode::Overflow)
+        };
+        let mut out = to_us(bucket_m)?;
+        if out > us {
+            bucket_m -= step_m;
+            out = to_us(bucket_m)?;
+        }
+        return Ok(out);
+    }
+    let step_us = i128::from(iv.days) * i128::from(MICROS_PER_DAY) + i128::from(iv.nanos / 1_000);
+    if step_us <= 0 {
+        return Err(EvalErrorCode::InvalidCast);
+    }
+    let diff = i128::from(us) - i128::from(origin_us);
+    let bucket = i128::from(origin_us) + diff.div_euclid(step_us) * step_us;
+    i64::try_from(bucket).map_err(|_| EvalErrorCode::Overflow)
+}
+
+pub(super) fn eval_time_bucket(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let fail_fast = matches!(policy, ErrorPolicy::FailFast);
+    let iv_from_ctx = ctx.intervals.first().copied().flatten();
+    let const_iv = if let Some(iv) = iv_from_ctx {
+        if fail_fast {
+            validate_time_bucket_interval(iv).map_err(EngineError::InvalidPlan)?;
+        }
+        Some(iv)
+    } else if args[0].is_fast_all_valid()
+        && ctx.arg_errors.first().is_none_or(|m| !m.any_error())
+        && let ColumnData::Constant {
+            value: ScalarValue::Utf8(s),
+            ..
+        } = &args[0].data
+    {
+        match FrameInterval::parse_str(s) {
+            Ok(iv) => {
+                if fail_fast {
+                    validate_time_bucket_interval(iv).map_err(EngineError::InvalidPlan)?;
+                }
+                Some(iv)
+            }
+            Err(msg) if fail_fast => return Err(EngineError::InvalidPlan(msg)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let origin_is_date_or_absent = args
+        .get(2)
+        .is_none_or(|c| *c.logical_type.unwrap_dict() == LogicalType::Date32);
+    let as_date = const_iv.is_some_and(|iv| iv.nanos == 0)
+        && *args[1].logical_type.unwrap_dict() == LogicalType::Date32
+        && origin_is_date_or_absent;
+    if let Some(iv) = const_iv {
+        let (valid_args, valid_errs, ts_idx) = if iv_from_ctx.is_some() {
+            (
+                &args[1..],
+                if ctx.arg_errors.len() > 1 {
+                    &ctx.arg_errors[1..]
+                } else {
+                    &[][..]
+                },
+                0usize,
+            )
+        } else {
+            (args, ctx.arg_errors, 1usize)
+        };
+        let sub_ctx = EvalContext {
+            dialect: ctx.dialect,
+            row_count: ctx.row_count,
+            arg_errors: valid_errs,
+            intervals: ctx.intervals,
+        };
+        let eval_fn = |v: &[ValueView<'_>]| {
+            let us = view_req_us(v[ts_idx])?;
+            let origin_us = v
+                .get(ts_idx + 1)
+                .map(|&o| view_req_us(o))
+                .transpose()?
+                .unwrap_or(0);
+            let b = compute_time_bucket(iv, us, origin_us)?;
+            Ok(if as_date {
+                b.div_euclid(MICROS_PER_DAY)
+            } else {
+                b
+            })
+        };
+        if as_date {
+            return eval_view_flat_rows(
+                valid_args,
+                &sub_ctx,
+                policy,
+                LogicalType::Date32,
+                ColumnData::FlatI32,
+                |v| i32::try_from(eval_fn(v)?).map_err(|_| EvalErrorCode::Overflow),
+            );
+        }
+        return eval_view_flat_rows(
+            valid_args,
+            &sub_ctx,
+            policy,
+            TS_US,
+            ColumnData::FlatI64,
+            eval_fn,
+        );
+    }
+    eval_view_flat_rows(args, ctx, policy, TS_US, ColumnData::FlatI64, |v| {
+        let iv = FrameInterval::parse_str(view_req_str(v[0])?)
+            .map_err(|_| EvalErrorCode::InvalidCast)?;
+        let us = view_req_us(v[1])?;
+        let origin_us = v.get(2).map(|&o| view_req_us(o)).transpose()?.unwrap_or(0);
+        compute_time_bucket(iv, us, origin_us)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,5 +1329,36 @@ mod tests {
             panic!("expected FlatI64 for mixed dynamic part column");
         };
         assert_eq!(vals, [0, 1970]);
+    }
+
+    #[test]
+    fn time_bucket_rejects_sub_microsecond_and_honors_capture_policy() {
+        use crate::engine::filter::ErrorMask;
+
+        let ts_col = ColumnVector::new(
+            TS_US,
+            ColumnData::FlatI64(alloc::vec![1_704_067_200_000_000]),
+        );
+        let sub_us = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::Constant {
+                value: ScalarValue::Utf8(String::from("1 second 500 nanoseconds")),
+                len: 1,
+            },
+        );
+        let ctx = EvalContext {
+            dialect: EvalDialect::Sql3vl,
+            row_count: 1,
+            arg_errors: &[],
+            intervals: &[],
+        };
+        let mut ff = ErrorPolicy::FailFast;
+        assert!(eval_time_bucket(&[sub_us.clone(), ts_col.clone()], &ctx, &mut ff).is_err());
+
+        let mut cap_err = ErrorMask::new(1);
+        let mut cap = ErrorPolicy::Capture(&mut cap_err);
+        let out = eval_time_bucket(&[sub_us, ts_col], &ctx, &mut cap).unwrap();
+        assert_eq!(out.slice_row_typed_scalar(0), ScalarValue::Null);
+        assert_eq!(cap_err.code_at(0), Some(EvalErrorCode::InvalidCast));
     }
 }

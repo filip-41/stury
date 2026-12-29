@@ -60,6 +60,89 @@ pub enum AggOp {
         /// Number of active entries in `args`.
         len: u8,
     },
+    /// Order-preserving string concatenation skipping `NULL` values (`STRING_AGG(col, sep)`).
+    StringAgg {
+        /// Source value column index.
+        col: usize,
+        /// Separator column index.
+        sep: usize,
+    },
+    /// Order-preserving list aggregation keeping explicit `NULL` elements (`ARRAY_AGG(col)` / `LIST(col)`).
+    ArrayAgg {
+        /// Source value column index.
+        col: usize,
+        /// Optional boolean `FILTER (WHERE ...)` column index (applied without masking explicit `NULL` values).
+        filter_col: Option<usize>,
+    },
+    /// Value associated with the minimum non-null `ord` (`ARG_MIN(val, ord)`).
+    ArgMin {
+        /// Value column index.
+        val: usize,
+        /// Ordering column index.
+        ord: usize,
+        /// Optional boolean `FILTER (WHERE ...)` column index.
+        filter_col: Option<usize>,
+    },
+    /// Value associated with the maximum non-null `ord` (`ARG_MAX(val, ord)`).
+    ArgMax {
+        /// Value column index.
+        val: usize,
+        /// Ordering column index.
+        ord: usize,
+        /// Optional boolean `FILTER (WHERE ...)` column index.
+        filter_col: Option<usize>,
+    },
+    /// First non-null value in the group (`ANY_VALUE(col)`).
+    AnyValue(usize),
+    /// SQL 3VL boolean conjunction ignoring `NULL` (`BOOL_AND(col)`).
+    BoolAnd(usize),
+    /// SQL 3VL boolean disjunction ignoring `NULL` (`BOOL_OR(col)`).
+    BoolOr(usize),
+    /// Exact bitwise AND over non-null integer values (`BIT_AND(col)`).
+    BitAnd(usize),
+    /// Exact bitwise OR over non-null integer values (`BIT_OR(col)`).
+    BitOr(usize),
+    /// Exact bitwise XOR over non-null integer values (`BIT_XOR(col)`).
+    BitXor(usize),
+    /// Sample standard deviation via Chan's parallel-mergeable Welford state (`STDDEV_SAMP(col)`).
+    StddevSamp(usize),
+    /// Population standard deviation via Chan's parallel-mergeable Welford state (`STDDEV_POP(col)`).
+    StddevPop(usize),
+    /// Sample variance via Chan's parallel-mergeable Welford state (`VAR_SAMP(col)`).
+    VarSamp(usize),
+    /// Population variance via Chan's parallel-mergeable Welford state (`VAR_POP(col)`).
+    VarPop(usize),
+    /// Exact median (linearly interpolated continuous quantile `0.5`) (`MEDIAN(col)`).
+    Median(usize),
+    /// Exact continuous quantile with linear interpolation (`QUANTILE_CONT(col, q)`).
+    QuantileCont {
+        /// Source numeric column index.
+        col: usize,
+        /// Target quantile in `[0.0, 1.0]`.
+        q: f64,
+    },
+    /// Exact discrete quantile (`QUANTILE_DISC(col, q)`).
+    QuantileDisc {
+        /// Source column index (numeric, `Date32`, `Timestamp64`, `Utf8`, etc.).
+        col: usize,
+        /// Target quantile in `[0.0, 1.0]`.
+        q: f64,
+    },
+}
+
+impl AggOp {
+    /// Returns `true` when this aggregate depends on input row ordering `(batch_seq, batch_sub_seq, row_idx)`.
+    #[inline]
+    #[must_use]
+    pub const fn is_order_sensitive(self) -> bool {
+        matches!(
+            self,
+            Self::StringAgg { .. }
+                | Self::ArrayAgg { .. }
+                | Self::ArgMin { .. }
+                | Self::ArgMax { .. }
+        )
+    }
 }
 
 /// Specification for grouped, ungrouped, or multi-set (`ROLLUP`/`CUBE`/`GROUPING SETS`) hash aggregation.
@@ -161,6 +244,74 @@ pub enum JoinKind {
     LeftDelim,
     /// Right duplicate-eliminating join (`L join delta(R)`).
     RightDelim,
+    /// ASOF inner join matching the closest qualifying right row per left row.
+    AsofInner,
+    /// ASOF left outer join preserving unmatched left rows with NULL right columns.
+    AsofLeft,
+}
+
+/// Ordering comparator for `ASOF JOIN` and single-sided inequality range joins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsofCmp {
+    /// Match right rows satisfying `left_col >= right_col` (greatest right `<=` left).
+    Ge,
+    /// Match right rows satisfying `left_col > right_col` (greatest right `<` left).
+    Gt,
+    /// Match right rows satisfying `left_col <= right_col` (least right `>=` left).
+    Le,
+    /// Match right rows satisfying `left_col < right_col` (least right `>` left).
+    Lt,
+}
+
+/// Optional maximum non-negative distance tolerance for `ASOF JOIN`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AsofTolerance {
+    /// Non-negative integer or nanosecond difference (`|l - r| <= tol`).
+    Int(i128),
+    /// Non-negative finite floating-point difference (`|l - r| <= tol`).
+    Float(f64),
+    /// Non-negative calendar or fixed-duration interval offset.
+    Interval(FrameInterval),
+}
+
+/// Specification for an `ASOF [INNER | LEFT] JOIN` inequality condition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AsofSpec {
+    /// Zero-based ordering key column index on the left input.
+    pub left_col: usize,
+    /// Zero-based ordering key column index on the right input.
+    pub right_col: usize,
+    /// Inequality comparator written as `left_col <cmp> right_col`.
+    pub cmp: AsofCmp,
+    /// Optional non-negative distance tolerance.
+    pub tolerance: Option<AsofTolerance>,
+}
+
+/// Specification for a range or inequality merge join (`BETWEEN` or single-sided inequality).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeJoinSpec {
+    /// Band join matching `left_col` against `[right_lo, right_hi]` (inclusive or exclusive).
+    Between {
+        /// Zero-based probe column index on the left input.
+        left_col: usize,
+        /// Zero-based lower-bound column index on the right input.
+        right_lo: usize,
+        /// Zero-based upper-bound column index on the right input.
+        right_hi: usize,
+        /// `true` for `left_col >= right_lo`, `false` for `left_col > right_lo`.
+        lo_inclusive: bool,
+        /// `true` for `left_col <= right_hi`, `false` for `left_col < right_hi`.
+        hi_inclusive: bool,
+    },
+    /// Single-sided inequality join matching `left_col <cmp> right_col`.
+    Inequality {
+        /// Zero-based probe column index on the left input.
+        left_col: usize,
+        /// Zero-based bound column index on the right input.
+        right_col: usize,
+        /// Inequality comparator written as `left_col <cmp> right_col`.
+        cmp: AsofCmp,
+    },
 }
 
 /// Runtime dynamic-filter pushdown configuration for hash join build stages.
@@ -195,6 +346,10 @@ pub struct JoinSpec {
     /// Optional per-column output liveness bitmap for right (build) columns (`None` = all live).
     /// Columns marked `false` are guaranteed unread downstream and may be emitted as null constants.
     pub right_output_live: Option<Vec<bool>>,
+    /// Optional `ASOF JOIN` inequality match specification.
+    pub asof: Option<AsofSpec>,
+    /// Optional range/inequality merge-join specification (`BETWEEN` or single-sided inequality).
+    pub range: Option<RangeJoinSpec>,
 }
 
 impl JoinSpec {
@@ -212,7 +367,32 @@ impl JoinSpec {
             dynamic_filter: DynamicFilterPushdown::default(),
             left_output_live: None,
             right_output_live: None,
+            asof: None,
+            range: None,
         }
+    }
+
+    /// Attaches an [`AsofSpec`] for `ASOF [INNER | LEFT] JOIN`.
+    #[inline]
+    #[must_use]
+    pub const fn with_asof(mut self, asof: AsofSpec) -> Self {
+        self.asof = Some(asof);
+        self
+    }
+
+    /// Attaches a [`RangeJoinSpec`] for range/inequality merge joins.
+    #[inline]
+    #[must_use]
+    pub const fn with_range(mut self, range: RangeJoinSpec) -> Self {
+        self.range = Some(range);
+        self
+    }
+
+    /// Returns `true` when this join uses `ASOF` semantics.
+    #[inline]
+    #[must_use]
+    pub const fn is_asof(&self) -> bool {
+        self.asof.is_some() || matches!(self.kind, JoinKind::AsofInner | JoinKind::AsofLeft)
     }
 
     /// Configures per-key `IS NOT DISTINCT FROM` null equality flags.
@@ -459,6 +639,73 @@ impl FrameInterval {
     pub const fn is_negative(self) -> bool {
         self.months < 0 || self.days < 0 || self.nanos < 0
     }
+    /// Adds `count` of a named SQL interval unit (e.g. `"day"`, `"minutes"`, `"h"`) to `self`
+    /// using checked arithmetic.
+    pub fn add_unit(&mut self, unit: &str, count: i64) -> Result<(), &'static str> {
+        let mut buf = [0u8; 16];
+        if unit.len() > buf.len() {
+            return Err("unknown interval unit");
+        }
+        for (dst, b) in buf.iter_mut().zip(unit.bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let lower =
+            core::str::from_utf8(&buf[..unit.len()]).map_err(|_| "unknown interval unit")?;
+        let (m, d, ns) = match lower {
+            "year" | "years" | "y" => (12i64, 0i64, 0i64),
+            "quarter" | "quarters" => (3, 0, 0),
+            "month" | "months" | "mon" => (1, 0, 0),
+            "week" | "weeks" | "w" => (0, 7, 0),
+            "day" | "days" | "d" => (0, 1, 0),
+            "hour" | "hours" | "h" => (0, 0, 3_600_000_000_000i64),
+            "minute" | "minutes" | "min" | "m" => (0, 0, 60_000_000_000),
+            "second" | "seconds" | "sec" | "s" => (0, 0, 1_000_000_000),
+            "millisecond" | "milliseconds" | "ms" => (0, 0, 1_000_000),
+            "microsecond" | "microseconds" | "us" => (0, 0, 1_000),
+            "nanosecond" | "nanoseconds" | "ns" => (0, 0, 1),
+            _ => return Err("unknown interval unit"),
+        };
+        if m != 0 {
+            let add = i128::from(count)
+                .checked_mul(i128::from(m))
+                .ok_or("interval overflow")?;
+            let next = i128::from(self.months) + add;
+            self.months = i32::try_from(next).map_err(|_| "interval overflow")?;
+        } else if d != 0 {
+            let add = i128::from(count)
+                .checked_mul(i128::from(d))
+                .ok_or("interval overflow")?;
+            let next = i128::from(self.days) + add;
+            self.days = i32::try_from(next).map_err(|_| "interval overflow")?;
+        } else {
+            let add = i128::from(count)
+                .checked_mul(i128::from(ns))
+                .ok_or("interval overflow")?;
+            let next = i128::from(self.nanos) + add;
+            self.nanos = i64::try_from(next).map_err(|_| "interval overflow")?;
+        }
+        Ok(())
+    }
+    /// Parses a SQL interval string such as `'5 minutes'`, `'1 day'`, `'1 h'`, or `'0 hours 1 day'`.
+    pub fn parse_str(raw: &str) -> Result<Self, &'static str> {
+        let mut parts = raw.split_whitespace();
+        let mut out = Self::default();
+        let mut any = false;
+        while let Some(num_s) = parts.next() {
+            let Some(unit) = parts.next() else {
+                return Err("malformed interval string (expected '<count> <unit>')");
+            };
+            let count: i64 = num_s
+                .parse()
+                .map_err(|_| "invalid interval numeric value")?;
+            out.add_unit(unit, count)?;
+            any = true;
+        }
+        if !any {
+            return Err("empty interval string");
+        }
+        Ok(out)
+    }
 }
 
 /// Endpoint of a [`WindowFrame`].
@@ -588,6 +835,21 @@ pub enum SetOpKind {
     Except,
 }
 
+/// Specification for streaming `generate_series(start, stop[, step])`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateSeriesSpec {
+    /// Constant start bound (`Int64`, `Float64`, `Date32`, `Timestamp64`, or `Null`).
+    pub start: ScalarValue,
+    /// Constant stop bound (same domain as `start`, or `Null`).
+    pub stop: ScalarValue,
+    /// Optional numeric step (`Int64` or `Float64`).
+    pub step: Option<ScalarValue>,
+    /// Optional calendar/duration step for temporal series (`Date32` / `Timestamp64`).
+    pub step_interval: Option<FrameInterval>,
+    /// Logical output column type.
+    pub output_type: LogicalType,
+}
+
 /// Relational and VM operator node kinds stored inside [`PlanArena`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -607,6 +869,11 @@ pub enum PlanOp {
     Values {
         /// Row expressions referencing [`PlanArena::exprs`].
         rows: Vec<Vec<ExprId>>,
+    },
+    /// Streaming series generator table function (`generate_series(start, stop[, step])`).
+    GenerateSeries {
+        /// Bounds, step, and output type specification.
+        spec: GenerateSeriesSpec,
     },
     /// Row-level filter predicate referencing [`PlanArena::exprs`].
     Filter {
@@ -759,6 +1026,21 @@ pub enum PlanOp {
         /// Name of the referenced CTE.
         name: String,
     },
+    /// Spools a multi-referenced non-recursive CTE (`def`) once and exposes it to matching
+    /// [`PlanOp::SharedCteScan`] consumers inside `body`.
+    WithCte {
+        /// Unique identifier pairing this CTE definition with its [`PlanOp::SharedCteScan`] nodes.
+        cte_id: u32,
+        /// CTE definition plan evaluated once.
+        def: PlanId,
+        /// Body plan containing [`PlanOp::SharedCteScan`] references to `cte_id`.
+        body: PlanId,
+    },
+    /// Scan of a spooled non-recursive CTE defined by an enclosing [`PlanOp::WithCte`].
+    SharedCteScan {
+        /// Identifier of the enclosing [`PlanOp::WithCte`].
+        cte_id: u32,
+    },
     /// Pivot rows into columns (`PIVOT ... ON ... USING ... [GROUP BY ...]`).
     Pivot {
         /// Upstream input relation.
@@ -873,6 +1155,11 @@ macro_rules! dispatch_plan_children {
                 anchor: left,
                 step: right,
                 ..
+            }
+            | Self::WithCte {
+                def: left,
+                body: right,
+                ..
             } => {
                 {
                     let $c = left;
@@ -885,8 +1172,10 @@ macro_rules! dispatch_plan_children {
             }
             Self::Scan { .. }
             | Self::Values { .. }
+            | Self::GenerateSeries { .. }
             | Self::DelimGet { .. }
             | Self::CteRef { .. }
+            | Self::SharedCteScan { .. }
             | Self::Embed { input: None, .. } => {}
         }
     };

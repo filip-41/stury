@@ -7,6 +7,7 @@ use crate::ir::AggOp;
 use crate::model::columnar::{BATCH_SIZE, ColumnData, LogicalType, OwnedBatch, VectorBatch};
 
 use super::super::EngineError;
+use super::super::budget::MemoryReservation;
 use super::state::{GroupAggCol, GroupAggStates, f64_max, f64_min};
 
 static ZERO_GROUP_IDS: [u32; BATCH_SIZE] = [0; BATCH_SIZE];
@@ -14,13 +15,22 @@ static ZERO_GROUP_IDS: [u32; BATCH_SIZE] = [0; BATCH_SIZE];
 /// Worker-local ungrouped aggregate accumulator.
 pub(crate) struct UngroupedState {
     states: GroupAggStates,
+    reservation: MemoryReservation,
 }
 
 impl UngroupedState {
-    pub(crate) fn new(ops: &[AggOp], input_schema: &[LogicalType]) -> Result<Self, EngineError> {
+    pub(crate) fn new(
+        ops: &[AggOp],
+        input_schema: &[LogicalType],
+        mut reservation: MemoryReservation,
+    ) -> Result<Self, EngineError> {
         let mut states = GroupAggStates::new(ops, input_schema)?;
         states.push_empty_group();
-        Ok(Self { states })
+        reservation.set_usage(states.estimated_bytes())?;
+        Ok(Self {
+            states,
+            reservation,
+        })
     }
 
     pub(crate) fn consume_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
@@ -135,6 +145,7 @@ impl UngroupedState {
             }
             agg_col.update_op(op, batch, sel, gids)?;
         }
+        self.reservation.set_usage(self.states.estimated_bytes())?;
         Ok(())
     }
 
@@ -142,6 +153,7 @@ impl UngroupedState {
         for (a, b) in self.states.cols.iter_mut().zip(&other.states.cols) {
             a.merge_slot0(b)?;
         }
+        self.reservation.set_usage(self.states.estimated_bytes())?;
         Ok(())
     }
 

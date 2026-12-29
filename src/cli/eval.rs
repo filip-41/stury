@@ -28,8 +28,8 @@ use stury::ops::schema::{InferOptions, SchemaInferrer};
 use super::args::{CliOptions, QueryLang};
 use super::cancel;
 use super::input::{
-    StrErr, is_table, jopts, make_engine, read_opts_from_cli, scan_table_to_scalar_rows,
-    table_source_from_input,
+    StrErr, is_table, jopts, make_engine, make_query_options, read_opts_from_cli,
+    scan_table_to_scalar_rows, table_source_from_input,
 };
 use super::io::InputSource;
 use super::out::compact_json_scalar;
@@ -456,7 +456,10 @@ pub(crate) fn eval_compiled_with_cancel(
                         .map_err(|e| EvalError::Runtime(e.to_string()))?,
                 )
             };
-            let se = make_engine(o).with_primary(tbl);
+            let se = eng
+                .clone()
+                .with_options(make_query_options(o))
+                .with_primary(tbl);
             let plan = se
                 .compile_sql(sql)
                 .map_err(|e| EvalError::Compile(e.to_string(), None))?;

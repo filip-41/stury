@@ -9,6 +9,8 @@
 
 mod embed;
 mod exec;
+#[doc(hidden)]
+pub mod hive;
 mod jq_wire;
 mod sources;
 mod sq_update;
@@ -320,6 +322,7 @@ impl QueryStreamResult {
 
 /// Capability-driven unified query engine binding named [`TableSource`]s, scalar `$param` values,
 /// and [`EmbedRegistry`] providers.
+#[derive(Clone)]
 pub struct QueryEngine {
     primary: Option<Arc<dyn TableSource>>,
     tables: BTreeMap<String, Arc<dyn TableSource>>,

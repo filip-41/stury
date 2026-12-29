@@ -12,13 +12,18 @@ use super::super::ast::*;
 use super::super::lex::Tok;
 use super::Parser;
 
-fn make_set_op(kind: SetOpKind, all: bool, left: Stmt, right: Stmt) -> Stmt {
+type OrderByAllDir = (bool, Option<bool>);
+type ParsedOrderBy = (Vec<OrderByItem>, Option<OrderByAllDir>);
+
+fn make_set_op(kind: SetOpKind, all: bool, by_name: bool, left: Stmt, right: Stmt) -> Stmt {
     Stmt::SetOp(Box::new(SetOpStmt {
         kind,
         all,
+        by_name,
         left,
         right,
         order_by: Vec::new(),
+        order_by_all: None,
         limit: None,
         offset: 0,
     }))
@@ -118,9 +123,15 @@ impl<'a> Parser<'a> {
             self.step_chain(&mut chain_steps, self.offset())?;
             let kind = [SetOpKind::Union, SetOpKind::Except][ki];
             let all = self.eat_set_all();
+            let by_name = if kind == SetOpKind::Union && self.eat_kw("by") {
+                self.expect_kw("name")?;
+                true
+            } else {
+                false
+            };
             let (right, r_paren) = self.parse_intersect_op()?;
             (last_paren, is_set_op) = (r_paren, true);
-            left = make_set_op(kind, all, left, right);
+            left = make_set_op(kind, all, by_name, left, right);
         }
         if is_set_op && let Stmt::SetOp(so) = &mut left {
             if !last_paren {
@@ -129,8 +140,12 @@ impl<'a> Parser<'a> {
                     cur = &mut r.right;
                 }
                 if let Stmt::Select(sel) = cur {
-                    if !sel.order_by.is_empty() && so.order_by.is_empty() {
+                    if (!sel.order_by.is_empty() || sel.order_by_all.is_some())
+                        && so.order_by.is_empty()
+                        && so.order_by_all.is_none()
+                    {
                         so.order_by = core::mem::take(&mut sel.order_by);
+                        so.order_by_all = sel.order_by_all.take();
                     }
                     if sel.limit.is_some() && so.limit.is_none() {
                         so.limit = sel.limit.take();
@@ -141,7 +156,9 @@ impl<'a> Parser<'a> {
                 }
             }
             if self.is_kw("order") {
-                so.order_by = self.parse_order_by()?;
+                let (items, ord_all) = self.parse_order_by_clause()?;
+                so.order_by = items;
+                so.order_by_all = ord_all;
             }
             let (lim, off) = self.parse_limit_offset()?;
             if lim.is_some() {
@@ -162,7 +179,7 @@ impl<'a> Parser<'a> {
             let all = self.eat_set_all();
             let (right, r_paren) = self.parse_query_term()?;
             last_paren = r_paren;
-            left = make_set_op(SetOpKind::Intersect, all, left, right);
+            left = make_set_op(SetOpKind::Intersect, all, false, left, right);
         }
         Ok((left, last_paren))
     }
@@ -229,10 +246,10 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let qualify = self.parse_opt_expr_kw("qualify", 0)?;
-        let order_by = if self.is_kw("order") {
-            self.parse_order_by()?
+        let (order_by, order_by_all) = if self.is_kw("order") {
+            self.parse_order_by_clause()?
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let (limit, offset) = self.parse_limit_offset()?;
         Ok(Stmt::Select(Box::new(SelectStmt {
@@ -245,6 +262,7 @@ impl<'a> Parser<'a> {
             windows,
             qualify,
             order_by,
+            order_by_all,
             limit,
             offset,
         })))
@@ -279,7 +297,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_wildcard_modifiers(&mut self, table: Option<String>) -> Result<SelectItem, SqlError> {
-        let (mut exclude, mut replace) = (Vec::new(), Vec::new());
+        let (mut exclude, mut replace, mut rename) = (Vec::new(), Vec::new(), Vec::new());
         loop {
             if self.eat_kw("exclude") {
                 if self.cur().kind == Tok::LParen {
@@ -293,6 +311,14 @@ impl<'a> Parser<'a> {
                     p.expect_kw("as")?;
                     Ok((e, p.parse_ident()?.0))
                 })?);
+            } else if self.eat_kw("rename") {
+                rename.extend(self.parse_paren_list(|p| {
+                    let off = p.offset();
+                    let (old, _) = p.parse_ident()?;
+                    p.expect_kw("as")?;
+                    let (new_name, _) = p.parse_ident()?;
+                    Ok((old, new_name, off))
+                })?);
             } else {
                 break;
             }
@@ -301,6 +327,7 @@ impl<'a> Parser<'a> {
             table,
             exclude,
             replace,
+            rename,
         })
     }
 
@@ -329,34 +356,57 @@ impl<'a> Parser<'a> {
         })?))
     }
 
-    pub(super) fn parse_order_by(&mut self) -> Result<Vec<OrderByItem>, SqlError> {
+    fn parse_order_dir(&mut self) -> Result<(bool, Option<bool>), SqlError> {
+        let descending = if self.eat_kw("desc") {
+            true
+        } else {
+            let _ = self.eat_kw("asc");
+            false
+        };
+        let nulls_first = if self.eat_kw("nulls") {
+            if self.eat_kw("first") {
+                Some(true)
+            } else if self.eat_kw("last") {
+                Some(false)
+            } else {
+                return Err(self.err_here("expected FIRST or LAST after NULLS"));
+            }
+        } else {
+            None
+        };
+        Ok((descending, nulls_first))
+    }
+
+    pub(super) fn parse_order_by_clause(&mut self) -> Result<ParsedOrderBy, SqlError> {
         self.expect_kw("order")?;
         self.expect_kw("by")?;
-        self.parse_comma_list(|p| {
+        if self.eat_kw("all") {
+            let dir = self.parse_order_dir()?;
+            if self.cur().kind == Tok::Comma {
+                return Err(
+                    self.err_here("ORDER BY ALL cannot be combined with other ORDER BY items")
+                );
+            }
+            return Ok((Vec::new(), Some(dir)));
+        }
+        let items = self.parse_comma_list(|p| {
             let expr = p.parse_expr(0)?;
-            let descending = if p.eat_kw("desc") {
-                true
-            } else {
-                let _ = p.eat_kw("asc");
-                false
-            };
-            let nulls_first = if p.eat_kw("nulls") {
-                if p.eat_kw("first") {
-                    Some(true)
-                } else if p.eat_kw("last") {
-                    Some(false)
-                } else {
-                    return Err(p.err_here("expected FIRST or LAST after NULLS"));
-                }
-            } else {
-                None
-            };
+            let (descending, nulls_first) = p.parse_order_dir()?;
             Ok(OrderByItem {
                 expr,
                 descending,
                 nulls_first,
             })
-        })
+        })?;
+        Ok((items, None))
+    }
+
+    pub(super) fn parse_order_by(&mut self) -> Result<Vec<OrderByItem>, SqlError> {
+        let (items, ord_all) = self.parse_order_by_clause()?;
+        if ord_all.is_some() {
+            return Err(self.err_here("ORDER BY ALL is not supported in this clause"));
+        }
+        Ok(items)
     }
 
     fn parse_nonneg_usize(&mut self, kw: &str) -> Result<usize, SqlError> {
@@ -404,27 +454,55 @@ impl<'a> Parser<'a> {
                 cross: true,
                 on: None,
                 using: Vec::new(),
+                asof_tolerance: None,
                 offset,
             };
         }
         Ok(left)
     }
 
-    fn parse_join_kind(&mut self) -> Option<(JoinKind, bool)> {
-        let idx = self.eat_any_kw(&["cross", "inner", "semi", "anti", "left", "right", "full"])?;
+    fn parse_join_kind(&mut self) -> Result<Option<(JoinKind, bool)>, SqlError> {
+        if self.eat_kw("asof") {
+            if self.is_kw("right") || self.is_kw("full") {
+                return Err(self.err_here("ASOF JOIN only supports INNER and LEFT variants"));
+            }
+            if self.eat_kw("left") {
+                let _ = self.eat_kw("outer");
+                return Ok(Some((JoinKind::AsofLeft, false)));
+            }
+            let _ = self.eat_kw("inner");
+            return Ok(Some((JoinKind::AsofInner, false)));
+        }
+        let Some(idx) =
+            self.eat_any_kw(&["cross", "inner", "semi", "anti", "left", "right", "full"])
+        else {
+            return Ok(None);
+        };
+        if idx == 1 && self.eat_kw("asof") {
+            return Ok(Some((JoinKind::AsofInner, false)));
+        }
         if idx == 4 {
             let k = if self.eat_kw("semi") {
                 JoinKind::Semi
             } else if self.eat_kw("anti") {
                 JoinKind::Anti
+            } else if self.eat_kw("asof") {
+                JoinKind::AsofLeft
             } else {
                 let _ = self.eat_kw("outer");
-                JoinKind::Left
+                if self.eat_kw("asof") {
+                    JoinKind::AsofLeft
+                } else {
+                    JoinKind::Left
+                }
             };
-            return Some((k, false));
+            return Ok(Some((k, false)));
         }
         if idx >= 5 {
             let _ = self.eat_kw("outer");
+            if self.is_kw("asof") {
+                return Err(self.err_here("ASOF JOIN only supports INNER and LEFT variants"));
+            }
         }
         let kinds = [
             (JoinKind::Inner, true),
@@ -435,7 +513,7 @@ impl<'a> Parser<'a> {
             (JoinKind::Right, false),
             (JoinKind::Full, false),
         ];
-        Some(kinds[idx])
+        Ok(Some(kinds[idx]))
     }
 
     fn parse_join_chain(&mut self) -> Result<TableRef, SqlError> {
@@ -446,7 +524,7 @@ impl<'a> Parser<'a> {
             let natural = self.eat_kw("natural");
             let (kind, cross) = if self.eat_kw("join") {
                 (JoinKind::Inner, false)
-            } else if let Some(pair) = self.parse_join_kind() {
+            } else if let Some(pair) = self.parse_join_kind()? {
                 self.expect_kw("join")?;
                 pair
             } else if natural {
@@ -462,6 +540,13 @@ impl<'a> Parser<'a> {
             } else {
                 Vec::new()
             };
+            let asof_tolerance = if matches!(kind, JoinKind::AsofInner | JoinKind::AsofLeft)
+                && self.eat_kw("tolerance")
+            {
+                Some(self.parse_expr(0)?)
+            } else {
+                None
+            };
             left = TableRef::Join {
                 left: Box::new(left),
                 right: Box::new(right),
@@ -470,6 +555,7 @@ impl<'a> Parser<'a> {
                 cross,
                 on,
                 using,
+                asof_tolerance,
                 offset,
             };
         }
@@ -487,6 +573,10 @@ impl<'a> Parser<'a> {
                     p.pos += 2;
                 }
                 (TableFactor::Unnest(expr, with_ordinality), true)
+            } else if p.is_kw("generate_series") && p.peek(1).kind == Tok::LParen {
+                p.pos += 1;
+                let args = p.parse_expr_parens_list()?;
+                (TableFactor::GenerateSeries(args), true)
             } else if let Tok::Embed { lang, body, target } = &p.cur().kind {
                 let (lang, body, target_raw) = (lang.clone(), body.clone(), target.clone());
                 p.pos += 1;
@@ -521,20 +611,20 @@ impl<'a> Parser<'a> {
                 (f, true)
             } else if lateral {
                 return Err(p.err_here("expected subquery or UNNEST after LATERAL"));
-            } else if let Some(name) = match &p.cur().kind {
-                Tok::Str(s) => Some(s.clone()),
-                Tok::Param(param) => Some(format!("${param}")),
+            } else if let Some((name, is_str_lit)) = match &p.cur().kind {
+                Tok::Str(s) => Some((s.clone(), true)),
+                Tok::Param(param) => Some((format!("${param}"), false)),
                 _ => None,
             } {
                 p.pos += 1;
-                (TableFactor::Table(name, Vec::new()), false)
+                (TableFactor::Table(name, Vec::new(), is_str_lit), false)
             } else {
                 let (name, _) = p.parse_ident()?;
                 let mut path = Vec::new();
                 while p.eat(Tok::Dot) {
                     path.push(p.parse_ident()?.0);
                 }
-                (TableFactor::Table(name, path), false)
+                (TableFactor::Table(name, path, false), false)
             };
             let (alias, col_aliases) = if allows_cols {
                 p.parse_optional_table_alias()?

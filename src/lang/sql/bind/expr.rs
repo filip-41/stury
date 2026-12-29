@@ -15,16 +15,16 @@ use super::super::ast::*;
 use super::{AliasedExpr, Binder, BoundCol, Scope, fmt_qual, sem};
 
 const SQL_FUNC_NAMES: &str = "\
-abs acos approx_count_distinct approx_quantile approx_quantile_rel asin atan atan2 avg \
-base64 base64_decode base64_encode base64url_decode base64url_encode btrim byte_length \
+abs acos any_value approx_count_distinct approx_quantile approx_quantile_rel arg_max arg_min array_agg asin atan atan2 avg \
+base64 base64_decode base64_encode base64url_decode base64url_encode bit_and bit_or bit_xor bool_and bool_or btrim byte_length \
 cbrt ceil ceiling char_length character_length coalesce concat concat_ws contains cos cosh count cume_dist \
 date date_add date_diff date_part date_trunc datediff dense_rank ends_with erf erfc exp exp2 extract \
 first_value floor fnv1a64 from_base64 from_hex greatest grouping hex html_escape hypot \
-ifnull ilike instr isinf isinfinite isnan j0 j1 jn lag last_value lcase lead least left length lgamma like ln log log10 log2 lower lpad ltrim \
-make_date make_timestamp max md5 min mod nth_value nullif nvl octet_length \
-parse_date parse_timestamp percent_rank pi pow power prefix rank repeat replace reverse right round row_number rpad rtrim \
-sha256 sign similar_to sin sinh split_part sqrt starts_with str_split strftime string_split strlen strpos strptime substr substring suffix sum \
-tan tanh timestamp to_base64 to_hex to_timestamp trim trunc truncate typeof ucase unhex upper url_decode url_encode y0 y1 yn";
+ifnull ilike instr isinf isinfinite isnan j0 j1 jn lag last_value lcase lead least left length lgamma like list ln log log10 log2 lower lpad ltrim \
+make_date make_timestamp max md5 median min mod nth_value nullif nvl octet_length \
+parse_date parse_timestamp percent_rank pi pow power prefix quantile_cont quantile_disc rank regexp_extract regexp_matches regexp_replace regexp_split_to_array repeat replace reverse right round row_number rpad rtrim \
+sha256 sign similar_to sin sinh split_part sqrt starts_with stddev stddev_pop stddev_samp str_split strftime string_agg string_split strlen strpos strptime substr substring suffix sum \
+tan tanh time_bucket timestamp to_base64 to_hex to_timestamp trim trunc truncate typeof ucase unhex upper url_decode url_encode var_pop var_samp variance y0 y1 yn";
 
 fn scalar_type(v: &ScalarValue) -> LogicalType {
     match v {
@@ -553,7 +553,7 @@ pub(super) fn materialize_col(
 pub(super) fn expand_select_items(
     items: &[SelectItem],
     scope: &Scope,
-) -> Vec<(SqlExpr, Option<String>)> {
+) -> Result<Vec<(SqlExpr, Option<String>)>, SqlError> {
     let mut out = Vec::new();
     for item in items {
         match item {
@@ -562,7 +562,10 @@ pub(super) fn expand_select_items(
                 table,
                 exclude,
                 replace,
+                rename,
             } => {
+                // 1. EXCLUDE -> 2. REPLACE
+                let mut kept: Vec<(SqlExpr, String)> = Vec::new();
                 for c in &scope.cols {
                     if table.as_deref().is_some_and(|t| !c.matches_table(t))
                         || exclude.iter().any(|ex| ex.eq_ignore_ascii_case(&c.name))
@@ -573,7 +576,7 @@ pub(super) fn expand_select_items(
                         .iter()
                         .find(|(_, rn)| rn.eq_ignore_ascii_case(&c.name))
                     {
-                        out.push((re.clone(), Some(rn.clone())));
+                        kept.push((re.clone(), rn.clone()));
                     } else {
                         let kind = match &c.table {
                             Some(t) => ExprKind::CompoundIdent(vec![
@@ -582,13 +585,79 @@ pub(super) fn expand_select_items(
                             ]),
                             None => ExprKind::Ident(c.name.clone(), true),
                         };
-                        out.push((SqlExpr { kind, offset: 0 }, Some(c.name.clone())));
+                        kept.push((SqlExpr { kind, offset: 0 }, c.name.clone()));
                     }
+                }
+                // 3. RENAME (resolve against original kept names first so swaps & chains work;
+                // only check post-rename collisions involving at least one renamed column).
+                if !rename.is_empty() {
+                    let mut seen_old: Vec<&str> = Vec::with_capacity(rename.len());
+                    let mut resolved: Vec<(usize, &str, usize)> = Vec::with_capacity(rename.len());
+                    for (old, new_name, off) in rename {
+                        if seen_old.iter().any(|s| s.eq_ignore_ascii_case(old)) {
+                            return Err(sem(
+                                *off,
+                                format!("duplicate column '{old}' in SELECT * RENAME"),
+                            ));
+                        }
+                        seen_old.push(old.as_str());
+                        if exclude.iter().any(|ex| ex.eq_ignore_ascii_case(old)) {
+                            return Err(sem(
+                                *off,
+                                format!("cannot RENAME excluded column '{old}'"),
+                            ));
+                        }
+                        let mut matches = kept
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, n))| n.eq_ignore_ascii_case(old))
+                            .map(|(idx, _)| idx);
+                        let Some(idx) = matches.next() else {
+                            return Err(sem(
+                                *off,
+                                format!("column '{old}' in SELECT * RENAME not found"),
+                            ));
+                        };
+                        if matches.next().is_some() {
+                            return Err(sem(
+                                *off,
+                                format!("ambiguous column '{old}' in SELECT * RENAME"),
+                            ));
+                        }
+                        resolved.push((idx, new_name.as_str(), *off));
+                    }
+                    let mut is_renamed = vec![false; kept.len()];
+                    for &(idx, new_name, _) in &resolved {
+                        kept[idx].1 = String::from(new_name);
+                        is_renamed[idx] = true;
+                    }
+                    for i in 0..kept.len() {
+                        for j in (i + 1)..kept.len() {
+                            if (is_renamed[i] || is_renamed[j])
+                                && kept[i].1.eq_ignore_ascii_case(&kept[j].1)
+                            {
+                                let err_off = resolved
+                                    .iter()
+                                    .find(|&&(idx, _, _)| idx == i || idx == j)
+                                    .map_or(rename[0].2, |&(_, _, off)| off);
+                                return Err(sem(
+                                    err_off,
+                                    format!(
+                                        "duplicate output column name '{}' after SELECT * RENAME",
+                                        kept[j].1
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                for (expr, name) in kept {
+                    out.push((expr, Some(name)));
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn ident_expr(name: &str, offset: usize) -> SqlExpr {

@@ -183,7 +183,11 @@ fn child_demand(
             for gs in &spec.grouping_sets {
                 cn.extend(gs.iter().copied());
             }
-            cn.extend(spec.aggs.iter().filter_map(|&a| agg_op_col(a)));
+            for &a in &spec.aggs {
+                visit_agg_op_cols(a, |c| {
+                    cn.insert(c);
+                });
+            }
             ChildDemand::Unary(Some(cn))
         }
         PlanOp::Pivot {
@@ -194,7 +198,11 @@ fn child_demand(
         } => {
             let mut cn: BTreeSet<usize> = group_by.iter().copied().collect();
             cn.insert(*on_col);
-            cn.extend(aggs.iter().filter_map(|(op, _)| agg_op_col(*op)));
+            for (op, _) in aggs {
+                visit_agg_op_cols(*op, |c| {
+                    cn.insert(c);
+                });
+            }
             ChildDemand::Unary(Some(cn))
         }
         PlanOp::Distinct { on_cols, .. } if narrow_distinct && !on_cols.is_empty() => {
@@ -207,6 +215,32 @@ fn child_demand(
             let ll = plan.node(*left).map_or(0, |n| n.output_schema.len());
             let mut ln: BTreeSet<usize> = spec.left_keys.iter().copied().collect();
             let mut rn: BTreeSet<usize> = spec.right_keys.iter().copied().collect();
+            if let Some(asof) = spec.asof {
+                ln.insert(asof.left_col);
+                rn.insert(asof.right_col);
+            }
+            if let Some(range) = spec.range {
+                match range {
+                    crate::ir::RangeJoinSpec::Between {
+                        left_col,
+                        right_lo,
+                        right_hi,
+                        ..
+                    } => {
+                        ln.insert(left_col);
+                        rn.insert(right_lo);
+                        rn.insert(right_hi);
+                    }
+                    crate::ir::RangeJoinSpec::Inequality {
+                        left_col,
+                        right_col,
+                        ..
+                    } => {
+                        ln.insert(left_col);
+                        rn.insert(right_col);
+                    }
+                }
+            }
             let mut add = |c: usize, allow_right: bool| {
                 if c < ll {
                     ln.insert(c);
@@ -255,7 +289,10 @@ fn lower_static_pivots(
     };
 
     let ni = lower_static_pivots(plan, input, limit)?;
-    if dynamic || in_values.is_empty() || in_values.len() > limit {
+    let has_unsupported_static_agg = aggs
+        .iter()
+        .any(|(op, _)| !matches!(op, AggOp::CountStar) && agg_op_col(*op).is_none());
+    if dynamic || in_values.is_empty() || in_values.len() > limit || has_unsupported_static_agg {
         let piv_node = crate::ir::PlanNode {
             dialect,
             op: PlanOp::Pivot {
@@ -311,20 +348,23 @@ fn lower_static_pivots(
                 ex.binary(BinaryOp::Eq, on_id, lit)
             };
             let idx = proj_exprs.len();
-            let (src_e, src_ty, mapped_op) = match agg_op_col(*op) {
-                Some(c) => (
-                    ex.col(ColId(c as u32)),
-                    in_n.output_schema
-                        .get(c)
-                        .cloned()
-                        .unwrap_or(LogicalType::Float64),
-                    replace_agg_col(*op, idx),
-                ),
-                None => (
+            let (src_e, src_ty, mapped_op) = match *op {
+                AggOp::CountStar => (
                     ex.lit_expr(ScalarValue::Int64(1)),
                     LogicalType::Int64,
                     AggOp::Count(idx),
                 ),
+                other => {
+                    let c = agg_op_col(other).expect("multi-column aggs bypassed above");
+                    (
+                        ex.col(ColId(c as u32)),
+                        in_n.output_schema
+                            .get(c)
+                            .cloned()
+                            .unwrap_or(LogicalType::Float64),
+                        replace_agg_col(other, idx),
+                    )
+                }
             };
             proj_exprs.push(ex.case_expr(&[(cond, src_e)], None));
             proj_schema.push(src_ty);
@@ -1097,7 +1137,12 @@ fn push_join_conjuncts(
         } else if cols.iter().all(|&col| col < l_len)
             && matches!(
                 spec.kind,
-                JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+                JoinKind::Inner
+                    | JoinKind::Left
+                    | JoinKind::AsofInner
+                    | JoinKind::AsofLeft
+                    | JoinKind::Semi
+                    | JoinKind::Anti
             )
         {
             lc.push(c);
@@ -1586,7 +1631,11 @@ fn estimate_cardinality(plan: &PlanArena, id: PlanId, cfg: &OptimizerConfig) -> 
             match spec.kind {
                 JoinKind::Inner => (l.max(r) * 0.5).max(1.0),
                 JoinKind::Semi | JoinKind::Anti => (l * 0.5).max(1.0),
-                JoinKind::Left | JoinKind::Mark | JoinKind::Single => l,
+                JoinKind::Left
+                | JoinKind::AsofInner
+                | JoinKind::AsofLeft
+                | JoinKind::Mark
+                | JoinKind::Single => l,
                 JoinKind::Right => r,
                 JoinKind::Full => l + r,
                 _ => l.max(r),
@@ -1649,6 +1698,8 @@ fn is_eligible_inner_join(plan: &PlanArena, id: PlanId, root_dialect: EvalDialec
                 PlanOp::HashJoin { spec, .. }
                     if spec.kind == JoinKind::Inner
                         && !spec.has_residual()
+                        && spec.asof.is_none()
+                        && spec.range.is_none()
                         && !spec.left_keys.is_empty()
             )
     })
@@ -2356,11 +2407,81 @@ fn reorder_joins_dphyp(
 
 fn prune_unused_scan_columns(plan: &mut PlanArena, root: PlanId, stats: &mut OptStats) -> PlanId {
     let mut live: BTreeMap<PlanId, BTreeSet<usize>> = BTreeMap::new();
+    let mut cte_live: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+    let mut cte_remaps: BTreeMap<u32, CtePruneInfo> = BTreeMap::new();
     let all: BTreeSet<usize> = (0..plan.node(root).map_or(0, |n| n.output_schema.len())).collect();
-    mark_live(plan, root, &all, &mut live);
-    let mut remaps: BTreeMap<PlanId, Option<Vec<usize>>> = BTreeMap::new();
-    apply_pruning(plan, root, &live, &mut remaps, stats);
+    let has_subquery = plan.nodes().iter().any(|n| {
+        n.op.try_visit_exprs(plan.exprs(), &mut |a, e, _| {
+            let mut hit = false;
+            a.visit_expr(e, &mut |_, en| {
+                if matches!(en, ExprNode::Subquery(_)) {
+                    hit = true;
+                }
+            });
+            if hit { Err(()) } else { Ok(()) }
+        })
+        .is_err()
+    });
+    mark_live(plan, root, &all, has_subquery, &mut live, &mut cte_live);
+    let mut remaps: BTreeMap<PlanId, Option<Vec<Option<usize>>>> = BTreeMap::new();
+    apply_pruning(plan, root, &live, &mut remaps, &mut cte_remaps, stats);
     root
+}
+
+fn visit_agg_op_cols(op: AggOp, mut f: impl FnMut(usize)) {
+    match op {
+        AggOp::Count(c)
+        | AggOp::CountDistinct(c)
+        | AggOp::Sum(c)
+        | AggOp::SumDistinct(c)
+        | AggOp::Min(c)
+        | AggOp::Max(c)
+        | AggOp::Avg(c)
+        | AggOp::AvgDistinct(c)
+        | AggOp::ApproxCountDistinct(c)
+        | AggOp::ApproxQuantile { col: c, .. }
+        | AggOp::ApproxQuantileRel { col: c, .. }
+        | AggOp::AnyValue(c)
+        | AggOp::BoolAnd(c)
+        | AggOp::BoolOr(c)
+        | AggOp::BitAnd(c)
+        | AggOp::BitOr(c)
+        | AggOp::BitXor(c)
+        | AggOp::StddevSamp(c)
+        | AggOp::StddevPop(c)
+        | AggOp::VarSamp(c)
+        | AggOp::VarPop(c)
+        | AggOp::Median(c)
+        | AggOp::QuantileCont { col: c, .. }
+        | AggOp::QuantileDisc { col: c, .. } => f(c),
+        AggOp::StringAgg { col, sep } => {
+            f(col);
+            f(sep);
+        }
+        AggOp::ArrayAgg { col, filter_col } => {
+            f(col);
+            if let Some(fc) = filter_col {
+                f(fc);
+            }
+        }
+        AggOp::ArgMin {
+            val,
+            ord,
+            filter_col,
+        }
+        | AggOp::ArgMax {
+            val,
+            ord,
+            filter_col,
+        } => {
+            f(val);
+            f(ord);
+            if let Some(fc) = filter_col {
+                f(fc);
+            }
+        }
+        AggOp::CountStar | AggOp::Grouping(_) | AggOp::GroupingOrdered { .. } => {}
+    }
 }
 
 fn agg_op_col(op: AggOp) -> Option<usize> {
@@ -2375,8 +2496,27 @@ fn agg_op_col(op: AggOp) -> Option<usize> {
         | AggOp::AvgDistinct(c)
         | AggOp::ApproxCountDistinct(c)
         | AggOp::ApproxQuantile { col: c, .. }
-        | AggOp::ApproxQuantileRel { col: c, .. } => Some(c),
-        AggOp::CountStar | AggOp::Grouping(_) | AggOp::GroupingOrdered { .. } => None,
+        | AggOp::ApproxQuantileRel { col: c, .. }
+        | AggOp::AnyValue(c)
+        | AggOp::BoolAnd(c)
+        | AggOp::BoolOr(c)
+        | AggOp::BitAnd(c)
+        | AggOp::BitOr(c)
+        | AggOp::BitXor(c)
+        | AggOp::StddevSamp(c)
+        | AggOp::StddevPop(c)
+        | AggOp::VarSamp(c)
+        | AggOp::VarPop(c)
+        | AggOp::Median(c)
+        | AggOp::QuantileCont { col: c, .. }
+        | AggOp::QuantileDisc { col: c, .. } => Some(c),
+        AggOp::StringAgg { .. }
+        | AggOp::ArrayAgg { .. }
+        | AggOp::ArgMin { .. }
+        | AggOp::ArgMax { .. }
+        | AggOp::CountStar
+        | AggOp::Grouping(_)
+        | AggOp::GroupingOrdered { .. } => None,
     }
 }
 
@@ -2393,22 +2533,75 @@ fn replace_agg_col(op: AggOp, c: usize) -> AggOp {
         AggOp::ApproxCountDistinct(_) => AggOp::ApproxCountDistinct(c),
         AggOp::ApproxQuantile { q, .. } => AggOp::ApproxQuantile { col: c, q },
         AggOp::ApproxQuantileRel { q, alpha, .. } => AggOp::ApproxQuantileRel { col: c, q, alpha },
+        AggOp::AnyValue(_) => AggOp::AnyValue(c),
+        AggOp::BoolAnd(_) => AggOp::BoolAnd(c),
+        AggOp::BoolOr(_) => AggOp::BoolOr(c),
+        AggOp::BitAnd(_) => AggOp::BitAnd(c),
+        AggOp::BitOr(_) => AggOp::BitOr(c),
+        AggOp::BitXor(_) => AggOp::BitXor(c),
+        AggOp::StddevSamp(_) => AggOp::StddevSamp(c),
+        AggOp::StddevPop(_) => AggOp::StddevPop(c),
+        AggOp::VarSamp(_) => AggOp::VarSamp(c),
+        AggOp::VarPop(_) => AggOp::VarPop(c),
+        AggOp::Median(_) => AggOp::Median(c),
+        AggOp::QuantileCont { q, .. } => AggOp::QuantileCont { col: c, q },
+        AggOp::QuantileDisc { q, .. } => AggOp::QuantileDisc { col: c, q },
         other => other,
     }
 }
 
-fn remap_agg_op(op: AggOp, map: &[usize]) -> AggOp {
-    agg_op_col(op).map_or(op, |c| replace_agg_col(op, map[c]))
+#[inline]
+fn remap_col(map: &[Option<usize>], c: usize) -> usize {
+    map.get(c).copied().flatten().unwrap_or(0)
 }
 
-fn remap_agg_spec(spec: &mut AggregateSpec, map: &[usize]) {
-    spec.group_by.iter_mut().for_each(|g| *g = map[*g]);
+fn remap_agg_op(op: AggOp, mut f: impl FnMut(usize) -> usize) -> AggOp {
+    match op {
+        AggOp::StringAgg { col, sep } => AggOp::StringAgg {
+            col: f(col),
+            sep: f(sep),
+        },
+        AggOp::ArrayAgg { col, filter_col } => AggOp::ArrayAgg {
+            col: f(col),
+            filter_col: filter_col.map(&mut f),
+        },
+        AggOp::ArgMin {
+            val,
+            ord,
+            filter_col,
+        } => AggOp::ArgMin {
+            val: f(val),
+            ord: f(ord),
+            filter_col: filter_col.map(&mut f),
+        },
+        AggOp::ArgMax {
+            val,
+            ord,
+            filter_col,
+        } => AggOp::ArgMax {
+            val: f(val),
+            ord: f(ord),
+            filter_col: filter_col.map(&mut f),
+        },
+        other => agg_op_col(other).map_or(other, |c| replace_agg_col(other, f(c))),
+    }
+}
+
+fn remap_agg_spec(spec: &mut AggregateSpec, mut f: impl FnMut(usize) -> usize) {
+    spec.group_by.iter_mut().for_each(|g| *g = f(*g));
     for gs in &mut spec.grouping_sets {
-        gs.iter_mut().for_each(|g| *g = map[*g]);
+        gs.iter_mut().for_each(|g| *g = f(*g));
     }
     spec.aggs
         .iter_mut()
-        .for_each(|a| *a = remap_agg_op(*a, map));
+        .for_each(|a| *a = remap_agg_op(*a, &mut f));
+}
+
+#[derive(Clone)]
+struct CtePruneInfo {
+    map: Option<Vec<Option<usize>>>,
+    def_schema: Vec<LogicalType>,
+    def_names: Vec<String>,
 }
 
 fn copy_input_meta(plan: &mut PlanArena, id: PlanId, input: PlanId, new_op: Option<PlanOp>) {
@@ -2426,9 +2619,10 @@ fn apply_pruning(
     plan: &mut PlanArena,
     id: PlanId,
     live: &BTreeMap<PlanId, BTreeSet<usize>>,
-    remaps: &mut BTreeMap<PlanId, Option<Vec<usize>>>,
+    remaps: &mut BTreeMap<PlanId, Option<Vec<Option<usize>>>>,
+    cte_remaps: &mut BTreeMap<u32, CtePruneInfo>,
     stats: &mut OptStats,
-) -> Option<Vec<usize>> {
+) -> Option<Vec<Option<usize>>> {
     if let Some(existing) = remaps.get(&id) {
         return existing.clone();
     }
@@ -2444,13 +2638,13 @@ fn apply_pruning(
             need.extend(pushed_predicates.iter().map(|sp| sp.col));
             if need.len() < node.output_schema.len() {
                 let kept: Vec<usize> = need.into_iter().collect();
-                let mut map = alloc::vec![0usize; node.output_schema.len()];
+                let mut map = alloc::vec![None; node.output_schema.len()];
                 for (new_i, &old_i) in kept.iter().enumerate() {
-                    map[old_i] = new_i;
+                    map[old_i] = Some(new_i);
                 }
                 pushed_predicates
                     .iter_mut()
-                    .for_each(|sp| sp.col = map[sp.col]);
+                    .for_each(|sp| sp.col = remap_col(&map, sp.col));
                 let new_schema = kept
                     .iter()
                     .map(|&c| node.output_schema[c].clone())
@@ -2479,20 +2673,22 @@ fn apply_pruning(
         | PlanOp::Sort { input, .. }
         | PlanOp::TopK { input, .. }
         | PlanOp::Limit { input, .. } => {
-            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
+            if let Some(map) = apply_pruning(plan, input, live, remaps, cte_remaps, stats) {
                 let new_op = match node.op {
                     PlanOp::Filter { predicate, .. } => Some(PlanOp::Filter {
                         input,
-                        predicate: plan.exprs_mut().remap_cols(predicate, |c| map[c]),
+                        predicate: plan
+                            .exprs_mut()
+                            .remap_cols(predicate, |c| remap_col(&map, c)),
                     }),
                     PlanOp::Sort { mut keys, .. } => {
-                        keys.iter_mut().for_each(|k| k.col = map[k.col]);
+                        keys.iter_mut().for_each(|k| k.col = remap_col(&map, k.col));
                         Some(PlanOp::Sort { input, keys })
                     }
                     PlanOp::TopK {
                         mut keys, limit, ..
                     } => {
-                        keys.iter_mut().for_each(|k| k.col = map[k.col]);
+                        keys.iter_mut().for_each(|k| k.col = remap_col(&map, k.col));
                         Some(PlanOp::TopK { input, keys, limit })
                     }
                     PlanOp::Limit { .. } => None,
@@ -2511,7 +2707,7 @@ fn apply_pruning(
             }
         }
         PlanOp::Project { input, exprs } => {
-            let map = apply_pruning(plan, input, live, remaps, stats);
+            let map = apply_pruning(plan, input, live, remaps, cte_remaps, stats);
             let live_set = live.get(&id);
             let has_dead_slots =
                 live_set.is_some_and(|s| (0..exprs.len()).any(|i| !s.contains(&i)));
@@ -2522,7 +2718,7 @@ fn apply_pruning(
                     .map(|(i, e)| {
                         if live_set.is_none_or(|s| s.contains(&i)) {
                             if let Some(ref m) = map {
-                                plan.exprs_mut().remap_cols(e, |c| m[c])
+                                plan.exprs_mut().remap_cols(e, |c| remap_col(m, c))
                             } else {
                                 e
                             }
@@ -2545,8 +2741,8 @@ fn apply_pruning(
             None
         }
         PlanOp::HashAggregate { input, mut spec } => {
-            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
-                remap_agg_spec(&mut spec, &map);
+            if let Some(map) = apply_pruning(plan, input, live, remaps, cte_remaps, stats) {
+                remap_agg_spec(&mut spec, |c| remap_col(&map, c));
                 if let Some(n) = plan.node_mut(id) {
                     n.op = PlanOp::HashAggregate { input, spec };
                 }
@@ -2561,11 +2757,11 @@ fn apply_pruning(
             mut aggs,
             dynamic,
         } => {
-            if let Some(map) = apply_pruning(plan, input, live, remaps, stats) {
-                on_col = map[on_col];
-                group_by.iter_mut().for_each(|g| *g = map[*g]);
+            if let Some(map) = apply_pruning(plan, input, live, remaps, cte_remaps, stats) {
+                on_col = remap_col(&map, on_col);
+                group_by.iter_mut().for_each(|g| *g = remap_col(&map, *g));
                 aggs.iter_mut()
-                    .for_each(|(op, _)| *op = remap_agg_op(*op, &map));
+                    .for_each(|(op, _)| *op = remap_agg_op(*op, |c| remap_col(&map, c)));
                 if let Some(n) = plan.node_mut(id) {
                     n.op = PlanOp::Pivot {
                         input,
@@ -2586,8 +2782,8 @@ fn apply_pruning(
         } => {
             let old_ll = plan.node(left).map_or(0, |n| n.output_schema.len());
             let old_rl = plan.node(right).map_or(0, |n| n.output_schema.len());
-            let lmap = apply_pruning(plan, left, live, remaps, stats);
-            let rmap = apply_pruning(plan, right, live, remaps, stats);
+            let lmap = apply_pruning(plan, left, live, remaps, cte_remaps, stats);
+            let rmap = apply_pruning(plan, right, live, remaps, cte_remaps, stats);
             let ln = plan.node(left).cloned().unwrap();
             let rn = plan.node(right).cloned().unwrap();
             let new_ll = ln.output_schema.len();
@@ -2599,17 +2795,22 @@ fn apply_pruning(
                 let mut r_live = alloc::vec![false; new_rl];
                 for &c in needed {
                     if c < old_ll {
-                        let nc = lmap.as_ref().map_or(c, |m| m[c]);
-                        if nc < new_ll {
+                        if let Some(nc) = lmap
+                            .as_ref()
+                            .map_or(Some(c), |m| m.get(c).copied().flatten())
+                            && nc < new_ll
+                        {
                             l_live[nc] = true;
                         }
                     } else if emits_right {
                         let rc = c - old_ll;
-                        if rc < old_rl {
-                            let nrc = rmap.as_ref().map_or(rc, |m| m[rc]);
-                            if nrc < new_rl {
-                                r_live[nrc] = true;
-                            }
+                        if rc < old_rl
+                            && let Some(nrc) = rmap
+                                .as_ref()
+                                .map_or(Some(rc), |m| m.get(rc).copied().flatten())
+                            && nrc < new_rl
+                        {
+                            r_live[nrc] = true;
                         }
                     }
                 }
@@ -2640,18 +2841,49 @@ fn apply_pruning(
                 None
             } else {
                 if let Some(ref lm) = lmap {
-                    spec.left_keys.iter_mut().for_each(|k| *k = lm[*k]);
+                    spec.left_keys
+                        .iter_mut()
+                        .for_each(|k| *k = remap_col(lm, *k));
+                    if let Some(ref mut asof) = spec.asof {
+                        asof.left_col = remap_col(lm, asof.left_col);
+                    }
+                    if let Some(ref mut range) = spec.range {
+                        match range {
+                            crate::ir::RangeJoinSpec::Between { left_col, .. }
+                            | crate::ir::RangeJoinSpec::Inequality { left_col, .. } => {
+                                *left_col = remap_col(lm, *left_col);
+                            }
+                        }
+                    }
                 }
                 if let Some(ref rm) = rmap {
-                    spec.right_keys.iter_mut().for_each(|k| *k = rm[*k]);
+                    spec.right_keys
+                        .iter_mut()
+                        .for_each(|k| *k = remap_col(rm, *k));
+                    if let Some(ref mut asof) = spec.asof {
+                        asof.right_col = remap_col(rm, asof.right_col);
+                    }
+                    if let Some(ref mut range) = spec.range {
+                        match range {
+                            crate::ir::RangeJoinSpec::Between {
+                                right_lo, right_hi, ..
+                            } => {
+                                *right_lo = remap_col(rm, *right_lo);
+                                *right_hi = remap_col(rm, *right_hi);
+                            }
+                            crate::ir::RangeJoinSpec::Inequality { right_col, .. } => {
+                                *right_col = remap_col(rm, *right_col);
+                            }
+                        }
+                    }
                 }
                 if let Some((ref mut ra, ref mut rid)) = spec.residual {
                     *rid = ra.remap_cols(*rid, |c| {
                         if c < old_ll {
-                            lmap.as_ref().map_or(c, |m| m[c])
+                            lmap.as_ref().map_or(c, |m| remap_col(m, c))
                         } else {
                             let rc = c - old_ll;
-                            new_ll + rmap.as_ref().map_or(rc, |m| m[rc])
+                            new_ll + rmap.as_ref().map_or(rc, |m| remap_col(m, rc))
                         }
                     });
                 }
@@ -2662,13 +2894,15 @@ fn apply_pruning(
                     &rn.output_schema,
                     &rn.output_names,
                 );
-                let mut out_map = lmap.unwrap_or_else(|| (0..old_ll).collect());
+                let mut out_map: Vec<Option<usize>> =
+                    lmap.unwrap_or_else(|| (0..old_ll).map(Some).collect());
                 match spec.kind {
                     JoinKind::Semi | JoinKind::Anti => {}
-                    JoinKind::Mark => out_map.push(new_ll),
+                    JoinKind::Mark => out_map.push(Some(new_ll)),
                     _ => {
-                        let rm = rmap.unwrap_or_else(|| (0..old_rl).collect());
-                        out_map.extend(rm.into_iter().map(|c| new_ll + c));
+                        let rm: Vec<Option<usize>> =
+                            rmap.unwrap_or_else(|| (0..old_rl).map(Some).collect());
+                        out_map.extend(rm.into_iter().map(|c| c.map(|x| new_ll + x)));
                     }
                 }
                 if let Some(n) = plan.node_mut(id) {
@@ -2679,9 +2913,82 @@ fn apply_pruning(
                 Some(out_map)
             }
         }
+        PlanOp::WithCte { cte_id, def, body } => {
+            let def_map = apply_pruning(plan, def, live, remaps, cte_remaps, stats);
+            let (def_schema, def_names) = plan
+                .node(def)
+                .map(|dn| (dn.output_schema.clone(), dn.output_names.clone()))
+                .unwrap_or_default();
+            let prev = cte_remaps.insert(
+                cte_id,
+                CtePruneInfo {
+                    map: def_map,
+                    def_schema,
+                    def_names,
+                },
+            );
+            let b_map = apply_pruning(plan, body, live, remaps, cte_remaps, stats);
+            if let Some(p) = prev {
+                cte_remaps.insert(cte_id, p);
+            } else {
+                cte_remaps.remove(&cte_id);
+            }
+            if let Some(bn) = plan.node(body).cloned()
+                && (b_map.is_some() || bn.output_schema != node.output_schema)
+                && let Some(n) = plan.node_mut(id)
+            {
+                n.output_schema = bn.output_schema;
+                n.output_names = bn.output_names;
+            }
+            b_map
+        }
+        PlanOp::SharedCteScan { cte_id } => {
+            if let Some(info) = cte_remaps.get(&cte_id).cloned() {
+                if let Some(map) = info.map {
+                    let mut kept: Vec<(usize, usize)> = map
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(old_i, new_opt)| new_opt.map(|new_i| (new_i, old_i)))
+                        .collect();
+                    kept.sort_unstable_by_key(|&(ni, _)| ni);
+                    let new_schema = if info.def_schema.len() == kept.len() {
+                        info.def_schema
+                    } else {
+                        kept.iter()
+                            .filter_map(|&(_, oi)| node.output_schema.get(oi).cloned())
+                            .collect()
+                    };
+                    let new_names = kept
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(pos, &(_, oi))| {
+                            node.output_names
+                                .get(oi)
+                                .or_else(|| info.def_names.get(pos))
+                                .cloned()
+                        })
+                        .collect();
+                    if let Some(n) = plan.node_mut(id) {
+                        n.output_schema = new_schema;
+                        n.output_names = new_names;
+                    }
+                    Some(map)
+                } else {
+                    if !info.def_schema.is_empty()
+                        && info.def_schema != node.output_schema
+                        && let Some(n) = plan.node_mut(id)
+                    {
+                        n.output_schema = info.def_schema;
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        }
         other => {
             other.for_each_child(|c| {
-                let _ = apply_pruning(plan, c, live, remaps, stats);
+                let _ = apply_pruning(plan, c, live, remaps, cte_remaps, stats);
             });
             None
         }
@@ -2694,7 +3001,9 @@ fn mark_live(
     plan: &PlanArena,
     id: PlanId,
     needed: &BTreeSet<usize>,
+    has_subquery: bool,
     out: &mut BTreeMap<PlanId, BTreeSet<usize>>,
+    cte_live: &mut BTreeMap<u32, BTreeSet<usize>>,
 ) {
     let entry = out.entry(id).or_default();
     let before = entry.len();
@@ -2708,6 +3017,30 @@ fn mark_live(
     let all_cols = |c: PlanId| -> BTreeSet<usize> {
         (0..plan.node(c).map_or(0, |n| n.output_schema.len())).collect()
     };
+    match &node.op {
+        PlanOp::SharedCteScan { cte_id } => {
+            cte_live
+                .entry(*cte_id)
+                .or_default()
+                .extend(needed.iter().copied());
+            return;
+        }
+        PlanOp::WithCte { cte_id, def, body } => {
+            mark_live(plan, *body, needed, has_subquery, out, cte_live);
+            let def_need = if has_subquery {
+                all_cols(*def)
+            } else {
+                cte_live
+                    .get(cte_id)
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| all_cols(*def))
+            };
+            mark_live(plan, *def, &def_need, has_subquery, out, cte_live);
+            return;
+        }
+        _ => {}
+    }
     let mut children = [PlanId(0); 2];
     let mut nc = 0usize;
     node.op.for_each_child(|c| {
@@ -2719,17 +3052,17 @@ fn mark_live(
     match child_demand(plan, &node.op, Some(needed), false) {
         ChildDemand::Unary(cn) if nc == 1 => {
             let need = cn.unwrap_or_else(|| all_cols(children[0]));
-            mark_live(plan, children[0], &need, out);
+            mark_live(plan, children[0], &need, has_subquery, out, cte_live);
         }
         ChildDemand::Binary(ln, rn) if nc == 2 => {
             let l = ln.unwrap_or_else(|| all_cols(children[0]));
             let r = rn.unwrap_or_else(|| all_cols(children[1]));
-            mark_live(plan, children[0], &l, out);
-            mark_live(plan, children[1], &r, out);
+            mark_live(plan, children[0], &l, has_subquery, out, cte_live);
+            mark_live(plan, children[1], &r, has_subquery, out, cte_live);
         }
         _ => node
             .op
-            .for_each_child(|c| mark_live(plan, c, &all_cols(c), out)),
+            .for_each_child(|c| mark_live(plan, c, &all_cols(c), has_subquery, out, cte_live)),
     }
 }
 
@@ -2823,7 +3156,7 @@ fn simplify_projects(plan: &mut PlanArena, id: PlanId) -> Result<PlanId, EngineE
                     .map(|&e| col_ref(plan.exprs(), e))
                     .collect::<Option<Vec<_>>>()
             {
-                remap_agg_spec(&mut spec, &map);
+                remap_agg_spec(&mut spec, |c| map[c]);
                 cur_in = grand_in;
             }
             if let Some(n) = plan.node_mut(id) {
@@ -2883,6 +3216,8 @@ fn enable_cost_based_dynamic_filters(
     } = node.op
     {
         let eligible = matches!(spec.kind, JoinKind::Inner | JoinKind::Semi)
+            && spec.asof.is_none()
+            && spec.range.is_none()
             && !spec.left_keys.is_empty()
             && !spec.key_null_eq(0);
         let (left_est, right_est) = (

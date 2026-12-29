@@ -643,6 +643,14 @@ fn const_utf8_col(s: String, len: usize) -> ColumnVector<'static> {
     )
 }
 
+fn const_scalar_col(value: ScalarValue, ty: LogicalType, len: usize) -> ColumnVector<'static> {
+    if matches!(value, ScalarValue::Null) {
+        null_constant_col(ty, len, None)
+    } else {
+        ColumnVector::new(ty, ColumnData::Constant { value, len })
+    }
+}
+
 #[cfg(any(
     feature = "fmt-csv",
     feature = "fmt-json",
@@ -1023,6 +1031,8 @@ pub struct UnionTableSource {
     sources: Vec<(String, Arc<dyn TableSource>)>,
     schema: TableSchema,
     col_maps: Vec<Vec<Option<usize>>>,
+    hive_cols: Vec<(LogicalType, Vec<ScalarValue>)>,
+    hive_col_map: Vec<Option<usize>>,
     filename_col: Option<usize>,
     exact_rows: Option<u64>,
     estimated_rows: Option<usize>,
@@ -1047,10 +1057,13 @@ impl UnionTableSource {
                 cols.push(ColumnDef::new("_filename", LogicalType::Utf8));
                 0
             });
+            let hive_col_map = vec![None; cols.len()];
             return Ok(Self {
                 sources,
                 schema: TableSchema { columns: cols },
                 col_maps: Vec::new(),
+                hive_cols: Vec::new(),
+                hive_col_map,
                 filename_col,
                 exact_rows: Some(0),
                 estimated_rows: Some(0),
@@ -1106,7 +1119,7 @@ impl UnionTableSource {
             schemas.push(s);
         }
 
-        let col_maps: Vec<Vec<Option<usize>>> = schemas
+        let mut col_maps: Vec<Vec<Option<usize>>> = schemas
             .iter()
             .map(|s| {
                 col_names
@@ -1120,6 +1133,9 @@ impl UnionTableSource {
             let pos = col_names.len();
             col_names.push(String::from("_filename"));
             col_types.push(LogicalType::Utf8);
+            for cm in &mut col_maps {
+                cm.push(None);
+            }
             Some(pos)
         } else {
             None
@@ -1136,14 +1152,63 @@ impl UnionTableSource {
             }
         });
 
+        let hive_col_map = vec![None; col_names.len()];
+
         Ok(Self {
             sources,
             schema: TableSchema::from_pairs(col_names.into_iter().zip(col_types)),
             col_maps,
+            hive_cols: Vec::new(),
+            hive_col_map,
             filename_col,
             exact_rows,
             estimated_rows,
         })
+    }
+
+    /// Attaches constant per-file Hive partition columns to this [`UnionTableSource`].
+    ///
+    /// If a data file already contains a column matching a Hive partition key (ASCII
+    /// case-insensitive), the Hive partition value and type take precedence and the colliding
+    /// child column is skipped during scan.
+    pub fn with_hive_columns(
+        mut self,
+        hive_columns: Vec<(String, LogicalType, Vec<ScalarValue>)>,
+    ) -> Result<Self, EngineError> {
+        let n_files = self.sources.len();
+        for (name, ty, vals) in hive_columns {
+            if vals.len() != n_files {
+                return Err(EngineError::Source(SourceError::new(
+                    "union",
+                    SourceErrorKind::InvalidArgument,
+                    "hive partition value count does not match source count",
+                )));
+            }
+            let hi = self.hive_cols.len();
+            if let Some(pos) = self
+                .schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&name))
+            {
+                if self.filename_col == Some(pos) {
+                    self.filename_col = None;
+                }
+                self.schema.columns[pos].logical_type = ty.clone();
+                self.hive_col_map[pos] = Some(hi);
+                for cm in &mut self.col_maps {
+                    cm[pos] = None;
+                }
+            } else {
+                self.schema.columns.push(ColumnDef::new(name, ty.clone()));
+                for cm in &mut self.col_maps {
+                    cm.push(None);
+                }
+                self.hive_col_map.push(Some(hi));
+            }
+            self.hive_cols.push((ty, vals));
+        }
+        Ok(self)
     }
 
     /// Returns the underlying `(filename, source)` slice.
@@ -1162,6 +1227,10 @@ enum UnionColPlan {
     },
     MissingNull(LogicalType),
     Filename(String),
+    Constant {
+        value: ScalarValue,
+        ty: LogicalType,
+    },
 }
 
 struct UnionChildEntry {
@@ -1254,6 +1323,9 @@ impl DynMorselCursor<'static> for UnionMorselCursor<'_> {
                     UnionColPlan::Filename(name) => {
                         out_cols.push(const_utf8_col(name.clone(), raw_len))
                     }
+                    UnionColPlan::Constant { value, ty } => {
+                        out_cols.push(const_scalar_col(value.clone(), ty.clone(), raw_len))
+                    }
                 }
             }
             let mut nb = make_batch(out_cols, raw_len);
@@ -1345,6 +1417,12 @@ impl TableSource for UnionTableSource {
             for (out_pos, &u_col) in out_cols.iter().enumerate() {
                 if self.filename_col == Some(u_col) {
                     col_plan.push(UnionColPlan::Filename(filename.clone()));
+                } else if let Some(hi) = self.hive_col_map.get(u_col).copied().flatten() {
+                    let (ref hty, ref hvals) = self.hive_cols[hi];
+                    col_plan.push(UnionColPlan::Constant {
+                        value: hvals[fi].clone(),
+                        ty: hty.clone(),
+                    });
                 } else if let Some(src_ci) = self.col_maps[fi][u_col] {
                     let target_ty = out_schema[out_pos].clone();
                     let same_ty = child_schema.columns[src_ci].logical_type.unwrap_dict()
@@ -1370,6 +1448,14 @@ impl TableSource for UnionTableSource {
                 match cp {
                     UnionColPlan::Filename(name) => {
                         if !constant_pred_matches(&const_utf8_col(name.clone(), 1), &pred.op) {
+                            continue 'file;
+                        }
+                    }
+                    UnionColPlan::Constant { value, ty } => {
+                        if !constant_pred_matches(
+                            &const_scalar_col(value.clone(), ty.clone(), 1),
+                            &pred.op,
+                        ) {
                             continue 'file;
                         }
                     }

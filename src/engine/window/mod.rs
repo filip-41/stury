@@ -39,6 +39,7 @@ use super::sort::{
 use super::{EngineError, check_col, unwrap_dict_type};
 
 use agg::{PartitionFrame, coerce_lag_lead_default, eval_op_on_partition};
+pub(crate) use frame::shift_nanos_by_interval;
 use frame::{bounded_rows_offsets, compute_frame_bounds, compute_peer_bounds, validate_frame};
 pub(crate) use parallel::ChunkVecPool;
 use parallel::{BOUNDED_BLOCK_ROWS, eval_bounded_block_split, eval_single_partition_parallel};

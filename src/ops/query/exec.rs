@@ -18,8 +18,9 @@ use crate::engine::{
     JoinBuildArtifact, LimitSink, MemoryReservation, OpFactory, OpStatus, OperatorProfile,
     OrdScalar, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, QueryProfile,
     RadixBucket, RadixPartitionStore, RowBlockStore, RowId, RowLayout, Sink, SinkContext,
-    StageArtifact, StageId, VmPushOp, WorkerSink, aggregate_batches, eval_expr_arena,
-    hash_batch_key_cols, hash_join_batches, hash_join_batches_into_sink,
+    StageArtifact, StageId, VmPushOp, WorkerSink, aggregate_batches,
+    asof_merge_join_batches_into_sink, eval_expr_arena, hash_batch_key_cols, hash_join_batches,
+    hash_join_batches_into_sink, range_merge_join_batches_into_sink,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, SyncLock};
 use crate::ir::{
@@ -253,16 +254,24 @@ struct DagBuilder {
     sources: Vec<Box<dyn DynMorselSource<'static>>>,
     exprs: Arc<ExprArena>,
     delim_stages: BTreeMap<u32, (StageId, Vec<LogicalType>)>,
+    cte_stages: BTreeMap<u32, (StageId, Vec<String>, Vec<LogicalType>)>,
+    can_lower: Vec<bool>,
 }
 
 impl DagBuilder {
-    fn new(config: EngineConfig, exprs: Arc<ExprArena>) -> Self {
+    fn new(config: EngineConfig, exprs: Arc<ExprArena>, can_lower: Vec<bool>) -> Self {
         Self {
             graph: PipelineGraph::empty(config),
             sources: Vec::new(),
             exprs,
             delim_stages: BTreeMap::new(),
+            cte_stages: BTreeMap::new(),
+            can_lower,
         }
+    }
+    #[inline]
+    fn can_lower_node(&self, id: PlanId) -> bool {
+        self.can_lower.get(id.0 as usize).copied().unwrap_or(false)
     }
     fn push_source(&mut self, src: Box<dyn DynMorselSource<'static>>) -> usize {
         self.sources.push(src);
@@ -342,6 +351,7 @@ struct ExecState<'a> {
     budget: Arc<BudgetPool>,
     delim_tables: BTreeMap<u32, (Vec<LogicalType>, Vec<OwnedBatch>)>,
     cte_tables: BTreeMap<String, (Vec<LogicalType>, Vec<OwnedBatch>)>,
+    shared_cte_tables: BTreeMap<u32, EvalOut>,
     profile_ops: Vec<OperatorProfile>,
     force_grace_join: bool,
     embed_depth: usize,
@@ -630,6 +640,7 @@ fn execute_plan_with_budget_at_depth(
         budget,
         delim_tables: BTreeMap::new(),
         cte_tables: BTreeMap::new(),
+        shared_cte_tables: BTreeMap::new(),
         profile_ops: Vec::new(),
         force_grace_join: false,
         embed_depth,
@@ -1257,6 +1268,447 @@ struct GraceJoinState {
     next_seq: u64,
 }
 
+use crate::ir::{FrameInterval, GenerateSeriesSpec};
+
+#[derive(Clone, Copy)]
+struct TemporalAnchor {
+    y: i64,
+    m: u32,
+    d: u32,
+    h: u32,
+    mi: u32,
+    s: u32,
+    micro: u32,
+}
+
+#[derive(Clone)]
+enum GenSeriesKind {
+    Empty,
+    Int64 {
+        cur: i64,
+        stop: i64,
+        step: i64,
+        done: bool,
+    },
+    Float64 {
+        start: f64,
+        stop: f64,
+        step: f64,
+        k: u64,
+        prev: Option<f64>,
+        done: bool,
+    },
+    Temporal {
+        stop_us: i64,
+        step: FrameInterval,
+        anchor: TemporalAnchor,
+        k: i64,
+        prev_us: Option<i64>,
+        as_date: bool,
+        positive: bool,
+        done: bool,
+    },
+}
+
+fn scalar_to_us_gs(v: &ScalarValue) -> Result<Option<i64>, EngineError> {
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    Ok(match v {
+        ScalarValue::Null | ScalarValue::Absent => None,
+        ScalarValue::Date32(d) => Some(
+            i64::from(*d)
+                .checked_mul(MICROS_PER_DAY)
+                .ok_or(EngineError::Overflow)?,
+        ),
+        ScalarValue::Timestamp64 { ticks, unit, .. } => Some(
+            unit.convert_ticks(*ticks, crate::model::columnar::TimeUnit::Microsecond)
+                .ok_or(EngineError::Overflow)?,
+        ),
+        ScalarValue::Utf8(s) => Some(crate::engine::stdlib::parse_iso_timestamp_us(s).ok_or(
+            EngineError::InvalidPlan("invalid temporal bound in generate_series"),
+        )?),
+        _ => {
+            return Err(EngineError::TypeMismatch(
+                "generate_series temporal bounds must be DATE, TIMESTAMP, or ISO-8601 string",
+            ));
+        }
+    })
+}
+
+fn temporal_step_at(anchor: TemporalAnchor, step: FrameInterval, k: i64) -> Option<i64> {
+    const MICROS_PER_DAY: i128 = 86_400_000_000;
+    let total_m = i128::from(anchor.y)
+        .checked_mul(12)?
+        .checked_add(i128::from(anchor.m - 1))?
+        .checked_add(i128::from(k).checked_mul(i128::from(step.months))?)?;
+    let ny = i64::try_from(total_m.div_euclid(12)).ok()?;
+    let nm = (total_m.rem_euclid(12) + 1) as u32;
+    let nd = anchor.d.min(crate::engine::stdlib::days_in_month(ny, nm));
+    let mut days = i128::from(crate::engine::stdlib::days_from_civil_i64(
+        ny,
+        i64::from(nm),
+        i64::from(nd),
+    ));
+    days = days.checked_add(i128::from(k).checked_mul(i128::from(step.days))?)?;
+    let tod = i128::from(anchor.h) * 3_600_000_000
+        + i128::from(anchor.mi) * 60_000_000
+        + i128::from(anchor.s) * 1_000_000
+        + i128::from(anchor.micro);
+    let sub_us = i128::from(k).checked_mul(i128::from(step.nanos / 1_000))?;
+    let us = days
+        .checked_mul(MICROS_PER_DAY)?
+        .checked_add(tod)?
+        .checked_add(sub_us)?;
+    i64::try_from(us).ok()
+}
+
+struct GenerateSeriesMorselSource {
+    schema: Vec<LogicalType>,
+    initial: GenSeriesKind,
+    claimed: core::sync::atomic::AtomicBool,
+}
+
+impl GenerateSeriesMorselSource {
+    fn new(spec: GenerateSeriesSpec) -> Result<Self, EngineError> {
+        let schema = vec![spec.output_type.clone()];
+        let is_null = |v: &ScalarValue| matches!(v, ScalarValue::Null | ScalarValue::Absent);
+        if is_null(&spec.start) || is_null(&spec.stop) || spec.step.as_ref().is_some_and(is_null) {
+            return Ok(Self {
+                schema,
+                initial: GenSeriesKind::Empty,
+                claimed: core::sync::atomic::AtomicBool::new(false),
+            });
+        }
+        let initial = match &spec.output_type {
+            LogicalType::Int64 => {
+                let to_i64 = |v: &ScalarValue| match *v {
+                    ScalarValue::Int64(x) => Ok(x),
+                    ScalarValue::Int32(x) => Ok(i64::from(x)),
+                    _ => Err(EngineError::TypeMismatch(
+                        "generate_series integer bound mismatch",
+                    )),
+                };
+                let start = to_i64(&spec.start)?;
+                let stop = to_i64(&spec.stop)?;
+                let step = match &spec.step {
+                    Some(st) => to_i64(st)?,
+                    None => 1,
+                };
+                if step == 0 {
+                    return Err(EngineError::InvalidPlan(
+                        "generate_series step cannot be zero",
+                    ));
+                }
+                let done = if step > 0 { start > stop } else { start < stop };
+                GenSeriesKind::Int64 {
+                    cur: start,
+                    stop,
+                    step,
+                    done,
+                }
+            }
+            LogicalType::Float64 => {
+                let to_f64 = |v: &ScalarValue| match *v {
+                    ScalarValue::Float64(x) => Ok(x),
+                    ScalarValue::Int64(x) => Ok(x as f64),
+                    ScalarValue::Int32(x) => Ok(f64::from(x)),
+                    _ => Err(EngineError::TypeMismatch(
+                        "generate_series float bound mismatch",
+                    )),
+                };
+                let start = to_f64(&spec.start)?;
+                let stop = to_f64(&spec.stop)?;
+                let step = match &spec.step {
+                    Some(st) => to_f64(st)?,
+                    None => 1.0,
+                };
+                if !start.is_finite() || !stop.is_finite() || !step.is_finite() || step == 0.0 {
+                    return Err(EngineError::InvalidPlan(
+                        "generate_series float bounds must be finite and step must be non-zero",
+                    ));
+                }
+                let done = if step > 0.0 {
+                    start > stop
+                } else {
+                    start < stop
+                };
+                GenSeriesKind::Float64 {
+                    start,
+                    stop,
+                    step,
+                    k: 0,
+                    prev: None,
+                    done,
+                }
+            }
+            LogicalType::Date32 | LogicalType::Timestamp64 { .. } => {
+                const MICROS_PER_DAY: i64 = 86_400_000_000;
+                let Some(start_us) = scalar_to_us_gs(&spec.start)? else {
+                    return Ok(Self {
+                        schema,
+                        initial: GenSeriesKind::Empty,
+                        claimed: core::sync::atomic::AtomicBool::new(false),
+                    });
+                };
+                let Some(stop_us) = scalar_to_us_gs(&spec.stop)? else {
+                    return Ok(Self {
+                        schema,
+                        initial: GenSeriesKind::Empty,
+                        claimed: core::sync::atomic::AtomicBool::new(false),
+                    });
+                };
+                let step = spec
+                    .step_interval
+                    .unwrap_or_else(|| FrameInterval::from_days(1));
+                if step.nanos % 1_000 != 0 {
+                    return Err(EngineError::InvalidPlan(
+                        "generate_series interval step cannot have sub-microsecond precision",
+                    ));
+                }
+                let has_pos = step.months > 0 || step.days > 0 || step.nanos > 0;
+                let has_neg = step.months < 0 || step.days < 0 || step.nanos < 0;
+                if has_pos && has_neg {
+                    return Err(EngineError::InvalidPlan(
+                        "generate_series interval step cannot mix positive and negative components",
+                    ));
+                }
+                if !has_pos && !has_neg {
+                    return Err(EngineError::InvalidPlan(
+                        "generate_series interval step cannot be zero",
+                    ));
+                }
+                let positive = has_pos;
+                let days = start_us.div_euclid(MICROS_PER_DAY) as i32;
+                let rem = start_us.rem_euclid(MICROS_PER_DAY);
+                let (anchor_y, anchor_m, anchor_d) = crate::engine::stdlib::civil_from_days(days);
+                let h = (rem / 3_600_000_000) as u32;
+                let rem = rem % 3_600_000_000;
+                let mi = (rem / 60_000_000) as u32;
+                let rem = rem % 60_000_000;
+                let s = (rem / 1_000_000) as u32;
+                let micro = (rem % 1_000_000) as u32;
+                let done = if positive {
+                    start_us > stop_us
+                } else {
+                    start_us < stop_us
+                };
+                GenSeriesKind::Temporal {
+                    stop_us,
+                    step,
+                    anchor: TemporalAnchor {
+                        y: anchor_y,
+                        m: anchor_m,
+                        d: anchor_d,
+                        h,
+                        mi,
+                        s,
+                        micro,
+                    },
+                    k: 0,
+                    prev_us: None,
+                    as_date: spec.output_type == LogicalType::Date32,
+                    positive,
+                    done,
+                }
+            }
+            _ => {
+                return Err(EngineError::TypeMismatch(
+                    "unsupported output type for generate_series",
+                ));
+            }
+        };
+        Ok(Self {
+            schema,
+            initial,
+            claimed: core::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+struct GenerateSeriesMorsel {
+    state: GenSeriesKind,
+    next_seq: u64,
+}
+
+impl crate::model::columnar::MorselSource<'static> for GenerateSeriesMorselSource {
+    type Morsel = GenerateSeriesMorsel;
+    type WorkerState = ();
+
+    fn schema(&self) -> &[LogicalType] {
+        &self.schema
+    }
+
+    fn suggested_parallelism(&self) -> usize {
+        1
+    }
+
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        if self
+            .claimed
+            .swap(true, core::sync::atomic::Ordering::Relaxed)
+        {
+            None
+        } else {
+            Some(GenerateSeriesMorsel {
+                state: self.initial.clone(),
+                next_seq: 0,
+            })
+        }
+    }
+
+    fn new_worker_state(&self) -> Self::WorkerState {}
+
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        _state: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, crate::model::SourceError> {
+        if cancel.is_cancelled() {
+            return Err(crate::model::SourceError::new(
+                "generate_series",
+                crate::model::SourceErrorKind::Cancelled,
+                "generate_series cancelled",
+            ));
+        }
+        let col = match &mut morsel.state {
+            GenSeriesKind::Empty => return Ok(false),
+            GenSeriesKind::Int64 {
+                cur,
+                stop,
+                step,
+                done,
+            } => {
+                if *done {
+                    return Ok(false);
+                }
+                let mut vals = Vec::with_capacity(BATCH_SIZE);
+                while vals.len() < BATCH_SIZE && !*done {
+                    vals.push(*cur);
+                    match cur.checked_add(*step) {
+                        Some(next) => {
+                            if (*step > 0 && next > *stop) || (*step < 0 && next < *stop) {
+                                *done = true;
+                            } else {
+                                *cur = next;
+                            }
+                        }
+                        None => *done = true,
+                    }
+                }
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
+            }
+            GenSeriesKind::Float64 {
+                start,
+                stop,
+                step,
+                k,
+                prev,
+                done,
+            } => {
+                if *done {
+                    return Ok(false);
+                }
+                let mut vals = Vec::with_capacity(BATCH_SIZE);
+                while vals.len() < BATCH_SIZE && !*done {
+                    let v = *start + (*k as f64) * *step;
+                    if !v.is_finite() || (*step > 0.0 && v > *stop) || (*step < 0.0 && v < *stop) {
+                        *done = true;
+                        break;
+                    }
+                    if let Some(p) = *prev
+                        && ((*step > 0.0 && v <= p) || (*step < 0.0 && v >= p))
+                    {
+                        *done = true;
+                        break;
+                    }
+                    *prev = Some(v);
+                    vals.push(v);
+                    match k.checked_add(1) {
+                        Some(nk) => *k = nk,
+                        None => *done = true,
+                    }
+                }
+                if vals.is_empty() {
+                    return Ok(false);
+                }
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals))
+            }
+            GenSeriesKind::Temporal {
+                stop_us,
+                step,
+                anchor,
+                k,
+                prev_us,
+                as_date,
+                positive,
+                done,
+            } => {
+                if *done {
+                    return Ok(false);
+                }
+                let mut i64_vals = if *as_date {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(BATCH_SIZE)
+                };
+                let mut i32_vals = if *as_date {
+                    Vec::with_capacity(BATCH_SIZE)
+                } else {
+                    Vec::new()
+                };
+                let mut emitted = 0usize;
+                while emitted < BATCH_SIZE && !*done {
+                    let Some(us) = temporal_step_at(*anchor, *step, *k) else {
+                        *done = true;
+                        break;
+                    };
+                    if let Some(prev) = *prev_us
+                        && ((*positive && us <= prev) || (!*positive && us >= prev))
+                    {
+                        *done = true;
+                        break;
+                    }
+                    if (*positive && us > *stop_us) || (!*positive && us < *stop_us) {
+                        *done = true;
+                        break;
+                    }
+                    *prev_us = Some(us);
+                    if *as_date {
+                        let d = us.div_euclid(86_400_000_000);
+                        match i32::try_from(d) {
+                            Ok(d32) => i32_vals.push(d32),
+                            Err(_) => {
+                                *done = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        i64_vals.push(us);
+                    }
+                    emitted += 1;
+                    match k.checked_add(1) {
+                        Some(nk) => *k = nk,
+                        None => *done = true,
+                    }
+                }
+                if emitted == 0 {
+                    return Ok(false);
+                }
+                if *as_date {
+                    ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(i32_vals))
+                } else {
+                    ColumnVector::new(self.schema[0].clone(), ColumnData::FlatI64(i64_vals))
+                }
+            }
+        };
+        let n = col.len();
+        *out = VectorBatch::dense(vec![col], n, morsel.next_seq);
+        morsel.next_seq += 1;
+        Ok(true)
+    }
+}
+
 struct GraceHashJoinSource {
     spec: JoinSpec,
     left_schema: Vec<LogicalType>,
@@ -1506,41 +1958,20 @@ fn plan_any(plan: &PlanArena, id: PlanId, pred: &impl Fn(&PlanOp) -> bool) -> bo
     found
 }
 
-fn subtree_delim_gets_in_dag(
-    plan: &PlanArena,
-    id: PlanId,
-    target_delim: u32,
-    force_grace_join: bool,
-) -> bool {
-    let Some(node) = plan.node(id) else {
-        return false;
-    };
-    if matches!(node.op, PlanOp::DelimGet { delim_id, .. } if delim_id == target_delim)
-        || !plan_any(
-            plan,
-            id,
-            &|op| matches!(op, PlanOp::DelimGet { delim_id, .. } if *delim_id == target_delim),
-        )
-    {
-        return true;
-    }
-    if !can_lower_to_dag(plan, id, force_grace_join) {
-        return false;
-    }
-    let mut ok = true;
-    node.op.for_each_child(|c| {
-        ok &= subtree_delim_gets_in_dag(plan, c, target_delim, force_grace_join)
-    });
-    ok
+#[derive(Clone)]
+struct DagSubtreeState {
+    can_lower: bool,
+    trapped_ctes: BTreeSet<u32>,
+    trapped_delims: BTreeSet<u32>,
+    unbound_ctes: BTreeSet<u32>,
+    unbound_delims: BTreeSet<u32>,
 }
 
-fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> bool {
-    let Some(node) = plan.node(id) else {
-        return false;
-    };
+fn is_op_locally_dag_lowerable(plan: &PlanArena, node: &crate::ir::PlanNode) -> bool {
     match &node.op {
         PlanOp::Scan { .. }
         | PlanOp::Values { .. }
+        | PlanOp::GenerateSeries { .. }
         | PlanOp::Filter { .. }
         | PlanOp::Project { .. }
         | PlanOp::Sort { .. }
@@ -1549,7 +1980,8 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
         | PlanOp::Limit { .. }
         | PlanOp::Unnest { .. }
         | PlanOp::Describe { .. }
-        | PlanOp::Unpivot { .. } => true,
+        | PlanOp::Unpivot { .. }
+        | PlanOp::SharedCteScan { .. } => true,
         PlanOp::HashAggregate { spec, .. } => {
             !spec.aggs.iter().any(|a| {
                 matches!(
@@ -1559,15 +1991,8 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
             }) || single_distinct_agg_col(spec).is_some()
         }
         PlanOp::Distinct { on_cols, .. } => on_cols.is_empty() && !node.output_schema.is_empty(),
-        PlanOp::HashJoin { spec, .. } => !spec.left_keys.is_empty(),
-        PlanOp::DelimJoin {
-            right,
-            spec,
-            delim_id,
-            ..
-        } => {
-            !spec.left_keys.is_empty()
-                && subtree_delim_gets_in_dag(plan, *right, *delim_id, force_grace_join)
+        PlanOp::HashJoin { spec, .. } => {
+            !spec.is_asof() && spec.range.is_none() && !spec.left_keys.is_empty()
         }
         PlanOp::SetOp {
             kind: SetOpKind::Union,
@@ -1598,6 +2023,169 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
     }
 }
 
+fn eval_dag_state(
+    plan: &PlanArena,
+    id: PlanId,
+    memo: &mut [Option<DagSubtreeState>],
+) -> DagSubtreeState {
+    let idx = id.0 as usize;
+    if let Some(Some(cached)) = memo.get(idx) {
+        return cached.clone();
+    }
+    let Some(node) = plan.node(id) else {
+        return DagSubtreeState {
+            can_lower: false,
+            trapped_ctes: BTreeSet::new(),
+            trapped_delims: BTreeSet::new(),
+            unbound_ctes: BTreeSet::new(),
+            unbound_delims: BTreeSet::new(),
+        };
+    };
+    let state = match &node.op {
+        PlanOp::SharedCteScan { cte_id } => {
+            let mut unbound_ctes = BTreeSet::new();
+            unbound_ctes.insert(*cte_id);
+            DagSubtreeState {
+                can_lower: true,
+                trapped_ctes: BTreeSet::new(),
+                trapped_delims: BTreeSet::new(),
+                unbound_ctes,
+                unbound_delims: BTreeSet::new(),
+            }
+        }
+        PlanOp::DelimGet { delim_id, .. } => {
+            let mut unbound_delims = BTreeSet::new();
+            unbound_delims.insert(*delim_id);
+            DagSubtreeState {
+                can_lower: false,
+                trapped_ctes: BTreeSet::new(),
+                trapped_delims: BTreeSet::new(),
+                unbound_ctes: BTreeSet::new(),
+                unbound_delims,
+            }
+        }
+        PlanOp::WithCte { cte_id, def, body } => {
+            let d = eval_dag_state(plan, *def, memo);
+            let b = eval_dag_state(plan, *body, memo);
+            let ok = b.can_lower && !b.trapped_ctes.contains(cte_id);
+            let mut unbound_ctes = d.unbound_ctes;
+            for &c in &b.unbound_ctes {
+                if c != *cte_id {
+                    unbound_ctes.insert(c);
+                }
+            }
+            let mut unbound_delims = d.unbound_delims;
+            unbound_delims.extend(b.unbound_delims);
+            let (trapped_ctes, trapped_delims) = if ok {
+                let mut tc = d.trapped_ctes;
+                for &c in &b.trapped_ctes {
+                    if c != *cte_id {
+                        tc.insert(c);
+                    }
+                }
+                let mut td = d.trapped_delims;
+                td.extend(b.trapped_delims);
+                (tc, td)
+            } else {
+                (unbound_ctes.clone(), unbound_delims.clone())
+            };
+            DagSubtreeState {
+                can_lower: ok,
+                trapped_ctes,
+                trapped_delims,
+                unbound_ctes,
+                unbound_delims,
+            }
+        }
+        PlanOp::DelimJoin {
+            left,
+            right,
+            spec,
+            delim_id,
+            ..
+        } => {
+            let l = eval_dag_state(plan, *left, memo);
+            let r = eval_dag_state(plan, *right, memo);
+            let ok = !spec.is_asof()
+                && spec.range.is_none()
+                && !spec.left_keys.is_empty()
+                && !r.trapped_delims.contains(delim_id);
+            let mut unbound_ctes = l.unbound_ctes;
+            unbound_ctes.extend(r.unbound_ctes);
+            let mut unbound_delims = l.unbound_delims;
+            for &d in &r.unbound_delims {
+                if d != *delim_id {
+                    unbound_delims.insert(d);
+                }
+            }
+            let (trapped_ctes, trapped_delims) = if ok {
+                let mut tc = l.trapped_ctes;
+                tc.extend(r.trapped_ctes);
+                let mut td = l.trapped_delims;
+                for &d in &r.trapped_delims {
+                    if d != *delim_id {
+                        td.insert(d);
+                    }
+                }
+                (tc, td)
+            } else {
+                (unbound_ctes.clone(), unbound_delims.clone())
+            };
+            DagSubtreeState {
+                can_lower: ok,
+                trapped_ctes,
+                trapped_delims,
+                unbound_ctes,
+                unbound_delims,
+            }
+        }
+        _ => {
+            let ok = is_op_locally_dag_lowerable(plan, node);
+            let mut trapped_ctes = BTreeSet::new();
+            let mut trapped_delims = BTreeSet::new();
+            let mut unbound_ctes = BTreeSet::new();
+            let mut unbound_delims = BTreeSet::new();
+            node.op.for_each_child(|c| {
+                let cs = eval_dag_state(plan, c, memo);
+                if ok {
+                    trapped_ctes.extend(cs.trapped_ctes);
+                    trapped_delims.extend(cs.trapped_delims);
+                }
+                unbound_ctes.extend(cs.unbound_ctes);
+                unbound_delims.extend(cs.unbound_delims);
+            });
+            if !ok {
+                trapped_ctes = unbound_ctes.clone();
+                trapped_delims = unbound_delims.clone();
+            }
+            DagSubtreeState {
+                can_lower: ok,
+                trapped_ctes,
+                trapped_delims,
+                unbound_ctes,
+                unbound_delims,
+            }
+        }
+    };
+    if let Some(slot) = memo.get_mut(idx) {
+        *slot = Some(state.clone());
+    }
+    state
+}
+
+fn compute_dag_eligibility(plan: &PlanArena, root: PlanId) -> Vec<bool> {
+    let mut memo = vec![None; plan.len()];
+    let _ = eval_dag_state(plan, root, &mut memo);
+    memo.into_iter()
+        .map(|slot| slot.is_some_and(|s| s.can_lower))
+        .collect()
+}
+
+fn can_lower_to_dag(plan: &PlanArena, id: PlanId) -> bool {
+    let mut memo = vec![None; plan.len()];
+    eval_dag_state(plan, id, &mut memo).can_lower
+}
+
 fn can_push_df(plan: &PlanArena, left: PlanId, spec: &JoinSpec, force_grace: bool) -> bool {
     !force_grace
         && spec.dynamic_filter.enabled
@@ -1624,7 +2212,12 @@ fn find_df_scan_col(
             };
             find_df_scan_col(plan, *input, c as usize, force_grace)
         }
-        PlanOp::HashJoin { left, spec, .. } if !force_grace && !spec.left_keys.is_empty() => {
+        PlanOp::HashJoin { left, spec, .. }
+            if !force_grace
+                && !spec.is_asof()
+                && spec.range.is_none()
+                && !spec.left_keys.is_empty() =>
+        {
             if plan
                 .node(*left)
                 .is_none_or(|ln| probe_col >= ln.output_schema.len())
@@ -1709,7 +2302,7 @@ impl ExecState<'_> {
         }
         check_cancel(self.cancel)?;
         let prev = self.force_grace_join;
-        let mut use_dag = can_lower_to_dag(plan, id, self.force_grace_join);
+        let use_dag = can_lower_to_dag(plan, id);
         let mut tracked = EmitTrackSink {
             inner: sink,
             emitted_any: false,
@@ -1725,7 +2318,6 @@ impl ExecState<'_> {
                             && subtree_has_hash_join(plan, id) =>
                     {
                         self.force_grace_join = true;
-                        use_dag = can_lower_to_dag(plan, id, true);
                         continue;
                     }
                     Err(e) => break Err(e),
@@ -1745,7 +2337,7 @@ impl ExecState<'_> {
 
     fn eval_node(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
         check_cancel(self.cancel)?;
-        if can_lower_to_dag(plan, id, self.force_grace_join) {
+        if can_lower_to_dag(plan, id) {
             let mut collect = make_collect_sink(&self.budget);
             let (names, expected_schema) = self.exec_node_into_sink(plan, id, &mut collect)?;
             let batches = collect.into_batches();
@@ -1768,7 +2360,8 @@ impl ExecState<'_> {
             budget_pool: Some(Arc::clone(&self.budget)),
             ..self.engine.options_ref().engine.clone()
         };
-        let mut dag = DagBuilder::new(cfg, Arc::new(plan.exprs().clone()));
+        let can_lower = compute_dag_eligibility(plan, id);
+        let mut dag = DagBuilder::new(cfg, Arc::new(plan.exprs().clone()), can_lower);
         let lowered = self.lower_dag_node(plan, id, &mut dag, Vec::new(), false)?;
         let (out_sid, names, expected_schema) = dag.commit_lowered(lowered);
         let graph = dag.graph.with_output_stage(out_sid);
@@ -2082,7 +2675,9 @@ impl ExecState<'_> {
             let dt = plan.node(drv_id)?.output_schema.get(drv_key)?;
             let it = plan.node(idx_id)?.output_schema.get(idx_key)?;
             if !key_types_inlj_safe(dt, it)
-                || plan_any(plan, drv_id, &|op| matches!(op, PlanOp::DelimGet { .. }))
+                || plan_any(plan, drv_id, &|op| {
+                    matches!(op, PlanOp::DelimGet { .. } | PlanOp::SharedCteScan { .. })
+                })
             {
                 return None;
             }
@@ -2285,12 +2880,51 @@ impl ExecState<'_> {
             });
         }
 
-        if !can_lower_to_dag(plan, id, self.force_grace_join) {
+        if let PlanOp::SharedCteScan { cte_id } = &node.op {
+            if let Some((csid, cnames, cschema)) = dag.cte_stages.get(cte_id).cloned() {
+                return Ok(Lowered::Stage {
+                    id: csid,
+                    names: if node.output_names.is_empty() {
+                        cnames
+                    } else {
+                        node.output_names.clone()
+                    },
+                    schema: if node.output_schema.is_empty() {
+                        cschema
+                    } else {
+                        node.output_schema.clone()
+                    },
+                });
+            }
+            // When the enclosing `WithCte` ran in `eval_node` (e.g. wrapping a `CROSS JOIN`,
+            // `RecursiveCte`, or `Pivot`), serve the pre-materialized batches from
+            // `self.shared_cte_tables`.
+            let (d_names, schema, batches) = self
+                .shared_cte_tables
+                .get(cte_id)
+                .cloned()
+                .ok_or_else(|| invalid_plan("SharedCteScan referenced unbound cte_id"))?;
+            let names = pick_names(&node.output_names, &d_names, schema.len());
+            return Ok(dag.open_batches(batches, dialect, names, schema));
+        }
+
+        if !dag.can_lower_node(id) {
             let (names, schema, batches) = self.eval_node_recursive(plan, id)?;
             return Ok(dag.open_batches(batches, dialect, names, schema));
         }
 
         match &node.op {
+            PlanOp::GenerateSeries { spec } => {
+                let src = GenerateSeriesMorselSource::new(spec.clone())?;
+                let src_idx = dag.push_source(Box::new(src));
+                Ok(Lowered::Open(OpenStage::new(
+                    OpenInput::External(src_idx),
+                    Vec::new(),
+                    dialect,
+                    node.output_names.clone(),
+                    node.output_schema.clone(),
+                )))
+            }
             PlanOp::Values { rows } => {
                 let dummy = make_batch(Vec::new(), 1);
                 let mut eval_rows = Vec::with_capacity(rows.len());
@@ -2734,6 +3368,26 @@ impl ExecState<'_> {
                 }
                 Ok(Lowered::Open(out_stage))
             }
+            PlanOp::WithCte { cte_id, def, body } => {
+                if !plan_any(
+                    plan,
+                    *body,
+                    &|op| matches!(op, PlanOp::SharedCteScan { cte_id: cid } if *cid == *cte_id),
+                ) {
+                    return self.lower_dag_node(plan, *body, dag, pending_dfs, zero_col_scan);
+                }
+                // Materialize `def` once into a spillable multi-consumer `BatchSpool`;
+                // `PipelineGraph::remaining_consumers` keeps it alive until every consumer stage
+                // completes and spills cleanly under tight `BudgetPool` limits.
+                let d_low = self.lower_dag_node(plan, *def, dag, Vec::new(), false)?;
+                let (def_sid, def_names, def_schema) = dag.commit_lowered(d_low);
+                let prev_cte = dag
+                    .cte_stages
+                    .insert(*cte_id, (def_sid, def_names, def_schema));
+                let b_res = self.lower_dag_node(plan, *body, dag, pending_dfs, zero_col_scan);
+                restore_map(&mut dag.cte_stages, *cte_id, prev_cte);
+                b_res
+            }
             PlanOp::SetOp {
                 kind: SetOpKind::Union,
                 all,
@@ -2986,6 +3640,33 @@ impl ExecState<'_> {
                     .cloned()
                     .ok_or_else(|| invalid_plan("DelimGet referenced unbound delim_id"))?;
                 Ok((node.output_names.clone(), schema, batches))
+            }
+            PlanOp::WithCte { cte_id, def, body } => {
+                let has_ref = plan_any(
+                    plan,
+                    *body,
+                    &|op| matches!(op, PlanOp::SharedCteScan { cte_id: cid } if *cid == *cte_id),
+                );
+                let prev = if has_ref {
+                    let d_out = self.eval_node(plan, *def)?;
+                    self.shared_cte_tables.insert(*cte_id, d_out)
+                } else {
+                    None
+                };
+                let b_res = self.eval_node(plan, *body);
+                if has_ref {
+                    restore_map(&mut self.shared_cte_tables, *cte_id, prev);
+                }
+                b_res
+            }
+            PlanOp::SharedCteScan { cte_id } => {
+                let (d_names, schema, batches) = self
+                    .shared_cte_tables
+                    .get(cte_id)
+                    .cloned()
+                    .ok_or_else(|| invalid_plan("SharedCteScan referenced unbound cte_id"))?;
+                let names = pick_names(&node.output_names, &d_names, schema.len());
+                Ok((names, schema, batches))
             }
             PlanOp::RecursiveCte {
                 name,
@@ -3342,6 +4023,37 @@ impl ExecState<'_> {
         r_schema: &[LogicalType],
         spec: &JoinSpec,
     ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
+        if spec.is_asof() {
+            let mut sink = make_collect_sink(&self.budget);
+            asof_merge_join_batches_into_sink(
+                l_batches,
+                l_schema,
+                r_batches,
+                r_schema,
+                spec,
+                &self.budget,
+                self.exec,
+                self.cancel,
+                &mut sink,
+            )?;
+            return Ok((sink.into_batches(), 0));
+        }
+        if let Some(range) = spec.range {
+            let mut sink = make_collect_sink(&self.budget);
+            range_merge_join_batches_into_sink(
+                l_batches,
+                l_schema,
+                r_batches,
+                r_schema,
+                spec,
+                range,
+                &self.budget,
+                self.exec,
+                self.cancel,
+                &mut sink,
+            )?;
+            return Ok((sink.into_batches(), 0));
+        }
         if !spec.left_keys.is_empty() {
             return self.run_hash_join(l_batches, l_schema, r_batches, r_schema, spec);
         }
@@ -4110,7 +4822,7 @@ mod tests {
             vec![String::from("id"), String::from("v_plus_1")],
         );
         plan.set_root(vm);
-        assert!(can_lower_to_dag(&plan, vm, false));
+        assert!(can_lower_to_dag(&plan, vm));
         let qplan = QueryPlan {
             logical_plan: plan.clone(),
             optimized: crate::engine::opt::OptimizedPlan {
@@ -4228,7 +4940,7 @@ mod tests {
             )
             .unwrap();
         let root = corr_plan.optimized.plan.root().unwrap();
-        assert!(can_lower_to_dag(&corr_plan.optimized.plan, root, false));
+        assert!(can_lower_to_dag(&corr_plan.optimized.plan, root));
         let corr_res = eng
             .execute(
                 &corr_plan,
@@ -4284,6 +4996,7 @@ mod tests {
                 budget: resolve_budget(eng),
                 delim_tables: BTreeMap::new(),
                 cte_tables: BTreeMap::new(),
+                shared_cte_tables: BTreeMap::new(),
                 profile_ops: Vec::new(),
                 embed_depth: 0,
                 force_grace_join: true,
@@ -4403,6 +5116,7 @@ mod tests {
                 budget: resolve_budget(eng),
                 delim_tables: BTreeMap::new(),
                 cte_tables: BTreeMap::new(),
+                shared_cte_tables: BTreeMap::new(),
                 profile_ops: Vec::new(),
                 embed_depth: 0,
                 force_grace_join: true,

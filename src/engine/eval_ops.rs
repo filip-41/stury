@@ -227,6 +227,26 @@ pub(crate) fn extract_col_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64>
     }
 }
 
+/// Extracts bit-pattern `i64` from an integer column (`Int32`, `Int64`, `UInt64`).
+#[inline]
+#[must_use]
+pub(crate) fn extract_col_bit_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64> {
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    match dec.data {
+        PhysData::I64(v) => Some(v[idx]),
+        PhysData::I32(v) => Some(i64::from(v[idx])),
+        PhysData::U64(v) => Some(v[idx] as i64),
+        PhysData::Constant(s) => match s.as_view() {
+            ValueView::Int64(v) => Some(v),
+            ValueView::Int32(v) => Some(i64::from(v)),
+            ValueView::UInt64(v) => Some(v as i64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Extracts an `i128` from physical row `row` of `col`.
 #[inline]
 #[must_use]

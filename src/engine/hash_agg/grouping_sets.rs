@@ -97,6 +97,7 @@ impl WorkerGroupingSetsState {
                 slots.push(GroupingSetSlot::Ungrouped(UngroupedState::new(
                     &spec.aggs,
                     input_schema,
+                    budget.register_reservation(0),
                 )?));
             } else {
                 let sub_spec = AggregateSpec::new(gs.clone(), spec.aggs.clone());
@@ -238,12 +239,28 @@ pub(crate) fn merge_grouping_sets_workers_into_sink(
             inner: sink,
         };
         if gs.is_empty() {
-            let mut combined = UngroupedState::new(&spec.aggs, input_schema)?;
-            for w in &workers {
-                if let GroupingSetSlot::Ungrouped(u) = &w.slots[s_idx] {
-                    combined.merge(u)?;
+            let mut combined: Option<UngroupedState> = None;
+            for w in &mut workers {
+                if let GroupingSetSlot::Ungrouped(u) = core::mem::replace(
+                    &mut w.slots[s_idx],
+                    GroupingSetSlot::Ungrouped(UngroupedState::new(
+                        &[],
+                        input_schema,
+                        budget.register_reservation(0),
+                    )?),
+                ) {
+                    match &mut combined {
+                        None => combined = Some(u),
+                        Some(acc) => acc.merge(&u)?,
+                    }
                 }
             }
+            let combined = match combined {
+                Some(acc) => acc,
+                None => {
+                    UngroupedState::new(&spec.aggs, input_schema, budget.register_reservation(0))?
+                }
+            };
             let sub_out_schema = &out_schema[spec.group_by.len()..];
             pad.push_batch(combined.finish(sub_out_schema))?;
         } else {
@@ -253,7 +270,11 @@ pub(crate) fn merge_grouping_sets_workers_into_sink(
             for w in &mut workers {
                 if let GroupingSetSlot::Grouped(gw, _) = core::mem::replace(
                     &mut w.slots[s_idx],
-                    GroupingSetSlot::Ungrouped(UngroupedState::new(&[], input_schema)?),
+                    GroupingSetSlot::Ungrouped(UngroupedState::new(
+                        &[],
+                        input_schema,
+                        budget.register_reservation(0),
+                    )?),
                 ) {
                     sub_workers.push(*gw);
                 }

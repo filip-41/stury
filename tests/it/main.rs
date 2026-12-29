@@ -195,6 +195,18 @@ mod sq_conformance;
 #[cfg(all(feature = "std", feature = "query-core"))]
 mod sql_conformance;
 
+#[cfg(all(feature = "std", feature = "query-core"))]
+mod sql_cte_asof_range;
+
+#[cfg(all(
+    feature = "cli",
+    feature = "fmt-parquet",
+    feature = "fmt-arrow",
+    feature = "fmt-csv",
+    feature = "fmt-json"
+))]
+mod sql_hive_globs;
+
 #[cfg(all(
     feature = "std",
     feature = "fmt-sqlite",

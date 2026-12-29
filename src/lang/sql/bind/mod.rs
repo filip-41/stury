@@ -5,6 +5,7 @@ mod agg_win;
 mod expr;
 mod from;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
@@ -17,7 +18,7 @@ use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue};
 
 use super::ast::*;
-use super::{CompiledSql, CompiledSqlWithCtes, SharedCteRef, SqlCatalog, SqlError, SqlOptions};
+use super::{CompiledSql, SqlCatalog, SqlError, SqlOptions};
 
 use agg_win::{bind_standard_agg_op, expr_contains_agg};
 use expr::{expand_select_items, format_scalar_label, materialize_col};
@@ -50,19 +51,18 @@ pub(super) fn unbounded_rows_frame() -> WindowFrame {
 pub(super) type AliasedExpr = (SqlExpr, Option<String>);
 pub(super) type ResolvedOrderKeys = (Vec<SortKey>, Vec<ExprId>, Vec<BoundCol>);
 
-pub(super) fn bind_statement_with_ctes(
+pub(super) fn bind_statement(
     stmt: &Stmt,
     catalog: &SqlCatalog,
     options: &SqlOptions,
-) -> Result<CompiledSqlWithCtes, SqlError> {
+) -> Result<CompiledSql, SqlError> {
     let mut b = Binder {
         catalog,
         options,
         plan: PlanArena::new(),
         plan_depths: Vec::new(),
-        cte_cloned_nodes: 0,
+        next_cte_id: 0,
         ctes: Vec::new(),
-        shared_ctes: Vec::new(),
         outer_scopes: Vec::new(),
         param_names: Vec::new(),
         depth: 0,
@@ -70,14 +70,11 @@ pub(super) fn bind_statement_with_ctes(
     };
     let (root, scope) = b.bind_stmt(stmt)?;
     b.plan.set_root(root);
-    Ok(CompiledSqlWithCtes {
-        compiled: CompiledSql {
-            plan: b.plan,
-            output_names: scope.names(),
-            output_schema: scope.schema(),
-            param_names: b.param_names,
-        },
-        shared_ctes: b.shared_ctes,
+    Ok(CompiledSql {
+        plan: b.plan,
+        output_names: scope.names(),
+        output_schema: scope.schema(),
+        param_names: b.param_names,
     })
 }
 
@@ -196,23 +193,21 @@ impl Scope {
 #[derive(Clone)]
 pub(super) struct BoundCte {
     pub(super) name: String,
+    pub(super) cte_id: u32,
     pub(super) plan_id: PlanId,
     pub(super) scope: Scope,
     pub(super) is_recursive_ref: bool,
-    pub(super) used: bool,
 }
 
 const MAX_PLAN_NODES: usize = 4096;
-const MAX_CTE_CLONE_NODES: usize = 1024;
 
 pub(super) struct Binder<'a> {
     pub(super) catalog: &'a SqlCatalog,
     pub(super) options: &'a SqlOptions,
     pub(super) plan: PlanArena,
     plan_depths: Vec<usize>,
-    cte_cloned_nodes: usize,
+    next_cte_id: u32,
     pub(super) ctes: Vec<BoundCte>,
-    pub(super) shared_ctes: Vec<SharedCteRef>,
     pub(super) outer_scopes: Vec<(Scope, Vec<ColId>)>,
     pub(super) param_names: Vec<String>,
     depth: usize,
@@ -220,6 +215,12 @@ pub(super) struct Binder<'a> {
 }
 
 impl<'a> Binder<'a> {
+    #[inline]
+    pub(super) fn alloc_cte_id(&mut self) -> u32 {
+        let id = self.next_cte_id;
+        self.next_cte_id = self.next_cte_id.saturating_add(1);
+        id
+    }
     #[inline]
     pub(super) fn dialect(&self) -> EvalDialect {
         self.options.dialect
@@ -229,26 +230,22 @@ impl<'a> Binder<'a> {
         self.options.max_depth.clamp(4, super::MAX_SQL_DEPTH)
     }
     #[inline]
-    fn plan_depth(&self, id: PlanId) -> usize {
+    pub(super) fn plan_depth(&self, id: PlanId) -> usize {
         self.plan_depths.get(id.0 as usize).copied().unwrap_or(1)
+    }
+    #[inline]
+    pub(super) fn set_plan_depth(&mut self, id: PlanId, depth: usize) {
+        let idx = id.0 as usize;
+        if idx >= self.plan_depths.len() {
+            self.plan_depths.resize(idx + 1, 1);
+        }
+        self.plan_depths[idx] = depth;
     }
     fn check_plan_budget(&self, id: PlanId, offset: usize) -> Result<(), SqlError> {
         if self.plan.len() > MAX_PLAN_NODES {
             Err(depth_err(offset, "maximum SQL plan node limit exceeded"))
         } else if self.plan_depth(id) > self.effective_max_depth() {
             Err(depth_err(offset, "maximum SQL plan depth exceeded"))
-        } else {
-            Ok(())
-        }
-    }
-    fn check_clone_cap(&self, offset: usize) -> Result<(), SqlError> {
-        if self.plan.len() >= MAX_PLAN_NODES {
-            Err(depth_err(offset, "maximum SQL plan node limit exceeded"))
-        } else if self.cte_cloned_nodes >= MAX_CTE_CLONE_NODES {
-            Err(depth_err(
-                offset,
-                "maximum SQL CTE expansion limit exceeded",
-            ))
         } else {
             Ok(())
         }
@@ -338,21 +335,6 @@ impl<'a> Binder<'a> {
             self.param_names.push(String::from(name));
         }
     }
-    pub(super) fn record_shared_cte(&mut self, name: &str, primary: PlanId, cloned: PlanId) {
-        if let Some(entry) = self
-            .shared_ctes
-            .iter_mut()
-            .find(|e| e.primary_plan_id == primary)
-        {
-            entry.cloned_plan_ids.push(cloned);
-        } else {
-            self.shared_ctes.push(SharedCteRef {
-                name: String::from(name),
-                primary_plan_id: primary,
-                cloned_plan_ids: vec![cloned],
-            });
-        }
-    }
     pub(super) fn col_exprs(&mut self, cols: impl IntoIterator<Item = usize>) -> Vec<ExprId> {
         cols.into_iter()
             .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
@@ -424,78 +406,6 @@ impl<'a> Binder<'a> {
         Ok((keys, extra_exprs, extra_cols))
     }
 
-    fn clone_expr_subqueries(&mut self, eid: ExprId, offset: usize) -> Result<ExprId, SqlError> {
-        let mut subs = Vec::new();
-        self.plan.exprs().visit_expr(eid, &mut |_, n| {
-            if let ExprNode::Subquery(idx) = n
-                && !subs.iter().any(|(i, _)| *i == idx)
-                && let Some(sub) = self.plan.exprs().subquery(idx)
-            {
-                subs.push((idx, sub.clone()));
-            }
-        });
-        if subs.is_empty() {
-            return Ok(eid);
-        }
-        let mut remapped = Vec::with_capacity(subs.len());
-        for (old_idx, mut sub) in subs {
-            sub.plan_id = self.clone_plan_subtree(sub.plan_id, offset)?;
-            remapped.push((old_idx, self.plan.exprs_mut().subquery_expr(sub)));
-        }
-        Ok(self.plan.exprs_mut().rewrite_expr(eid, &mut |_, _, n| {
-            if let ExprNode::Subquery(idx) = n {
-                remapped.iter().find(|(o, _)| *o == idx).map(|(_, ne)| *ne)
-            } else {
-                None
-            }
-        }))
-    }
-
-    pub(super) fn clone_plan_subtree(
-        &mut self,
-        root: PlanId,
-        offset: usize,
-    ) -> Result<PlanId, SqlError> {
-        self.check_clone_cap(offset)?;
-        self.with_depth(offset, |this| {
-            let node = this
-                .plan
-                .node(root)
-                .cloned()
-                .ok_or_else(|| sem(offset, "CTE plan node out of bounds"))?;
-            let mut op = node
-                .op
-                .try_map_children(&mut |c| this.clone_plan_subtree(c, offset))?;
-            let mut plan_exprs = Vec::new();
-            let _ = op.try_visit_exprs(this.plan.exprs(), &mut |_, e, in_plan| -> Result<(), ()> {
-                if in_plan {
-                    plan_exprs.push(e);
-                }
-                Ok(())
-            });
-            let mut replacements = Vec::new();
-            for e in plan_exprs {
-                let ne = this.clone_expr_subqueries(e, offset)?;
-                if ne != e {
-                    replacements.push((e, ne));
-                }
-            }
-            if !replacements.is_empty() {
-                op.rewrite_exprs(this.plan.exprs_mut(), &mut |_, e| {
-                    replacements
-                        .iter()
-                        .find(|(o, _)| *o == e)
-                        .map_or(e, |(_, ne)| *ne)
-                });
-            }
-            this.check_clone_cap(offset)?;
-            let new_id = this.add_raw(node.dialect, op, node.output_schema, node.output_names);
-            this.cte_cloned_nodes += 1;
-            this.check_plan_budget(new_id, offset)?;
-            Ok(new_id)
-        })
-    }
-
     fn unify_scope_cols(
         &self,
         target: &mut Scope,
@@ -564,6 +474,15 @@ impl<'a> Binder<'a> {
         let Stmt::SetOp(so) = &cte.body else {
             unreachable!()
         };
+        if so.by_name {
+            return Err(sem(
+                0,
+                format!(
+                    "UNION BY NAME is not supported in recursive CTE '{}'",
+                    cte.name
+                ),
+            ));
+        }
         let (anchor, mut scope) = self.bind_stmt(&so.left)?;
         Self::apply_cte_aliases(&mut scope, &cte.name, &cte.columns)?;
         let cref = self.add(
@@ -574,10 +493,10 @@ impl<'a> Binder<'a> {
         );
         self.ctes.push(BoundCte {
             name: cte.name.clone(),
+            cte_id: 0,
             plan_id: cref,
             scope: scope.clone(),
             is_recursive_ref: true,
-            used: false,
         });
         let (step, step_scope) = self.bind_stmt(&so.right)?;
         self.ctes.pop();
@@ -621,32 +540,144 @@ impl<'a> Binder<'a> {
             &scope,
         );
         let vis = scope.cols.len();
-        let rec =
-            self.apply_order_limit(rec, &scope, &so.order_by, so.limit, so.offset, &[], vis)?;
+        let rec = self.apply_order_limit(
+            rec,
+            &scope,
+            &so.order_by,
+            so.order_by_all,
+            so.limit,
+            so.offset,
+            &[],
+            vis,
+        )?;
         Ok((rec, scope))
+    }
+
+    fn check_dup_branch_names(scope: &Scope, side: &str) -> Result<(), SqlError> {
+        for i in 0..scope.cols.len() {
+            for j in (i + 1)..scope.cols.len() {
+                if scope.cols[i].name.eq_ignore_ascii_case(&scope.cols[j].name) {
+                    return Err(sem(
+                        0,
+                        format!(
+                            "UNION BY NAME found duplicate column '{}' in {side} branch",
+                            scope.cols[j].name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn project_by_name(
+        &mut self,
+        input: PlanId,
+        in_scope: &Scope,
+        mapping: &[Option<usize>],
+        target: &Scope,
+    ) -> PlanId {
+        let exprs = mapping
+            .iter()
+            .zip(&target.cols)
+            .map(|(opt_idx, tcol)| match opt_idx {
+                Some(idx) => {
+                    let c = self.plan.exprs_mut().col(ColId(*idx as u32));
+                    if in_scope.cols[*idx].ty == tcol.ty {
+                        c
+                    } else {
+                        self.plan.exprs_mut().cast(c, tcol.ty.clone())
+                    }
+                }
+                None => {
+                    let null_e = self.plan.exprs_mut().lit_expr(ScalarValue::Null);
+                    if matches!(tcol.ty, LogicalType::Null) {
+                        null_e
+                    } else {
+                        self.plan.exprs_mut().cast(null_e, tcol.ty.clone())
+                    }
+                }
+            })
+            .collect();
+        self.add_project(input, exprs, target)
     }
 
     fn bind_set_op(&mut self, so: &SetOpStmt) -> Result<(PlanId, Scope), SqlError> {
         let (l_id, l_scope) = self.bind_stmt(&so.left)?;
         let (r_id, r_scope) = self.bind_stmt(&so.right)?;
-        if l_scope.cols.len() != r_scope.cols.len() {
-            return Err(sem(
-                0,
-                format!(
-                    "set operation column count mismatch: {} vs {}",
-                    l_scope.cols.len(),
-                    r_scope.cols.len()
-                ),
-            ));
-        }
-        let mut out_scope = l_scope.clone();
-        self.unify_scope_cols(&mut out_scope, &r_scope, |col| {
-            format!("set operation column '{col}'")
-        })?;
-        let (l_cast, r_cast) = (
-            self.cast_to_scope(l_id, &l_scope, &out_scope),
-            self.cast_to_scope(r_id, &r_scope, &out_scope),
-        );
+        let (l_cast, r_cast, out_scope) = if so.by_name {
+            Self::check_dup_branch_names(&l_scope, "left")?;
+            Self::check_dup_branch_names(&r_scope, "right")?;
+            let mut out_cols: Vec<BoundCol> =
+                Vec::with_capacity(l_scope.cols.len() + r_scope.cols.len());
+            let mut l_map: Vec<Option<usize>> =
+                Vec::with_capacity(l_scope.cols.len() + r_scope.cols.len());
+            let mut r_map: Vec<Option<usize>> =
+                Vec::with_capacity(l_scope.cols.len() + r_scope.cols.len());
+            for (li, lc) in l_scope.cols.iter().enumerate() {
+                if let Some((ri, rc)) = r_scope
+                    .cols
+                    .iter()
+                    .enumerate()
+                    .find(|(_, rc)| rc.name.eq_ignore_ascii_case(&lc.name))
+                {
+                    self.check_strict_str_num(
+                        0,
+                        &lc.ty,
+                        &rc.ty,
+                        &format!("UNION BY NAME column '{}'", lc.name),
+                    )?;
+                    let mut bc = lc.clone();
+                    bc.ty = unify_types(&lc.ty, &rc.ty);
+                    out_cols.push(bc);
+                    l_map.push(Some(li));
+                    r_map.push(Some(ri));
+                } else {
+                    let mut bc = lc.clone();
+                    bc.ty = bc.ty.unwrap_dict().clone();
+                    out_cols.push(bc);
+                    l_map.push(Some(li));
+                    r_map.push(None);
+                }
+            }
+            for (ri, rc) in r_scope.cols.iter().enumerate() {
+                if !l_scope
+                    .cols
+                    .iter()
+                    .any(|lc| lc.name.eq_ignore_ascii_case(&rc.name))
+                {
+                    let mut bc = rc.clone();
+                    bc.ty = bc.ty.unwrap_dict().clone();
+                    out_cols.push(bc);
+                    l_map.push(None);
+                    r_map.push(Some(ri));
+                }
+            }
+            let out_scope = Scope { cols: out_cols };
+            let lc = self.project_by_name(l_id, &l_scope, &l_map, &out_scope);
+            let rc = self.project_by_name(r_id, &r_scope, &r_map, &out_scope);
+            (lc, rc, out_scope)
+        } else {
+            if l_scope.cols.len() != r_scope.cols.len() {
+                return Err(sem(
+                    0,
+                    format!(
+                        "set operation column count mismatch: {} vs {}",
+                        l_scope.cols.len(),
+                        r_scope.cols.len()
+                    ),
+                ));
+            }
+            let mut out_scope = l_scope.clone();
+            self.unify_scope_cols(&mut out_scope, &r_scope, |col| {
+                format!("set operation column '{col}'")
+            })?;
+            (
+                self.cast_to_scope(l_id, &l_scope, &out_scope),
+                self.cast_to_scope(r_id, &r_scope, &out_scope),
+                out_scope,
+            )
+        };
         let ncols = out_scope.cols.len();
         let cur = if so.kind == SetOpKind::Union {
             let u = self.add(
@@ -718,6 +749,7 @@ impl<'a> Binder<'a> {
             cur,
             &out_scope,
             &so.order_by,
+            so.order_by_all,
             so.limit,
             so.offset,
             &[],
@@ -745,17 +777,119 @@ impl<'a> Binder<'a> {
                         (id, scope)
                     };
                     self.check_plan_budget(id, 0)?;
+                    let cte_id = self.alloc_cte_id();
                     self.ctes.push(BoundCte {
                         name: cte.name.clone(),
+                        cte_id,
                         plan_id: id,
                         scope,
                         is_recursive_ref: false,
-                        used: false,
                     });
                 }
                 let res = self.bind_stmt(body);
-                self.ctes.truncate(saved);
-                res
+                let bound_ctes: Vec<BoundCte> = self.ctes.drain(saved..).collect();
+                let (mut root, out_scope) = res?;
+
+                // Compute exact live CTE reference counts starting from `root` and walking
+                // `bound_ctes` in reverse topological order so unused/dead CTEs never emit dead
+                // `WithCte` wrappers or prevent single-live-ref inlining of earlier CTEs.
+                let cte_index_by_id: BTreeMap<u32, usize> = bound_ctes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (c.cte_id, i))
+                    .collect();
+                let mut live_counts = vec![0usize; bound_ctes.len()];
+                let mut live_first_scan: Vec<Option<PlanId>> = vec![None; bound_ctes.len()];
+                let mut visited = BTreeSet::new();
+                let walk_refs =
+                    |plan: &PlanArena,
+                     start: PlanId,
+                     visited: &mut BTreeSet<PlanId>,
+                     live_counts: &mut [usize],
+                     live_first_scan: &mut [Option<PlanId>]| {
+                        let mut stack = vec![start];
+                        while let Some(pid) = stack.pop() {
+                            if !visited.insert(pid) {
+                                continue;
+                            }
+                            let Some(node) = plan.node(pid) else {
+                                continue;
+                            };
+                            if let PlanOp::SharedCteScan { cte_id } = node.op
+                                && let Some(&idx) = cte_index_by_id.get(&cte_id)
+                            {
+                                live_counts[idx] = live_counts[idx].saturating_add(1);
+                                if live_first_scan[idx].is_none() {
+                                    live_first_scan[idx] = Some(pid);
+                                }
+                            }
+                            node.op.for_each_child(|c| stack.push(c));
+                            let _ = node.op.try_visit_exprs(plan.exprs(), &mut |a, e, _| {
+                                a.visit_expr(e, &mut |_, en| {
+                                    if let ExprNode::Subquery(sub_idx) = en
+                                        && let Some(sub) = a.subquery(sub_idx)
+                                    {
+                                        stack.push(sub.plan_id);
+                                    }
+                                });
+                                Ok::<_, ()>(())
+                            });
+                        }
+                    };
+                walk_refs(
+                    &self.plan,
+                    root,
+                    &mut visited,
+                    &mut live_counts,
+                    &mut live_first_scan,
+                );
+                for i in (0..bound_ctes.len()).rev() {
+                    if live_counts[i] > 0 {
+                        walk_refs(
+                            &self.plan,
+                            bound_ctes[i].plan_id,
+                            &mut visited,
+                            &mut live_counts,
+                            &mut live_first_scan,
+                        );
+                    }
+                }
+
+                // Pass 1 (forward order): inline single-live-reference CTEs so chains like
+                // `c1 -> c2 -> c3` resolve before `c2`/`c3` are copied or wrapped.
+                for (i, cte) in bound_ctes.iter().enumerate() {
+                    if live_counts[i] == 1
+                        && let (Some(scan_id), Some(def_node)) =
+                            (live_first_scan[i], self.plan.node(cte.plan_id).cloned())
+                    {
+                        if let Some(sn) = self.plan.node_mut(scan_id) {
+                            sn.dialect = def_node.dialect;
+                            sn.op = def_node.op;
+                            sn.output_schema = def_node.output_schema;
+                        }
+                        let idx = scan_id.0 as usize;
+                        if idx < self.plan_depths.len() {
+                            self.plan_depths[idx] = self.plan_depth(cte.plan_id);
+                        }
+                    }
+                }
+                // Pass 2 (reverse order): wrap multi-live-reference CTEs with `WithCte` so outer
+                // CTEs enclose inner CTEs (and any `RecursiveCte` referencing them).
+                for (i, cte) in bound_ctes.into_iter().enumerate().rev() {
+                    if live_counts[i] >= 2 {
+                        root = self.add(
+                            PlanOp::WithCte {
+                                cte_id: cte.cte_id,
+                                def: cte.plan_id,
+                                body: root,
+                            },
+                            &out_scope,
+                        );
+                        self.check_plan_budget(root, 0)?;
+                    }
+                }
+                self.check_plan_budget(root, 0)?;
+                Ok((root, out_scope))
             }
             Stmt::Select(sel) => self.bind_select(sel),
             Stmt::Values(rows) => self.bind_values(rows),
@@ -863,7 +997,7 @@ impl<'a> Binder<'a> {
             let (pred, _) = self.bind_expr(w, &scope)?;
             cur = self.add_filter(cur, pred, &scope);
         }
-        let expanded = expand_select_items(&sel.items, &scope);
+        let expanded = expand_select_items(&sel.items, &scope)?;
         let has_agg = !matches!(sel.group_by, GroupByClause::None)
             || sel.having.is_some()
             || expanded.iter().any(|(e, _)| expr_contains_agg(e))
@@ -890,16 +1024,33 @@ impl<'a> Binder<'a> {
         mut cur: PlanId,
         scope: &Scope,
         order_by: &[OrderByItem],
+        order_by_all: Option<(bool, Option<bool>)>,
         limit: Option<usize>,
         offset: usize,
         hidden_order_cols: &[Option<usize>],
         visible_count: usize,
     ) -> Result<PlanId, SqlError> {
+        let expanded_all: Vec<OrderByItem>;
+        let eff_order_by = if let Some((descending, nulls_first)) = order_by_all {
+            expanded_all = (1..=visible_count)
+                .map(|pos| OrderByItem {
+                    expr: SqlExpr {
+                        kind: ExprKind::Lit(ScalarValue::Int64(pos as i64)),
+                        offset: 0,
+                    },
+                    descending,
+                    nulls_first,
+                })
+                .collect();
+            &expanded_all
+        } else {
+            order_by
+        };
         let mut work = scope.clone();
         let mut need_limit = limit.is_some() || offset > 0;
-        if !order_by.is_empty() {
+        if !eff_order_by.is_empty() {
             let (keys, extra_exprs, extra_cols) =
-                self.resolve_order_keys(scope, order_by, hidden_order_cols, visible_count)?;
+                self.resolve_order_keys(scope, eff_order_by, hidden_order_cols, visible_count)?;
             (cur, work) = self.append_extra_proj(cur, scope, extra_exprs, extra_cols);
             let op = match limit {
                 Some(lim) if offset == 0 || lim == 0 => {

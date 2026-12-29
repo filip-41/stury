@@ -88,8 +88,8 @@ pub use hash_join::{
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
 pub(crate) use hash_join::{
-    PERFECT_ARRAY_MAX_SPAN, hash_join_batches_into_sink, join_output_schema,
-    sort_merge_join_batches_into_sink,
+    PERFECT_ARRAY_MAX_SPAN, asof_merge_join_batches_into_sink, hash_join_batches_into_sink,
+    join_output_schema, range_merge_join_batches_into_sink, sort_merge_join_batches_into_sink,
 };
 #[cfg(feature = "query-core")]
 pub use pipeline::{

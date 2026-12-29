@@ -929,9 +929,9 @@ impl PipelineSink for Sink {
                     ctx.budget,
                 )?))
             }
-            Self::HashAggregate(spec) if spec.group_by.is_empty() => {
-                BuiltInWorker::UngroupedAgg(UngroupedState::new(&spec.aggs, schema)?)
-            }
+            Self::HashAggregate(spec) if spec.group_by.is_empty() => BuiltInWorker::UngroupedAgg(
+                UngroupedState::new(&spec.aggs, schema, ctx.budget.register_reservation(0))?,
+            ),
             Self::HashAggregate(spec) => BuiltInWorker::GroupedAgg(
                 Box::new(WorkerGroupedState::new(
                     spec,
@@ -994,9 +994,17 @@ impl PipelineSink for Sink {
                         out_sink,
                     )?;
                 } else if spec.group_by.is_empty() {
-                    let mut combined = UngroupedState::new(&spec.aggs, schema)?;
                     let parts: Vec<UngroupedState> =
                         take_builtin!(BuiltInWorker::UngroupedAgg(st) => st);
+                    let mut parts = parts.into_iter();
+                    let mut combined = match parts.next() {
+                        Some(first) => first,
+                        None => UngroupedState::new(
+                            &spec.aggs,
+                            schema,
+                            ctx.budget.register_reservation(0),
+                        )?,
+                    };
                     for st in parts {
                         combined.merge(&st)?;
                     }

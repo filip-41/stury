@@ -378,11 +378,43 @@ pub(super) fn eval_cast<'src>(
     len: usize,
     mut policy: ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'src>, EngineError> {
-    if &src.logical_type == to
+    let target_ty = to.unwrap_dict();
+    if &src.logical_type == target_ty
         && !matches!(src.data, ColumnData::Dictionary { .. })
         && !src_err.any_error()
     {
         return Ok(src.clone());
+    }
+    if !src_err.any_error()
+        && let ColumnData::Constant { value, .. } = &src.data
+        && value.is_null_or_absent()
+    {
+        let mut out = if matches!(target_ty, LogicalType::Null) {
+            ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
+                    value: value.clone(),
+                    len,
+                },
+            )
+        } else {
+            let mut c = ColumnVector::new_empty(target_ty.clone(), len);
+            for _ in 0..len {
+                super::super::sort::push_default_slot(&mut c.data);
+            }
+            c
+        };
+        if len > 0 {
+            out.set_validity_and_absent(
+                Some(ValidityBitmap::all_null(len)),
+                if value.is_absent() {
+                    Some(Box::new(ValidityBitmap::all_valid(len)))
+                } else {
+                    src.absent().cloned().map(Box::new)
+                },
+            );
+        }
+        return Ok(out);
     }
     let flat = materialize_flat_if_needed(src, len);
     let (mut val_bm, mut abs_bm) = (
@@ -415,17 +447,22 @@ pub(super) fn eval_cast<'src>(
         }
     }
     propagate_arg_errors(src_err, len, &mut val_bm, &mut abs_bm, &mut policy)?;
+    if &flat.logical_type == target_ty && *target_ty != LogicalType::Variant {
+        let mut out = flat;
+        out.set_validity_and_absent(val_bm, abs_bm);
+        return Ok(out);
+    }
     let mut ctx = CastCtx {
         flat: &flat,
         dec: flat.decode(),
-        to,
+        to: target_ty,
         len,
         val_bm,
         abs_bm,
         policy: &mut policy,
     };
 
-    match to {
+    match target_ty {
         LogicalType::Int64 => ctx.cast_num(
             0i64,
             |x| i64::try_from(x).ok(),

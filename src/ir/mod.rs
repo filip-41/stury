@@ -89,9 +89,10 @@ pub(crate) use expr::{
 };
 #[cfg(feature = "query-core")]
 pub use plan::{
-    AggOp, AggregateSpec, DynamicFilterPushdown, FrameBound, FrameExclude, FrameInterval,
-    FrameKind, JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanNode, PlanOp,
-    ScanSourceId, SetOpKind, SortKey, WindowFrame, WindowOp, WindowSpec,
+    AggOp, AggregateSpec, AsofCmp, AsofSpec, AsofTolerance, DynamicFilterPushdown, FrameBound,
+    FrameExclude, FrameInterval, FrameKind, GenerateSeriesSpec, JoinKind, JoinSpec, NullTreatment,
+    PlanArena, PlanId, PlanNode, PlanOp, RangeJoinSpec, ScanSourceId, SetOpKind, SortKey,
+    WindowFrame, WindowOp, WindowSpec,
 };
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.

@@ -189,6 +189,26 @@ macro_rules! define_builtins {
                             T::Timestamp64 { unit: TimeUnit::Microsecond, tz_id: 0 }
                         }
                     }
+                    Self::TimeBucket => {
+                        let const_iv = arg_ids.first().and_then(|&id| {
+                            arena.interval_of(id).or_else(|| match arena.lit_of(id)? {
+                                ScalarValue::Utf8(s) => FrameInterval::parse_str(s).ok(),
+                                _ => None,
+                            })
+                        });
+                        let origin_is_date_or_absent = matches!(at(2), None | Some(T::Date32));
+                        if at(1) == Some(&T::Date32)
+                            && origin_is_date_or_absent
+                            && const_iv.is_some_and(|iv| iv.nanos == 0)
+                        {
+                            T::Date32
+                        } else {
+                            T::Timestamp64 {
+                                unit: TimeUnit::Microsecond,
+                                tz_id: 0,
+                            }
+                        }
+                    }
                     Self::Coalesce | Self::IfNull | Self::Greatest | Self::Least => {
                         arg_types.iter().fold(T::Null, |a, t| unify_logical_types(&a, t))
                     }
@@ -398,6 +418,16 @@ define_builtins! {
     ConcatStrict = 95 => Utf8 : [],
     /// Full-text tokenized case-folded AND-match (`search(text, query)`) (`Bool`).
     Search = 96 => Bool : ["search"],
+    /// Regex match predicate (`regexp_matches(str, pattern[, flags])`) (`Bool`).
+    RegexpMatches = 97 => Bool : ["regexp_matches"],
+    /// Regex replacement (`regexp_replace(str, pattern, replacement[, flags])`) (`Utf8`).
+    RegexpReplace = 98 => Utf8 : ["regexp_replace"],
+    /// Regex capture group extraction (`regexp_extract(str, pattern[, group[, flags]])`) (`Utf8`).
+    RegexpExtract = 99 => Utf8 : ["regexp_extract"],
+    /// Regex split into list of strings (`regexp_split_to_array(str, pattern[, flags])`) (`List(Utf8)`).
+    RegexpSplitToArray = 100 => ListUtf8 : ["regexp_split_to_array"],
+    /// Bucket a `Date32` or `Timestamp64` into fixed/calendar interval windows (`time_bucket(interval, ts[, origin])`).
+    TimeBucket = 101 => None : ["time_bucket"],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.

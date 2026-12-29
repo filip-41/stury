@@ -188,7 +188,7 @@ fn shift_calendar_days(epoch_days: i64, months: i64, days: i64) -> i64 {
 /// Shifts a nanosecond-since-epoch timestamp by [`FrameInterval`] (`add == true` adds, `false`
 /// subtracts).
 #[inline]
-fn shift_nanos_by_interval(ts_nanos: i128, iv: FrameInterval, add: bool) -> i128 {
+pub(crate) fn shift_nanos_by_interval(ts_nanos: i128, iv: FrameInterval, add: bool) -> i128 {
     let sign = if add { 1i64 } else { -1i64 };
     let months = i64::from(iv.months) * sign;
     let days = i64::from(iv.days) * sign;

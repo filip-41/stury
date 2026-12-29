@@ -611,6 +611,72 @@ pub(crate) fn aggregate_output_schema(
                 }
                 LogicalType::Int64
             }
+            AggOp::StringAgg { col, sep } => {
+                check_col(col, n)?;
+                check_col(sep, n)?;
+                LogicalType::Utf8
+            }
+            AggOp::ArrayAgg { col, filter_col } => {
+                check_col(col, n)?;
+                if let Some(fc) = filter_col {
+                    check_col(fc, n)?;
+                }
+                LogicalType::List(alloc::boxed::Box::new(unwrap_dict_type(&input_schema[col])))
+            }
+            AggOp::ArgMin {
+                val,
+                ord,
+                filter_col,
+            }
+            | AggOp::ArgMax {
+                val,
+                ord,
+                filter_col,
+            } => {
+                check_col(val, n)?;
+                check_col(ord, n)?;
+                if let Some(fc) = filter_col {
+                    check_col(fc, n)?;
+                }
+                unwrap_dict_type(&input_schema[val])
+            }
+            AggOp::AnyValue(c) => {
+                check_col(c, n)?;
+                unwrap_dict_type(&input_schema[c])
+            }
+            AggOp::BoolAnd(c) | AggOp::BoolOr(c) => {
+                check_col(c, n)?;
+                let _ = agg_state_kind(agg, input_schema)?;
+                LogicalType::Bool
+            }
+            AggOp::BitAnd(c) | AggOp::BitOr(c) | AggOp::BitXor(c) => {
+                check_col(c, n)?;
+                let _ = agg_state_kind(agg, input_schema)?;
+                let base = unwrap_dict_type(&input_schema[c]);
+                if matches!(
+                    base,
+                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
+                ) {
+                    base
+                } else {
+                    LogicalType::Int64
+                }
+            }
+            AggOp::StddevSamp(c)
+            | AggOp::StddevPop(c)
+            | AggOp::VarSamp(c)
+            | AggOp::VarPop(c)
+            | AggOp::Median(c)
+            | AggOp::QuantileCont { col: c, .. } => {
+                check_col(c, n)?;
+                let _ = agg_state_kind(agg, input_schema)?;
+                LogicalType::Float64
+            }
+            AggOp::QuantileDisc { col: c, .. } => {
+                check_col(c, n)?;
+                let _ = agg_state_kind(agg, input_schema)?;
+                unwrap_dict_type(&input_schema[c])
+            }
         };
         out.push(ty);
     }
@@ -711,7 +777,10 @@ impl WorkerGroupedState {
             pstore.push_batch_with_hashes(&pb, hashes, Some(spilled_counter))?;
         }
 
-        let low_reduction = groups >= 64 && rows.saturating_mul(2) < groups.saturating_mul(3);
+        let has_order_sensitive = spec.aggs.iter().any(|&a| a.is_order_sensitive());
+        let low_reduction = !has_order_sensitive
+            && groups >= 64
+            && rows.saturating_mul(2) < groups.saturating_mul(3);
         if low_reduction {
             let pool = self.reservation.pool().clone();
             if pool.spill_io().is_none()
@@ -1381,7 +1450,7 @@ pub fn aggregate_batches(
         ));
     }
     if spec.group_by.is_empty() {
-        let mut st = UngroupedState::new(&spec.aggs, input_schema)?;
+        let mut st = UngroupedState::new(&spec.aggs, input_schema, budget.register_reservation(0))?;
         feed_batches(batches, cancel, |b| st.consume_batch(b))?;
         return Ok((vec![st.finish(&out_schema)], 0));
     }
@@ -1441,8 +1510,9 @@ fn aggregate_batches_with_distinct(
     let g_len = spec.group_by.len();
     let mut out_cols: Vec<Vec<ScalarValue>> = vec![Vec::new(); out_schema.len()];
 
+    type SeqRow = ((u64, u32, u32), Vec<ScalarValue>);
     for active in &sets {
-        let mut groups: BTreeMap<Vec<OrdScalar>, Vec<Vec<ScalarValue>>> = BTreeMap::new();
+        let mut groups: BTreeMap<Vec<OrdScalar>, Vec<SeqRow>> = BTreeMap::new();
         for b in batches {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -1463,7 +1533,10 @@ fn aggregate_batches_with_distinct(
                     .iter()
                     .map(|c| c.slice_row_typed_scalar(phys))
                     .collect();
-                groups.entry(key).or_default().push(row);
+                groups
+                    .entry(key)
+                    .or_default()
+                    .push(((b.batch_seq, b.batch_sub_seq, r as u32), row));
             }
         }
         if groups.is_empty() && active.is_empty() {
@@ -1492,9 +1565,11 @@ fn aggregate_batches_with_distinct(
     Ok((vec![OwnedBatch::dense(cols, nrows, 0)], 0))
 }
 
+type DistinctSeqRow = ((u64, u32, u32), Vec<crate::model::columnar::ScalarValue>);
+
 fn eval_group_agg(
     agg: AggOp,
-    rows: &[Vec<crate::model::columnar::ScalarValue>],
+    rows: &[DistinctSeqRow],
     _input_schema: &[LogicalType],
     out_ty: &LogicalType,
     full_group_by: &[usize],
@@ -1507,8 +1582,8 @@ fn eval_group_agg(
     let vals_for = |c: usize, distinct: bool| -> Vec<ScalarValue> {
         let iter = rows
             .iter()
-            .filter(|r| !r[c].is_null_or_absent())
-            .map(|r| r[c].clone());
+            .filter(|(_, r)| !r[c].is_null_or_absent())
+            .map(|(_, r)| r[c].clone());
         if distinct {
             iter.map(OrdScalar)
                 .collect::<BTreeSet<_>>()
@@ -1607,6 +1682,170 @@ fn eval_group_agg(
                     .0
                     .clone()
             }
+        }
+        AggOp::StringAgg { col, sep } => {
+            let mut items: Vec<(
+                (u64, u32, u32),
+                alloc::string::String,
+                alloc::string::String,
+            )> = rows
+                .iter()
+                .filter(|(_, r)| !r[col].is_null_or_absent())
+                .map(|(seq, r)| {
+                    let vs = crate::engine::stdlib::scalar_to_string(&r[col]);
+                    let ss = if r[sep].is_null_or_absent() {
+                        alloc::string::String::new()
+                    } else {
+                        crate::engine::stdlib::scalar_to_string(&r[sep])
+                    };
+                    (*seq, vs, ss)
+                })
+                .collect();
+            if items.is_empty() {
+                ScalarValue::Null
+            } else {
+                items.sort_unstable_by_key(|e| e.0);
+                let mut out = items[0].1.clone();
+                for e in &items[1..] {
+                    out.push_str(&e.2);
+                    out.push_str(&e.1);
+                }
+                ScalarValue::Utf8(out)
+            }
+        }
+        AggOp::ArrayAgg { col, filter_col } => {
+            let mut items: Vec<((u64, u32, u32), ScalarValue)> = rows
+                .iter()
+                .filter(|(_, r)| {
+                    filter_col.is_none_or(|fc| matches!(r[fc], ScalarValue::Bool(true)))
+                })
+                .map(|(seq, r)| {
+                    let v = if r[col].is_null_or_absent() {
+                        ScalarValue::Null
+                    } else {
+                        r[col].clone()
+                    };
+                    (*seq, v)
+                })
+                .collect();
+            if items.is_empty() {
+                ScalarValue::Null
+            } else {
+                items.sort_unstable_by_key(|e| e.0);
+                ScalarValue::List(items.into_iter().map(|(_, v)| v).collect())
+            }
+        }
+        AggOp::ArgMin {
+            val,
+            ord,
+            filter_col,
+        }
+        | AggOp::ArgMax {
+            val,
+            ord,
+            filter_col,
+        } => {
+            let is_max = matches!(agg, AggOp::ArgMax { .. });
+            let mut best: Option<state::ArgWin> = None;
+            for (seq, r) in rows {
+                if let Some(fc) = filter_col
+                    && !matches!(r[fc], ScalarValue::Bool(true))
+                {
+                    continue;
+                }
+                if r[ord].is_null_or_absent() {
+                    continue;
+                }
+                let v = if r[val].is_null_or_absent() {
+                    ScalarValue::Null
+                } else {
+                    r[val].clone()
+                };
+                state::update_arg_slot(
+                    &mut best,
+                    state::ArgWin {
+                        seq: *seq,
+                        ord: r[ord].clone(),
+                        val: v,
+                    },
+                    is_max,
+                );
+            }
+            best.map_or(ScalarValue::Null, |w| w.val)
+        }
+        AggOp::AnyValue(c) => vals_for(c, false)
+            .into_iter()
+            .next()
+            .unwrap_or(ScalarValue::Null),
+        AggOp::BoolAnd(c) | AggOp::BoolOr(c) => {
+            let is_or = matches!(agg, AggOp::BoolOr(_));
+            let mut st = 0u8;
+            for v in vals_for(c, false) {
+                if let ScalarValue::Bool(b) = v {
+                    st = state::combine_bool_state(st, if b { 2 } else { 1 }, is_or);
+                }
+            }
+            match st {
+                0 => ScalarValue::Null,
+                1 => ScalarValue::Bool(false),
+                _ => ScalarValue::Bool(true),
+            }
+        }
+        AggOp::BitAnd(c) | AggOp::BitOr(c) | AggOp::BitXor(c) => {
+            let bop = match agg {
+                AggOp::BitAnd(_) => state::BitOp::And,
+                AggOp::BitOr(_) => state::BitOp::Or,
+                _ => state::BitOp::Xor,
+            };
+            let (mut val, mut has) = (0i64, 0u8);
+            for v in vals_for(c, false) {
+                let x = match v {
+                    ScalarValue::Int32(i) => i64::from(i),
+                    ScalarValue::Int64(i) => i,
+                    ScalarValue::UInt64(u) => u as i64,
+                    _ => continue,
+                };
+                state::update_bit_slot(&mut val, &mut has, x, bop);
+            }
+            if has == 0 {
+                ScalarValue::Null
+            } else {
+                match out_ty {
+                    LogicalType::Int32 => ScalarValue::Int32(val as i32),
+                    LogicalType::UInt64 => ScalarValue::UInt64(val as u64),
+                    _ => ScalarValue::Int64(val),
+                }
+            }
+        }
+        AggOp::StddevSamp(c) | AggOp::StddevPop(c) | AggOp::VarSamp(c) | AggOp::VarPop(c) => {
+            let wk = match agg {
+                AggOp::StddevSamp(_) => state::WelfordKind::StddevSamp,
+                AggOp::StddevPop(_) => state::WelfordKind::StddevPop,
+                AggOp::VarSamp(_) => state::WelfordKind::VarSamp,
+                _ => state::WelfordKind::VarPop,
+            };
+            let mut st = (0u64, 0.0, 0.0);
+            for v in vals_for(c, false) {
+                if let Some(x) = scalar_try_f64(&v) {
+                    st = state::update_welford(st, x);
+                }
+            }
+            state::finalize_welford(st.0, st.2, wk).map_or(ScalarValue::Null, ScalarValue::Float64)
+        }
+        AggOp::Median(c) | AggOp::QuantileCont { col: c, .. } => {
+            let q = match agg {
+                AggOp::Median(_) => 0.5,
+                AggOp::QuantileCont { q, .. } => q,
+                _ => unreachable!(),
+            };
+            let mut xs: Vec<f64> = vals_for(c, false)
+                .iter()
+                .filter_map(scalar_try_f64)
+                .collect();
+            state::exact_quantile_cont(&mut xs, q).map_or(ScalarValue::Null, ScalarValue::Float64)
+        }
+        AggOp::QuantileDisc { col, q } => {
+            state::exact_quantile_disc_scalars(vals_for(col, false), q).unwrap_or(ScalarValue::Null)
         }
     })
 }

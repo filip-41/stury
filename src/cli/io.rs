@@ -29,7 +29,23 @@ use super::diag::CliError as E;
 
 /// Inputs smaller than 256 KiB run inline with zero thread-pool spinup.
 pub(crate) const INLINE_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Sensitive directory components refused inside workspace-jailed `serve`/`mcp` paths and SQL globs.
+pub(crate) const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
 const OLE2_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+
+#[inline]
+pub(crate) fn is_sensitive_dir_component(name: &str) -> bool {
+    SENSITIVE_DIR_COMPONENTS
+        .iter()
+        .any(|&b| name.eq_ignore_ascii_case(b))
+}
+
+pub(crate) fn has_sensitive_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(os) => os.to_str().is_some_and(is_sensitive_dir_component),
+        _ => false,
+    })
+}
 
 pub(crate) fn is_binary_format(fmt: FormatId) -> bool {
     matches!(

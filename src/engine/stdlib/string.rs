@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use regex_automata::nfa::thompson::{self, pikevm::PikeVM};
 use regex_automata::util::syntax;
-use regex_automata::{Anchored, Input};
+use regex_automata::{Anchored, Input, PatternID};
 
 use crate::ir::{BuiltinId, EvalDialect};
 use crate::model::columnar::{
@@ -296,6 +296,70 @@ pub(super) fn try_eval_view(
             let (mut q_toks, mut hit, mut buf) = (Vec::new(), Vec::new(), String::new());
             tokenize_search_query(q, &mut buf, &mut q_toks);
             ScalarValue::Bool(match_search(hay, &q_toks, &mut hit, &mut buf))
+        }
+        B::RegexpMatches => {
+            let (s, pat) = (view_req_str(args[0])?, view_req_str(args[1])?);
+            let flags = args
+                .get(2)
+                .map(|&v| view_req_str(v))
+                .transpose()?
+                .unwrap_or("");
+            let (vm, _) = compile_user_regex(pat, flags, false)
+                .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
+            let mut cache = vm.create_cache();
+            ScalarValue::Bool(vm.is_match(&mut cache, Input::new(s.as_bytes())))
+        }
+        B::RegexpReplace => {
+            let (s, pat, repl) = (
+                view_req_str(args[0])?,
+                view_req_str(args[1])?,
+                view_req_str(args[2])?,
+            );
+            let flags = args
+                .get(3)
+                .map(|&v| view_req_str(v))
+                .transpose()?
+                .unwrap_or("");
+            let (vm, global) = compile_user_regex(pat, flags, true)
+                .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
+            let mut cache = vm.create_cache();
+            ScalarValue::Utf8(regexp_replace_one(&vm, &mut cache, s, repl, global)?)
+        }
+        B::RegexpExtract => {
+            let (s, pat) = (view_req_str(args[0])?, view_req_str(args[1])?);
+            let group = match args.get(2) {
+                Some(&g) => {
+                    let gi = view_req_i64(g)?;
+                    usize::try_from(gi).map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?
+                }
+                None => 0,
+            };
+            let flags = args
+                .get(3)
+                .map(|&v| view_req_str(v))
+                .transpose()?
+                .unwrap_or("");
+            let (vm, _) = compile_user_regex(pat, flags, false)
+                .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
+            let mut cache = vm.create_cache();
+            ScalarValue::Utf8(String::from(regexp_extract_one(&vm, &mut cache, s, group)?))
+        }
+        B::RegexpSplitToArray => {
+            let (s, pat) = (view_req_str(args[0])?, view_req_str(args[1])?);
+            let flags = args
+                .get(2)
+                .map(|&v| view_req_str(v))
+                .transpose()?
+                .unwrap_or("");
+            let (vm, _) = compile_user_regex(pat, flags, false)
+                .map_err(|_| ViewErr::Code(EvalErrorCode::InvalidCast))?;
+            let mut cache = vm.create_cache();
+            let mut out = Vec::new();
+            regexp_split_into(&vm, &mut cache, s, |part| {
+                out.push(ScalarValue::Utf8(String::from(part)));
+                Ok(())
+            })?;
+            ScalarValue::List(out)
         }
         _ => return Ok(None),
     }))
@@ -861,6 +925,672 @@ pub(super) fn eval_search(
     })
 }
 
+const MAX_REGEX_CACHE_ENTRIES: usize = 64;
+
+fn parse_regex_flags(flags: &str, allow_g: bool) -> Result<(bool, bool, bool, bool), EngineError> {
+    let (mut ci, mut dot_all, mut multi, mut global) = (false, false, false, false);
+    for ch in flags.chars() {
+        match ch {
+            'i' => ci = true,
+            'c' => ci = false,
+            's' => dot_all = true,
+            'm' => multi = true,
+            'g' if allow_g => global = true,
+            _ => {
+                return Err(EngineError::InvalidPlan("invalid regular expression flag"));
+            }
+        }
+    }
+    Ok((ci, dot_all, multi, global))
+}
+
+fn compile_user_regex(
+    pattern: &str,
+    flags: &str,
+    allow_g: bool,
+) -> Result<(PikeVM, bool), EngineError> {
+    let (ci, dot_all, multi, global) = parse_regex_flags(flags, allow_g)?;
+    let vm = PikeVM::builder()
+        .syntax(
+            syntax::Config::new()
+                .case_insensitive(ci)
+                .dot_matches_new_line(dot_all)
+                .multi_line(multi)
+                .nest_limit(32),
+        )
+        .thompson(thompson::Config::new().nfa_size_limit(Some(256 * 1024)))
+        .build(pattern)
+        .map_err(|_| EngineError::InvalidPlan("invalid or too-complex regular expression"))?;
+    Ok((vm, global))
+}
+
+struct BatchRegexCache {
+    entries: alloc::collections::BTreeMap<(String, String), (PikeVM, bool)>,
+    cache: Option<regex_automata::nfa::thompson::pikevm::Cache>,
+}
+
+impl BatchRegexCache {
+    const fn new() -> Self {
+        Self {
+            entries: alloc::collections::BTreeMap::new(),
+            cache: None,
+        }
+    }
+
+    fn get_or_compile(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+        allow_g: bool,
+    ) -> Result<
+        (
+            PikeVM,
+            bool,
+            &mut regex_automata::nfa::thompson::pikevm::Cache,
+        ),
+        EngineError,
+    > {
+        let key = (String::from(pattern), String::from(flags));
+        let compiled = if let Some(hit) = self.entries.get(&key) {
+            hit.clone()
+        } else {
+            let c = compile_user_regex(pattern, flags, allow_g)?;
+            if self.entries.len() < MAX_REGEX_CACHE_ENTRIES {
+                self.entries.insert(key, c.clone());
+            }
+            c
+        };
+        let cache = match &mut self.cache {
+            Some(c) => {
+                c.reset(&compiled.0);
+                c
+            }
+            slot @ None => slot.insert(compiled.0.create_cache()),
+        };
+        Ok((compiled.0, compiled.1, cache))
+    }
+}
+
+fn push_bounded(out: &mut String, piece: &str, limit: usize) -> Result<(), ViewErr> {
+    if out.len().saturating_add(piece.len()) > limit {
+        return Err(ViewErr::Oom);
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+fn push_replacement(
+    out: &mut String,
+    repl: &str,
+    hay: &str,
+    caps: &regex_automata::util::captures::Captures,
+    limit: usize,
+) -> Result<(), ViewErr> {
+    let mut chars = repl.chars().peekable();
+    let mut buf = [0u8; 4];
+    while let Some(ch) = chars.next() {
+        if (ch == '\\' || ch == '$')
+            && let Some(&next) = chars.peek()
+        {
+            if next == ch {
+                chars.next();
+                push_bounded(out, ch.encode_utf8(&mut buf), limit)?;
+                continue;
+            }
+            if next.is_ascii_digit() {
+                chars.next();
+                let mut g = (next as u8 - b'0') as usize;
+                if let Some(&d2) = chars.peek()
+                    && d2.is_ascii_digit()
+                {
+                    let cand = g * 10 + (d2 as u8 - b'0') as usize;
+                    if cand < caps.group_len() {
+                        chars.next();
+                        g = cand;
+                    }
+                }
+                if let Some(sp) = caps.get_group(g) {
+                    push_bounded(out, &hay[sp.start..sp.end], limit)?;
+                }
+                continue;
+            }
+        }
+        push_bounded(out, ch.encode_utf8(&mut buf), limit)?;
+    }
+    Ok(())
+}
+
+fn regexp_replace_one(
+    vm: &PikeVM,
+    cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
+    hay: &str,
+    repl: &str,
+    global: bool,
+) -> Result<String, ViewErr> {
+    let limit = MAX_STRING_GROWTH_BYTES.max(hay.len());
+    let mut out = String::with_capacity(hay.len().min(limit));
+    let mut caps = vm.create_captures();
+    let mut pos = 0usize;
+    while pos <= hay.len() {
+        vm.captures(
+            cache,
+            Input::new(hay.as_bytes()).span(pos..hay.len()),
+            &mut caps,
+        );
+        let Some(m) = caps.get_match() else {
+            break;
+        };
+        push_bounded(&mut out, &hay[pos..m.start()], limit)?;
+        push_replacement(&mut out, repl, hay, &caps, limit)?;
+        if !global {
+            pos = m.end();
+            break;
+        }
+        if m.start() == m.end() {
+            if m.end() >= hay.len() {
+                pos = hay.len();
+                break;
+            }
+            let ch = hay[m.end()..].chars().next().unwrap();
+            let next_pos = m.end() + ch.len_utf8();
+            push_bounded(&mut out, &hay[m.end()..next_pos], limit)?;
+            pos = next_pos;
+        } else {
+            pos = m.end();
+        }
+    }
+    push_bounded(&mut out, &hay[pos..], limit)?;
+    Ok(out)
+}
+
+fn regexp_extract_one<'a>(
+    vm: &PikeVM,
+    cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
+    hay: &'a str,
+    group: usize,
+) -> Result<&'a str, EvalErrorCode> {
+    if group >= vm.get_nfa().group_info().group_len(PatternID::ZERO) {
+        return Err(EvalErrorCode::InvalidCast);
+    }
+    let mut caps = vm.create_captures();
+    vm.captures(cache, Input::new(hay.as_bytes()), &mut caps);
+    Ok(caps
+        .get_group(group)
+        .map_or("", |sp| &hay[sp.start..sp.end]))
+}
+
+fn regexp_split_into<'a>(
+    vm: &PikeVM,
+    cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
+    hay: &'a str,
+    mut on_part: impl FnMut(&'a str) -> Result<(), ViewErr>,
+) -> Result<(), ViewErr> {
+    let mut last = 0usize;
+    let mut search_from = 0usize;
+    let mut last_was_nonempty_match = false;
+    while search_from <= hay.len() {
+        let Some(m) = vm.find(
+            cache,
+            Input::new(hay.as_bytes()).span(search_from..hay.len()),
+        ) else {
+            break;
+        };
+        if m.start() == m.end() {
+            if m.end() >= hay.len() {
+                break;
+            }
+            let ch = hay[m.end()..].chars().next().unwrap();
+            let next_pos = m.end() + ch.len_utf8();
+            if (m.start() == 0 && search_from == 0)
+                || (last_was_nonempty_match && m.start() == last)
+            {
+                last_was_nonempty_match = false;
+                search_from = next_pos;
+                continue;
+            }
+            on_part(&hay[last..m.start()])?;
+            last = m.end();
+            search_from = next_pos;
+            last_was_nonempty_match = false;
+        } else {
+            on_part(&hay[last..m.start()])?;
+            last = m.end();
+            search_from = m.end();
+            last_was_nonempty_match = true;
+        }
+    }
+    on_part(&hay[last..])
+}
+
+fn const_str_arg<'a>(
+    args: &'a [ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    idx: usize,
+) -> Option<&'a str> {
+    let col = args.get(idx)?;
+    if !col.is_fast_all_valid() || ctx.arg_errors.get(idx).is_some_and(|m| m.any_error()) {
+        return None;
+    }
+    match &col.data {
+        ColumnData::Constant {
+            value: ScalarValue::Utf8(s),
+            ..
+        } => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+pub(super) fn eval_regexp_matches(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let const_flags = if args.len() <= 2 {
+        Some("")
+    } else {
+        const_str_arg(args, ctx, 2)
+    };
+    if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
+        match compile_user_regex(pat, fl, false) {
+            Ok((vm, _)) => {
+                let mut cache = vm.create_cache();
+                return eval_view_bool_rows(args, ctx, policy, |v| {
+                    let s = view_req_str(v[0])?;
+                    Ok(vm.is_match(&mut cache, Input::new(s.as_bytes())))
+                });
+            }
+            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let mut bcache = BatchRegexCache::new();
+    let (mut val_bm, mut abs_bm) = (None, None);
+    let mut out = Vec::with_capacity(ctx.row_count);
+    let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
+    let mut row_views = Vec::with_capacity(args.len());
+    for row in 0..ctx.row_count {
+        if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
+            row_views.clear();
+            for d in &decs {
+                row_views.push(d.row_view(row).unwrap_or(ValueView::Null));
+            }
+            let (Some(s), Some(pat)) = (
+                view_str(unbox_view(row_views[0])),
+                view_str(unbox_view(row_views[1])),
+            ) else {
+                policy.record(row, EvalErrorCode::TypeMismatch)?;
+                mark_null(&mut val_bm, ctx.row_count, row);
+                out.push(0);
+                continue;
+            };
+            let fl = match row_views.get(2) {
+                None => "",
+                Some(&fv) => match view_str(unbox_view(fv)) {
+                    Some(x) => x,
+                    None => {
+                        policy.record(row, EvalErrorCode::TypeMismatch)?;
+                        mark_null(&mut val_bm, ctx.row_count, row);
+                        out.push(0);
+                        continue;
+                    }
+                },
+            };
+            let Ok((vm, _, cache)) = bcache.get_or_compile(pat, fl, false) else {
+                policy.record(row, EvalErrorCode::InvalidCast)?;
+                mark_null(&mut val_bm, ctx.row_count, row);
+                out.push(0);
+                continue;
+            };
+            out.push(u8::from(vm.is_match(cache, Input::new(s.as_bytes()))));
+        } else {
+            out.push(0);
+        }
+    }
+    Ok(ColumnVector::with_validity_and_absent(
+        LogicalType::Bool,
+        ColumnData::FlatBool(out),
+        val_bm,
+        abs_bm,
+    ))
+}
+
+pub(super) fn eval_regexp_replace(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let const_flags = if args.len() <= 3 {
+        Some("")
+    } else {
+        const_str_arg(args, ctx, 3)
+    };
+    let mut fixed = if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
+        match compile_user_regex(pat, fl, true) {
+            Ok((vm, global)) => {
+                let cache = vm.create_cache();
+                Some((vm, cache, global))
+            }
+            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut bcache = BatchRegexCache::new();
+    let (mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
+        Vec::with_capacity(ctx.row_count),
+        Vec::new(),
+        BufferBackingList::Empty,
+        None,
+        None,
+    );
+    let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
+    for row in 0..ctx.row_count {
+        if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
+            let (Some(s), Some(pat), Some(repl)) = (
+                decs[0].row_view(row).and_then(|v| view_str(unbox_view(v))),
+                decs[1].row_view(row).and_then(|v| view_str(unbox_view(v))),
+                decs[2].row_view(row).and_then(|v| view_str(unbox_view(v))),
+            ) else {
+                policy.record(row, EvalErrorCode::TypeMismatch)?;
+                mark_null(&mut val_bm, ctx.row_count, row);
+                views.push(StringView::EMPTY);
+                continue;
+            };
+            let replaced = if let Some((vm, cache, global)) = fixed.as_mut() {
+                regexp_replace_one(vm, cache, s, repl, *global)
+            } else {
+                let fl = match decs.get(3) {
+                    None => "",
+                    Some(d) => match d.row_view(row).and_then(|v| view_str(unbox_view(v))) {
+                        Some(x) => x,
+                        None => {
+                            policy.record(row, EvalErrorCode::TypeMismatch)?;
+                            mark_null(&mut val_bm, ctx.row_count, row);
+                            views.push(StringView::EMPTY);
+                            continue;
+                        }
+                    },
+                };
+                let Ok((vm, global, cache)) = bcache.get_or_compile(pat, fl, true) else {
+                    policy.record(row, EvalErrorCode::InvalidCast)?;
+                    mark_null(&mut val_bm, ctx.row_count, row);
+                    views.push(StringView::EMPTY);
+                    continue;
+                };
+                regexp_replace_one(&vm, cache, s, repl, global)
+            }
+            .map_err(ViewErr::into_engine_error)?;
+            views.push(append_arena_view(
+                replaced.as_bytes(),
+                &mut owned,
+                &mut buffers,
+                None,
+            )?);
+        } else {
+            views.push(StringView::EMPTY);
+        }
+    }
+    flush_arena_chunk(&mut owned, &mut buffers, None)?;
+    Ok(ColumnVector::with_validity_and_absent(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views,
+            buffers: buffers.into_owned(),
+        },
+        val_bm,
+        abs_bm,
+    ))
+}
+
+pub(super) fn eval_regexp_extract(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let const_flags = if args.len() <= 3 {
+        Some("")
+    } else {
+        const_str_arg(args, ctx, 3)
+    };
+    let mut fixed = if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
+        match compile_user_regex(pat, fl, false) {
+            Ok((vm, _)) => {
+                let cache = vm.create_cache();
+                Some((vm, cache))
+            }
+            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut bcache = BatchRegexCache::new();
+    let (mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
+        Vec::with_capacity(ctx.row_count),
+        Vec::new(),
+        BufferBackingList::Empty,
+        None,
+        None,
+    );
+    let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
+    for row in 0..ctx.row_count {
+        if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
+            let (Some(s), Some(pat)) = (
+                decs[0].row_view(row).and_then(|v| view_str(unbox_view(v))),
+                decs[1].row_view(row).and_then(|v| view_str(unbox_view(v))),
+            ) else {
+                policy.record(row, EvalErrorCode::TypeMismatch)?;
+                mark_null(&mut val_bm, ctx.row_count, row);
+                views.push(StringView::EMPTY);
+                continue;
+            };
+            let group = match decs.get(2) {
+                None => 0usize,
+                Some(d) => match d
+                    .row_view(row)
+                    .and_then(|v| view_req_i64(unbox_view(v)).ok())
+                {
+                    Some(gi) => match usize::try_from(gi) {
+                        Ok(g) => g,
+                        Err(_) => {
+                            policy.record(row, EvalErrorCode::InvalidCast)?;
+                            mark_null(&mut val_bm, ctx.row_count, row);
+                            views.push(StringView::EMPTY);
+                            continue;
+                        }
+                    },
+                    None => {
+                        policy.record(row, EvalErrorCode::TypeMismatch)?;
+                        mark_null(&mut val_bm, ctx.row_count, row);
+                        views.push(StringView::EMPTY);
+                        continue;
+                    }
+                },
+            };
+            let extracted = if let Some((vm, cache)) = fixed.as_mut() {
+                match regexp_extract_one(vm, cache, s, group) {
+                    Ok(slice) => slice,
+                    Err(code) => {
+                        policy.record(row, code)?;
+                        mark_null(&mut val_bm, ctx.row_count, row);
+                        views.push(StringView::EMPTY);
+                        continue;
+                    }
+                }
+            } else {
+                let fl = match decs.get(3) {
+                    None => "",
+                    Some(d) => match d.row_view(row).and_then(|v| view_str(unbox_view(v))) {
+                        Some(x) => x,
+                        None => {
+                            policy.record(row, EvalErrorCode::TypeMismatch)?;
+                            mark_null(&mut val_bm, ctx.row_count, row);
+                            views.push(StringView::EMPTY);
+                            continue;
+                        }
+                    },
+                };
+                let Ok((vm, _, cache)) = bcache.get_or_compile(pat, fl, false) else {
+                    policy.record(row, EvalErrorCode::InvalidCast)?;
+                    mark_null(&mut val_bm, ctx.row_count, row);
+                    views.push(StringView::EMPTY);
+                    continue;
+                };
+                match regexp_extract_one(&vm, cache, s, group) {
+                    Ok(slice) => {
+                        views.push(append_arena_view(
+                            slice.as_bytes(),
+                            &mut owned,
+                            &mut buffers,
+                            None,
+                        )?);
+                    }
+                    Err(code) => {
+                        policy.record(row, code)?;
+                        mark_null(&mut val_bm, ctx.row_count, row);
+                        views.push(StringView::EMPTY);
+                    }
+                }
+                continue;
+            };
+            views.push(append_arena_view(
+                extracted.as_bytes(),
+                &mut owned,
+                &mut buffers,
+                None,
+            )?);
+        } else {
+            views.push(StringView::EMPTY);
+        }
+    }
+    flush_arena_chunk(&mut owned, &mut buffers, None)?;
+    Ok(ColumnVector::with_validity_and_absent(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views,
+            buffers: buffers.into_owned(),
+        },
+        val_bm,
+        abs_bm,
+    ))
+}
+
+pub(super) fn eval_regexp_split_to_array(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let const_flags = if args.len() <= 2 {
+        Some("")
+    } else {
+        const_str_arg(args, ctx, 2)
+    };
+    let mut fixed = if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
+        match compile_user_regex(pat, fl, false) {
+            Ok((vm, _)) => {
+                let cache = vm.create_cache();
+                Some((vm, cache))
+            }
+            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut bcache = BatchRegexCache::new();
+    let len = ctx.row_count;
+    let (mut offsets, mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
+        Vec::with_capacity(len + 1),
+        Vec::new(),
+        Vec::new(),
+        BufferBackingList::Empty,
+        None,
+        None,
+    );
+    let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
+    offsets.push(0u32);
+    for row in 0..len {
+        if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
+            let (Some(s), Some(pat)) = (
+                decs[0].row_view(row).and_then(|v| view_str(unbox_view(v))),
+                decs[1].row_view(row).and_then(|v| view_str(unbox_view(v))),
+            ) else {
+                policy.record(row, EvalErrorCode::TypeMismatch)?;
+                mark_null(&mut val_bm, len, row);
+                offsets.push(views.len() as u32);
+                continue;
+            };
+            let mut push_err: Option<EngineError> = None;
+            if let Some((vm, cache)) = fixed.as_mut() {
+                let _ = regexp_split_into(vm, cache, s, |part| {
+                    match append_arena_view(part.as_bytes(), &mut owned, &mut buffers, None) {
+                        Ok(sv) => {
+                            views.push(sv);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            push_err = Some(e);
+                            Err(ViewErr::Oom)
+                        }
+                    }
+                });
+            } else {
+                let fl = match decs.get(2) {
+                    None => "",
+                    Some(d) => match d.row_view(row).and_then(|v| view_str(unbox_view(v))) {
+                        Some(x) => x,
+                        None => {
+                            policy.record(row, EvalErrorCode::TypeMismatch)?;
+                            mark_null(&mut val_bm, len, row);
+                            offsets.push(views.len() as u32);
+                            continue;
+                        }
+                    },
+                };
+                let Ok((vm, _, cache)) = bcache.get_or_compile(pat, fl, false) else {
+                    policy.record(row, EvalErrorCode::InvalidCast)?;
+                    mark_null(&mut val_bm, len, row);
+                    offsets.push(views.len() as u32);
+                    continue;
+                };
+                let _ = regexp_split_into(&vm, cache, s, |part| {
+                    match append_arena_view(part.as_bytes(), &mut owned, &mut buffers, None) {
+                        Ok(sv) => {
+                            views.push(sv);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            push_err = Some(e);
+                            Err(ViewErr::Oom)
+                        }
+                    }
+                });
+            }
+            if let Some(e) = push_err {
+                return Err(e);
+            }
+        }
+        offsets.push(views.len() as u32);
+    }
+    flush_arena_chunk(&mut owned, &mut buffers, None)?;
+    Ok(ColumnVector::with_validity_and_absent(
+        LogicalType::List(Box::new(LogicalType::Utf8)),
+        ColumnData::List {
+            offsets,
+            values: Box::new(ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views,
+                    buffers: buffers.into_owned(),
+                },
+            )),
+        },
+        val_bm,
+        abs_bm,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,5 +1780,100 @@ mod tests {
             ScalarValue::Bool(false)
         );
         assert_eq!(out_empty.slice_row_typed_scalar(2), ScalarValue::Null);
+    }
+
+    #[test]
+    fn eval_regexp_nullable_const_and_dynamic_cache_reuse() {
+        use crate::model::columnar::ValidityBitmap;
+
+        let hay = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8(String::from("a1-b2")),
+                ScalarValue::Utf8(String::from("x,y")),
+            ],
+        )
+        .unwrap();
+        // Constant column with all-null validity bitmap carrying an invalid regex payload
+        // must NOT fail eager compilation in `const_str_arg`.
+        let null_const_pat = ColumnVector::with_validity(
+            LogicalType::Utf8,
+            ColumnData::Constant {
+                value: ScalarValue::Utf8(String::from("[unclosed")),
+                len: 2,
+            },
+            Some(ValidityBitmap::all_null(2)),
+        );
+        let ctx = EvalContext {
+            dialect: EvalDialect::Sql3vl,
+            row_count: 2,
+            arg_errors: &[],
+            intervals: &[],
+        };
+        let mut pol = ErrorPolicy::FailFast;
+        let m_null = eval_regexp_matches(&[hay.clone(), null_const_pat], &ctx, &mut pol).unwrap();
+        assert_eq!(m_null.slice_row_typed_scalar(0), ScalarValue::Null);
+        assert_eq!(m_null.slice_row_typed_scalar(1), ScalarValue::Null);
+
+        // Dynamic patterns across rows reuse `BatchRegexCache`'s PikeVM Cache via `reset`.
+        let dyn_pat = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8(String::from("([a-z])([0-9])")),
+                ScalarValue::Utf8(String::from(",*")),
+            ],
+        )
+        .unwrap();
+        let m_dyn = eval_regexp_matches(&[hay.clone(), dyn_pat.clone()], &ctx, &mut pol).unwrap();
+        assert_eq!(m_dyn.slice_row_typed_scalar(0), ScalarValue::Bool(true));
+        assert_eq!(m_dyn.slice_row_typed_scalar(1), ScalarValue::Bool(true));
+
+        let sp_dyn = eval_regexp_split_to_array(&[hay, dyn_pat], &ctx, &mut pol).unwrap();
+        assert_eq!(
+            sp_dyn.slice_row_typed_scalar(1),
+            ScalarValue::List(alloc::vec![
+                ScalarValue::Utf8(String::from("x")),
+                ScalarValue::Utf8(String::from("y")),
+            ])
+        );
+    }
+
+    #[test]
+    fn eval_regexp_honors_arg_errors_and_capture_policy() {
+        use crate::engine::filter::ErrorMask;
+
+        let hay = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8(String::from("abc")),
+                ScalarValue::Utf8(String::from("def")),
+            ],
+        )
+        .unwrap();
+        let bad_pat = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::Constant {
+                value: ScalarValue::Utf8(String::from("[bad")),
+                len: 2,
+            },
+        );
+        // Upstream error on constant pattern arg row 0 must disable eager const compilation
+        // and propagate row 0's upstream error code while capturing row 1's invalid regex.
+        let mut pat_err = ErrorMask::new(2);
+        pat_err.set_error(0, EvalErrorCode::DivisionByZero);
+        let arg_errors = [ErrorMask::new(2), pat_err];
+        let ctx = EvalContext {
+            dialect: EvalDialect::Sql3vl,
+            row_count: 2,
+            arg_errors: &arg_errors,
+            intervals: &[],
+        };
+        let mut out_err = ErrorMask::new(2);
+        let mut pol = ErrorPolicy::Capture(&mut out_err);
+        let out = eval_regexp_matches(&[hay, bad_pat], &ctx, &mut pol).unwrap();
+        assert_eq!(out.slice_row_typed_scalar(0), ScalarValue::Null);
+        assert_eq!(out.slice_row_typed_scalar(1), ScalarValue::Null);
+        assert_eq!(out_err.code_at(0), Some(EvalErrorCode::DivisionByZero));
+        assert_eq!(out_err.code_at(1), Some(EvalErrorCode::InvalidCast));
     }
 }

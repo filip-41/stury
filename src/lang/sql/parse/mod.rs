@@ -14,7 +14,7 @@ use super::lex::{Tok, Token};
 
 const CLAUSE_KEYWORDS: &str = "\
 from where group having window qualify order limit offset union intersect except \
-join inner left right full cross semi anti natural on using into set when then else end as and or fetch for";
+join inner left right full cross semi anti asof natural on using into set when then else end as and or fetch for";
 
 pub(super) fn parse_statement(tokens: &[Token], max_depth: usize) -> Result<Stmt, SqlError> {
     let mut p = Parser {

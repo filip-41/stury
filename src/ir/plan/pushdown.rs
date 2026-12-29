@@ -507,7 +507,10 @@ fn collect_variant_hints(plan: &mut PlanArena, order: &[PlanId], st: &mut CrossB
                 if matches!(spec.kind, JoinKind::Right | JoinKind::Full) {
                     l.iter_mut().flatten().for_each(|o| o.2 = true);
                 }
-                if matches!(spec.kind, JoinKind::Left | JoinKind::Full) {
+                if matches!(
+                    spec.kind,
+                    JoinKind::Left | JoinKind::AsofInner | JoinKind::AsofLeft | JoinKind::Full
+                ) {
                     r.iter_mut().flatten().for_each(|o| o.2 = true);
                 }
                 [l, r].concat()

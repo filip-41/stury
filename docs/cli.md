@@ -374,6 +374,7 @@ Writing a binary format (`cbor`, `msgpack`, `protobuf`, `parquet`, `orc`, `arrow
 | `--no-filename` | Suppress filename prefixes on multi-file output and diagnostics. |
 | `--each` | Evaluate multi-file inputs independently per file rather than merging into one combined stream/table. |
 | `--null-missing-columns` | Fill missing columns with `NULL` when unioning heterogeneous files in SQL/relational queries. |
+| `--partition-by COL[,COL...]` | Write Hive-partitioned `--to parquet` or `--to arrow` output under `-o <dir>`, stripping partition columns from data files. |
 | `--explain` | Print the compiled query/navigation execution plan to stderr and exit `0`. |
 | `--explain-analyze` | Execute the query and print the plan plus runtime timings/metrics to stderr. |
 

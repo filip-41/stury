@@ -232,6 +232,11 @@ const FLAGS: &[FlagSpec] = &[
     flag!("with", Any, "Register auxiliary table or source"),
     flag!("with-filename", "Include _filename provenance column"),
     flag!("null-missing-columns", "Treat missing SQL columns as NULL"),
+    flag!(
+        "partition-by",
+        Any,
+        "Write Hive-partitioned Parquet/Arrow output to -o <dir>"
+    ),
     flag!("seq", "Use RFC 7464 JSON text sequences"),
     flag!("stream", "Streaming jq parse mode"),
     flag!("stream-errors", "Emit jq stream parse errors as values"),

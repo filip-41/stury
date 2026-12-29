@@ -97,6 +97,7 @@ const BUILTIN_ARITY: [(u8, u8); BuiltinId::COUNT] = [
     (2, 2), (2, 3), (3, 3), (1, 1), (3, 3), (6, 6), (2, 2), (2, 2), (1, 1), (1, 1),
     (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
     (2, 2), (2, 2), (1, 1), (1, 255), (1, 255), (0, 255), (2, 2),
+    (2, 3), (3, 4), (2, 4), (2, 3), (2, 3),
 ];
 
 #[inline]
@@ -158,6 +159,8 @@ pub(crate) fn eval_scalar_builtin_view(
     }
     let check_args = if has_interval_arg(builtin, args.len(), intervals) {
         &args[..1]
+    } else if builtin == B::TimeBucket && intervals.first().copied().flatten().is_some() {
+        &args[1..]
     } else {
         args
     };
@@ -212,7 +215,12 @@ pub(crate) fn dispatch_builtin(
         B::ConcatStrict => string::eval_concat_inner(args, ctx, policy, 2),
         B::SimilarTo => string::eval_similar_to(args, ctx, policy),
         B::Search => string::eval_search(args, ctx, policy),
+        B::RegexpMatches => string::eval_regexp_matches(args, ctx, policy),
+        B::RegexpReplace => string::eval_regexp_replace(args, ctx, policy),
+        B::RegexpExtract => string::eval_regexp_extract(args, ctx, policy),
+        B::RegexpSplitToArray => string::eval_regexp_split_to_array(args, ctx, policy),
         B::Extract => datetime::eval_extract(args, ctx, policy),
+        B::TimeBucket => datetime::eval_time_bucket(args, ctx, policy),
         _ => eval_columnar_from_view(builtin, args, ctx, policy),
     }
 }
@@ -1274,6 +1282,14 @@ mod tests {
                 &[d0.clone(), S::Null],
                 &[None, Some(FrameInterval::new(0, 1, 1_000_000_000))],
             ),
+            (
+                B::TimeBucket,
+                &[S::Null, ts0.clone()],
+                &[Some(FrameInterval::from_nanos(300_000_000_000)), None],
+            ),
+            (B::TimeBucket, &[s("1 h"), d0.clone()], &[]),
+            (B::TimeBucket, &[s("0 hours 1 day"), d0.clone()], &[]),
+            (B::TimeBucket, &[s("1 day"), d0.clone(), ts0.clone()], &[]),
             // Encoding & crypto
             (B::ToHex, &[s("stury")], &[]),
             (B::ToHex, &[S::Int64(255)], &[]),

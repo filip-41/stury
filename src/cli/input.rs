@@ -1481,7 +1481,7 @@ pub(crate) fn resolve_filter(o: &CliOptions) -> Result<(String, String), E> {
     Ok((id.into(), "<default>".into()))
 }
 
-pub(crate) fn make_engine(o: &CliOptions) -> QueryEngine {
+pub(crate) fn make_query_options(o: &CliOptions) -> QueryOptions {
     let mut qo = QueryOptions::default();
     qo.sql.null_missing_columns = o.null_missing_columns;
     qo.xpath_ns = o.xpath_ns.clone();
@@ -1494,7 +1494,11 @@ pub(crate) fn make_engine(o: &CliOptions) -> QueryEngine {
             ..qo.engine
         };
     }
-    QueryEngine::new().with_options(qo)
+    qo
+}
+
+pub(crate) fn make_engine(o: &CliOptions) -> QueryEngine {
+    QueryEngine::new().with_options(make_query_options(o))
 }
 
 pub(crate) fn parse_jscalars(b: &[u8], n: &str, u: bool) -> Result<Vec<ScalarValue>, E> {

@@ -489,6 +489,58 @@ fn agg_s(op: &AggOp, ns: &[String]) -> String {
         A::ApproxQuantileRel { col: c, q, alpha } => {
             return format!("APPROX_QUANTILE_REL({}, {q}, {alpha})", col(ns, c));
         }
+        A::StringAgg { col: c, sep } => {
+            return format!("STRING_AGG({}, {})", col(ns, c), col(ns, sep));
+        }
+        A::ArrayAgg { col: c, filter_col } => {
+            return match filter_col {
+                Some(fc) => format!("ARRAY_AGG({} FILTER {})", col(ns, c), col(ns, fc)),
+                None => format!("ARRAY_AGG({})", col(ns, c)),
+            };
+        }
+        A::ArgMin {
+            val,
+            ord,
+            filter_col,
+        } => {
+            return match filter_col {
+                Some(fc) => format!(
+                    "ARG_MIN({}, {} FILTER {})",
+                    col(ns, val),
+                    col(ns, ord),
+                    col(ns, fc)
+                ),
+                None => format!("ARG_MIN({}, {})", col(ns, val), col(ns, ord)),
+            };
+        }
+        A::ArgMax {
+            val,
+            ord,
+            filter_col,
+        } => {
+            return match filter_col {
+                Some(fc) => format!(
+                    "ARG_MAX({}, {} FILTER {})",
+                    col(ns, val),
+                    col(ns, ord),
+                    col(ns, fc)
+                ),
+                None => format!("ARG_MAX({}, {})", col(ns, val), col(ns, ord)),
+            };
+        }
+        A::AnyValue(c) => ("ANY_VALUE(", c),
+        A::BoolAnd(c) => ("BOOL_AND(", c),
+        A::BoolOr(c) => ("BOOL_OR(", c),
+        A::BitAnd(c) => ("BIT_AND(", c),
+        A::BitOr(c) => ("BIT_OR(", c),
+        A::BitXor(c) => ("BIT_XOR(", c),
+        A::StddevSamp(c) => ("STDDEV_SAMP(", c),
+        A::StddevPop(c) => ("STDDEV_POP(", c),
+        A::VarSamp(c) => ("VAR_SAMP(", c),
+        A::VarPop(c) => ("VAR_POP(", c),
+        A::Median(c) => ("MEDIAN(", c),
+        A::QuantileCont { col: c, q } => return format!("QUANTILE_CONT({}, {q})", col(ns, c)),
+        A::QuantileDisc { col: c, q } => return format!("QUANTILE_DISC({}, {q})", col(ns, c)),
         A::Count(c) => ("COUNT(", c),
         A::Sum(c) => ("SUM(", c),
         A::Min(c) => ("MIN(", c),
@@ -538,6 +590,62 @@ fn join_on(p: &PlanArena, l: PlanId, r: PlanId, sp: &JoinSpec) -> String {
         ks.push(format!("{} {eq} {}", col(ln, lk), col(rn, rk)));
     }
     let mut s = format!("on=[{}]", ks.join(", "));
+    if let Some(a) = sp.asof {
+        let op = match a.cmp {
+            crate::ir::AsofCmp::Ge => ">=",
+            crate::ir::AsofCmp::Gt => ">",
+            crate::ir::AsofCmp::Le => "<=",
+            crate::ir::AsofCmp::Lt => "<",
+        };
+        let _ = write!(
+            s,
+            ", asof={} {op} {}",
+            col(ln, a.left_col),
+            col(rn, a.right_col)
+        );
+        if let Some(t) = a.tolerance {
+            let _ = write!(s, " tol={t:?}");
+        }
+    }
+    if let Some(r) = sp.range {
+        match r {
+            crate::ir::RangeJoinSpec::Between {
+                left_col,
+                right_lo,
+                right_hi,
+                lo_inclusive,
+                hi_inclusive,
+            } => {
+                let lb = if lo_inclusive { "[" } else { "(" };
+                let rb = if hi_inclusive { "]" } else { ")" };
+                let _ = write!(
+                    s,
+                    ", range={} in {lb}{}, {}{rb}",
+                    col(ln, left_col),
+                    col(rn, right_lo),
+                    col(rn, right_hi)
+                );
+            }
+            crate::ir::RangeJoinSpec::Inequality {
+                left_col,
+                right_col,
+                cmp,
+            } => {
+                let op = match cmp {
+                    crate::ir::AsofCmp::Ge => ">=",
+                    crate::ir::AsofCmp::Gt => ">",
+                    crate::ir::AsofCmp::Le => "<=",
+                    crate::ir::AsofCmp::Lt => "<",
+                };
+                let _ = write!(
+                    s,
+                    ", range={} {op} {}",
+                    col(ln, left_col),
+                    col(rn, right_col)
+                );
+            }
+        }
+    }
     if let Some((ra, id)) = &sp.residual {
         let _ = write!(s, ", filter={}", expr_s(ra, *id, &[ln, rn].concat(), 0, 0));
     }
@@ -577,6 +685,9 @@ fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
             s
         }
         O::Values { rows } => format!("Values[rows={}]", rows.len()),
+        O::GenerateSeries { spec } => {
+            format!("GenerateSeries[ty={:?}]", spec.output_type)
+        }
         O::Filter { input, predicate } => format!("Filter[{}]", e0(*predicate, cn(*input))),
         O::Project { input, exprs } => {
             let (ins, mut xs) = (cn(*input), Vec::with_capacity(exprs.len()));
@@ -661,6 +772,8 @@ fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
             format!("RecursiveCte[{name}, all={a}, using_key=[{u}]]")
         }
         O::CteRef { name } => format!("CteRef[{name}]"),
+        O::WithCte { cte_id, .. } => format!("WithCte[id={cte_id}]"),
+        O::SharedCteScan { cte_id } => format!("SharedCteScan[id={cte_id}]"),
         O::Pivot {
             input,
             on_col,

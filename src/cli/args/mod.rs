@@ -406,6 +406,7 @@ pub(crate) struct CliOptions {
     pub(crate) with_tables: Vec<WithSpec>,
     pub(crate) with_filename: bool,
     pub(crate) null_missing_columns: bool,
+    pub(crate) partition_by: Vec<String>,
     pub(crate) explain: bool,
     pub(crate) explain_analyze: bool,
     pub(crate) in_place: bool,
@@ -651,6 +652,7 @@ pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "with",
     "with-filename",
     "null-missing-columns",
+    "partition-by",
     "explain",
     "explain-analyze",
     "in-place",
@@ -1354,5 +1356,83 @@ mod tests {
             );
         }
         assert!(usage_err(&["--every", "1s", "--to", "protobuf", "."]).contains("protobuf"));
+    }
+
+    #[test]
+    fn partition_by_requires_sql_and_rejects_compress() {
+        let ok = parse(&[
+            "--sql",
+            "SELECT a, b FROM _",
+            "--partition-by",
+            "a",
+            "--to",
+            "parquet",
+            "-o",
+            "out_dir",
+            "in.csv",
+        ])
+        .unwrap();
+        assert_eq!(ok.partition_by, vec!["a"]);
+
+        assert!(
+            usage_err(&[
+                "--jq",
+                ".",
+                "--partition-by",
+                "a",
+                "--to",
+                "parquet",
+                "-o",
+                "out_dir",
+                "in.json",
+            ])
+            .contains("--sql")
+        );
+        assert!(
+            usage_err(&[
+                "--sq",
+                "input",
+                "--partition-by",
+                "a",
+                "--to",
+                "parquet",
+                "-o",
+                "out_dir",
+                "in.csv",
+            ])
+            .contains("--sql")
+        );
+        assert!(
+            usage_err(&[
+                "--sql",
+                "SELECT a, b FROM _",
+                "--partition-by",
+                "a",
+                "--to",
+                "parquet",
+                "--compress",
+                "gzip",
+                "-o",
+                "out_dir",
+                "in.csv",
+            ])
+            .contains("--compress")
+        );
+        assert!(
+            usage_err(&[
+                "--sql",
+                "SELECT a, b FROM _",
+                "--partition-by",
+                "a",
+                "--to",
+                "arrow",
+                "--compress",
+                "none",
+                "-o",
+                "out_dir",
+                "in.csv",
+            ])
+            .contains("--compress")
+        );
     }
 }

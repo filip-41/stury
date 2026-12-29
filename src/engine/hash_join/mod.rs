@@ -222,3 +222,59 @@ pub(crate) fn sort_merge_join_batches_into_sink(
         sink,
     )
 }
+
+/// Executes an `ASOF [INNER | LEFT] JOIN` over `left_batches` and `right_batches`, streaming
+/// output batches into `sink`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn asof_merge_join_batches_into_sink(
+    left_batches: &[OwnedBatch],
+    left_schema: &[LogicalType],
+    right_batches: &[OwnedBatch],
+    right_schema: &[LogicalType],
+    spec: &JoinSpec,
+    budget: &BudgetPool,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    merge_join::execute_asof_merge_join(
+        left_batches,
+        left_schema,
+        right_batches,
+        right_schema,
+        spec,
+        budget,
+        exec,
+        cancel,
+        sink,
+    )
+}
+
+/// Executes a unified range/inequality merge join (`BETWEEN` min-heap or monotonic inequality),
+/// streaming output batches into `sink`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn range_merge_join_batches_into_sink(
+    left_batches: &[OwnedBatch],
+    left_schema: &[LogicalType],
+    right_batches: &[OwnedBatch],
+    right_schema: &[LogicalType],
+    spec: &JoinSpec,
+    range: crate::ir::RangeJoinSpec,
+    budget: &BudgetPool,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    merge_join::execute_range_merge_join(
+        left_batches,
+        left_schema,
+        right_batches,
+        right_schema,
+        spec,
+        range,
+        budget,
+        exec,
+        cancel,
+        sink,
+    )
+}

@@ -105,6 +105,7 @@ QUERY, JOINS & LANGUAGES:
   --with NAME=[FORMAT:]PATH    Register auxiliary table/variable or .dbsty/ DB (repeatable)
   --with-filename              Include _filename provenance column on SQL/relational queries
   --null-missing-columns       Treat missing SQL/union columns as NULL
+  --partition-by COL[,COL...]  Write Hive-partitioned Parquet/Arrow output to -o <dir>
   --each / --no-filename       Evaluate per file (with FILE: prefix) / omit filename prefixes
   -n/--null-input              Evaluate once with null as input
   -R/--raw-input               Read input lines as raw strings
@@ -1740,6 +1741,7 @@ ATTACHING TABLES:
 MULTI-FILE & SCHEMA-DRIFT FLAGS:
   --with-filename              Add _filename provenance column to SQL/relational queries
   --null-missing-columns       Fill missing columns with NULL when unioning heterogeneous files
+  --partition-by COL[,COL...]  Write Hive-partitioned Parquet/Arrow directories to -o <dir>
   --explain / --explain-analyze
                                Inspect pushdown, join order, and runtime timings
 

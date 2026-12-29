@@ -478,6 +478,53 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             needs_no_filename => "--each with binary, CSV/TSV, table, or markdown output requires --no-filename";
         }
     }
+    if !o.partition_by.is_empty() {
+        deny! {
+            o.subcommand != Subcommand::Query => "--partition-by is only supported in query mode";
+            o.lang != QueryLang::Sql => "--partition-by is only supported with --sql";
+            o.compress.is_some() => "--partition-by cannot be combined with --compress";
+            o.in_place => "--partition-by cannot be combined with --in-place";
+            o.check => "--partition-by cannot be combined with --check";
+            o.each => "--partition-by cannot be combined with --each";
+            o.stream => "--partition-by cannot be combined with --stream";
+            o.follow || o.every_ns.is_some() => "--partition-by cannot be combined with --follow";
+        }
+        let mut seen = Vec::with_capacity(o.partition_by.len());
+        for col in &o.partition_by {
+            let low = col.to_ascii_lowercase();
+            if seen.contains(&low) {
+                return Err(uerr(format!("duplicate column '{col}' in --partition-by")));
+            }
+            seen.push(low);
+        }
+        match o.to {
+            Some(OutputFormat::Format(FormatId::Parquet | FormatId::ArrowIpc)) => {}
+            Some(other) => {
+                let name = match other {
+                    OutputFormat::Format(f) => f.name(),
+                    OutputFormat::Raw => "raw",
+                    OutputFormat::Table => "table",
+                    OutputFormat::Markdown => "markdown",
+                };
+                return Err(uerr(format!(
+                    "--partition-by only supports '--to parquet' or '--to arrow' (got '--to {name}')"
+                )));
+            }
+            None => {
+                return Err(uerr(
+                    "--partition-by requires '--to parquet' or '--to arrow'",
+                ));
+            }
+        }
+        match o.output_file.as_deref() {
+            None | Some("-") => {
+                return Err(uerr(
+                    "--partition-by requires '-o <dir>' (cannot write partitioned output to stdout)",
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     if o.seq {
         o.from.get_or_insert(FormatId::Rfc7464);
         o.to.get_or_insert(OutputFormat::Format(FormatId::Rfc7464));

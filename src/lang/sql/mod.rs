@@ -8,6 +8,8 @@
 mod ast;
 #[cfg(feature = "query-core")]
 mod bind;
+#[cfg(feature = "query-core")]
+pub(crate) mod glob_extract;
 pub(crate) mod lex;
 #[cfg(feature = "query-core")]
 mod parse;
@@ -238,27 +240,6 @@ mod query_api {
         pub param_names: Vec<String>,
     }
 
-    /// Non-recursive CTE identity metadata recording a multi-referenced CTE and all bound
-    /// [`crate::ir::PlanId`] roots sharing its definition (ready for downstream spool sharing).
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct SharedCteRef {
-        #[allow(dead_code)]
-        pub(crate) name: String,
-        #[allow(dead_code)]
-        pub(crate) primary_plan_id: crate::ir::PlanId,
-        #[allow(dead_code)]
-        pub(crate) cloned_plan_ids: Vec<crate::ir::PlanId>,
-    }
-
-    /// Output of [`compile_sql_with_cte_meta`] pairing [`CompiledSql`] with multi-referenced
-    /// non-recursive CTE metadata for downstream spool-stage deduplication.
-    #[derive(Debug, Clone)]
-    pub(crate) struct CompiledSqlWithCtes {
-        pub(crate) compiled: CompiledSql,
-        #[allow(dead_code)]
-        pub(crate) shared_ctes: Vec<SharedCteRef>,
-    }
-
     /// Compiles `query` against `catalog` using default [`SqlOptions`].
     pub fn compile_sql(query: &str, catalog: &SqlCatalog) -> Result<CompiledSql, SqlError> {
         compile_sql_with_options(query, catalog, &SqlOptions::default())
@@ -270,19 +251,9 @@ mod query_api {
         catalog: &SqlCatalog,
         options: &SqlOptions,
     ) -> Result<CompiledSql, SqlError> {
-        compile_sql_with_cte_meta(query, catalog, options).map(|r| r.compiled)
-    }
-
-    /// Compiles `query` against `catalog`, additionally returning multi-referenced non-recursive CTE
-    /// identity metadata for downstream spool sharing.
-    pub(crate) fn compile_sql_with_cte_meta(
-        query: &str,
-        catalog: &SqlCatalog,
-        options: &SqlOptions,
-    ) -> Result<CompiledSqlWithCtes, SqlError> {
         let tokens = lex::tokenize(query)?;
         let stmt = parse::parse_statement(&tokens, options.max_depth.min(MAX_SQL_DEPTH))?;
-        bind::bind_statement_with_ctes(&stmt, catalog, options)
+        bind::bind_statement(&stmt, catalog, options)
     }
 }
 
@@ -293,10 +264,7 @@ pub use query_api::{
 };
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
-pub(crate) use query_api::{
-    CompiledSqlWithCtes, MAX_SQL_STMT_DEPTH, SharedCteRef, compile_sql_with_cte_meta,
-    is_primary_placeholder,
-};
+pub(crate) use query_api::{MAX_SQL_STMT_DEPTH, is_primary_placeholder};
 
 #[cfg(all(test, feature = "query-core"))]
 mod tests {
@@ -412,21 +380,42 @@ mod tests {
     }
 
     #[test]
-    fn sql_multi_ref_cte_tracks_shared_cte_identity_and_rejects_embed_target() {
+    fn sql_multi_ref_cte_emits_with_cte_and_shared_cte_scans() {
         let cat =
             SqlCatalog::new().with_primary(TableSchema::from_pairs([("id", LogicalType::Int64)]));
-        let res = compile_sql_with_cte_meta(
+        let res = compile_sql(
             "WITH c AS (SELECT id FROM _) SELECT a.id FROM c a JOIN c b ON a.id = b.id",
             &cat,
-            &SqlOptions::default(),
         )
         .unwrap();
-        assert_eq!(res.shared_ctes.len(), 1);
-        assert_eq!(res.shared_ctes[0].name, "c");
-        assert_eq!(res.shared_ctes[0].cloned_plan_ids.len(), 1);
-        assert_ne!(
-            res.shared_ctes[0].primary_plan_id,
-            res.shared_ctes[0].cloned_plan_ids[0]
+        let with_ctes: Vec<_> = res
+            .plan
+            .nodes()
+            .iter()
+            .filter_map(|n| match n.op {
+                PlanOp::WithCte { cte_id, .. } => Some(cte_id),
+                _ => None,
+            })
+            .collect();
+        let shared_scans: Vec<_> = res
+            .plan
+            .nodes()
+            .iter()
+            .filter_map(|n| match n.op {
+                PlanOp::SharedCteScan { cte_id } => Some(cte_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(with_ctes.len(), 1);
+        assert_eq!(shared_scans, vec![with_ctes[0], with_ctes[0]]);
+
+        let single = compile_sql("WITH c AS (SELECT id FROM _) SELECT id FROM c", &cat).unwrap();
+        assert!(
+            !single
+                .plan
+                .nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::WithCte { .. } | PlanOp::SharedCteScan { .. }))
         );
 
         let emb_ok = compile_sql("SELECT ~jq(id){.} FROM _", &cat);

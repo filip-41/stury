@@ -828,6 +828,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             }
             Long("with-filename") => o.with_filename = true,
             Long("null-missing-columns") => o.null_missing_columns = true,
+            Long("partition-by") => parse_csv_cols(&mut p, "--partition-by", &mut o.partition_by)?,
             Long("explain") => o.explain = true,
             Long("explain-analyze") => o.explain_analyze = true,
             Short('i') | Long("in-place") => o.in_place = true,

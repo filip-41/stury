@@ -11,17 +11,51 @@ use stury::host::{Executor, IoError, MonotonicClock};
 use stury::ops::query::{QueryEngine, QueryError, QueryPlan};
 
 use super::RunExit;
-use super::args::CliOptions;
+use super::args::{CliOptions, OutputFormat};
 use super::cancel;
 use super::config::ProjectConfig;
 use super::diag::{CliError as E, EXIT_OK, line_col};
+use super::glob::resolve_sql_globs;
 use super::input::{
     Res, attach_dbsty_files, attach_sqlite_tables, existing_file_filter_hint, exit_status,
     prepare_engine, probe_primary, resolve_filter,
 };
 use super::io::LazyExecutor;
 use super::out::OutWriter;
+use super::partition_write::PartitionBatchSink;
 use super::render::CliBatchSink;
+
+enum SqlOutSink {
+    Standard(Box<CliBatchSink>),
+    Partitioned(Box<PartitionBatchSink>),
+}
+
+impl stury::engine::BatchSink for SqlOutSink {
+    fn set_output_meta(
+        &mut self,
+        names: &[String],
+        schema: &[stury::model::columnar::LogicalType],
+    ) {
+        match self {
+            Self::Standard(s) => s.set_output_meta(names, schema),
+            Self::Partitioned(s) => s.set_output_meta(names, schema),
+        }
+    }
+
+    fn push_batch(&mut self, batch: stury::model::columnar::OwnedBatch) -> Result<(), EngineError> {
+        match self {
+            Self::Standard(s) => s.push_batch(batch),
+            Self::Partitioned(s) => s.push_batch(batch),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), EngineError> {
+        match self {
+            Self::Standard(s) => s.finish(),
+            Self::Partitioned(s) => s.finish(),
+        }
+    }
+}
 
 pub(crate) fn exec_plan(
     o: &CliOptions,
@@ -32,14 +66,35 @@ pub(crate) fn exec_plan(
     scalar: bool,
     sq_t0: Option<Instant>,
 ) -> Res {
-    let mut sink = CliBatchSink::new(
-        o,
-        OutWriter::for_options(o)?,
-        plan.output_names.clone(),
-        plan.output_schema.clone(),
-        scalar,
-    )
-    .map_err(E::use_err)?;
+    let mut sink = if !o.partition_by.is_empty() {
+        let Some(OutputFormat::Format(fmt)) = o.to else {
+            return Err(E::usage(
+                "stury: --partition-by requires --to parquet or --to arrow",
+            ));
+        };
+        let Some(ref out_dir) = o.output_file else {
+            return Err(E::usage("stury: --partition-by requires -o <dir>"));
+        };
+        SqlOutSink::Partitioned(Box::new(PartitionBatchSink::new(
+            out_dir,
+            fmt,
+            &o.partition_by,
+            &plan.output_names,
+            &plan.output_schema,
+            o,
+        )?))
+    } else {
+        SqlOutSink::Standard(Box::new(
+            CliBatchSink::new(
+                o,
+                OutWriter::for_options(o)?,
+                plan.output_names.clone(),
+                plan.output_schema.clone(),
+                scalar,
+            )
+            .map_err(E::use_err)?,
+        ))
+    };
     let res = match eng.execute_into_sink(plan, ex, cancel::token(), clock, &mut sink) {
         Ok(r) => r,
         Err(QueryError::Engine(EngineError::Io(IoError::BrokenPipe))) => {
@@ -55,7 +110,10 @@ pub(crate) fn exec_plan(
         }
         Err(e) => return Err(E::rt(e)),
     };
-    let (em, tr) = (sink.emitted(), sink.last_truthy());
+    let (em, tr) = match &sink {
+        SqlOutSink::Standard(s) => (s.emitted(), s.last_truthy()),
+        SqlOutSink::Partitioned(s) => (s.emitted(), (s.emitted() > 0).then_some(true)),
+    };
     if o.explain_analyze {
         let mut se = io::stderr().lock();
         let _ = writeln!(se, "{}", res.format_explain_analyze(plan));
@@ -75,13 +133,16 @@ pub(crate) fn run_sql(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let ex = LazyExecutor::new(o.threads);
     let eng0 = prepare_engine(o)?;
     let db_att = attach_dbsty_files(o, eng0)?;
-    let mut eng = attach_sqlite_tables(o, db_att.eng)?;
+    let eng_sq = attach_sqlite_tables(o, db_att.eng)?;
+    let (mut eng, globs_attached) = resolve_sql_globs(&sql, eng_sq, o, None)?;
     let pt = if db_att.attached_any && db_att.remaining_files.is_empty() {
         None
     } else if db_att.attached_any {
         let mut o_rem = o.clone();
         o_rem.files = db_att.remaining_files;
         probe_primary(&o_rem, false, cfg)?
+    } else if globs_attached && o.files.is_empty() {
+        None
     } else {
         probe_primary(o, false, cfg)?
     };

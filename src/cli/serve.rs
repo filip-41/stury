@@ -53,9 +53,10 @@ use super::eval::{
     infer_schema_str, parse_json_tape, parse_query_lang, write_scalars_to_format,
 };
 use super::input::{
-    ReadLineOutcome, Res, StrErr, read_bounded_line, read_opts_from_cli, s_obj, sb, sf, ss, su,
+    ReadLineOutcome, Res, StrErr, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb,
+    sf, ss, su,
 };
-use super::io::{detect_format_from_path, write_in_place_atomic};
+use super::io::{detect_format_from_path, has_sensitive_component, write_in_place_atomic};
 use super::jsonrpc::{
     MAX_RPC_HEADERS as MAX_MCP_HEADERS, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
     RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR, RPC_REQUEST_TIMEOUT,
@@ -70,7 +71,6 @@ const DEFAULT_MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
-const SENSITIVE_DIR_COMPONENTS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube", ".git"];
 const DEFAULT_MAX_CONNS: usize = 64;
 const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MCP_VERSION: &str = SUPPORTED_MCP_VERSIONS[0];
@@ -491,14 +491,7 @@ impl ServerState {
     }
 
     fn has_sensitive_component(path: &Path) -> bool {
-        path.components().any(|c| match c {
-            Component::Normal(os) => os.to_str().is_some_and(|s| {
-                SENSITIVE_DIR_COMPONENTS
-                    .iter()
-                    .any(|&b| s.eq_ignore_ascii_case(b))
-            }),
-            _ => false,
-        })
+        has_sensitive_component(path)
     }
 
     fn lexical_jail_path(&self, raw: &str) -> Result<(PathBuf, PathBuf), OpError> {
@@ -762,7 +755,13 @@ impl ServerState {
             }
             (c, false)
         };
-        let (eng, clk) = (QueryEngine::new(), MonotonicClock::new());
+        let (mut eng, clk) = (make_engine(opts_ref), MonotonicClock::new());
+        if lang == QueryLang::Sql {
+            let (e2, _) =
+                super::glob::resolve_sql_globs(filter, eng, opts_ref, Some(&self.workspace_root))
+                    .map_err(|e| OpError::invalid(e.message))?;
+            eng = e2;
+        }
         let inp = QueryInput::raw(&raw, fmt, false);
         let vals =
             eval_compiled(&compiled, inp, opts_ref, &eng, &clk).map_err(OpError::from_eval)?;
