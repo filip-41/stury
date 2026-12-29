@@ -59,6 +59,14 @@ jobs:
   tsan:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: lib-dst
+            args: --lib --test dbsty_dst
+          - name: it
+            args: --test it
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
@@ -66,14 +74,14 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: sanitizers-tsan
-      - name: Run ThreadSanitizer (parallel parsers, morsel engine, .dbsty MVCC)
+          key: sanitizers-tsan-${{ matrix.name }}
+      - name: Run ThreadSanitizer (${{ matrix.name }})
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Zsanitizer=thread
           TSAN_OPTIONS: halt_on_error=1
         run: |
           set -euo pipefail
-          cargo +nightly test --lib --test it --test dbsty_dst \
+          cargo +nightly test ${{ matrix.args }} \
             -Zbuild-std --target x86_64-unknown-linux-gnu
 
   capi-asan-ubsan:
