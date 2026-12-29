@@ -826,4 +826,83 @@ mod tests {
         json::validate(js.as_bytes()).expect("valid csv outline json");
         assert!(js.len() <= 512, "{js}");
     }
+
+    #[cfg(feature = "fmt-markdown")]
+    #[test]
+    fn markdown_multi_root_single_root_and_empty_document_outlines() {
+        use crate::formats::markdown::parse_markdown;
+
+        let multi = b"---\ntitle: Demo\n---\n\n# Alpha\nBody A\n\n# Beta\nBody B\n";
+        let (tape_multi, _) = parse_markdown(multi).unwrap();
+        let rep = outline_tape("markdown", &tape_multi, &OutlineOptions::default());
+        assert_eq!(rep.root_type.as_deref(), Some("document"));
+        assert!(
+            rep.entries.iter().any(|e| e.path == ".frontmatter"),
+            "{rep:?}"
+        );
+        assert!(rep.entries.iter().any(|e| e.path == ".section"), "{rep:?}");
+        assert!(
+            rep.entries.iter().any(|e| e.path == ".section[1]"),
+            "{rep:?}"
+        );
+
+        let single = b"# Only\nBody\n";
+        let (tape_single, _) = parse_markdown(single).unwrap();
+        let rep_single = outline_tape("markdown", &tape_single, &OutlineOptions::default());
+        assert_eq!(rep_single.root_type.as_deref(), Some("element"));
+        assert!(
+            rep_single
+                .entries
+                .first()
+                .is_some_and(|e| e.value_type == "element<section>"),
+            "{rep_single:?}"
+        );
+
+        let (tape_empty, _) = parse_markdown(b"<!-- comment only -->\n").unwrap();
+        let rep_empty = outline_tape("markdown", &tape_empty, &OutlineOptions::default());
+        assert_eq!(rep_empty.root_type.as_deref(), Some("empty"));
+        assert!(rep_empty.entries.is_empty(), "{rep_empty:?}");
+
+        // Text-only raw-HTML `NodeKind::Document` stays rooted at `document` with text preview.
+        let (tape_raw_html, _) = parse_markdown(b"<div>hello</div>\n").unwrap();
+        let rep_raw = outline_tape("markdown", &tape_raw_html, &OutlineOptions::default());
+        assert_eq!(
+            rep_raw.root_type.as_deref(),
+            Some("document"),
+            "{rep_raw:?}"
+        );
+        assert_eq!(rep_raw.entries.len(), 1, "{rep_raw:?}");
+        assert_eq!(rep_raw.entries[0].value_type, "document");
+        assert_eq!(rep_raw.entries[0].count, Some(0));
+        assert_eq!(
+            rep_raw.entries[0].preview.as_deref(),
+            Some("\"<div>hello</div>\""),
+            "{rep_raw:?}"
+        );
+
+        // Multi-root `Document` respects tight byte budgets in both text and JSON renderers.
+        let big_multi = b"---\ntitle: Demo\n---\n\n# One\nBody 1\n\n# Two\nBody 2\n\n# Three\nBody 3\n\n# Four\nBody 4\n\n# Five\nBody 5\n";
+        let (tape_big, _) = parse_markdown(big_multi).unwrap();
+        let tight = OutlineOptions {
+            budget_bytes: 200,
+            ..Default::default()
+        };
+        let rep_tight = outline_tape("markdown", &tape_big, &tight);
+        assert_eq!(rep_tight.root_type.as_deref(), Some("document"));
+        let txt = rep_tight.render_text(&tight);
+        assert!(
+            txt.len() <= 200,
+            "text exceeded budget: len={} {txt:?}",
+            txt.len()
+        );
+        assert!(txt.contains("document"), "{txt}");
+        let js = rep_tight.render_json(&tight);
+        assert!(
+            js.len() <= 200,
+            "json exceeded budget: len={} {js:?}",
+            js.len()
+        );
+        #[cfg(feature = "fmt-json")]
+        json::validate(js.as_bytes()).expect("valid tight multi-root outline json");
+    }
 }

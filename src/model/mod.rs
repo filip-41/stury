@@ -53,9 +53,11 @@ pub use facts::NsScopeTable;
 pub use sink::{DemandSink, SinkAction, ValidateSink};
 use sink::{default_close_array_run, default_close_inline_run, default_open_array_run};
 pub(crate) use tape::ChildCount;
+#[allow(unused_imports)]
+pub(crate) use tape::TagGroups;
 #[cfg(any(feature = "fmt-xml", feature = "fmt-markdown"))]
 pub(crate) use tape::pack_element_lo;
-pub use tape::{Node, TreeTape};
+pub use tape::{DocElemRoots, Node, TreeTape};
 #[allow(unused_imports)]
 pub(crate) use tape_sink::TapeSink;
 #[allow(unused_imports)]
@@ -209,8 +211,8 @@ pub enum NodeRole {
 /// Bitflag constants stored in [`Node::flags`].
 ///
 /// Scalar nodes use low bitflags (`NEEDS_DECODE`, `PURE_ASCII`, `INT_FAST`, `HAS_FRAC_OR_EXP`,
-/// `IN_ARENA`, `IS_WS_ONLY`, `IS_HTML_NS`). Container nodes store their direct-child count in bits
-/// `0..15` (saturating at [`node_flags::CONTAINER_MAX_CHILDREN`]).
+/// `IN_ARENA`, `IS_WS_ONLY`, `IS_RAW_HTML`, `IS_HTML_NS`). Container nodes store their direct-child
+/// count in bits `0..15` (saturating at [`node_flags::CONTAINER_MAX_CHILDREN`]).
 pub mod node_flags {
     /// Set on [`NodeKind::String`](super::NodeKind::String) spans containing RFC 8259 escape
     /// sequences that require [`unescape_json_string`](super::unescape_json_string) to decode.
@@ -228,6 +230,12 @@ pub mod node_flags {
     /// Set on [`NodeKind::Text`](super::NodeKind::Text) nodes consisting solely of XML/HTML
     /// whitespace (` `, `\t`, `\r`, `\n`).
     pub const IS_WS_ONLY: u16 = 1 << 5;
+    /// Set on [`NodeKind::Text`](super::NodeKind::Text) nodes carrying verbatim raw HTML markup
+    /// from Markdown (CommonMark §4.6 blocks and §6.6 inlines). Markdown and HTML serializers emit
+    /// these bytes unescaped; XML/JSON/text consumers treat them as plain text.
+    ///
+    /// Invariant: `formats::html::parse_html` NEVER sets this flag (prevents mXSS).
+    pub const IS_RAW_HTML: u16 = 1 << 6;
     /// Set on markup nodes bound to the HTML namespace (`http://www.w3.org/1999/xhtml`).
     pub const IS_HTML_NS: u16 = 1 << 8;
 

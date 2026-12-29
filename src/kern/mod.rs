@@ -5,6 +5,8 @@ pub(crate) mod crc32c;
 pub(crate) mod csv;
 #[cfg(feature = "fmt-json")]
 pub(crate) mod json;
+#[cfg(feature = "fmt-markdown")]
+pub(crate) mod markdown;
 pub mod utf8;
 pub(crate) mod write;
 
@@ -31,11 +33,11 @@ pub(crate) const fn prefix_xor_u64(mut x: u64) -> u64 {
 /// An [`IsaTier`] already clamped to the current CPU's supported capabilities.
 ///
 /// Constructing this once outside hot block loops avoids repeated runtime feature detection.
-#[cfg(feature = "fmt-csv")]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-markdown"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClampedTier(IsaTier);
 
-#[cfg(feature = "fmt-csv")]
+#[cfg(any(feature = "fmt-csv", feature = "fmt-markdown"))]
 impl ClampedTier {
     /// Clamps `tier` once against the current CPU's capabilities.
     #[cfg(test)]

@@ -16,15 +16,37 @@ fn markdown_to_html_and_html_to_markdown() {
             stury::formats::html::write_html(&tape, facts.as_ref(), &WriteOptions::default())
                 .unwrap();
         let html_s = String::from_utf8(html).unwrap();
-        assert!(html_s.contains("<h1>Hello</h1>"), "{html_s}");
+        assert!(
+            html_s.contains("<section id=\"hello\" data-level=\"1\" data-title=\"Hello\">"),
+            "{html_s}"
+        );
+        assert!(html_s.contains("<h1 id=\"hello\">Hello</h1>"), "{html_s}");
         assert!(
             html_s.contains("<a href=\"https://example.com\">link</a>"),
             "{html_s}"
         );
         assert!(
-            html_s.contains("<code class=\"language-rust\">"),
+            html_s.contains("class=\"language-rust\"") && html_s.contains("data-lang=\"rust\""),
             "{html_s}"
         );
+
+        let (flat_tape, flat_facts) = stury::formats::markdown::parse_markdown_with_options(
+            md.as_bytes(),
+            &stury::formats::markdown::MarkdownOptions::flat(),
+            &stury::host::NeverCancel,
+        )
+        .unwrap();
+        let flat_html = String::from_utf8(
+            stury::formats::html::write_html(
+                &flat_tape,
+                flat_facts.as_ref(),
+                &WriteOptions::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(flat_html.contains("<h1>Hello</h1>"), "{flat_html}");
+        assert!(!flat_html.contains("<section"), "{flat_html}");
 
         let (htape, hfacts) = stury::formats::html::parse_html(
             b"<html><body><h2>Sub</h2><p>Hi <strong>all</strong>!</p><ul><li>One</li><li>Two</li></ul></body></html>",
@@ -159,7 +181,7 @@ fn run() {}
             let eng = stury::ops::query::QueryEngine::new();
             let res = eng
                 .query_sq_doc(
-                    "[input.frontmatter.&lang, text(input.h1), input.p.a.&href]",
+                    "[input.frontmatter.&lang, text(input.section.h1), input.section.section.p.a.&href]",
                     md.as_bytes(),
                     FormatId::Markdown,
                     &stury::ops::query::SqRunOptions::default(),
@@ -564,7 +586,8 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     let links = concat!(
         "[u1](https://example.com/[a]/`b` \"title\")\n\n",
         "[u2](https://example.com/p (paren title))\n\n",
-        "[bad](https://example.com/x \"t1\" \"t2\")\n",
+        "[bad](/relative/x \"t1\" \"t2\")\n",
+        "[bad2](https://example.com/x \"t1\" \"t2\")\n",
     );
     let (lt, _) = parse_markdown(links.as_bytes()).unwrap();
     let attrs: Vec<String> = lt
@@ -582,8 +605,14 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     );
     assert!(attrs.iter().any(|a| a == "paren title"), "{attrs:?}");
     assert!(
-        !attrs.iter().any(|a| a == "https://example.com/x"),
+        !attrs.iter().any(|a| a == "/relative/x") && !attrs.iter().any(|a| a == "t1"),
         "multi-quote title must be rejected: {attrs:?}"
+    );
+    // In `[bad2](https://example.com/x "t1" "t2")`, the inline link is rejected while GFM §6.9
+    // extended autolink turns the bare URL into an autolink without `title="t1"`.
+    assert!(
+        attrs.iter().any(|a| a == "https://example.com/x"),
+        "GFM extended autolink should link bare URL after rejected link: {attrs:?}"
     );
 
     // 4. Reference link definitions, autolinks, WHATWG HTML entities, single-tilde ~del~.
@@ -646,8 +675,8 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     );
 
     // 5. Lazy blockquote continuation, tight multi-line list items, non-1. ordered list not
-    //    interrupting paragraph, BOM stripping, multi-line TOML frontmatter, indented code breaking
-    //    table.
+    //    interrupting paragraph, BOM stripping, multi-line TOML frontmatter, 4-space indented
+    //    table body row per GFM §4.10, and indented code block after blank line.
     let blocks = concat!(
         "\u{FEFF}+++\n",
         "desc = \"\"\"\nmulti line\n\"\"\"\n",
@@ -655,7 +684,7 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
         "> lazy line 1\nlazy line 2\n\n",
         "- item line 1\n  item line 2\n\n",
         "para before\n2. not a list\n\n",
-        "| H |\n| --- |\n| r1 |\n    indented()\n",
+        "| H |\n| --- |\n| r1 |\n    | r2 |\n\n    indented()\n",
     );
     let (bt, _) = parse_markdown(blocks.as_bytes()).unwrap();
     let tags: Vec<String> = bt
@@ -673,6 +702,11 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     assert!(tags.iter().any(|t| t == "frontmatter"), "{tags:?}");
     assert!(tags.iter().any(|t| t == "blockquote"), "{tags:?}");
     assert!(tags.iter().any(|t| t == "pre"), "{tags:?}");
+    assert_eq!(
+        tags.iter().filter(|t| t.as_str() == "td").count(),
+        2,
+        "4-space indented row must stay in <tbody> per GFM §4.10: {tags:?}"
+    );
     assert!(
         !tags.iter().any(|t| t == "ol"),
         "2. must not interrupt paragraph: {tags:?}"
@@ -752,4 +786,348 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s, "| a | z |\n| --- | --- |\n| 2 | 1 |\n");
     }
+}
+
+#[test]
+fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
+    let md = b"---\ntitle: Multi\n---\n\n# First\n\nAlpha <kbd>K</kbd>.\n\n# Second\n\nBeta.\n";
+
+    // 1. DocElemRoots classification.
+    let (tape, facts) = parse_markdown(md).unwrap();
+    assert_eq!(tape.doc_element_roots(0), stury::model::DocElemRoots::Multi);
+
+    let wo = WriteOptions::default();
+
+    // 2. JSON conversion preserves frontmatter AND both sections.
+    #[cfg(feature = "fmt-json")]
+    {
+        let json = stury::convert(md, FormatId::Markdown, FormatId::Json, &wo).unwrap();
+        let js = String::from_utf8(json).unwrap();
+        assert!(js.contains("\"frontmatter\""), "{js}");
+        assert!(js.contains("\"section\""), "{js}");
+        assert!(js.contains("Alpha") && js.contains("Beta"), "{js}");
+    }
+
+    // 3. YAML conversion preserves frontmatter AND both sections.
+    #[cfg(feature = "fmt-yaml")]
+    {
+        let yaml = stury::convert(md, FormatId::Markdown, FormatId::Yaml, &wo).unwrap();
+        let ys = String::from_utf8(yaml).unwrap();
+        assert!(
+            ys.contains("frontmatter:") && ys.contains("section:"),
+            "{ys}"
+        );
+        assert!(ys.contains("Alpha") && ys.contains("Beta"), "{ys}");
+    }
+
+    // 4. CBOR & MsgPack preserve all top-level elements.
+    #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
+    {
+        for bin_fmt in [FormatId::Cbor, FormatId::MsgPack] {
+            let bin = stury::convert(md, FormatId::Markdown, bin_fmt, &wo).unwrap();
+            let back = stury::convert(&bin, bin_fmt, FormatId::Json, &wo).unwrap();
+            let bs = String::from_utf8(back).unwrap();
+            assert!(
+                bs.contains("frontmatter") && bs.contains("Alpha") && bs.contains("Beta"),
+                "{bin_fmt:?}: {bs}"
+            );
+        }
+    }
+
+    // 5. XML: Markdown -> XML auto-wraps in `<document>`, while direct XmlWriter default refuses.
+    #[cfg(feature = "fmt-xml")]
+    {
+        let xml = stury::convert(md, FormatId::Markdown, FormatId::Xml, &wo).unwrap();
+        let xs = String::from_utf8(xml).unwrap();
+        assert!(
+            xs.contains("<document>") && xs.contains("</document>"),
+            "{xs}"
+        );
+        assert!(xs.contains("<frontmatter") && xs.contains("Beta"), "{xs}");
+
+        use stury::model::write::FormatWriter;
+        let mut xw = stury::formats::xml::XmlWriter::new(WriteOptions::default()).unwrap();
+        let mut xout = Vec::new();
+        assert!(xw.write_tree(&tape, facts.as_ref(), &mut xout).is_err());
+    }
+
+    // 6. HTML: strips non-HTML-ns `<frontmatter>` with `FactMask::FRONTMATTER` reported,
+    //    passes `IS_RAW_HTML` verbatim, and preserves real HTML5 `<frontmatter>`.
+    #[cfg(feature = "fmt-html")]
+    {
+        let ro = stury::ReadOptions::default();
+        let (html, dropped) = stury::convert_with_read_options_report(
+            md,
+            FormatId::Markdown,
+            FormatId::Html,
+            &ro,
+            &wo,
+        )
+        .unwrap();
+        let hs = String::from_utf8(html).unwrap();
+        assert!(!hs.contains("<frontmatter"), "{hs}");
+        assert!(
+            hs.contains("<kbd>K</kbd>"),
+            "raw HTML escaped in HTML output: {hs}"
+        );
+        assert!(dropped.contains(stury::model::facts::FactMask::FRONTMATTER));
+
+        // Strict facts policy refuses MD -> HTML with frontmatter.
+        let strict = WriteOptions {
+            facts_policy: FactsPolicy::Refuse,
+            ..Default::default()
+        };
+        assert!(
+            stury::convert_with_read_options_report(
+                md,
+                FormatId::Markdown,
+                FormatId::Html,
+                &ro,
+                &strict,
+            )
+            .is_err()
+        );
+
+        // Real HTML5 `<frontmatter>` (parsed by `parse_html`, has `IS_HTML_NS`) is NOT stripped.
+        let (ht, hf) = stury::formats::html::parse_html(
+            b"<html><body><frontmatter>keep</frontmatter></body></html>",
+        )
+        .unwrap();
+        let hout = String::from_utf8(
+            stury::formats::html::write_html(&ht, hf.as_ref(), &WriteOptions::default()).unwrap(),
+        )
+        .unwrap();
+        assert!(hout.contains("<frontmatter>keep</frontmatter>"), "{hout}");
+
+        // CommonMark 0.31.2 #713 short comments (`<!-->`, `<!--->`) stay verbatim in HTML output.
+        for (src, expect) in [
+            (b"foo <!--> bar\n".as_slice(), "<!-->"),
+            (b"foo <!---> bar\n".as_slice(), "<!--->"),
+            (b"<!-->\n".as_slice(), "<!-->"),
+            (b"<!--->\n".as_slice(), "<!--->"),
+        ] {
+            let h_short = stury::convert(src, FormatId::Markdown, FormatId::Html, &wo).unwrap();
+            let h_s = String::from_utf8(h_short).unwrap();
+            assert!(
+                h_s.contains(expect) && !h_s.contains("<!---->"),
+                "short comment {:?} mangled in HTML: {h_s:?}",
+                std::str::from_utf8(src)
+            );
+        }
+    }
+
+    // 7. Semantic diff detects changes in 2nd section of multi-root Markdown document.
+    #[cfg(feature = "query-core")]
+    {
+        let md_b =
+            b"---\ntitle: Multi\n---\n\n# First\n\nAlpha <kbd>K</kbd>.\n\n# Second\n\nGamma.\n";
+        let ops = stury::diff(
+            md,
+            md_b,
+            FormatId::Markdown,
+            &stury::ops::diff::DiffOptions::default(),
+        )
+        .unwrap();
+        assert!(!ops.is_empty(), "diff must detect change in 2nd section");
+    }
+
+    // 8. serde_bridge deserializes multi-root Markdown tape preserving all top-level elements.
+    #[cfg(feature = "serde")]
+    {
+        struct MultiDocSummary {
+            has_frontmatter: bool,
+            section_count: usize,
+        }
+        struct MultiDocVisitor;
+        impl<'de> serde::de::Visitor<'de> for MultiDocVisitor {
+            type Value = MultiDocSummary;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a multi-root markdown document map")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut has_frontmatter = false;
+                let mut section_count = 0usize;
+                while let Some(k) = map.next_key::<String>()? {
+                    if k == "frontmatter" {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        has_frontmatter = true;
+                    } else if k == "section" {
+                        let secs: Vec<serde::de::IgnoredAny> = map.next_value()?;
+                        section_count = secs.len();
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(MultiDocSummary {
+                    has_frontmatter,
+                    section_count,
+                })
+            }
+        }
+        impl<'de> serde::Deserialize<'de> for MultiDocSummary {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                d.deserialize_any(MultiDocVisitor)
+            }
+        }
+        let de = stury::serde_bridge::from_tape::<MultiDocSummary>(&tape).unwrap();
+        assert!(de.has_frontmatter);
+        assert_eq!(de.section_count, 2);
+    }
+
+    // 8b. typed_model `tape_to_compact_json` walks multi-root Document preserving all sections.
+    {
+        let compact = stury::model::typed_model::tape_to_compact_json(&tape);
+        assert!(
+            compact.contains("\"frontmatter\"")
+                && compact.contains("\"section\":[")
+                && compact.contains("Alpha")
+                && compact.contains("Beta"),
+            "{compact}"
+        );
+    }
+
+    // 9. validate_bytes with max_nodes cap strictly enforces NodeLimitExceeded.
+    let capped = stury::ReadOptions {
+        max_nodes: Some(5),
+        ..Default::default()
+    };
+    assert!(stury::validate_with_options(md, FormatId::Markdown, &capped).is_err());
+
+    // 10. Markdown -> CSV via streaming MarkdownTableSource (with parsed JSON frontmatter).
+    #[cfg(all(feature = "fmt-csv", feature = "fmt-yaml"))]
+    {
+        let csv = stury::convert(md, FormatId::Markdown, FormatId::Csv, &wo).unwrap();
+        let cs = String::from_utf8(csv).unwrap();
+        assert!(
+            cs.contains("section_idx,level,slug,heading,heading_path"),
+            "{cs}"
+        );
+        assert!(
+            cs.contains("first,First") && cs.contains("second,Second"),
+            "{cs}"
+        );
+        assert!(
+            cs.contains("\"title\""),
+            "expected parsed JSON frontmatter: {cs}"
+        );
+    }
+}
+
+#[test]
+fn raw_html_only_markdown_doc_diff_and_conversions() {
+    let md_a = b"<div>a</div>\n";
+    let md_b = b"<div>b</div>\n";
+    let (tape_a, _) = parse_markdown(md_a).unwrap();
+    let (tape_b, _) = parse_markdown(md_b).unwrap();
+    assert_eq!(
+        tape_a.doc_element_roots(0),
+        stury::model::DocElemRoots::Multi
+    );
+    assert_eq!(
+        tape_b.doc_element_roots(0),
+        stury::model::DocElemRoots::Multi
+    );
+
+    let wo = WriteOptions::default();
+
+    #[cfg(feature = "fmt-json")]
+    {
+        let ja = String::from_utf8(
+            stury::convert(md_a, FormatId::Markdown, FormatId::Json, &wo).unwrap(),
+        )
+        .unwrap();
+        let jb = String::from_utf8(
+            stury::convert(md_b, FormatId::Markdown, FormatId::Json, &wo).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ja, "\"<div>a</div>\"\n");
+        assert_eq!(jb, "\"<div>b</div>\"\n");
+        assert_ne!(ja, jb);
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    {
+        let ya = String::from_utf8(
+            stury::convert(md_a, FormatId::Markdown, FormatId::Yaml, &wo).unwrap(),
+        )
+        .unwrap();
+        let yb = String::from_utf8(
+            stury::convert(md_b, FormatId::Markdown, FormatId::Yaml, &wo).unwrap(),
+        )
+        .unwrap();
+        assert!(ya.contains("<div>a</div>"), "{ya:?}");
+        assert!(yb.contains("<div>b</div>"), "{yb:?}");
+        assert_ne!(ya, yb);
+    }
+
+    #[cfg(all(feature = "fmt-binary", feature = "fmt-json"))]
+    {
+        for bin_fmt in [FormatId::Cbor, FormatId::MsgPack] {
+            let ba = stury::convert(md_a, FormatId::Markdown, bin_fmt, &wo).unwrap();
+            let bb = stury::convert(md_b, FormatId::Markdown, bin_fmt, &wo).unwrap();
+            assert_ne!(ba, bb, "{bin_fmt:?}");
+            let back =
+                String::from_utf8(stury::convert(&ba, bin_fmt, FormatId::Json, &wo).unwrap())
+                    .unwrap();
+            assert_eq!(back, "\"<div>a</div>\"\n", "{bin_fmt:?}");
+        }
+    }
+
+    #[cfg(feature = "query-core")]
+    {
+        let ops = stury::diff(
+            md_a,
+            md_b,
+            FormatId::Markdown,
+            &stury::ops::diff::DiffOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !ops.is_empty(),
+            "raw HTML-only Markdown docs must diff as unequal"
+        );
+    }
+
+    #[cfg(feature = "__columnar")]
+    {
+        assert_eq!(
+            tape_a.to_scalar(0),
+            stury::model::columnar::ScalarValue::Utf8(String::from("<div>a</div>"))
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    {
+        let s: String = stury::serde_bridge::from_tape(&tape_a).unwrap();
+        assert_eq!(s, "<div>a</div>");
+    }
+
+    assert_eq!(
+        stury::model::typed_model::tape_to_compact_json(&tape_a),
+        "\"<div>a</div>\""
+    );
+}
+
+#[test]
+fn outline_tape_preserves_all_roots_of_multiroot_markdown_document() {
+    let md = b"---\ntitle: Spec\n---\n\n# First\nPara 1\n\n# Second\nPara 2\n";
+    let (tape, _) = parse_markdown(md).unwrap();
+    let opts = stury::ops::outline::OutlineOptions::default();
+    let report = stury::ops::outline::outline_tape("markdown", &tape, &opts);
+    assert_eq!(report.root_type.as_deref(), Some("document"));
+    assert!(
+        report.entries.iter().any(|e| e.path == ".frontmatter"),
+        "{report:?}"
+    );
+    assert!(
+        report.entries.iter().any(|e| e.path == ".section"),
+        "{report:?}"
+    );
+    assert!(
+        report.entries.iter().any(|e| e.path == ".section[1]"),
+        "{report:?}"
+    );
 }

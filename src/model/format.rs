@@ -252,7 +252,8 @@ const YAML_FACTS: FactMask = FactMask::YAML_TAG
 const STYLE_COMMENT: FactMask = FactMask::COMMENT.union(FactMask::STYLE);
 const MARKDOWN_FACTS: FactMask = FactMask::XML_ATTR
     .union(FactMask::STYLE)
-    .union(FactMask::COMMENT);
+    .union(FactMask::COMMENT)
+    .union(FactMask::FRONTMATTER);
 
 impl FormatId {
     /// Total number of [`FormatId`] variants.
@@ -369,7 +370,7 @@ impl FormatId {
             ),
             Self::Html => mk_caps(MK | CST | COM | RT | WT | WP | WS, XML_FACTS, D::All, None),
             Self::Markdown => mk_caps(
-                MK | COM | RT | WT | WB | WP | WS,
+                SR | MK | COM | RT | RTB | WT | WB | WP | WS,
                 MARKDOWN_FACTS,
                 D::All,
                 None,

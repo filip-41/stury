@@ -12,6 +12,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteWrite, IoError};
+#[cfg(feature = "fmt-json")]
+use crate::model::DocElemRoots;
 #[cfg(any(
     feature = "fmt-json",
     feature = "fmt-yaml",
@@ -1743,32 +1745,6 @@ impl<'a> JsonSink<'a> {
     }
 }
 
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-xml",
-    feature = "fmt-binary"
-))]
-pub(crate) fn find_first_elem(tape: &TreeTape<'_>, doc_idx: usize) -> Option<usize> {
-    let nodes = tape.nodes();
-    let end = doc_idx
-        .saturating_add(nodes[doc_idx].n() as usize)
-        .min(nodes.len());
-    let mut cur = doc_idx + 1;
-    while cur < end {
-        let n = nodes[cur];
-        if n.kind() == Some(NodeKind::Element) {
-            return Some(cur);
-        }
-        cur = if n.kind() == Some(NodeKind::String) && n.role() == Some(NodeRole::Key) {
-            cur + 2
-        } else {
-            tape.next_sibling(cur)
-        };
-    }
-    None
-}
-
 /// Emits all `FactKind::Comment` facts attached to `idx` as indented line comments (`inline = false`)
 /// or trailing inline comments (`inline = true`). Returns `true` if at least one line was written.
 #[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
@@ -1826,9 +1802,10 @@ pub(crate) fn emit_comments_with(
 
 #[cfg(any(feature = "fmt-binary", feature = "fmt-yaml"))]
 #[allow(clippy::type_complexity)]
-pub(crate) fn collect_markup_element<'a>(
+pub(crate) fn collect_markup_children<'a>(
     tape: &'a TreeTape<'a>,
     idx: usize,
+    is_doc: bool,
     collect_attrs: bool,
     fallback_tag: Option<&'a [u8]>,
     scratch: &mut Vec<u8>,
@@ -1844,12 +1821,12 @@ pub(crate) fn collect_markup_element<'a>(
         .min(nodes.len());
     let (mut attrs, mut children, mut text, mut has_comment) = (
         Vec::<(String, &'a [u8])>::new(),
-        Vec::<(&'a [u8], Vec<usize>)>::new(),
+        crate::model::TagGroups::<&'a [u8]>::new(),
         Vec::<u8>::new(),
         false,
     );
-    let mut tag_index: Option<alloc::collections::BTreeMap<&'a [u8], usize>> = None;
-    let mut cur = idx + 2;
+    let mut cur = idx + if is_doc { 1 } else { 2 };
+    let collect_attrs = collect_attrs && !is_doc;
     while cur < end {
         let n = nodes[cur];
         match n.kind() {
@@ -1866,26 +1843,7 @@ pub(crate) fn collect_markup_element<'a>(
                     .and_then(|tn| tape.raw_bytes(*tn))
                     .or(fallback_tag)
                 {
-                    if let Some(map) = tag_index.as_mut() {
-                        if let Some(&pos) = map.get(tag) {
-                            children[pos].1.push(cur);
-                        } else {
-                            let pos = children.len();
-                            children.push((tag, alloc::vec![cur]));
-                            map.insert(tag, pos);
-                        }
-                    } else if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
-                        list.push(cur);
-                    } else {
-                        children.push((tag, alloc::vec![cur]));
-                        if children.len() == 16 {
-                            let mut map = alloc::collections::BTreeMap::new();
-                            for (i, &(t, _)) in children.iter().enumerate() {
-                                map.insert(t, i);
-                            }
-                            tag_index = Some(map);
-                        }
-                    }
+                    children.push(tag, cur);
                 }
                 cur = tape.next_sibling(cur);
             }
@@ -1902,7 +1860,7 @@ pub(crate) fn collect_markup_element<'a>(
             _ => cur = tape.next_sibling(cur),
         }
     }
-    (attrs, children, text, has_comment)
+    (attrs, children.into_vec(), text, has_comment)
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -1967,6 +1925,7 @@ enum TapeAct<'a> {
     Val(usize, usize),
     RawVal(usize, usize),
     Elem(usize, usize),
+    DocMulti(usize, usize),
     Arr(usize, usize, usize, bool),
     Obj(usize, usize, usize, bool),
     ObjKey(usize, usize, usize, bool),
@@ -2533,21 +2492,35 @@ fn write_tape_json_iter(
     }
     let mut stack: Vec<TapeAct<'_>> = Vec::with_capacity(32);
     if strict && matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
-        let root_elem = if root.kind() == Some(NodeKind::Element) {
-            root_idx
+        if root.kind() == Some(NodeKind::Document) {
+            match tape.doc_element_roots(root_idx) {
+                DocElemRoots::Empty => return Err(WriteError::BadOption("target")),
+                DocElemRoots::Single(root_elem) => {
+                    let name = nodes
+                        .get(root_elem + 1)
+                        .and_then(|n| tape.raw_bytes(*n))
+                        .ok_or(WriteError::BadOption("target"))?;
+                    sink.push_colored(C_OBJ, b"{")?;
+                    stack.extend([
+                        TapeAct::Close(C_OBJ, b"}", start_depth),
+                        TapeAct::Elem(root_elem, start_depth + 1),
+                        TapeAct::Key(Cow::Borrowed(name), start_depth + 1, true),
+                    ]);
+                }
+                DocElemRoots::Multi => stack.push(TapeAct::DocMulti(root_idx, start_depth)),
+            }
         } else {
-            find_first_elem(tape, root_idx).ok_or(WriteError::BadOption("target"))?
-        };
-        let name = nodes
-            .get(root_elem + 1)
-            .and_then(|n| tape.raw_bytes(*n))
-            .ok_or(WriteError::BadOption("target"))?;
-        sink.push_colored(C_OBJ, b"{")?;
-        stack.extend([
-            TapeAct::Close(C_OBJ, b"}", start_depth),
-            TapeAct::Elem(root_elem, start_depth + 1),
-            TapeAct::Key(Cow::Borrowed(name), start_depth + 1, true),
-        ]);
+            let name = nodes
+                .get(root_idx + 1)
+                .and_then(|n| tape.raw_bytes(*n))
+                .ok_or(WriteError::BadOption("target"))?;
+            sink.push_colored(C_OBJ, b"{")?;
+            stack.extend([
+                TapeAct::Close(C_OBJ, b"}", start_depth),
+                TapeAct::Elem(root_idx, start_depth + 1),
+                TapeAct::Key(Cow::Borrowed(name), start_depth + 1, true),
+            ]);
+        }
     } else {
         stack.push(TapeAct::Val(root_idx, start_depth));
     }
@@ -2782,15 +2755,17 @@ fn write_tape_json_iter(
                             }
                         }
                     }
-                    Some(NodeKind::Document) if !strict => match find_first_elem(tape, idx) {
-                        Some(el) => stack.push(TapeAct::Elem(el, depth)),
-                        None => sink.push_colored(C_NULL, b"null")?,
+                    Some(NodeKind::Document) if !strict => match tape.doc_element_roots(idx) {
+                        DocElemRoots::Empty => sink.push_colored(C_NULL, b"null")?,
+                        DocElemRoots::Single(el) => stack.push(TapeAct::Elem(el, depth)),
+                        DocElemRoots::Multi => stack.push(TapeAct::DocMulti(idx, depth)),
                     },
                     Some(NodeKind::Element) if !strict => stack.push(TapeAct::Elem(idx, depth)),
                     _ => unreachable!(),
                 }
             }
-            TapeAct::Elem(idx, depth) => {
+            act @ (TapeAct::Elem(idx, depth) | TapeAct::DocMulti(idx, depth)) => {
+                let is_doc = matches!(act, TapeAct::DocMulti(..));
                 if !strict && depth > MAX_JSON_WRITE_DEPTH {
                     return Err(WriteError::UnsupportedValue(
                         "JSON nesting depth limit exceeded",
@@ -2803,15 +2778,17 @@ fn write_tape_json_iter(
                     .min(nodes.len());
                 let (mut attrs, mut children, mut text_runs) = (
                     Vec::<(String, &[u8])>::new(),
-                    Vec::<(&[u8], Vec<usize>)>::new(),
+                    crate::model::TagGroups::<&[u8]>::new(),
                     Vec::<Vec<u8>>::new(),
                 );
-                let (mut text_at, mut in_text, mut cur) = (None, false, idx + 2);
+                let (mut text_at, mut in_text, mut cur) =
+                    (None, false, idx + if is_doc { 1 } else { 2 });
                 while cur < end {
                     let n = nodes[cur];
                     match n.kind() {
                         Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => {
-                            if !strict
+                            if !is_doc
+                                && !strict
                                 && cur + 1 < end
                                 && nodes[cur + 1].kind() == Some(NodeKind::Attr)
                             {
@@ -2826,14 +2803,10 @@ fn write_tape_json_iter(
                                 .get(cur + 1)
                                 .and_then(|tn| tape.raw_bytes(*tn))
                                 .ok_or(WriteError::BadOption("target"))?;
-                            if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
-                                list.push(cur);
-                            } else {
-                                children.push((tag, alloc::vec![cur]));
-                            }
+                            children.push(tag, cur);
                             cur = tape.next_sibling(cur);
                         }
-                        Some(NodeKind::Text) if strict || !n.is_ws_only() => {
+                        Some(NodeKind::Text) if (!is_doc && strict) || !n.is_ws_only() => {
                             if !in_text {
                                 if text_runs.is_empty() {
                                     text_at = Some(children.len());
@@ -2849,6 +2822,7 @@ fn write_tape_json_iter(
                         _ => cur = tape.next_sibling(cur),
                     }
                 }
+                let mut children = children.into_vec();
                 if attrs.is_empty() && children.is_empty() {
                     if strict {
                         match text_runs.first() {

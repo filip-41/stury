@@ -25,7 +25,9 @@ use crate::model::write::{
     FormatWriter, WriteReport, write_date32_bytes, write_decimal128_bytes,
     write_timestamp64_raw_bytes,
 };
-use crate::model::{Node, NodeKind, ParseError, ParseErrorKind, TreeTape, node_flags};
+use crate::model::{
+    DocElemRoots, Node, NodeKind, NodeRole, ParseError, ParseErrorKind, TreeTape, node_flags,
+};
 
 /// Default maximum container nesting depth for recursive [`TapeDeserializer`] calls.
 pub const DEFAULT_TAPE_MAX_DEPTH: usize = 128;
@@ -527,14 +529,10 @@ impl<'de> TapeDeserializer<'de> {
             .nodes()
             .get(self.idx)
             .ok_or_else(|| msg("tape index OOB"))?;
-        if node.kind() == Some(NodeKind::Document) {
-            let (end, mut cur) = (self.subtree_end(self.idx, node), self.idx + 1);
-            while cur < end {
-                if self.tape.nodes()[cur].kind() == Some(NodeKind::Element) {
-                    return Ok((cur, self.tape.nodes()[cur]));
-                }
-                cur = self.tape.next_sibling(cur);
-            }
+        if node.kind() == Some(NodeKind::Document)
+            && let DocElemRoots::Single(el) = self.tape.doc_element_roots(self.idx)
+        {
+            return Ok((el, self.tape.nodes()[el]));
         }
         Ok((self.idx, node))
     }
@@ -655,6 +653,20 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
             ),
             Some(NodeKind::Array) => visitor.visit_seq(self.enter_iter(idx, node)?),
             Some(NodeKind::Object) => visitor.visit_map(self.enter_iter(idx, node)?),
+            Some(NodeKind::Document) => {
+                if self.tape.doc_element_roots(idx) == DocElemRoots::Multi {
+                    match TapeElementMap::build_document(
+                        self.child(idx)?,
+                        idx,
+                        self.subtree_end(idx, node),
+                    ) {
+                        Ok(m) => visitor.visit_map(m),
+                        Err(t) => visitor.visit_string(t),
+                    }
+                } else {
+                    visitor.visit_unit()
+                }
+            }
             Some(NodeKind::Element) => {
                 match TapeElementMap::build(self.child(idx)?, idx, self.subtree_end(idx, node)) {
                     Ok(m) => visitor.visit_map(m),
@@ -670,7 +682,18 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
         deserialize_string() => |s, v| s.deserialize_str(v),
         deserialize_f64() => |s, v| match s.decode_float(s.resolve()?.1, |x| x, |x| x as f64, |x| x as f64)? { Some(f) if f.is_finite() => v.visit_f64(f), Some(_) => Err(msg("number out of f64 range")), None => s.deserialize_any(v) },
         deserialize_f32() => |s, v| match s.decode_float(s.resolve()?.1, |x| x as f32, |x| x as f32, |x| x as f32)? { Some(f) if f.is_finite() => v.visit_f32(f), Some(_) => Err(msg("number out of f32 range")), None => s.deserialize_any(v) },
-        deserialize_option() => |s, v| if s.resolve()?.1.kind() == Some(NodeKind::Null) { v.visit_none() } else { v.visit_some(s) },
+        deserialize_option() => |s, v| {
+            let (idx, node) = s.resolve()?;
+            match node.kind() {
+                Some(NodeKind::Null) => v.visit_none(),
+                Some(NodeKind::Document)
+                    if s.tape.doc_element_roots(idx) == DocElemRoots::Empty =>
+                {
+                    v.visit_none()
+                }
+                _ => v.visit_some(s),
+            }
+        },
         deserialize_newtype_struct(&'static str) => |s, v| v.visit_newtype_struct(s),
         deserialize_ignored_any() => |s, v| { let _ = s.resolve()?; v.visit_unit() },
         deserialize_seq() => |s, v| s.deserialize_seq_or_bytes(v),
@@ -685,6 +708,21 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
                     let vi = s.tape.next_sibling(ki);
                     if ki >= end || vi >= end || s.tape.next_sibling(vi) < end { return Err(msg("expected single-entry enum object")); }
                     v.visit_enum(TapeEnumAccess { key: s.child(ki)?, val: s.child(vi)? })
+                }
+                Some(NodeKind::Document) => {
+                    if s.tape.doc_element_roots(idx) == DocElemRoots::Multi {
+                        let cde = s.child(idx)?;
+                        match TapeElementMap::build_document(cde, idx, s.subtree_end(idx, node)) {
+                            Err(t) => visit_enum_str(Cow::Owned(t), v),
+                            Ok(mut m) if m.entries.len() == 1 => {
+                                let (key, val) = m.entries.next().unwrap();
+                                v.visit_enum(TapeElemEnumAccess { de: cde, key, val })
+                            }
+                            Ok(_) => Err(msg("expected single-entry enum document")),
+                        }
+                    } else {
+                        Err(msg("expected string or object for enum"))
+                    }
                 }
                 Some(NodeKind::Element) => {
                     let cde = s.child(idx)?;
@@ -815,13 +853,26 @@ impl<'de> MapAccess<'de> for TapeElementMap<'de> {
 
 impl<'de> TapeElementMap<'de> {
     fn build(de: TapeDeserializer<'de>, idx: usize, end: usize) -> Result<Self, String> {
+        Self::build_inner(de, idx, end, false)
+    }
+
+    fn build_document(de: TapeDeserializer<'de>, idx: usize, end: usize) -> Result<Self, String> {
+        Self::build_inner(de, idx, end, true)
+    }
+
+    fn build_inner(
+        de: TapeDeserializer<'de>,
+        idx: usize,
+        end: usize,
+        is_doc: bool,
+    ) -> Result<Self, String> {
         let tape = de.tape;
         let (mut entries, mut kids, mut raw, mut non_ws, mut cur) = (
             Vec::new(),
-            Vec::<(String, Vec<usize>)>::new(),
+            crate::model::TagGroups::<&[u8]>::new(),
             String::new(),
             String::new(),
-            idx + 2,
+            idx + if is_doc { 1 } else { 2 },
         );
         let lossy = |n| {
             tape.raw_bytes(n)
@@ -831,7 +882,16 @@ impl<'de> TapeElementMap<'de> {
             let n = tape.nodes()[cur];
             match n.kind() {
                 Some(NodeKind::String)
-                    if cur + 1 < end && tape.nodes()[cur + 1].kind() == Some(NodeKind::Attr) =>
+                    if n.role() == Some(NodeRole::Key)
+                        && cur + 1 < end
+                        && tape.nodes()[cur + 1].kind() == Some(NodeKind::Pi) =>
+                {
+                    cur += 2;
+                }
+                Some(NodeKind::String)
+                    if !is_doc
+                        && cur + 1 < end
+                        && tape.nodes()[cur + 1].kind() == Some(NodeKind::Attr) =>
                 {
                     entries.push((alloc::format!("@{}", lossy(n)), ElemVal::Node(cur + 1)));
                     cur += 2;
@@ -840,12 +900,9 @@ impl<'de> TapeElementMap<'de> {
                     let tag = tape
                         .nodes()
                         .get(cur + 1)
-                        .map_or_else(String::new, |&t| lossy(t));
-                    if let Some((_, l)) = kids.iter_mut().find(|(t, _)| *t == tag) {
-                        l.push(cur);
-                    } else {
-                        kids.push((tag, alloc::vec![cur]));
-                    }
+                        .and_then(|&t| tape.raw_bytes(t))
+                        .unwrap_or(&[]);
+                    kids.push(tag, cur);
                     cur = tape.next_sibling(cur);
                 }
                 Some(NodeKind::Text) => {
@@ -862,15 +919,16 @@ impl<'de> TapeElementMap<'de> {
                 _ => cur = tape.next_sibling(cur),
             }
         }
+        let kids = kids.into_vec();
         if entries.is_empty() && kids.is_empty() {
-            return Err(raw);
+            return Err(if is_doc { non_ws } else { raw });
         }
         if !non_ws.is_empty() {
             entries.push((String::from("#text"), ElemVal::Text(non_ws)));
         }
         entries.extend(kids.into_iter().map(|(t, l)| {
             (
-                t,
+                String::from_utf8_lossy(t).into_owned(),
                 if l.len() == 1 {
                     ElemVal::Node(l[0])
                 } else {
@@ -1419,6 +1477,88 @@ mod tests {
             assert!(ys.contains("name: stury"));
             assert!(ys.contains("count: -42"));
         }
+    }
+
+    #[cfg(feature = "fmt-markdown")]
+    #[test]
+    fn document_option_and_enum_deserialization() {
+        use crate::formats::markdown::{MarkdownOptions, parse_markdown_with_options};
+        use crate::host::NeverCancel;
+        use serde::de::{self, EnumAccess, VariantAccess, Visitor};
+
+        #[derive(Debug, PartialEq)]
+        enum DocEnum {
+            P(Vec<String>),
+            SingleText,
+        }
+
+        impl<'de> de::Deserialize<'de> for DocEnum {
+            fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = DocEnum;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("DocEnum")
+                    }
+                    fn visit_enum<A: EnumAccess<'de>>(
+                        self,
+                        data: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let (tag, var): (String, _) = data.variant()?;
+                        match tag.as_str() {
+                            "p" => Ok(DocEnum::P(var.newtype_variant()?)),
+                            "SingleText" => {
+                                var.unit_variant()?;
+                                Ok(DocEnum::SingleText)
+                            }
+                            _ => Err(de::Error::unknown_variant(&tag, &["p", "SingleText"])),
+                        }
+                    }
+                }
+                d.deserialize_enum("DocEnum", &["p", "SingleText"], V)
+            }
+        }
+
+        // Empty Document & comment-only Document -> Option<T> = None, enum = Err.
+        for empty_src in [b"".as_slice(), b"<!-- only comment -->\n".as_slice()] {
+            let (tape, _) =
+                parse_markdown_with_options(empty_src, &MarkdownOptions::flat(), &NeverCancel)
+                    .unwrap();
+            let opt: Option<BTreeMap<String, String>> =
+                de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0)).unwrap();
+            assert_eq!(opt, None);
+            let en: Result<DocEnum, _> =
+                de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0));
+            assert!(en.is_err());
+        }
+
+        // Single-root Document (`<p>SingleText</p>`) -> Option<String> = Some, enum = SingleText.
+        let (single_tape, _) =
+            parse_markdown_with_options(b"SingleText\n", &MarkdownOptions::flat(), &NeverCancel)
+                .unwrap();
+        let opt_s: Option<String> =
+            de::Deserialize::deserialize(TapeDeserializer::new(&single_tape, 0)).unwrap();
+        assert_eq!(opt_s.as_deref(), Some("SingleText"));
+        let en_s: DocEnum =
+            de::Deserialize::deserialize(TapeDeserializer::new(&single_tape, 0)).unwrap();
+        assert_eq!(en_s, DocEnum::SingleText);
+
+        // Multi-root Document (`<p>a</p><p>b</p>`) -> Option<BTreeMap> = Some, enum = P(["a", "b"]).
+        let (multi_tape, _) =
+            parse_markdown_with_options(b"a\n\nb\n", &MarkdownOptions::flat(), &NeverCancel)
+                .unwrap();
+        let opt_m: Option<BTreeMap<String, Vec<String>>> =
+            de::Deserialize::deserialize(TapeDeserializer::new(&multi_tape, 0)).unwrap();
+        assert_eq!(
+            opt_m.as_ref().and_then(|m| m.get("p")).map(Vec::as_slice),
+            Some(&[String::from("a"), String::from("b")][..])
+        );
+        let en_m: DocEnum =
+            de::Deserialize::deserialize(TapeDeserializer::new(&multi_tape, 0)).unwrap();
+        assert_eq!(
+            en_m,
+            DocEnum::P(alloc::vec![String::from("a"), String::from("b")])
+        );
     }
 
     #[cfg(all(feature = "derive", feature = "fmt-json"))]

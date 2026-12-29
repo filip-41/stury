@@ -58,8 +58,10 @@ impl FactMask {
     pub const RAW_NUMERIC: Self = Self(1 << 12);
     /// Live expression or template syntax (e.g. HCL raw expressions and interpolated templates).
     pub const TEMPLATE_EXPR: Self = Self(1 << 13);
+    /// Markdown document frontmatter block (`<frontmatter lang="...">`).
+    pub const FRONTMATTER: Self = Self(1 << 14);
     /// All recognized fact bits.
-    pub const ALL: Self = Self((1 << 14) - 1);
+    pub const ALL: Self = Self((1 << 15) - 1);
 
     const_methods!(
         /// Raw `u32` bits.
@@ -104,7 +106,7 @@ impl BitOrAssign for FactMask {
     }
 }
 
-const FACT_MASK_NAMES: [(FactMask, &str); 14] = [
+const FACT_MASK_NAMES: [(FactMask, &str); 15] = [
     (FactMask::XML_ATTR, "xml-attr"),
     (FactMask::XML_NAMESPACE, "xml-namespace"),
     (FactMask::XML_PI, "xml-pi"),
@@ -119,6 +121,7 @@ const FACT_MASK_NAMES: [(FactMask, &str); 14] = [
     (FactMask::MSGPACK_EXT, "msgpack-ext"),
     (FactMask::RAW_NUMERIC, "raw-numeric"),
     (FactMask::TEMPLATE_EXPR, "template-expr"),
+    (FactMask::FRONTMATTER, "frontmatter"),
 ];
 
 impl fmt::Display for FactMask {
@@ -793,6 +796,16 @@ pub enum FactStyle {
     Template = 15,
     /// Native temporal literal spelling (e.g. TOML local time).
     Temporal = 16,
+    /// Markdown Setext underlined heading (`===` / `---`).
+    Setext = 17,
+    /// Markdown tilde fenced code block (`~~~`).
+    TildeFence = 18,
+    /// Markdown 4-space indented code block.
+    IndentedCode = 19,
+    /// Markdown loose list (blank line between items).
+    LooseList = 20,
+    /// Markdown underscore emphasis/strong delimiter (`_em_` / `__strong__`).
+    Underscore = 21,
 }
 
 impl FactStyle {
@@ -818,6 +831,11 @@ impl FactStyle {
             Self::RawExpr => "raw-expr",
             Self::Template => "template",
             Self::Temporal => "temporal",
+            Self::Setext => "setext",
+            Self::TildeFence => "tilde-fence",
+            Self::IndentedCode => "indented-code",
+            Self::LooseList => "loose-list",
+            Self::Underscore => "underscore",
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::model::write::{
     for_each_ns_decl, present_facts, validate_indent, write_f64_display_bytes, write_single_doc,
     write_tape_num_bool, write_tape_temporal,
 };
-use crate::model::{NodeKind, NodeRole, TreeTape, node_ns};
+use crate::model::{NodeKind, NodeRole, TreeTape, node_flags, node_ns};
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::ScalarValue;
@@ -331,6 +331,7 @@ fn serialize_tape(
             .count()
     });
     let mut emitted_fact_comments = 0usize;
+    let mut dropped_extra = FactMask::NONE;
     let mut stack: Vec<WriteFrame<'_>> = Vec::with_capacity(32);
     let mut attrs_buf: Vec<(&[u8], usize)> = Vec::new();
     match first.kind() {
@@ -476,6 +477,9 @@ fn serialize_tape(
                     if raw_text {
                         validate_rawtext_chunk(frame, raw)?;
                         sink.push_bytes(raw)?;
+                    } else if (node.flags() & node_flags::IS_RAW_HTML) != 0 && !in_noscript {
+                        sink.indent_if(indent_child, child_depth)?;
+                        sink.push_bytes(raw)?;
                     } else {
                         push_html_escaped(sink, raw, false)?;
                     }
@@ -487,11 +491,18 @@ fn serialize_tape(
                     .saturating_add(node.n().max(1) as usize)
                     .min(nodes.len());
                 frame.cur = elem_end;
-                frame.emitted_any = true;
                 let tag = nodes
                     .get(idx + 1)
                     .and_then(|&n| tape.raw_bytes(n))
                     .unwrap_or(b"");
+                if frame.tag.is_empty()
+                    && tag.eq_ignore_ascii_case(b"frontmatter")
+                    && !node.is_html_ns()
+                {
+                    dropped_extra.insert(FactMask::FRONTMATTER);
+                    continue;
+                }
+                frame.emitted_any = true;
                 if !is_valid_html_tag_name(tag) {
                     return Err(WriteError::UnsupportedValue("invalid HTML tag name"));
                 }
@@ -612,11 +623,10 @@ fn serialize_tape(
             _ => frame.cur = tape.next_sibling(idx),
         }
     }
-    Ok(if emitted_fact_comments < total_fact_comments {
-        FactMask::COMMENT
-    } else {
-        FactMask::NONE
-    })
+    if emitted_fact_comments < total_fact_comments {
+        dropped_extra.insert(FactMask::COMMENT);
+    }
+    Ok(dropped_extra)
 }
 
 fn should_pretty_children(tape: &TreeTape<'_>, first_content: usize, elem_end: usize) -> bool {

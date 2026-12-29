@@ -21,8 +21,8 @@ use crate::model::write::{
     write_json_escaped_str, write_timestamp64_raw_bytes, write_u64_bytes,
 };
 use crate::model::{
-    DemandSink, Node, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction, TreeTape,
-    node_flags,
+    DemandSink, DocElemRoots, Node, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction,
+    TreeTape, node_flags,
 };
 
 const MAX_TAPE_DEPTH: usize = 256;
@@ -387,14 +387,10 @@ tb_fns! {
 fn resolve_node(tp: &TreeTape<'_>, idx: usize) -> Option<(usize, Node)> {
     let nodes = tp.nodes();
     let n = *nodes.get(idx)?;
-    if n.kind() == Some(NodeKind::Document) {
-        let (end, mut cur) = (idx.saturating_add(n.n() as usize).min(nodes.len()), idx + 1);
-        while cur < end {
-            if nodes[cur].kind() == Some(NodeKind::Element) {
-                return Some((cur, nodes[cur]));
-            }
-            cur = tp.next_sibling(cur);
-        }
+    if n.kind() == Some(NodeKind::Document)
+        && let DocElemRoots::Single(el) = tp.doc_element_roots(idx)
+    {
+        return Some((el, nodes[el]));
     }
     Some((idx, n))
 }
@@ -562,12 +558,17 @@ impl_tape_codecs! {
 
 #[inline]
 fn is_null_node(tp: &TreeTape<'_>, idx: usize) -> bool {
-    resolve_node(tp, idx).is_some_and(|(_, n)| n.kind() == Some(NodeKind::Null))
+    resolve_node(tp, idx).is_some_and(|(idx, n)| {
+        n.kind() == Some(NodeKind::Null)
+            || (n.kind() == Some(NodeKind::Document)
+                && tp.doc_element_roots(idx) == DocElemRoots::Empty)
+    })
 }
 
 fn is_default_tape_node(tp: &TreeTape<'_>, idx: usize) -> bool {
     resolve_node(tp, idx).is_some_and(|(idx, n)| match n.kind() {
         Some(NodeKind::Null | NodeKind::False) => true,
+        Some(NodeKind::Document) => tp.doc_element_roots(idx) == DocElemRoots::Empty,
         Some(NodeKind::Int | NodeKind::Uint) => n.lo() == 0,
         Some(NodeKind::Float) => f64::from_bits(n.lo()) == 0.0,
         Some(NodeKind::Number) => tp
@@ -677,6 +678,48 @@ fn walk_tape(
                     }
                 }
                 ki = tp.next_sibling(vi);
+            }
+            dst.obj(false);
+        }
+        Some(NodeKind::Document) => {
+            if tp.doc_element_roots(idx) != DocElemRoots::Multi {
+                return dst.null();
+            }
+            let (groups, text_nodes) = tp.collect_doc_multi_children(idx);
+            let mut non_ws_text = String::new();
+            for ti in text_nodes {
+                if let Some(s) = decode_str_node(tp, ti) {
+                    non_ws_text.push_str(&s);
+                }
+            }
+            if groups.is_empty() {
+                return dst.str(&non_ws_text);
+            }
+            dst.obj(true);
+            let mut first = true;
+            if !non_ws_text.is_empty() {
+                dst.key("#text", first);
+                first = false;
+                dst.str(&non_ws_text);
+            }
+            for (tag_bytes, list) in groups {
+                let tag = core::str::from_utf8(tag_bytes).unwrap_or("");
+                let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, tag));
+                dst.key(tag, first);
+                first = false;
+                if list.len() == 1 {
+                    walk_tape(tp, list[0], &cp, cfg, dst);
+                } else {
+                    dst.arr(true);
+                    for (ai, ci) in list.into_iter().enumerate() {
+                        if ai > 0 {
+                            dst.comma();
+                        }
+                        let ap = cfg.map_or_else(String::new, |_| format!("{cp}/{ai}"));
+                        walk_tape(tp, ci, &ap, cfg, dst);
+                    }
+                    dst.arr(false);
+                }
             }
             dst.obj(false);
         }
@@ -983,5 +1026,72 @@ mod tests {
             BTreeMap::from_tape(&b.finish().unwrap()).unwrap()
         };
         assert_eq!(map.get("k").map(String::as_str), Some("v"));
+    }
+
+    #[test]
+    fn empty_document_is_null_and_default_node() {
+        let mut sink = TapeSink::new(&[]);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        sink.finish_regs(regs);
+        let empty_doc = sink.finish(0).unwrap();
+
+        assert!(is_null_node(&empty_doc, 0));
+        assert!(is_default_tape_node(&empty_doc, 0));
+        assert_eq!(Option::<String>::from_tape(&empty_doc).unwrap(), None);
+        assert_eq!(<()>::from_tape(&empty_doc).unwrap(), ());
+
+        // Embedded inside an object, `exclude_none` and `exclude_defaults` omit empty Documents.
+        let mut obj_sink = TapeSink::new(&[]);
+        let mut oregs = obj_sink.init_regs();
+        (oregs, _) = obj_sink.on_open(oregs, 0, NodeKind::Object, NodeRole::Value);
+        (oregs, _) = obj_sink.on_scalar_bytes(
+            oregs,
+            b"doc",
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        (oregs, _) = obj_sink.on_open(oregs, 0, NodeKind::Document, NodeRole::Value);
+        (oregs, _) = obj_sink.on_close(oregs, 0, NodeKind::Document);
+        (oregs, _) = obj_sink.on_scalar_bytes(
+            oregs,
+            b"keep",
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        (oregs, _) = obj_sink.on_scalar_bytes(
+            oregs,
+            b"ok",
+            NodeKind::String,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        (oregs, _) = obj_sink.on_close(oregs, 0, NodeKind::Object);
+        obj_sink.finish_regs(oregs);
+        let obj_tape = obj_sink.finish(0).unwrap();
+
+        assert_eq!(
+            redact_json_value(
+                &obj_tape,
+                &DumpOptions {
+                    exclude_none: true,
+                    ..DumpOptions::new()
+                }
+            ),
+            r#"{"keep":"ok"}"#
+        );
+        assert_eq!(
+            redact_json_value(
+                &obj_tape,
+                &DumpOptions {
+                    exclude_defaults: true,
+                    ..DumpOptions::new()
+                }
+            ),
+            r#"{"keep":"ok"}"#
+        );
     }
 }

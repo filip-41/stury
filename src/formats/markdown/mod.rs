@@ -1,38 +1,55 @@
 //! CommonMark / GitHub-Flavored Markdown parser (projecting into `MARKUP_TREE`
-//! [`crate::model::TreeTape`] + [`crate::model::facts::TreeFacts`]) and streaming Markdown writer
-//! (`#![forbid(unsafe_code)]`, `no_std + alloc`).
+//! [`crate::model::TreeTape`] + [`crate::model::facts::TreeFacts`] or any
+//! [`crate::model::DemandSink`]), zero-DOM streaming scanner/validator, columnar table reader,
+//! and streaming Markdown writer (`#![forbid(unsafe_code)]`, `no_std + alloc`).
 
 #![forbid(unsafe_code)]
 
+mod block;
 mod inline;
+mod inline_fast;
 mod parser;
+pub mod scan;
+#[cfg(feature = "__columnar")]
+pub mod table;
 #[cfg(test)]
 mod tests;
 pub mod write;
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::host::{CancelToken, NeverCancel};
+use crate::host::{CancelToken, IoError, NeverCancel, SliceReadAt};
 use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
-use crate::model::{NodeKind, NodeRole, SourceError, SourceErrorKind, TreeTape};
+use crate::model::{DemandSink, SourceError, SourceErrorKind, TreeTape};
 
+pub use scan::{
+    CodeBlockSpan, FrontmatterSpan, HeadingEntry, HeadingStyle, MarkdownIndex, MarkdownStats,
+    TableSpan, inspect_markdown_read_at, read_markdown_slice, scan_markdown_bytes,
+    scan_markdown_read_at, validate_markdown_read_at,
+};
+#[cfg(feature = "__columnar")]
+pub use table::{
+    MarkdownMorselSource, MarkdownTableOptions, MarkdownTableResult, MarkdownView,
+    read_markdown_table_batches, read_markdown_table_batches_with_index,
+};
 #[cfg(feature = "__columnar")]
 pub use write::MarkdownBatchWriter;
-pub use write::{MarkdownWriteOptions, MarkdownWriter, write_markdown};
+pub use write::{MarkdownWriteOptions, MarkdownWriter, write_markdown, write_markdown_at};
 
 /// Default maximum block/inline nesting depth enforced by [`parse_markdown`].
 pub const DEFAULT_MARKDOWN_MAX_DEPTH: usize = 128;
 
 /// Default maximum emitted [`TreeTape`] node count enforced by [`parse_markdown`].
-pub const DEFAULT_MARKDOWN_MAX_NODES: usize = 1_000_000;
+pub const DEFAULT_MARKDOWN_MAX_NODES: usize = 16_000_000;
 
 /// Default maximum input byte length enforced by [`parse_markdown`] (`256 MiB`).
 pub const DEFAULT_MARKDOWN_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-/// Error returned while parsing or validating Markdown input.
+/// Error returned while parsing, scanning, or validating Markdown input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MarkdownError {
@@ -48,8 +65,12 @@ pub enum MarkdownError {
     ScalarTooLong,
     /// Cooperative cancellation via [`CancelToken`].
     Cancelled,
-    /// Heap allocation failed while building the tape.
+    /// Heap allocation failed while building the tape or index.
     OutOfMemory,
+    /// Underlying [`crate::host::ReadAt`] host I/O error.
+    Io(IoError),
+    /// Downstream [`DemandSink`] returned [`crate::model::SinkAction::Abort`].
+    SinkAborted,
 }
 
 impl fmt::Display for MarkdownError {
@@ -62,11 +83,20 @@ impl fmt::Display for MarkdownError {
             Self::ScalarTooLong => f.write_str("markdown scalar exceeds maximum length"),
             Self::Cancelled => f.write_str("markdown parse cancelled"),
             Self::OutOfMemory => f.write_str("markdown allocation failed"),
+            Self::Io(e) => write!(f, "markdown I/O error: {e}"),
+            Self::SinkAborted => f.write_str("markdown parse aborted by sink"),
         }
     }
 }
 
-impl core::error::Error for MarkdownError {}
+impl core::error::Error for MarkdownError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<MarkdownError> for SourceError {
     fn from(e: MarkdownError) -> Self {
@@ -75,15 +105,17 @@ impl From<MarkdownError> for SourceError {
             | MarkdownError::NodeLimitExceeded
             | MarkdownError::OutOfMemory => SourceErrorKind::OutOfMemory,
             MarkdownError::Cancelled => SourceErrorKind::Cancelled,
+            MarkdownError::Io(io) => SourceErrorKind::Io(io),
             MarkdownError::DepthLimitExceeded
             | MarkdownError::InvalidUtf8
-            | MarkdownError::ScalarTooLong => SourceErrorKind::Corrupt,
+            | MarkdownError::ScalarTooLong
+            | MarkdownError::SinkAborted => SourceErrorKind::Corrupt,
         };
         SourceError::new(FormatId::Markdown.name(), kind, alloc::format!("{e}"))
     }
 }
 
-/// Configuration options for parsing CommonMark / GFM documents.
+/// Configuration options for parsing and scanning CommonMark / GFM documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkdownOptions {
     /// Maximum nesting depth for blockquotes, lists, and nested inline containers.
@@ -97,6 +129,15 @@ pub struct MarkdownOptions {
     /// Parse leading frontmatter blocks (`---`, `+++`, `;;;`, `---json`) at byte offset 0 into
     /// `<frontmatter lang="...">` with raw unparsed body text.
     pub frontmatter: bool,
+    /// Wrap top-level headings and their following body blocks in nested valid-HTML5
+    /// `<section id="slug" data-level="L" data-title="...">` containers (default: `true`).
+    pub group_sections: bool,
+    /// Attach deduplicated GFM `id="slug"` attributes to `<h1>`..`<h6>` (default: `true`).
+    pub heading_ids: bool,
+    /// Record non-default Markdown spelling styles in [`TreeFacts`] (default: `true`).
+    pub preserve_styles: bool,
+    /// Optional explicit seed for keyed hash tables (`0` derives a deterministic per-input seed).
+    pub hash_seed: u64,
 }
 
 impl Default for MarkdownOptions {
@@ -106,11 +147,30 @@ impl Default for MarkdownOptions {
             max_nodes: DEFAULT_MARKDOWN_MAX_NODES,
             max_bytes: DEFAULT_MARKDOWN_MAX_BYTES,
             frontmatter: true,
+            group_sections: true,
+            heading_ids: true,
+            preserve_styles: true,
+            hash_seed: 0,
         }
     }
 }
 
-/// Structural summary extracted from a Markdown document by [`inspect_markdown`].
+impl MarkdownOptions {
+    /// Returns options matching flat CommonMark HTML5 output (`group_sections: false`,
+    /// `heading_ids: false`).
+    #[inline]
+    #[must_use]
+    pub fn flat() -> Self {
+        Self {
+            group_sections: false,
+            heading_ids: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Structural summary extracted from a Markdown document by [`inspect_markdown`] or
+/// [`inspect_markdown_read_at`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MarkdownSummary {
     /// Raw frontmatter flavor (`"yaml"`, `"toml"`, or `"json"`), if present at offset 0.
@@ -127,6 +187,46 @@ pub struct MarkdownSummary {
     pub tasks_checked: usize,
     /// Number of unchecked GFM task list items.
     pub tasks_unchecked: usize,
+    /// Total number of lines in the document.
+    pub lines: u64,
+    /// Total number of indexed top-level heading sections.
+    pub sections: usize,
+    /// Total inline links and autolinks detected outside exclusion zones.
+    pub links: u64,
+    /// Total inline images detected outside exclusion zones.
+    pub images: u64,
+}
+
+impl MarkdownSummary {
+    /// Constructs a [`MarkdownSummary`] from a zero-DOM [`MarkdownIndex`].
+    #[must_use]
+    pub fn from_index(idx: &MarkdownIndex) -> Self {
+        let mut sum = Self {
+            frontmatter_lang: idx.frontmatter.as_ref().map(|fm| String::from(fm.lang)),
+            headings: [0; 6],
+            tables: idx.tables.len(),
+            code_blocks: idx.code_blocks.len(),
+            code_langs: Vec::new(),
+            tasks_checked: usize::try_from(idx.stats.tasks_checked).unwrap_or(usize::MAX),
+            tasks_unchecked: usize::try_from(idx.stats.tasks_unchecked).unwrap_or(usize::MAX),
+            lines: idx.stats.lines,
+            sections: idx.headings.len(),
+            links: idx.stats.links,
+            images: idx.stats.images,
+        };
+        for h in &idx.headings {
+            if (1..=6).contains(&h.level) {
+                sum.headings[(h.level - 1) as usize] += 1;
+            }
+        }
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for cb in &idx.code_blocks {
+            if !cb.lang.is_empty() && seen.insert(cb.lang.as_str()) {
+                sum.code_langs.push(cb.lang.clone());
+            }
+        }
+        sum
+    }
 }
 
 /// Parses CommonMark / GFM bytes into a `MARKUP_TREE` [`TreeTape`] and optional [`TreeFacts`].
@@ -143,97 +243,28 @@ pub fn parse_markdown_with_options<'src>(
     parser::parse_markdown_tape(src, opts, cancel)
 }
 
-/// Validates CommonMark / GFM bytes against [`MarkdownOptions`] and [`CancelToken`].
+/// Streams CommonMark / GFM parse events directly into any [`DemandSink`], honoring `CAN_SKIP`,
+/// `SkipSubtree`, `SkipRestOfContainer`, `Stop`, and `Abort`.
+pub fn parse_markdown_with_sink<S: DemandSink>(
+    src: &[u8],
+    opts: &MarkdownOptions,
+    cancel: &dyn CancelToken,
+    sink: &mut S,
+) -> Result<usize, MarkdownError> {
+    parser::parse_markdown_into_sink(src, opts, cancel, sink)
+}
+
+/// Validates CommonMark / GFM bytes in O(1) RAM without allocating a [`TreeTape`].
 pub fn validate_markdown(
     src: &[u8],
     opts: &MarkdownOptions,
     cancel: &dyn CancelToken,
 ) -> Result<(), MarkdownError> {
-    parse_markdown_with_options(src, opts, cancel).map(|_| ())
+    validate_markdown_read_at(&SliceReadAt::new(src), opts, cancel)
 }
 
-/// Inspects a Markdown document and returns its structural [`MarkdownSummary`].
+/// Inspects a Markdown document via zero-DOM streaming scan and returns its [`MarkdownSummary`].
 pub fn inspect_markdown(src: &[u8]) -> Result<MarkdownSummary, MarkdownError> {
-    let (tape, _) = parse_markdown(src)?;
-    Ok(summarize_tape(&tape))
-}
-
-fn summarize_tape(tape: &TreeTape<'_>) -> MarkdownSummary {
-    let mut sum = MarkdownSummary::default();
-    let mut seen_langs: alloc::collections::BTreeSet<String> = alloc::collections::BTreeSet::new();
-    let nodes = tape.nodes();
-    let mut i = 0usize;
-    while i < nodes.len() {
-        let n = nodes[i];
-        if n.kind() != Some(NodeKind::Element) {
-            i += 1;
-            continue;
-        }
-        let attr_count = (n.lo() & 0xFFFF) as usize;
-        let tag_idx = i + 1;
-        let Some(tag_node) = nodes.get(tag_idx) else {
-            break;
-        };
-        let tag = tape.raw_bytes(*tag_node).unwrap_or(&[]);
-        let mut cursor = tag_idx + 1;
-        let mut lang_attr: Option<&[u8]> = None;
-        let mut class_attr: Option<&[u8]> = None;
-        let mut input_type: Option<&[u8]> = None;
-        let mut is_checked = false;
-        for _ in 0..attr_count {
-            let (Some(kn), Some(vn)) = (nodes.get(cursor), nodes.get(cursor + 1)) else {
-                break;
-            };
-            if kn.role() == Some(NodeRole::Key) && vn.kind() == Some(NodeKind::Attr) {
-                let k = tape.raw_bytes(*kn).unwrap_or(&[]);
-                let v = tape.raw_bytes(*vn).unwrap_or(&[]);
-                match k {
-                    b"lang" => lang_attr = Some(v),
-                    b"class" => class_attr = Some(v),
-                    b"type" => input_type = Some(v),
-                    b"checked" => is_checked = true,
-                    _ => {}
-                }
-            }
-            cursor += 2;
-        }
-        match tag {
-            b"frontmatter" => {
-                if sum.frontmatter_lang.is_none()
-                    && let Some(l) = lang_attr
-                    && let Ok(s) = core::str::from_utf8(l)
-                {
-                    sum.frontmatter_lang = Some(String::from(s));
-                }
-            }
-            b"h1" => sum.headings[0] += 1,
-            b"h2" => sum.headings[1] += 1,
-            b"h3" => sum.headings[2] += 1,
-            b"h4" => sum.headings[3] += 1,
-            b"h5" => sum.headings[4] += 1,
-            b"h6" => sum.headings[5] += 1,
-            b"table" => sum.tables += 1,
-            b"pre" => sum.code_blocks += 1,
-            b"code" => {
-                if let Some(cls) = class_attr
-                    && let Some(rest) = cls.strip_prefix(b"language-")
-                    && !rest.is_empty()
-                    && let Ok(s) = core::str::from_utf8(rest)
-                    && seen_langs.insert(String::from(s))
-                {
-                    sum.code_langs.push(String::from(s));
-                }
-            }
-            b"input" if input_type == Some(b"checkbox") => {
-                if is_checked {
-                    sum.tasks_checked += 1;
-                } else {
-                    sum.tasks_unchecked += 1;
-                }
-            }
-            _ => {}
-        }
-        i = cursor;
-    }
-    sum
+    let idx = scan_markdown_bytes(src, &MarkdownOptions::default(), &NeverCancel)?;
+    Ok(MarkdownSummary::from_index(&idx))
 }

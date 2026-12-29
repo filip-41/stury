@@ -35,6 +35,7 @@ pub(crate) use stream::{
 #[cfg(feature = "__columnar")]
 pub use write::make_batch_writer;
 pub use write::make_tree_writer;
+pub(crate) use write::make_tree_writer_for_src;
 #[cfg(all(feature = "cst", feature = "__columnar"))]
 pub(crate) use write::table_batches_to_scalar_list;
 pub(crate) use write::wrap_json_docs_array;
@@ -128,6 +129,9 @@ pub struct ReadOptions {
     /// Optional duplicate-key policy (`0` = Last, `1` = First, `2` = Refuse, `3` = All;
     /// `None` = Last).
     pub duplicates: Option<u8>,
+    /// Optional Markdown tabular view override (`0` = Sections, `1` = Tables, `2` = Code,
+    /// `3` = Links; `None` = auto-select `Tables` when `sheet` is set, else `Sections`).
+    pub md_view: Option<u8>,
     /// Optional dialect mode override for [`crate::model::format::FormatId::Logfmt`].
     #[cfg(feature = "fmt-logfmt")]
     pub logfmt_mode: Option<crate::formats::logfmt::LogfmtMode>,

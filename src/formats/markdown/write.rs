@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -20,7 +21,9 @@ use crate::model::write::{
     encode_base64_std_sink, finish_report, present_facts, validate_indent, write_f64_display_bytes,
     write_single_doc, write_tape_num_bool, write_tape_temporal,
 };
-use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, NodeRole, TreeTape};
+use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, NodeRole, TreeTape, node_flags};
+
+use super::inline::BacktickLastPos;
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{ColumnData, LogicalType, ScalarValue, VectorBatch};
@@ -38,6 +41,9 @@ pub struct MarkdownWriteOptions {
     /// Honor [`FactStyle`] hints in [`TreeFacts`] (ATX vs Setext, `` ``` `` vs `~~~` vs indented,
     /// tight vs loose lists, `*` vs `_` emphasis).
     pub preserve_styles: bool,
+    /// Optional maximum line width for wrapping paragraph prose at word boundaries (never breaks
+    /// code fences, tables, headings, links, or raw HTML).
+    pub max_width: Option<usize>,
 }
 
 impl Default for MarkdownWriteOptions {
@@ -45,6 +51,7 @@ impl Default for MarkdownWriteOptions {
         Self {
             base: WriteOptions::default(),
             preserve_styles: true,
+            max_width: None,
         }
     }
 }
@@ -64,6 +71,7 @@ impl MarkdownWriter {
             opts: MarkdownWriteOptions {
                 base: opts,
                 preserve_styles: true,
+                max_width: None,
             },
             bytes_written: 0,
         })
@@ -90,6 +98,74 @@ pub fn write_markdown(
     Ok(out)
 }
 
+/// Serializes the subtree rooted at node index `idx` in `tape` (with optional [`TreeFacts`]) as
+/// Markdown directly into `out`.
+pub fn write_markdown_at(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    facts: Option<&TreeFacts>,
+    opts: &MarkdownWriteOptions,
+    out: &mut dyn ByteWrite,
+) -> Result<WriteReport, WriteError> {
+    validate_indent(&opts.base)?;
+    let present = present_facts(tape, facts);
+    let dropped = present - FormatId::Markdown.caps().native_facts;
+    let nodes = tape.nodes();
+    let mut buf = String::with_capacity(tape.src().len().clamp(64, 64 * 1024));
+    match nodes.get(idx).and_then(|n| n.kind()) {
+        Some(NodeKind::Document | NodeKind::Element | NodeKind::Text | NodeKind::Comment) => {
+            let mut ctx = MarkupSerializer {
+                tape,
+                facts: if opts.preserve_styles { facts } else { None },
+                out: &mut buf,
+                writer: out,
+                bytes_written: 0,
+                io_err: None,
+                max_depth: DEFAULT_MAX_DEPTH,
+                max_width: opts.max_width,
+                prefix_stack: Vec::new(),
+            };
+            ctx.emit_root(idx);
+            if let Some(e) = ctx.io_err {
+                return Err(e);
+            }
+            ctx.flush();
+            if let Some(e) = ctx.io_err {
+                return Err(e);
+            }
+            Ok(WriteReport {
+                bytes_written: ctx.bytes_written,
+                dropped_facts: dropped,
+            })
+        }
+        Some(NodeKind::Array | NodeKind::Object) => {
+            render_structured_table(tape, idx, opts.base.sort_keys, &mut buf);
+            let bytes = buf.as_bytes();
+            out.write_all(bytes).map_err(WriteError::Io)?;
+            Ok(WriteReport {
+                bytes_written: bytes.len() as u64,
+                dropped_facts: dropped,
+            })
+        }
+        Some(_) => {
+            scalar_node_to_string(tape, idx, &mut buf);
+            if !buf.is_empty() && !buf.ends_with('\n') {
+                buf.push('\n');
+            }
+            let bytes = buf.as_bytes();
+            out.write_all(bytes).map_err(WriteError::Io)?;
+            Ok(WriteReport {
+                bytes_written: bytes.len() as u64,
+                dropped_facts: dropped,
+            })
+        }
+        None => Ok(WriteReport {
+            bytes_written: 0,
+            dropped_facts: dropped,
+        }),
+    }
+}
+
 impl FormatWriter for MarkdownWriter {
     #[inline]
     fn format(&self) -> FormatId {
@@ -102,59 +178,9 @@ impl FormatWriter for MarkdownWriter {
         facts: Option<&TreeFacts>,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let present = present_facts(tape, facts);
-        let dropped = present - FormatId::Markdown.caps().native_facts;
-        let nodes = tape.nodes();
-        let mut buf = String::with_capacity(tape.src().len().max(64));
-        match nodes.first().and_then(|n| n.kind()) {
-            Some(NodeKind::Document | NodeKind::Element) => {
-                let mut ctx = MarkupSerializer {
-                    tape,
-                    facts: if self.opts.preserve_styles {
-                        facts
-                    } else {
-                        None
-                    },
-                    out: &mut buf,
-                    writer: out,
-                    bytes_written: 0,
-                    io_err: None,
-                    max_depth: DEFAULT_MAX_DEPTH,
-                    prefix_stack: Vec::new(),
-                    scratch: Vec::new(),
-                };
-                ctx.emit_root(0);
-                if let Some(e) = ctx.io_err {
-                    return Err(e);
-                }
-                ctx.flush();
-                if let Some(e) = ctx.io_err {
-                    return Err(e);
-                }
-                self.bytes_written += ctx.bytes_written;
-                return Ok(WriteReport {
-                    bytes_written: ctx.bytes_written,
-                    dropped_facts: dropped,
-                });
-            }
-            Some(NodeKind::Array | NodeKind::Object) => {
-                render_structured_table(tape, 0, self.opts.base.sort_keys, &mut buf);
-            }
-            Some(_) => {
-                scalar_node_to_string(tape, 0, &mut buf);
-                if !buf.is_empty() && !buf.ends_with('\n') {
-                    buf.push('\n');
-                }
-            }
-            None => {}
-        }
-        let bytes = buf.as_bytes();
-        out.write_all(bytes).map_err(WriteError::Io)?;
-        self.bytes_written += bytes.len() as u64;
-        Ok(WriteReport {
-            bytes_written: bytes.len() as u64,
-            dropped_facts: dropped,
-        })
+        let rep = write_markdown_at(tape, 0, facts, &self.opts, out)?;
+        self.bytes_written += rep.bytes_written;
+        Ok(rep)
     }
 
     #[cfg(feature = "__columnar")]
@@ -350,15 +376,17 @@ struct MarkupSerializer<'a, 'w> {
     bytes_written: u64,
     io_err: Option<WriteError>,
     max_depth: usize,
-    /// Active line prefixes for blockquotes/lists so streaming writes require zero nested `String`
-    /// returns.
-    prefix_stack: Vec<String>,
-    scratch: Vec<u8>,
+    max_width: Option<usize>,
+    /// Active line prefixes for blockquotes/lists/footnotes as `(cont_prefix, pending_first_prefix)`
+    /// so nested lists and blockquotes stream in `O(depth)` memory with zero nested serializers.
+    prefix_stack: Vec<(String, Option<String>)>,
 }
 
+#[derive(Clone, Copy)]
 struct ElemView<'a> {
     tag: &'a [u8],
-    attrs: Vec<(&'a [u8], &'a [u8])>,
+    attrs_start: usize,
+    attrs_end: usize,
     children_start: usize,
     end: usize,
 }
@@ -405,8 +433,8 @@ impl<'a> MarkupSerializer<'a, '_> {
         let tag_idx = idx + 1;
         let tag_node = *nodes.get(tag_idx)?;
         let tag = self.tape.raw_bytes(tag_node).unwrap_or(&[]);
-        let mut cursor = tag_idx + 1;
-        let mut attrs = Vec::with_capacity(attr_count);
+        let attrs_start = tag_idx + 1;
+        let mut cursor = attrs_start;
         for _ in 0..attr_count {
             if cursor + 1 >= end {
                 break;
@@ -414,9 +442,6 @@ impl<'a> MarkupSerializer<'a, '_> {
             let kn = nodes[cursor];
             let vn = nodes[cursor + 1];
             if kn.role() == Some(NodeRole::Key) && vn.kind() == Some(NodeKind::Attr) {
-                let k = self.tape.raw_bytes(kn).unwrap_or(&[]);
-                let v = self.tape.raw_bytes(vn).unwrap_or(&[]);
-                attrs.push((k, v));
                 cursor += 2;
             } else {
                 break;
@@ -424,10 +449,40 @@ impl<'a> MarkupSerializer<'a, '_> {
         }
         Some(ElemView {
             tag,
-            attrs,
+            attrs_start,
+            attrs_end: cursor,
             children_start: cursor,
             end,
         })
+    }
+
+    #[inline]
+    fn attr_get(&self, ev: ElemView<'a>, name: &[u8]) -> Option<&'a [u8]> {
+        let nodes = self.tape.nodes();
+        let mut cur = ev.attrs_start;
+        while cur + 1 < ev.attrs_end {
+            let kn = nodes[cur];
+            let vn = nodes[cur + 1];
+            if self
+                .tape
+                .raw_bytes(kn)
+                .is_some_and(|k| k.eq_ignore_ascii_case(name))
+            {
+                return Some(self.tape.raw_bytes(vn).unwrap_or(&[]));
+            }
+            cur += 2;
+        }
+        None
+    }
+
+    #[inline]
+    fn align_sep(&self, ev: ElemView<'a>) -> &'static str {
+        match self.attr_get(ev, b"align") {
+            Some(b"left") => ":---",
+            Some(b"center") => ":---:",
+            Some(b"right") => "---:",
+            _ => "---",
+        }
     }
 
     #[inline]
@@ -442,9 +497,20 @@ impl<'a> MarkupSerializer<'a, '_> {
     }
 
     fn write_prefix(&mut self) {
-        for p in &self.prefix_stack {
-            self.out.push_str(p);
+        for (cont, pending) in &mut self.prefix_stack {
+            if let Some(first) = pending.take() {
+                self.out.push_str(&first);
+            } else {
+                self.out.push_str(cont);
+            }
         }
+    }
+
+    fn active_prefix_width(&self) -> usize {
+        self.prefix_stack
+            .iter()
+            .map(|(cont, _)| cont.chars().count())
+            .sum()
     }
 
     fn write_line_sep(&mut self) {
@@ -456,10 +522,10 @@ impl<'a> MarkupSerializer<'a, '_> {
         if self.prefix_stack.is_empty() {
             self.out.push('\n');
         } else {
-            // Trim trailing space on bare blockquote markers `> `.
+            // Trim trailing spaces on bare blockquote/list markers (`> ` -> `>`, `  ` -> ``).
             let mut full = String::new();
-            for p in &self.prefix_stack {
-                full.push_str(p);
+            for (cont, _) in &self.prefix_stack {
+                full.push_str(cont);
             }
             self.out.push_str(full.trim_end_matches(' '));
             self.out.push('\n');
@@ -477,10 +543,10 @@ impl<'a> MarkupSerializer<'a, '_> {
         match n.kind() {
             Some(NodeKind::Document) => {
                 let end = idx.saturating_add(n.n().max(1) as usize).min(nodes.len());
-                self.emit_blocks_range(idx + 1, end, 0);
+                self.emit_blocks_range(idx + 1, end, 0, false);
             }
-            Some(NodeKind::Element) => {
-                let _ = self.emit_block(idx, 0);
+            Some(NodeKind::Element | NodeKind::Text | NodeKind::Comment) => {
+                let _ = self.emit_block(idx, 0, false);
             }
             _ => {}
         }
@@ -489,35 +555,42 @@ impl<'a> MarkupSerializer<'a, '_> {
     fn is_ws_text(&self, idx: usize) -> bool {
         let nodes = self.tape.nodes();
         nodes[idx].kind() == Some(NodeKind::Text)
+            && (nodes[idx].flags() & node_flags::IS_RAW_HTML) == 0
             && self
                 .tape
                 .raw_bytes(nodes[idx])
                 .is_none_or(|b| b.iter().all(|c| c.is_ascii_whitespace()))
     }
 
-    fn emit_blocks_range(&mut self, start: usize, end: usize, depth: usize) {
+    fn emit_blocks_range(&mut self, start: usize, end: usize, depth: usize, tight_list_item: bool) {
         if depth > self.max_depth || self.io_err.is_some() {
             return;
         }
         let nodes = self.tape.nodes();
         let mut cur = start;
         let mut emitted_any = false;
+        let mut prev_was_list = false;
         while cur < end && self.io_err.is_none() {
             let kind = nodes[cur].kind();
             if matches!(kind, Some(NodeKind::Doctype | NodeKind::Pi)) || self.is_ws_text(cur) {
                 cur = self.next_child(cur);
                 continue;
             }
+            let cur_is_list = kind == Some(NodeKind::Element)
+                && self
+                    .elem_view(cur)
+                    .is_some_and(|ev| tag_is_any(ev.tag, &[b"ul", b"ol"]));
             let before = self.out.len();
             let before_bw = self.bytes_written;
-            if emitted_any {
+            if emitted_any && !(tight_list_item && cur_is_list) {
                 self.emit_blank_sep(false);
             }
-            let wrote = self.emit_block(cur, depth);
+            let wrote = self.emit_block(cur, depth, prev_was_list);
             if !wrote && emitted_any && self.bytes_written == before_bw {
                 self.out.truncate(before);
             } else if wrote {
                 emitted_any = true;
+                prev_was_list = cur_is_list;
                 self.maybe_flush();
             }
             cur = self.next_child(cur);
@@ -526,7 +599,7 @@ impl<'a> MarkupSerializer<'a, '_> {
 
     /// Emits a block node directly into `self.out` (streaming flush). Returns `true` if any
     /// non-empty output was emitted.
-    fn emit_block(&mut self, idx: usize, depth: usize) -> bool {
+    fn emit_block(&mut self, idx: usize, depth: usize, prev_was_list: bool) -> bool {
         if depth > self.max_depth || self.io_err.is_some() {
             return false;
         }
@@ -542,11 +615,30 @@ impl<'a> MarkupSerializer<'a, '_> {
             }
             Some(NodeKind::Text) => {
                 let raw = self.tape.raw_bytes(n).unwrap_or(&[]);
-                let text = core::str::from_utf8(raw).unwrap_or("").trim();
-                if text.is_empty() {
+                let text = core::str::from_utf8(raw).unwrap_or("");
+                if (n.flags() & node_flags::IS_RAW_HTML) != 0 {
+                    let body = text.strip_suffix('\n').unwrap_or(text);
+                    if body.is_empty() {
+                        return false;
+                    }
+                    self.write_prefixed_lines(body);
+                    return true;
+                }
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
                     return false;
                 }
-                self.write_prefixed_lines(text);
+                let mut escaped = String::with_capacity(trimmed.len());
+                push_escaped_md_text(
+                    &mut escaped,
+                    trimmed,
+                    EscapeCtx {
+                        in_link_label: false,
+                        at_line_start: true,
+                        has_later_link_close: false,
+                    },
+                );
+                self.write_prefixed_lines(&escaped);
                 true
             }
             Some(NodeKind::Element) => {
@@ -554,7 +646,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                     return false;
                 };
                 if ev.tag.eq_ignore_ascii_case(b"frontmatter") {
-                    let lang = attr_get(&ev.attrs, b"lang").unwrap_or(b"yaml");
+                    let lang = self.attr_get(ev, b"lang").unwrap_or(b"yaml");
                     let body = self.collect_raw_text(ev.children_start, ev.end);
                     let primary = match lang {
                         b"toml" => "+++",
@@ -572,10 +664,20 @@ impl<'a> MarkupSerializer<'a, '_> {
                         self.out.push_str(primary);
                         self.write_line_sep();
                         if !body.is_empty() {
-                            self.write_prefixed_lines(body.trim_end_matches('\n'));
+                            self.write_prefixed_lines(body.strip_suffix('\n').unwrap_or(&body));
                         }
                         self.write_prefix();
                         self.out.push_str(primary);
+                        self.write_line_sep();
+                    } else if lang == b"json" && !has_collision("---") {
+                        self.write_prefix();
+                        self.out.push_str("---json");
+                        self.write_line_sep();
+                        if !body.is_empty() {
+                            self.write_prefixed_lines(body.strip_suffix('\n').unwrap_or(&body));
+                        }
+                        self.write_prefix();
+                        self.out.push_str("---");
                         self.write_line_sep();
                     } else {
                         // Never silently drop `<frontmatter>`; emit as safe HTML comment.
@@ -600,16 +702,19 @@ impl<'a> MarkupSerializer<'a, '_> {
                         &mut content,
                     );
                     let content_trim = content.trim();
-                    if matches!(self.style_of(idx), Some(FactStyle::Block))
+                    if self.style_of(idx) == Some(FactStyle::Setext)
                         && lvl <= 2
                         && !content_trim.is_empty()
-                        && !content_trim.contains('\n')
                     {
+                        let escaped_setext = escape_trimmed_block_start(content_trim);
                         let underline = if lvl == 1 { '=' } else { '-' };
-                        let ulen = content_trim.chars().count().max(3);
-                        self.write_prefix();
-                        self.out.push_str(content_trim);
-                        self.write_line_sep();
+                        let ulen = escaped_setext
+                            .lines()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(3)
+                            .max(3);
+                        self.write_prefixed_lines(&escaped_setext);
                         self.write_prefix();
                         for _ in 0..ulen {
                             self.out.push(underline);
@@ -622,7 +727,16 @@ impl<'a> MarkupSerializer<'a, '_> {
                         }
                         if !content_trim.is_empty() {
                             self.out.push(' ');
-                            self.out.push_str(content_trim);
+                            if content_trim.contains('\n') {
+                                for (li, seg) in content_trim.split('\n').enumerate() {
+                                    if li > 0 {
+                                        self.out.push(' ');
+                                    }
+                                    self.out.push_str(seg.trim());
+                                }
+                            } else {
+                                self.out.push_str(content_trim);
+                            }
                         }
                         self.write_line_sep();
                     }
@@ -640,7 +754,16 @@ impl<'a> MarkupSerializer<'a, '_> {
                     if trimmed.is_empty() {
                         return false;
                     }
-                    self.write_prefixed_lines(trimmed);
+                    let escaped = escape_trimmed_block_start(trimmed);
+                    if let Some(mw) = self.max_width
+                        && mw > 0
+                    {
+                        let avail = mw.saturating_sub(self.active_prefix_width()).max(1);
+                        let wrapped = wrap_markdown_paragraph(&escaped, avail);
+                        self.write_prefixed_lines(&wrapped);
+                    } else {
+                        self.write_prefixed_lines(&escaped);
+                    }
                     true
                 } else if ev.tag.eq_ignore_ascii_case(b"hr") {
                     self.write_prefix();
@@ -648,21 +771,66 @@ impl<'a> MarkupSerializer<'a, '_> {
                     self.write_line_sep();
                     true
                 } else if ev.tag.eq_ignore_ascii_case(b"pre") {
-                    self.emit_pre(idx, &ev);
+                    self.emit_pre(idx, ev, prev_was_list);
                     true
                 } else if ev.tag.eq_ignore_ascii_case(b"blockquote") {
-                    self.prefix_stack.push(String::from("> "));
-                    self.emit_blocks_range(ev.children_start, ev.end, depth + 1);
+                    let callout = self
+                        .attr_get(ev, b"data-callout")
+                        .and_then(|b| core::str::from_utf8(b).ok())
+                        .filter(|s| !s.is_empty());
+                    self.prefix_stack.push((String::from("> "), None));
+                    if let Some(kind) = callout {
+                        self.write_prefix();
+                        self.out.push_str("[!");
+                        for ch in kind.chars() {
+                            for uc in ch.to_uppercase() {
+                                self.out.push(uc);
+                            }
+                        }
+                        self.out.push(']');
+                        self.write_line_sep();
+                    }
+                    self.emit_blocks_range(ev.children_start, ev.end, depth + 1, false);
                     self.prefix_stack.pop();
                     true
                 } else if ev.tag.eq_ignore_ascii_case(b"ul") {
-                    self.emit_list(idx, &ev, false, depth + 1);
+                    self.emit_list(idx, ev, false, depth + 1);
                     true
                 } else if ev.tag.eq_ignore_ascii_case(b"ol") {
-                    self.emit_list(idx, &ev, true, depth + 1);
+                    self.emit_list(idx, ev, true, depth + 1);
                     true
                 } else if ev.tag.eq_ignore_ascii_case(b"table") {
-                    self.emit_table(&ev, depth + 1)
+                    self.emit_table(ev, depth + 1)
+                } else if ev.tag.eq_ignore_ascii_case(b"div")
+                    && let Some(label_b) = self.attr_get(ev, b"data-footnote-def")
+                    && let Ok(label) = core::str::from_utf8(label_b)
+                    && !label.is_empty()
+                {
+                    let first = alloc::format!("[^{label}]: ");
+                    self.prefix_stack.push((String::from("    "), Some(first)));
+                    if self.has_block_child(ev.children_start, ev.end) {
+                        self.emit_blocks_range(ev.children_start, ev.end, depth + 1, false);
+                    } else {
+                        let mut inner = String::new();
+                        self.render_inlines_into(
+                            ev.children_start,
+                            ev.end,
+                            depth + 1,
+                            false,
+                            &mut inner,
+                        );
+                        let trimmed = inner.trim();
+                        if !trimmed.is_empty() {
+                            let escaped = escape_trimmed_block_start(trimmed);
+                            self.write_prefixed_lines(&escaped);
+                        }
+                    }
+                    if self.prefix_stack.last().is_some_and(|(_, p)| p.is_some()) {
+                        self.write_prefix();
+                        self.write_line_sep();
+                    }
+                    self.prefix_stack.pop();
+                    true
                 } else if tag_is_any(ev.tag, &[b"script", b"style", b"head", b"title"]) {
                     false
                 } else if tag_is_any(
@@ -686,7 +854,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                 {
                     let before = self.out.len();
                     let bw = self.bytes_written;
-                    self.emit_blocks_range(ev.children_start, ev.end, depth + 1);
+                    self.emit_blocks_range(ev.children_start, ev.end, depth + 1, false);
                     self.out.len() != before || self.bytes_written != bw
                 } else {
                     let mut content = String::new();
@@ -701,7 +869,8 @@ impl<'a> MarkupSerializer<'a, '_> {
                     if trimmed.is_empty() {
                         return false;
                     }
-                    self.write_prefixed_lines(trimmed);
+                    let escaped = escape_trimmed_block_start(trimmed);
+                    self.write_prefixed_lines(&escaped);
                     true
                 }
             }
@@ -712,7 +881,12 @@ impl<'a> MarkupSerializer<'a, '_> {
     fn write_prefixed_lines(&mut self, text: &str) {
         for line in text.split('\n') {
             if line.is_empty() {
-                self.emit_blank_sep(true);
+                if self.prefix_stack.iter().any(|(_, p)| p.is_some()) {
+                    self.write_prefix();
+                    self.write_line_sep();
+                } else {
+                    self.emit_blank_sep(true);
+                }
             } else {
                 self.write_prefix();
                 self.out.push_str(line);
@@ -721,7 +895,7 @@ impl<'a> MarkupSerializer<'a, '_> {
         }
     }
 
-    fn emit_pre(&mut self, idx: usize, ev: &ElemView<'a>) {
+    fn emit_pre(&mut self, idx: usize, ev: ElemView<'a>, prev_was_list: bool) {
         let mut lang_raw = "";
         let mut extra_raw = "";
         let mut body = String::new();
@@ -730,12 +904,17 @@ impl<'a> MarkupSerializer<'a, '_> {
             if let Some(cv) = self.elem_view(cur)
                 && cv.tag.eq_ignore_ascii_case(b"code")
             {
-                if let Some(cls) = attr_get(&cv.attrs, b"class")
+                if let Some(dl) = self.attr_get(cv, b"data-lang")
+                    && let Ok(s) = core::str::from_utf8(dl)
+                    && !s.is_empty()
+                {
+                    lang_raw = s;
+                } else if let Some(cls) = self.attr_get(cv, b"class")
                     && let Some(rest) = cls.strip_prefix(b"language-")
                 {
                     lang_raw = core::str::from_utf8(rest).unwrap_or("");
                 }
-                if let Some(info) = attr_get(&cv.attrs, b"data-info") {
+                if let Some(info) = self.attr_get(cv, b"data-info") {
                     extra_raw = core::str::from_utf8(info).unwrap_or("");
                 }
                 body = self.collect_raw_text(cv.children_start, cv.end);
@@ -757,12 +936,13 @@ impl<'a> MarkupSerializer<'a, '_> {
         let lang = sanitize_info(lang_raw);
         let extra = sanitize_info(extra_raw);
         let style = self.style_of(idx);
-        if style == Some(FactStyle::Block)
+        if style == Some(FactStyle::IndentedCode)
+            && !prev_was_list
             && lang.is_empty()
             && extra.is_empty()
             && !body.is_empty()
         {
-            for line in body.trim_end_matches('\n').split('\n') {
+            for line in body.strip_suffix('\n').unwrap_or(&body).split('\n') {
                 self.write_prefix();
                 self.out.push_str("    ");
                 self.out.push_str(line);
@@ -771,7 +951,7 @@ impl<'a> MarkupSerializer<'a, '_> {
             return;
         }
         let info_has_backtick = lang.contains('`') || extra.contains('`');
-        let fence_ch = if style == Some(FactStyle::Folded) || info_has_backtick {
+        let fence_ch = if style == Some(FactStyle::TildeFence) || info_has_backtick {
             '~'
         } else {
             '`'
@@ -792,7 +972,7 @@ impl<'a> MarkupSerializer<'a, '_> {
         }
         self.write_line_sep();
         if !body.is_empty() {
-            for line in body.trim_end_matches('\n').split('\n') {
+            for line in body.strip_suffix('\n').unwrap_or(&body).split('\n') {
                 self.write_prefix();
                 self.out.push_str(line);
                 self.write_line_sep();
@@ -805,13 +985,13 @@ impl<'a> MarkupSerializer<'a, '_> {
         self.write_line_sep();
     }
 
-    fn emit_list(&mut self, idx: usize, ev: &ElemView<'a>, ordered: bool, depth: usize) {
+    fn emit_list(&mut self, idx: usize, ev: ElemView<'a>, ordered: bool, depth: usize) {
         if depth > self.max_depth {
             return;
         }
-        let loose = matches!(self.style_of(idx), Some(FactStyle::Block));
+        let loose = self.style_of(idx) == Some(FactStyle::LooseList);
         let mut num = if ordered {
-            attr_get(&ev.attrs, b"start")
+            self.attr_get(ev, b"start")
                 .and_then(|b| core::str::from_utf8(b).ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(1)
@@ -846,75 +1026,65 @@ impl<'a> MarkupSerializer<'a, '_> {
             if body_start < lv.end
                 && let Some(iv) = self.elem_view(body_start)
                 && iv.tag.eq_ignore_ascii_case(b"input")
-                && attr_get(&iv.attrs, b"type") == Some(b"checkbox")
+                && self.attr_get(iv, b"type") == Some(b"checkbox")
             {
-                task_prefix = if iv.attrs.iter().any(|&(k, _)| k == b"checked") {
+                let is_checked = match self.attr_get(iv, b"checked") {
+                    Some(v) => !v.eq_ignore_ascii_case(b"false"),
+                    None => false,
+                };
+                task_prefix = if is_checked { "[x] " } else { "[ ] " };
+                body_start = self.next_child(body_start);
+            } else if let Some(dt) = self.attr_get(lv, b"data-task") {
+                task_prefix = if dt.eq_ignore_ascii_case(b"checked") {
                     "[x] "
                 } else {
                     "[ ] "
                 };
-                body_start = self.next_child(body_start);
             }
+            let first_prefix = if task_prefix.is_empty() {
+                prefix
+            } else {
+                let mut fp = prefix;
+                fp.push_str(task_prefix);
+                fp
+            };
+            self.prefix_stack.push((indent, Some(first_prefix)));
             if self.has_block_child(body_start, lv.end) {
-                let mut inner = String::new();
-                let mut sink_buf = Vec::new();
-                {
-                    let mut sub = MarkupSerializer {
-                        tape: self.tape,
-                        facts: self.facts,
-                        out: &mut inner,
-                        writer: &mut sink_buf,
-                        bytes_written: 0,
-                        io_err: None,
-                        max_depth: self.max_depth,
-                        prefix_stack: Vec::new(),
-                        scratch: Vec::new(),
-                    };
-                    sub.emit_blocks_range(body_start, lv.end, depth + 1);
-                }
-                if !sink_buf.is_empty() {
-                    let mut full = String::from_utf8_lossy(&sink_buf).into_owned();
-                    full.push_str(&inner);
-                    inner = full;
-                }
-                self.emit_list_item_lines(&prefix, &indent, task_prefix, &inner);
+                self.emit_blocks_range(body_start, lv.end, depth + 1, !loose);
             } else {
                 let mut inner = String::new();
                 self.render_inlines_into(body_start, lv.end, depth + 1, false, &mut inner);
-                self.emit_list_item_lines(&prefix, &indent, task_prefix, &inner);
+                let trimmed = inner.trim_end_matches('\n');
+                let mut lines = trimmed.split('\n');
+                if let Some(first_line) = lines.next() {
+                    let first_clean = first_line.trim_start();
+                    if !first_clean.is_empty() || trimmed.contains('\n') {
+                        let escaped_first = escape_trimmed_block_start(first_clean);
+                        self.write_prefix();
+                        self.out.push_str(&escaped_first);
+                        self.write_line_sep();
+                        for cont in lines {
+                            if cont.is_empty() {
+                                self.emit_blank_sep(true);
+                            } else {
+                                self.write_prefix();
+                                self.out.push_str(cont);
+                                self.write_line_sep();
+                            }
+                        }
+                    }
+                }
             }
+            if self.prefix_stack.last().is_some_and(|(_, p)| p.is_some()) {
+                self.write_prefix();
+                self.write_line_sep();
+            }
+            self.prefix_stack.pop();
             cur = self.next_child(cur);
         }
     }
 
-    fn emit_list_item_lines(&mut self, prefix: &str, indent: &str, task_prefix: &str, inner: &str) {
-        let trimmed = inner.trim_end_matches('\n');
-        let mut lines = trimmed.split('\n');
-        if let Some(first_line) = lines.next() {
-            self.write_prefix();
-            self.out.push_str(prefix);
-            self.out.push_str(task_prefix);
-            self.out.push_str(first_line.trim_start());
-            self.write_line_sep();
-            for cont in lines {
-                if cont.is_empty() {
-                    self.emit_blank_sep(true);
-                } else {
-                    self.write_prefix();
-                    self.out.push_str(indent);
-                    self.out.push_str(cont);
-                    self.write_line_sep();
-                }
-            }
-        } else {
-            self.write_prefix();
-            self.out.push_str(prefix);
-            self.out.push_str(task_prefix);
-            self.write_line_sep();
-        }
-    }
-
-    fn emit_table(&mut self, ev: &ElemView<'a>, depth: usize) -> bool {
+    fn emit_table(&mut self, ev: ElemView<'a>, depth: usize) -> bool {
         let mut header: Vec<(String, &'static str)> = Vec::new();
         let mut body_rows: Vec<Vec<String>> = Vec::new();
         let mut cur = ev.children_start;
@@ -942,7 +1112,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                                     false,
                                     &mut txt,
                                 );
-                                header.push((String::from(txt.trim()), align_sep(&cv.attrs)));
+                                header.push((String::from(txt.trim()), self.align_sep(cv)));
                             }
                             cc = self.next_child(cc);
                         }
@@ -950,7 +1120,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                     }
                     rc = self.next_child(rc);
                 }
-            } else if sv.tag.eq_ignore_ascii_case(b"tbody") {
+            } else if tag_is_any(sv.tag, &[b"tbody", b"tfoot"]) {
                 let mut rc = sv.children_start;
                 while rc < sv.end {
                     if let Some(rv) = self.elem_view(rc)
@@ -997,7 +1167,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                             false,
                             &mut txt,
                         );
-                        row.push((String::from(txt.trim()), align_sep(&cv.attrs)));
+                        row.push((String::from(txt.trim()), self.align_sep(cv)));
                     }
                     cc = self.next_child(cc);
                 }
@@ -1085,12 +1255,142 @@ impl<'a> MarkupSerializer<'a, '_> {
         false
     }
 
+    fn footnote_ref_label(&self, start: usize, end: usize) -> Option<&'a str> {
+        let mut cur = start;
+        let mut found: Option<&'a str> = None;
+        while cur < end {
+            if self.is_ws_text(cur) {
+                cur = self.next_child(cur);
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let ev = self.elem_view(cur)?;
+            if !ev.tag.eq_ignore_ascii_case(b"a") {
+                return None;
+            }
+            let lbl = self
+                .attr_get(ev, b"data-footnote-ref")
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .filter(|s| !s.is_empty())?;
+            found = Some(lbl);
+            cur = self.next_child(cur);
+        }
+        found
+    }
+
+    fn find_last_cross_link_close(&self, start: usize, end: usize, depth: usize) -> Option<usize> {
+        let nodes = self.tape.nodes();
+        if start >= end || (nodes[start].kind() == Some(NodeKind::Text) && start + 1 == end) {
+            return None;
+        }
+        let mut last_close: Option<usize> = None;
+        let mut prev_ended_rbracket = false;
+        self.scan_cross_link_close(start, end, depth, &mut prev_ended_rbracket, &mut last_close);
+        last_close
+    }
+
+    fn scan_cross_link_close(
+        &self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        prev_ended_rbracket: &mut bool,
+        last_close: &mut Option<usize>,
+    ) {
+        if depth > self.max_depth {
+            return;
+        }
+        let nodes = self.tape.nodes();
+        let mut cur = start;
+        while cur < end {
+            match nodes[cur].kind() {
+                Some(NodeKind::Text) => {
+                    if (nodes[cur].flags() & node_flags::IS_RAW_HTML) != 0 {
+                        *prev_ended_rbracket = false;
+                    } else if let Some(raw) = self.tape.raw_bytes(nodes[cur])
+                        && let Ok(t) = core::str::from_utf8(raw)
+                        && !t.is_empty()
+                    {
+                        if (*prev_ended_rbracket && t.starts_with(['(', '[', ':']))
+                            || t.contains("](")
+                            || t.contains("][")
+                            || t.contains("]:")
+                        {
+                            *last_close = Some(cur);
+                        }
+                        *prev_ended_rbracket = t.ends_with(']');
+                    }
+                }
+                Some(NodeKind::Comment) => {
+                    *prev_ended_rbracket = false;
+                }
+                Some(NodeKind::Element) => {
+                    if let Some(ev) = self.elem_view(cur) {
+                        if ev.tag.eq_ignore_ascii_case(b"a")
+                            || (ev.tag.eq_ignore_ascii_case(b"sup")
+                                && self.footnote_ref_label(ev.children_start, ev.end).is_some())
+                        {
+                            // `<a>` and footnote `<sup>` emit `[...` which creates `][` after `]`.
+                            if *prev_ended_rbracket {
+                                *last_close = Some(cur);
+                            }
+                            *prev_ended_rbracket = false;
+                        } else if tag_is_any(ev.tag, &[b"br", b"code", b"img", b"sup"]) {
+                            *prev_ended_rbracket = false;
+                        } else if tag_is_any(ev.tag, &[b"em", b"i", b"strong", b"b", b"del", b"s"])
+                        {
+                            *prev_ended_rbracket = false;
+                            let mut inner_rb = false;
+                            self.scan_cross_link_close(
+                                ev.children_start,
+                                ev.end,
+                                depth + 1,
+                                &mut inner_rb,
+                                last_close,
+                            );
+                            *prev_ended_rbracket = false;
+                        } else {
+                            self.scan_cross_link_close(
+                                ev.children_start,
+                                ev.end,
+                                depth + 1,
+                                prev_ended_rbracket,
+                                last_close,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            cur = self.next_child(cur);
+        }
+    }
+
     fn render_inlines_into(
         &self,
         start: usize,
         end: usize,
         depth: usize,
         in_link_label: bool,
+        buf: &mut String,
+    ) {
+        let last_cross_close = if in_link_label {
+            None
+        } else {
+            self.find_last_cross_link_close(start, end, depth)
+        };
+        self.render_inlines_inner(start, end, depth, in_link_label, last_cross_close, buf);
+    }
+
+    fn render_inlines_inner(
+        &self,
+        start: usize,
+        end: usize,
+        depth: usize,
+        in_link_label: bool,
+        last_cross_close: Option<usize>,
         buf: &mut String,
     ) {
         if depth > self.max_depth {
@@ -1103,7 +1403,22 @@ impl<'a> MarkupSerializer<'a, '_> {
                 Some(NodeKind::Text) => {
                     let raw = self.tape.raw_bytes(nodes[cur]).unwrap_or(&[]);
                     if let Ok(t) = core::str::from_utf8(raw) {
-                        push_escaped_md_text(buf, t, in_link_label);
+                        if (nodes[cur].flags() & node_flags::IS_RAW_HTML) != 0 {
+                            buf.push_str(t);
+                        } else {
+                            let at_line_start = buf.is_empty() || buf.ends_with('\n');
+                            let has_later_link_close =
+                                last_cross_close.is_some_and(|close_idx| cur < close_idx);
+                            push_escaped_md_text(
+                                buf,
+                                t,
+                                EscapeCtx {
+                                    in_link_label,
+                                    at_line_start,
+                                    has_later_link_close,
+                                },
+                            );
+                        }
                     }
                 }
                 Some(NodeKind::Comment) => {
@@ -1118,42 +1433,45 @@ impl<'a> MarkupSerializer<'a, '_> {
                         if ev.tag.eq_ignore_ascii_case(b"br") {
                             buf.push_str("  \n");
                         } else if tag_is_any(ev.tag, &[b"em", b"i"]) {
-                            let m = if self.style_of(cur) == Some(FactStyle::Double) {
+                            let m = if self.style_of(cur) == Some(FactStyle::Underscore) {
                                 "_"
                             } else {
                                 "*"
                             };
                             buf.push_str(m);
-                            self.render_inlines_into(
+                            self.render_inlines_inner(
                                 ev.children_start,
                                 ev.end,
                                 depth + 1,
                                 in_link_label,
+                                last_cross_close,
                                 buf,
                             );
                             buf.push_str(m);
                         } else if tag_is_any(ev.tag, &[b"strong", b"b"]) {
-                            let m = if self.style_of(cur) == Some(FactStyle::Double) {
+                            let m = if self.style_of(cur) == Some(FactStyle::Underscore) {
                                 "__"
                             } else {
                                 "**"
                             };
                             buf.push_str(m);
-                            self.render_inlines_into(
+                            self.render_inlines_inner(
                                 ev.children_start,
                                 ev.end,
                                 depth + 1,
                                 in_link_label,
+                                last_cross_close,
                                 buf,
                             );
                             buf.push_str(m);
                         } else if tag_is_any(ev.tag, &[b"del", b"s"]) {
                             buf.push_str("~~");
-                            self.render_inlines_into(
+                            self.render_inlines_inner(
                                 ev.children_start,
                                 ev.end,
                                 depth + 1,
                                 in_link_label,
+                                last_cross_close,
                                 buf,
                             );
                             buf.push_str("~~");
@@ -1178,41 +1496,62 @@ impl<'a> MarkupSerializer<'a, '_> {
                             for _ in 0..ticks {
                                 buf.push('`');
                             }
+                        } else if ev.tag.eq_ignore_ascii_case(b"sup")
+                            && let Some(label) = self.footnote_ref_label(ev.children_start, ev.end)
+                        {
+                            buf.push_str("[^");
+                            buf.push_str(label);
+                            buf.push(']');
                         } else if ev.tag.eq_ignore_ascii_case(b"a") {
-                            let href = attr_get(&ev.attrs, b"href")
-                                .and_then(|b| core::str::from_utf8(b).ok())
-                                .unwrap_or("");
-                            let title = attr_get(&ev.attrs, b"title")
-                                .and_then(|b| core::str::from_utf8(b).ok());
-                            buf.push('[');
-                            self.render_inlines_into(
-                                ev.children_start,
-                                ev.end,
-                                depth + 1,
-                                true,
-                                buf,
-                            );
-                            buf.push_str("](");
-                            push_md_url(buf, href);
-                            if let Some(t) = title {
-                                buf.push_str(" \"");
-                                push_escaped_title(buf, t);
-                                buf.push('"');
+                            if let Some(label_b) = self.attr_get(ev, b"data-footnote-ref")
+                                && let Ok(label) = core::str::from_utf8(label_b)
+                                && !label.is_empty()
+                            {
+                                buf.push_str("[^");
+                                buf.push_str(label);
+                                buf.push(']');
+                            } else {
+                                let href = self
+                                    .attr_get(ev, b"href")
+                                    .and_then(|b| core::str::from_utf8(b).ok())
+                                    .unwrap_or("");
+                                let title = self
+                                    .attr_get(ev, b"title")
+                                    .and_then(|b| core::str::from_utf8(b).ok());
+                                buf.push('[');
+                                self.render_inlines_inner(
+                                    ev.children_start,
+                                    ev.end,
+                                    depth + 1,
+                                    true,
+                                    None,
+                                    buf,
+                                );
+                                buf.push_str("](");
+                                push_md_url(buf, href, title.is_some());
+                                if let Some(t) = title {
+                                    buf.push_str(" \"");
+                                    push_escaped_title(buf, t);
+                                    buf.push('"');
+                                }
+                                buf.push(')');
                             }
-                            buf.push(')');
                         } else if ev.tag.eq_ignore_ascii_case(b"img") {
-                            let src = attr_get(&ev.attrs, b"src")
+                            let src = self
+                                .attr_get(ev, b"src")
                                 .and_then(|b| core::str::from_utf8(b).ok())
                                 .unwrap_or("");
-                            let alt = attr_get(&ev.attrs, b"alt")
+                            let alt = self
+                                .attr_get(ev, b"alt")
                                 .and_then(|b| core::str::from_utf8(b).ok())
                                 .unwrap_or("");
-                            let title = attr_get(&ev.attrs, b"title")
+                            let title = self
+                                .attr_get(ev, b"title")
                                 .and_then(|b| core::str::from_utf8(b).ok());
                             buf.push_str("![");
                             push_escaped_alt(buf, alt);
                             buf.push_str("](");
-                            push_md_url(buf, src);
+                            push_md_url(buf, src, title.is_some());
                             if let Some(t) = title {
                                 buf.push_str(" \"");
                                 push_escaped_title(buf, t);
@@ -1220,11 +1559,12 @@ impl<'a> MarkupSerializer<'a, '_> {
                             }
                             buf.push(')');
                         } else {
-                            self.render_inlines_into(
+                            self.render_inlines_inner(
                                 ev.children_start,
                                 ev.end,
                                 depth + 1,
                                 in_link_label,
+                                last_cross_close,
                                 buf,
                             );
                         }
@@ -1234,7 +1574,6 @@ impl<'a> MarkupSerializer<'a, '_> {
             }
             cur = self.next_child(cur);
         }
-        let _ = &self.scratch;
     }
 
     fn collect_raw_text(&self, start: usize, end: usize) -> String {
@@ -1252,20 +1591,11 @@ impl<'a> MarkupSerializer<'a, '_> {
     }
 }
 
-fn align_sep(attrs: &[(&[u8], &[u8])]) -> &'static str {
-    match attr_get(attrs, b"align") {
-        Some(b"left") => ":---",
-        Some(b"center") => ":---:",
-        Some(b"right") => "---:",
-        _ => "---",
-    }
-}
-
-fn attr_get<'a>(attrs: &[(&'a [u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
-    attrs
-        .iter()
-        .find(|&&(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|&(_, v)| v)
+#[derive(Clone, Copy)]
+struct EscapeCtx {
+    in_link_label: bool,
+    at_line_start: bool,
+    has_later_link_close: bool,
 }
 
 #[inline]
@@ -1284,35 +1614,614 @@ fn sanitize_md_comment(raw: &str) -> String {
     s
 }
 
-/// Escapes Markdown metacharacters inside `NodeKind::Text` so literal `*`, `` ` ``, `[`, `]`,
-/// `\`, `~`, and `<` survive Markdown roundtripping. Always escapes `]` inside link labels.
 #[inline]
-fn push_escaped_md_text(out: &mut String, text: &str, in_link_label: bool) {
-    let bytes = text.as_bytes();
-    let needs = bytes
-        .iter()
-        .any(|&b| matches!(b, b'\\' | b'*' | b'`' | b'[' | b']' | b'~' | b'<'));
-    if !needs {
-        out.push_str(text);
-        return;
+fn is_thematic_break_line(rest: &[u8], marker: u8) -> bool {
+    let mut count = 0usize;
+    for &b in rest {
+        if b == b'\n' || b == b'\r' {
+            break;
+        }
+        if b == marker {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
     }
-    for ch in text.chars() {
+    count >= 3
+}
+
+/// Returns `true` when byte index `pos` sits after 0..=3 spaces at the start of a line.
+#[inline]
+fn is_at_line_start(bytes: &[u8], pos: usize, text_at_line_start: bool) -> bool {
+    let mut p = pos;
+    let mut spaces = 0usize;
+    while p > 0 && bytes[p - 1] == b' ' && spaces < 3 {
+        p -= 1;
+        spaces += 1;
+    }
+    if p == 0 {
+        text_at_line_start
+    } else {
+        matches!(bytes[p - 1], b'\n' | b'\r')
+    }
+}
+
+/// Single O(N) stack-based bracket-matching pass determining which `[` occurrences (indexed by
+/// bracket ordinal) must be escaped to avoid forming links, references, or footnotes.
+fn compute_escaped_lbrackets(
+    bytes: &[u8],
+    text_at_line_start: bool,
+    has_later_link_close: bool,
+) -> Vec<bool> {
+    let last_rbracket = memchr::memrchr(b']', bytes);
+    if (last_rbracket.is_none() && !has_later_link_close) || memchr::memchr(b'[', bytes).is_none() {
+        return Vec::new();
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut escape: Vec<bool> = Vec::new();
+    for (pos, &b) in bytes.iter().enumerate() {
+        if b == b'[' {
+            let ord = escape.len();
+            // (d) Footnote-style `[^...]` with any later `]`.
+            let is_fn =
+                bytes.get(pos + 1) == Some(&b'^') && last_rbracket.is_some_and(|rb| rb > pos);
+            escape.push(is_fn);
+            stack.push((ord, pos));
+        } else if b == b']'
+            && let Some((open_ord, open_pos)) = stack.pop()
+        {
+            let next = bytes.get(pos + 1).copied();
+            // (a) Matched `]` followed by `(` or `[`, or (b) at text end with later cross-node close.
+            let is_link_trigger = matches!(next, Some(b'(' | b'['))
+                || (has_later_link_close && pos + 1 == bytes.len());
+            if is_link_trigger {
+                escape[open_ord] = true;
+                // Escaping the inner `[` could expose any enclosing open `[` to pair with this `]`.
+                for (outer_ord, _) in stack.drain(..) {
+                    escape[outer_ord] = true;
+                }
+            } else if next == Some(b':') && is_at_line_start(bytes, open_pos, text_at_line_start) {
+                // (a) Line-start `[label]:` reference definition.
+                escape[open_ord] = true;
+            }
+        }
+    }
+    // (c) Any `[` remaining unmatched when a later sibling supplies `](` / `][` / `]:`.
+    if has_later_link_close {
+        for (open_ord, _) in stack {
+            escape[open_ord] = true;
+        }
+    }
+    escape
+}
+
+/// Checks if `<` at `i` in `bytes` could start an HTML tag, comment, PI, declaration, or autolink.
+fn lt_needs_escape(bytes: &[u8], i: usize) -> bool {
+    let Some(&next) = bytes.get(i + 1) else {
+        return false;
+    };
+    if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?') {
+        return true;
+    }
+    // Check for email autolink starting with digit or symbol (e.g. `<123@example.com>`).
+    let mut j = i + 1;
+    let mut saw_at = false;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'>' {
+            return saw_at;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'<') {
+            return false;
+        }
+        if b == b'@' {
+            saw_at = true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Context-aware Markdown text escaping preserving natural prose (`snake_case_id`, `2 * 3`,
+/// `arr[0]`, `x < y`) while escaping line-start block markers and active inline syntax.
+fn push_escaped_md_text(out: &mut String, text: &str, ctx: EscapeCtx) {
+    let bytes = text.as_bytes();
+    let escaped_lbrackets = if ctx.in_link_label {
+        Vec::new()
+    } else {
+        compute_escaped_lbrackets(bytes, ctx.at_line_start, ctx.has_later_link_close)
+    };
+    let mut lbracket_ord = 0usize;
+    let mut at_ls = ctx.at_line_start;
+    let mut ls_spaces = 0usize;
+    let mut ordered_punct_pos: Option<usize> = None;
+    let mut prev_ch: Option<char> = None;
+
+    let mut iter = text.char_indices().peekable();
+    while let Some((i, ch)) = iter.next() {
+        let next_ch = iter.peek().map(|&(_, c)| c);
+
+        // Track 0..=3 leading spaces at line start for block-marker detection.
+        let mut line_start_escape = false;
+        let mut at_content_line_start = false;
+        if at_ls {
+            if ch == ' ' && ls_spaces < 3 {
+                ls_spaces += 1;
+                out.push(' ');
+                prev_ch = Some(' ');
+                continue;
+            }
+            at_ls = false;
+            at_content_line_start = true;
+            ls_spaces = 0;
+            match ch {
+                '#' => {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j] == b'#' && j - i < 6 {
+                        j += 1;
+                    }
+                    if j == bytes.len() || matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
+                        line_start_escape = true;
+                    }
+                }
+                '>' => {
+                    line_start_escape = true;
+                }
+                '-' | '+' | '*' => {
+                    let nb = bytes.get(i + 1).copied();
+                    if nb.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                        || (ch != '+' && is_thematic_break_line(&bytes[i..], ch as u8))
+                    {
+                        line_start_escape = true;
+                    } else if ch == '-' {
+                        let mut j = i;
+                        while j < bytes.len() && bytes[j] == b'-' {
+                            j += 1;
+                        }
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        if j == bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
+                            line_start_escape = true;
+                        } else {
+                            let line_end = memchr::memchr2(b'\n', b'\r', &bytes[i..])
+                                .map_or(bytes.len(), |rel| i + rel);
+                            if super::block::parse_table_delim(&text[i..line_end]).is_some() {
+                                line_start_escape = true;
+                            }
+                        }
+                    }
+                }
+                '|' | ':' => {
+                    let line_end = memchr::memchr2(b'\n', b'\r', &bytes[i..])
+                        .map_or(bytes.len(), |rel| i + rel);
+                    if super::block::parse_table_delim(&text[i..line_end]).is_some() {
+                        line_start_escape = true;
+                    }
+                }
+                '=' => {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j] == b'=' {
+                        j += 1;
+                    }
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j == bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
+                        line_start_escape = true;
+                    }
+                }
+                '_' => {
+                    if is_thematic_break_line(&bytes[i..], b'_') {
+                        line_start_escape = true;
+                    }
+                }
+                '0'..='9' => {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 9 {
+                        j += 1;
+                    }
+                    if j < bytes.len()
+                        && matches!(bytes[j], b'.' | b')')
+                        && bytes
+                            .get(j + 1)
+                            .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                    {
+                        ordered_punct_pos = Some(j);
+                    }
+                }
+                '~' if bytes[i..].starts_with(b"~~~") => {
+                    line_start_escape = true;
+                }
+                _ => {}
+            }
+        }
+
+        if line_start_escape {
+            out.push('\\');
+            out.push(ch);
+            prev_ch = Some(ch);
+            continue;
+        }
+        if ordered_punct_pos == Some(i) {
+            ordered_punct_pos = None;
+            out.push('\\');
+            out.push(ch);
+            prev_ch = Some(ch);
+            continue;
+        }
+
         match ch {
-            '\\' | '*' | '`' | '[' | ']' | '~' | '<' => {
+            '\n' => {
+                out.push('\n');
+                at_ls = true;
+                ls_spaces = 0;
+                ordered_punct_pos = None;
+            }
+            '\\' => {
+                let nb = bytes.get(i + 1).copied();
+                if nb.is_none_or(|b| b.is_ascii_punctuation() || b == b'\n' || b == b'\r') {
+                    out.push('\\');
+                }
                 out.push('\\');
-                out.push(ch);
+            }
+            '`' => {
+                out.push('\\');
+                out.push('`');
+            }
+            '*' => {
+                let isolated = prev_ch.is_some_and(char::is_whitespace)
+                    && next_ch.is_some_and(char::is_whitespace);
+                if !isolated {
+                    out.push('\\');
+                }
+                out.push('*');
+            }
+            '_' => {
+                // Intraword underscores (alphanumeric immediately before and after the `_` run)
+                // cannot open or close CommonMark emphasis, keeping `snake_case_id` clean.
+                let mut end_run = i + 1;
+                while end_run < bytes.len() && bytes[end_run] == b'_' {
+                    end_run += 1;
+                }
+                let after_run = text[end_run..].chars().next();
+                let intraword = prev_ch.is_some_and(char::is_alphanumeric)
+                    && after_run.is_some_and(char::is_alphanumeric);
+                if intraword {
+                    for _ in i..end_run {
+                        out.push('_');
+                    }
+                    // Advance iterator past remaining underscores in this run.
+                    for _ in (i + 1)..end_run {
+                        let _ = iter.next();
+                    }
+                } else {
+                    out.push('\\');
+                    out.push('_');
+                }
+            }
+            '~' => {
+                let isolated = prev_ch.is_some_and(char::is_whitespace)
+                    && next_ch.is_some_and(char::is_whitespace);
+                if !isolated {
+                    out.push('\\');
+                }
+                out.push('~');
+            }
+            '[' => {
+                let ls_special = at_content_line_start
+                    && (bytes.get(i + 1) == Some(&b'!')
+                        || (bytes.len() >= i + 3
+                            && matches!(bytes[i + 1], b' ' | b'x' | b'X')
+                            && bytes[i + 2] == b']'
+                            && bytes
+                                .get(i + 3)
+                                .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))));
+                let balanced_escape = escaped_lbrackets
+                    .get(lbracket_ord)
+                    .copied()
+                    .unwrap_or(false);
+                lbracket_ord += 1;
+                if ctx.in_link_label || ls_special || balanced_escape {
+                    out.push('\\');
+                }
+                out.push('[');
+            }
+            ']' => {
+                if ctx.in_link_label {
+                    out.push('\\');
+                }
+                out.push(']');
+            }
+            '<' => {
+                if lt_needs_escape(bytes, i) {
+                    out.push('\\');
+                }
+                out.push('<');
+            }
+            '&' => {
+                if is_entity_leading_amp(bytes, i) {
+                    out.push('\\');
+                }
+                out.push('&');
             }
             c => out.push(c),
         }
+        prev_ch = Some(ch);
     }
-    let _ = in_link_label;
+}
+
+/// Escapes a block marker, task-list prefix (`[ ]`/`[x]`/`[X]`), or GFM callout marker
+/// (`[!NOTE]`..`[!CAUTION]`) exposed at column 0 of the first line after trimming leading
+/// whitespace from rendered inline output.
+fn escape_trimmed_block_start<'a>(text: &'a str) -> Cow<'a, str> {
+    let first_line = text.split('\n').next().unwrap_or("");
+    if first_line.is_empty() || first_line.starts_with('<') {
+        return Cow::Borrowed(text);
+    }
+    match super::block::classify_line_start(first_line) {
+        super::block::LineStartKind::OrderedList(j) => {
+            let mut s = String::with_capacity(text.len() + 1);
+            s.push_str(&text[..j]);
+            s.push('\\');
+            s.push_str(&text[j..]);
+            return Cow::Owned(s);
+        }
+        super::block::LineStartKind::BlockMarker => {
+            let mut s = String::with_capacity(text.len() + 1);
+            s.push('\\');
+            s.push_str(text);
+            return Cow::Owned(s);
+        }
+        super::block::LineStartKind::Plain => {}
+    }
+    let fb = first_line.as_bytes();
+    let is_task = fb.len() >= 3
+        && fb[0] == b'['
+        && matches!(fb[1], b' ' | b'x' | b'X')
+        && fb[2] == b']'
+        && fb.get(3).is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\r'));
+    let is_callout = first_line
+        .trim_end_matches([' ', '\t', '\r'])
+        .strip_prefix("[!")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|k| {
+            k.eq_ignore_ascii_case("note")
+                || k.eq_ignore_ascii_case("tip")
+                || k.eq_ignore_ascii_case("important")
+                || k.eq_ignore_ascii_case("warning")
+                || k.eq_ignore_ascii_case("caution")
+        });
+    if is_task || is_callout {
+        let mut s = String::with_capacity(text.len() + 1);
+        s.push('\\');
+        s.push_str(text);
+        return Cow::Owned(s);
+    }
+    Cow::Borrowed(text)
+}
+
+/// Escapes Markdown block markers (`1. `, `1) `, `- `, `* `, `+ `, `# `, `> `, `---`, `===`,
+/// `` ``` ``, `~~~`, `[ref]:`, `[^fn]:`, raw HTML block starts) via `block::classify_line_start`
+/// when a wrapped line begins at column 0.
+fn push_wrapped_line_escaped(out: &mut String, line: &str) {
+    if line.starts_with('<') {
+        // Stage-1 text escaping already turned literal HTML-like `<tag` into `\<tag`;
+        // any remaining leading `<` is raw inline HTML that must not be escaped.
+        out.push_str(line);
+        return;
+    }
+    match super::block::classify_line_start(line) {
+        super::block::LineStartKind::Plain => out.push_str(line),
+        super::block::LineStartKind::OrderedList(j) => {
+            out.push_str(&line[..j]);
+            out.push('\\');
+            out.push_str(&line[j..]);
+        }
+        super::block::LineStartKind::BlockMarker => {
+            out.push('\\');
+            out.push_str(line);
+        }
+    }
+}
+
+/// Wraps a rendered Markdown paragraph at word boundaries to at most `max_width` characters per
+/// line without breaking code spans, links/images, HTML tags, or explicit hard line breaks.
+fn wrap_markdown_paragraph(text: &str, max_width: usize) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut line_buf = String::new();
+    for (li, raw_line) in text.split('\n').enumerate() {
+        if li > 0 {
+            out.push('\n');
+        }
+        if raw_line.chars().count() <= max_width {
+            out.push_str(raw_line);
+            continue;
+        }
+        let had_hard_break = raw_line.ends_with("  ");
+        let work = if had_hard_break {
+            &raw_line[..raw_line.len() - 2]
+        } else {
+            raw_line
+        };
+        let tokens = split_md_wrap_tokens(work);
+        let mut cur_len = 0usize;
+        let mut wrapped_line_idx = 0usize;
+        line_buf.clear();
+        for tok in tokens {
+            let tlen = tok.chars().count();
+            if cur_len == 0 {
+                line_buf.push_str(tok);
+                cur_len = tlen;
+            } else if cur_len + 1 + tlen <= max_width {
+                line_buf.push(' ');
+                line_buf.push_str(tok);
+                cur_len += 1 + tlen;
+            } else {
+                if wrapped_line_idx == 0 {
+                    out.push_str(&line_buf);
+                } else {
+                    push_wrapped_line_escaped(&mut out, &line_buf);
+                }
+                out.push('\n');
+                line_buf.clear();
+                line_buf.push_str(tok);
+                cur_len = tlen;
+                wrapped_line_idx += 1;
+            }
+        }
+        if !line_buf.is_empty() {
+            if wrapped_line_idx == 0 {
+                out.push_str(&line_buf);
+            } else {
+                push_wrapped_line_escaped(&mut out, &line_buf);
+            }
+        }
+        if had_hard_break {
+            out.push_str("  ");
+        }
+    }
+    out
+}
+
+fn has_closing_angle_token(
+    bytes: &[u8],
+    start: usize,
+    last_gt: Option<usize>,
+    cached_gt: &mut usize,
+) -> bool {
+    let Some(last) = last_gt else {
+        return false;
+    };
+    if start >= last {
+        return false;
+    }
+    let Some(&next) = bytes.get(start + 1) else {
+        return false;
+    };
+    if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?') {
+        return true;
+    }
+    let gt_pos = if *cached_gt == usize::MAX {
+        return false;
+    } else if *cached_gt > start + 1 {
+        *cached_gt - 1
+    } else {
+        match memchr::memchr(b'>', &bytes[start + 1..=last]) {
+            Some(rel) => {
+                let pos = start + 1 + rel;
+                *cached_gt = pos + 1;
+                pos
+            }
+            None => {
+                *cached_gt = usize::MAX;
+                return false;
+            }
+        }
+    };
+    let mut saw_colon_or_at = false;
+    for &c in &bytes[start + 1..gt_pos] {
+        if c <= 0x20 || c == b'<' {
+            return false;
+        }
+        if c == b':' || c == b'@' {
+            saw_colon_or_at = true;
+        }
+    }
+    saw_colon_or_at
+}
+
+/// Splits a Markdown line on ASCII spaces outside code spans, links/images, and HTML tags.
+fn split_md_wrap_tokens(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let last_gt = memchr::memrchr(b'>', bytes);
+    let last_rbracket = memchr::memrchr(b']', bytes);
+    let mut cached_gt = 0usize;
+    let mut backticks: Option<BacktickLastPos> = None;
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut code_ticks = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut in_angle = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if code_ticks > 0 {
+                if b == b'`' {
+                    let mut r = 0usize;
+                    while i + r < bytes.len() && bytes[i + r] == b'`' {
+                        r += 1;
+                    }
+                    i += r;
+                    if r == code_ticks {
+                        code_ticks = 0;
+                    }
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                let mut r = 0usize;
+                while i + r < bytes.len() && bytes[i + r] == b'`' {
+                    r += 1;
+                }
+                let bt = backticks.get_or_insert_with(|| BacktickLastPos::build(bytes));
+                if bt.has_closing(i + r, r) {
+                    code_ticks = r;
+                }
+                i += r;
+                continue;
+            }
+            if b == b'<' && has_closing_angle_token(bytes, i, last_gt, &mut cached_gt) {
+                in_angle = true;
+            } else if b == b'>' && in_angle {
+                in_angle = false;
+            } else if b == b'[' && last_rbracket.is_some_and(|rb| i < rb) {
+                bracket_depth += 1;
+            } else if b == b']' && bracket_depth > 0 {
+                bracket_depth -= 1;
+                if bytes.get(i + 1) == Some(&b'(') {
+                    paren_depth += 1;
+                    i += 2;
+                    continue;
+                }
+            } else if b == b'(' && paren_depth > 0 {
+                paren_depth += 1;
+            } else if b == b')' && paren_depth > 0 {
+                paren_depth -= 1;
+            } else if b == b' ' && bracket_depth == 0 && paren_depth == 0 && !in_angle {
+                break;
+            }
+            i += 1;
+        }
+        out.push(&line[start..i]);
+    }
+    out
 }
 
 fn has_unbalanced_parens(s: &str) -> bool {
     let mut depth = 0i32;
     for b in s.bytes() {
         match b {
-            b'(' => depth += 1,
+            b'(' => {
+                depth += 1;
+                if depth > 32 {
+                    return true;
+                }
+            }
             b')' => {
                 depth -= 1;
                 if depth < 0 {
@@ -1325,16 +2234,24 @@ fn has_unbalanced_parens(s: &str) -> bool {
     depth != 0
 }
 
-fn push_md_url(out: &mut String, url: &str) {
-    let needs_angle =
-        url.starts_with('<') || url.contains([' ', '\t', '\r', '\n']) || has_unbalanced_parens(url);
+fn push_md_url(out: &mut String, url: &str, has_title: bool) {
+    let needs_angle = (url.is_empty() && has_title)
+        || url.starts_with('<')
+        || url.contains([' ', '\t', '\r', '\n'])
+        || has_unbalanced_parens(url)
+        || url.contains('\\')
+        || url.bytes().any(|b| b <= 0x1F || b == 0x7F);
+    let bytes = url.as_bytes();
     if needs_angle {
         out.push('<');
-        for ch in url.chars() {
+        for (i, ch) in url.char_indices() {
             match ch {
-                '<' | '>' => {
+                '<' | '>' | '\\' => {
                     out.push('\\');
                     out.push(ch);
+                }
+                '&' if is_entity_leading_amp(bytes, i) => {
+                    out.push_str("\\&");
                 }
                 '\r' => out.push_str("%0D"),
                 '\n' => out.push_str("%0A"),
@@ -1342,14 +2259,34 @@ fn push_md_url(out: &mut String, url: &str) {
             }
         }
         out.push('>');
+    } else if memchr::memchr(b'&', bytes).is_some() {
+        for (i, ch) in url.char_indices() {
+            if ch == '&' && is_entity_leading_amp(bytes, i) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
     } else {
         out.push_str(url);
     }
 }
 
+fn is_entity_leading_amp(bytes: &[u8], i: usize) -> bool {
+    super::inline::decode_md_char_ref(&bytes[i..]).is_some()
+}
+
 fn push_escaped_title(out: &mut String, title: &str) {
-    for ch in title.chars() {
-        if ch == '"' || ch == '\\' {
+    let bytes = title.as_bytes();
+    for (i, ch) in title.char_indices() {
+        if ch == '\n' {
+            out.push_str("&#10;");
+            continue;
+        }
+        if ch == '\r' {
+            out.push_str("&#13;");
+            continue;
+        }
+        if ch == '"' || ch == '\\' || (ch == '&' && is_entity_leading_amp(bytes, i)) {
             out.push('\\');
         }
         out.push(ch);
@@ -1357,8 +2294,22 @@ fn push_escaped_title(out: &mut String, title: &str) {
 }
 
 fn push_escaped_alt(out: &mut String, alt: &str) {
-    for ch in alt.chars() {
-        if ch == ']' || ch == '\\' {
+    let bytes = alt.as_bytes();
+    for (i, ch) in alt.char_indices() {
+        if ch == '\n' {
+            out.push_str("&#10;");
+            continue;
+        }
+        if ch == '\r' {
+            out.push_str("&#13;");
+            continue;
+        }
+        let needs_escape = match ch {
+            '*' | '_' | '`' | '~' | '[' | ']' | '\\' | '<' => true,
+            '&' => is_entity_leading_amp(bytes, i),
+            _ => false,
+        };
+        if needs_escape {
             out.push('\\');
         }
         out.push(ch);
@@ -1381,37 +2332,33 @@ fn max_run_len(s: &str, ch: u8) -> usize {
 }
 
 fn push_escaped_cell_inner(out: &mut String, cell: &str, escape_html: bool) {
-    let mut slashes = 0usize;
-    for ch in cell.chars() {
+    if !escape_html {
+        for ch in cell.chars() {
+            match ch {
+                '|' => out.push_str("\\|"),
+                '\n' => out.push_str("<br>"),
+                '\r' => {}
+                c => out.push(c),
+            }
+        }
+        return;
+    }
+    let bytes = cell.as_bytes();
+    for (i, ch) in cell.char_indices() {
         match ch {
             '\\' => {
-                slashes += 1;
-                out.push('\\');
-            }
-            '|' => {
-                for _ in 0..slashes {
+                let nb = bytes.get(i + 1).copied();
+                if nb.is_none_or(|b| b.is_ascii_punctuation() || b == b'\n' || b == b'\r') {
                     out.push('\\');
                 }
-                slashes = 0;
-                out.push_str("\\|");
+                out.push('\\');
             }
-            '<' if escape_html => {
-                slashes = 0;
-                out.push_str("&lt;");
-            }
-            '>' if escape_html => {
-                slashes = 0;
-                out.push_str("&gt;");
-            }
-            '\n' => {
-                slashes = 0;
-                out.push_str("<br>");
-            }
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br>"),
             '\r' => {}
-            c => {
-                slashes = 0;
-                out.push(c);
-            }
+            c => out.push(c),
         }
     }
 }

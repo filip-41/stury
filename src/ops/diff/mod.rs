@@ -23,7 +23,7 @@ use crate::model::write::{
     format_decimal128, write_f64_display_bytes, write_i64_bytes, write_json_escaped_str_sink,
     write_u64_bytes,
 };
-use crate::model::{Node, NodeKind, NodeRole, TreeTape};
+use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape};
 
 #[cfg(feature = "__columnar")]
 pub use columnar::{
@@ -924,21 +924,41 @@ pub(crate) fn from_tape_depth(
                 Some(NodeKind::Object) => {
                     stack.push(Frame::Obj(end, cur_idx + 1, Vec::new(), None))
                 }
-                Some(NodeKind::Document) => {
-                    let mut cur = cur_idx + 1;
-                    while cur < end && nodes[cur].kind() != Some(NodeKind::Element) {
-                        cur = tape.next_sibling(cur);
+                Some(NodeKind::Document) => match tape.doc_element_roots(cur_idx) {
+                    DocElemRoots::Empty => done = Some(DiffValue::Null),
+                    DocElemRoots::Single(el) => {
+                        stack.push(Frame::Doc(elem_tag(tape, el)));
+                        next = Some(el);
                     }
-                    if cur < end {
-                        stack.push(Frame::Doc(elem_tag(tape, cur)));
-                        next = Some(cur);
-                    } else {
-                        done = Some(DiffValue::Null);
+                    DocElemRoots::Multi => {
+                        let (groups, text_nodes) = tape.collect_doc_multi_children(cur_idx);
+                        let mut non_ws = String::new();
+                        for ti in text_nodes {
+                            if let Some(b) = tape.raw_bytes(nodes[ti]) {
+                                non_ws.push_str(&String::from_utf8_lossy(b));
+                            }
+                        }
+                        if groups.is_empty() {
+                            done = Some(DiffValue::String(non_ws));
+                        } else {
+                            let mut attrs = Vec::new();
+                            if !non_ws.is_empty() {
+                                attrs.push((String::from("#text"), DiffValue::String(non_ws)));
+                            }
+                            let groups: Vec<(String, Vec<usize>)> = groups
+                                .into_iter()
+                                .map(|(t, l)| (String::from_utf8_lossy(t).into_owned(), l))
+                                .collect();
+                            stack.push(Frame::Elem(attrs, groups, 0, 0, None));
+                        }
                     }
-                }
+                },
                 Some(NodeKind::Element) => {
-                    let (mut cur, mut attrs, mut groups) =
-                        (cur_idx + 2, Vec::new(), Vec::<(String, Vec<usize>)>::new());
+                    let (mut cur, mut attrs, mut groups) = (
+                        cur_idx + 2,
+                        Vec::new(),
+                        crate::model::TagGroups::<&[u8]>::new(),
+                    );
                     let (mut all_text, mut non_ws) = (String::new(), String::new());
                     while cur < end {
                         let cn = nodes[cur];
@@ -953,13 +973,11 @@ pub(crate) fn from_tape_depth(
                                 cur += 2;
                             }
                             Some(NodeKind::Element) => {
-                                let tag = elem_tag(tape, cur);
-                                if let Some((_, list)) = groups.iter_mut().find(|(t, _)| *t == tag)
-                                {
-                                    list.push(cur);
-                                } else {
-                                    groups.push((tag, vec![cur]));
-                                }
+                                let tag = nodes
+                                    .get(cur + 1)
+                                    .and_then(|tn| tape.raw_bytes(*tn))
+                                    .unwrap_or(&[]);
+                                groups.push(tag, cur);
                                 cur = tape.next_sibling(cur);
                             }
                             Some(NodeKind::Text) => {
@@ -975,6 +993,7 @@ pub(crate) fn from_tape_depth(
                             _ => cur = tape.next_sibling(cur),
                         }
                     }
+                    let groups = groups.into_vec();
                     if attrs.is_empty() && groups.is_empty() {
                         done = Some(DiffValue::String(all_text));
                     } else {
@@ -984,6 +1003,10 @@ pub(crate) fn from_tape_depth(
                         if groups.is_empty() {
                             done = Some(DiffValue::Object(attrs));
                         } else {
+                            let groups: Vec<(String, Vec<usize>)> = groups
+                                .into_iter()
+                                .map(|(t, l)| (String::from_utf8_lossy(t).into_owned(), l))
+                                .collect();
                             stack.push(Frame::Elem(attrs, groups, 0, 0, None));
                         }
                     }

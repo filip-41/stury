@@ -24,11 +24,13 @@ use core::fmt;
 #[cfg(feature = "cst")]
 use crate::formats::dispatch::{self};
 use crate::formats::dispatch::{
-    StreamConvertError, StreamConvertOutcome, for_each_doc_tape, make_tree_writer,
+    StreamConvertError, StreamConvertOutcome, for_each_doc_tape, make_tree_writer_for_src,
     try_convert_stream, validate_bytes, validate_stream_dyn, wrap_json_docs_array,
 };
 #[cfg(feature = "__columnar")]
-use crate::formats::dispatch::{emit_batches_to, read_table_batches, write_batches_to_tree};
+use crate::formats::dispatch::{
+    emit_batches_to, make_tree_writer, read_table_batches, write_batches_to_tree,
+};
 use crate::host::{CancelToken, Executor, InlineExecutor, IoError, NeverCancel};
 #[cfg(feature = "query-core")]
 use crate::model::columnar::{coerce_scalar_to_type, widen_logical_type};
@@ -724,7 +726,7 @@ fn convert_with_read_options_report_inner(
     }
 
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE) {
-        let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
+        let mut w = make_tree_writer_for_src(Some(from), to, opts.clone()).map_err(werr)?;
         let wrap_json = to == FormatId::Json && ff.contains(C::MULTI_DOC);
         let (mut out, mut docs, mut doc_count) = (Vec::new(), Vec::new(), 0usize);
         for_each_doc_tape::<Error>(bytes, from, ro, |t, fa| {

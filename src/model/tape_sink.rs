@@ -258,6 +258,60 @@ impl<'src> TapeSink<'src> {
         self.tape.ns_scopes = Some(scopes);
     }
 
+    /// Appends `bytes` into `self.tape.arena` once and returns its `u32` byte offset for reuse
+    /// via [`Self::on_arena_span`], or `None` on overflow / OOM.
+    #[cfg(feature = "fmt-markdown")]
+    #[inline]
+    pub(crate) fn intern_arena_bytes(&mut self, bytes: &[u8]) -> Option<u32> {
+        if bytes.len() > MAX_SCALAR_LEN {
+            self.failure = TapeFailure::NodeLimit;
+            return None;
+        }
+        let Ok(off) = u32::try_from(self.tape.arena.len()) else {
+            self.failure = TapeFailure::NodeLimit;
+            return None;
+        };
+        if off.checked_add(bytes.len() as u32).is_none() {
+            self.failure = TapeFailure::NodeLimit;
+            return None;
+        }
+        if self.tape.arena.try_reserve(bytes.len()).is_err() {
+            self.failure = TapeFailure::OutOfMemory;
+            return None;
+        }
+        self.tape.arena.extend_from_slice(bytes);
+        Some(off)
+    }
+
+    /// Emits a scalar referencing an already-interned byte range `arena_off..arena_off + len`
+    /// in `self.tape.arena` without re-copying bytes.
+    #[cfg(feature = "fmt-markdown")]
+    #[inline(always)]
+    pub(crate) fn on_arena_span(
+        &mut self,
+        regs: TapeRegs,
+        arena_off: u32,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> (TapeRegs, SinkAction) {
+        debug_assert_eq!(
+            flags & node_flags::NEEDS_DECODE,
+            0,
+            "arena-backed strings must be decoded (NEEDS_DECODE == 0)"
+        );
+        debug_assert!((arena_off as usize).saturating_add(len as usize) <= self.tape.arena.len());
+        self.write_scalar(
+            regs,
+            u64::from(arena_off),
+            len,
+            kind,
+            role,
+            flags | node_flags::IN_ARENA,
+        )
+    }
+
     #[inline(always)]
     fn write_scalar(
         &mut self,

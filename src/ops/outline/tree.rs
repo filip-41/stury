@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::model::pointer::push_seg;
 use crate::model::write::write_json_escaped_str;
-use crate::model::{Node, NodeKind, NodeRole, TreeTape};
+use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape};
 
 use super::{
     OutlineEntry, OutlineKind, OutlineOptions, OutlineReport, PathStyle, sanitize_preview,
@@ -181,15 +181,77 @@ fn find_doc_root(tape: &TreeTape<'_>) -> Option<usize> {
     if root.kind() != Some(NodeKind::Document) {
         return Some(0);
     }
-    let end = (root.n() as usize).min(nodes.len());
-    let mut cur = 1;
-    while cur < end {
-        if nodes[cur].kind() == Some(NodeKind::Element) {
-            return Some(cur);
-        }
-        cur = tape.next_sibling(cur);
+    match tape.doc_element_roots(0) {
+        DocElemRoots::Single(el) => Some(el),
+        DocElemRoots::Multi => Some(0),
+        DocElemRoots::Empty => None,
     }
-    Some(0)
+}
+
+fn collect_document_children(
+    tape: &TreeTape<'_>,
+    doc_idx: usize,
+    max_children: usize,
+    max_preview_bytes: usize,
+) -> (Vec<(String, usize)>, u64, Option<String>) {
+    let nodes = tape.nodes();
+    let end = doc_idx
+        .saturating_add(nodes[doc_idx].n() as usize)
+        .min(nodes.len());
+    let max_scan = max_children.saturating_mul(2).max(64);
+    let mut items = Vec::new();
+    let mut omitted = 0u64;
+    let mut scanned = 0usize;
+    let mut text = String::new();
+    let text_cap = max_preview_bytes.saturating_add(4);
+    let mut cur = doc_idx + 1;
+    while cur < end {
+        if scanned >= max_scan {
+            omitted = omitted.saturating_add(1);
+            break;
+        }
+        scanned += 1;
+        let cn = nodes[cur];
+        match cn.kind() {
+            Some(NodeKind::Element) => {
+                if items.len() < max_children {
+                    let tag = nodes
+                        .get(cur + 1)
+                        .and_then(|tn| tape.raw_bytes(*tn))
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    items.push((tag, cur));
+                } else {
+                    omitted = omitted.saturating_add(1);
+                }
+                cur = tape.next_sibling(cur);
+            }
+            Some(NodeKind::Text) if !cn.is_ws_only() => {
+                if text.len() < text_cap
+                    && let Some(b) = tape.raw_bytes(cn)
+                {
+                    let rem = text_cap - text.len();
+                    let mut take = b.len().min(rem.saturating_add(4));
+                    while take > 0 && take < b.len() && (b[take] & 0xC0) == 0x80 {
+                        take -= 1;
+                    }
+                    let decoded = String::from_utf8_lossy(&b[..take]);
+                    text.push_str(&truncate_to_utf8_budget(&decoded, rem));
+                }
+                cur += 1;
+            }
+            Some(NodeKind::String)
+                if cn.role() == Some(NodeRole::Key)
+                    && cur + 1 < end
+                    && nodes[cur + 1].kind() == Some(NodeKind::Pi) =>
+            {
+                cur += 2;
+            }
+            _ => cur = tape.next_sibling(cur),
+        }
+    }
+    let text_opt = (!text.is_empty()).then_some(text);
+    (items, omitted, text_opt)
 }
 
 fn collect_element_children(
@@ -274,7 +336,7 @@ struct QueueItem {
 #[must_use]
 pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) -> OutlineReport {
     let nodes = tape.nodes();
-    if nodes.is_empty() {
+    let Some(root_idx) = find_doc_root(tape) else {
         return OutlineReport {
             format: String::from(format),
             kind: OutlineKind::Tree,
@@ -289,13 +351,11 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
             omitted: 0,
             truncated: false,
         };
-    }
-
+    };
     let budget = opts.effective_budget_bytes();
     let max_entries = (budget / 12).clamp(16, 1024);
     let max_children_per_container = (budget / 16).clamp(8, 256);
 
-    let root_idx = find_doc_root(tape).unwrap_or(0);
     let root_node = nodes[root_idx];
     let root_kind = String::from(node_type_name(root_node));
     let mut entries = Vec::new();
@@ -425,14 +485,23 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     omitted_children: entry_omitted,
                 });
             }
-            Some(NodeKind::Element) => {
-                let (children, skipped_children, text) = collect_element_children(
-                    tape,
-                    item.idx,
-                    max_children_per_container,
-                    opts.max_preview_bytes,
-                    &mut scratch,
-                );
+            Some(kind @ (NodeKind::Document | NodeKind::Element)) => {
+                let (children, skipped_children, text) = if kind == NodeKind::Document {
+                    collect_document_children(
+                        tape,
+                        item.idx,
+                        max_children_per_container,
+                        opts.max_preview_bytes,
+                    )
+                } else {
+                    collect_element_children(
+                        tape,
+                        item.idx,
+                        max_children_per_container,
+                        opts.max_preview_bytes,
+                        &mut scratch,
+                    )
+                };
                 let total = (children.len() as u64).saturating_add(skipped_children);
                 let mut entry_omitted = skipped_children;
                 let preview = text.map(|t| {
@@ -470,13 +539,17 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     omitted = omitted.saturating_add(total);
                     truncated = true;
                 }
-                let tag_name = nodes
-                    .get(item.idx + 1)
-                    .and_then(|tn| tape.raw_bytes(*tn))
-                    .map(|b| String::from_utf8_lossy(b).into_owned());
-                let display_type = match tag_name {
-                    Some(t) if !t.is_empty() => format!("element<{t}>"),
-                    _ => vtype,
+                let display_type = if kind == NodeKind::Element {
+                    let tag_name = nodes
+                        .get(item.idx + 1)
+                        .and_then(|tn| tape.raw_bytes(*tn))
+                        .map(|b| String::from_utf8_lossy(b).into_owned());
+                    match tag_name {
+                        Some(t) if !t.is_empty() => format!("element<{t}>"),
+                        _ => vtype,
+                    }
+                } else {
+                    vtype
                 };
                 entries.push(OutlineEntry {
                     path: item.path,

@@ -485,6 +485,144 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             ),
             entries,
         });
+
+        // Zero-DOM streaming DemandSink benchmark (stury vs pulldown-cmark 0.13)
+        struct MdCountSink<'a> {
+            src: &'a [u8],
+            expect_tag: bool,
+            h2: u64,
+            code: u64,
+            links: u64,
+        }
+        impl stury::model::DemandSink for MdCountSink<'_> {
+            const IS_NOOP: bool = false;
+            const CAN_SKIP: bool = false;
+            type Regs = ();
+            fn init_regs(&mut self) {}
+            fn finish_regs(&mut self, (): ()) {}
+            #[inline(always)]
+            fn on_open(
+                &mut self,
+                (): (),
+                _lo: u64,
+                kind: stury::model::NodeKind,
+                _role: stury::model::NodeRole,
+            ) -> ((), stury::model::SinkAction) {
+                self.expect_tag = kind == stury::model::NodeKind::Element;
+                ((), stury::model::SinkAction::Continue)
+            }
+            #[inline(always)]
+            fn on_close(
+                &mut self,
+                (): (),
+                _off: u64,
+                _kind: stury::model::NodeKind,
+            ) -> ((), stury::model::SinkAction) {
+                self.expect_tag = false;
+                ((), stury::model::SinkAction::Continue)
+            }
+            #[inline(always)]
+            fn on_scalar(
+                &mut self,
+                (): (),
+                lo: u64,
+                len: u32,
+                _kind: stury::model::NodeKind,
+                role: stury::model::NodeRole,
+                _flags: u16,
+            ) -> ((), stury::model::SinkAction) {
+                if self.expect_tag && role == stury::model::NodeRole::Key {
+                    self.expect_tag = false;
+                    let s = lo as usize;
+                    let e = s + len as usize;
+                    if let Some(tag) = self.src.get(s..e) {
+                        match tag {
+                            b"h2" => self.h2 += 1,
+                            b"pre" => self.code += 1,
+                            b"a" => self.links += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                ((), stury::model::SinkAction::Continue)
+            }
+            #[inline(always)]
+            fn on_scalar_bytes(
+                &mut self,
+                (): (),
+                bytes: &[u8],
+                _kind: stury::model::NodeKind,
+                role: stury::model::NodeRole,
+                _flags: u16,
+            ) -> ((), stury::model::SinkAction) {
+                if self.expect_tag && role == stury::model::NodeRole::Key {
+                    self.expect_tag = false;
+                    match bytes {
+                        b"h2" => self.h2 += 1,
+                        b"pre" => self.code += 1,
+                        b"a" => self.links += 1,
+                        _ => {}
+                    }
+                }
+                ((), stury::model::SinkAction::Continue)
+            }
+        }
+        let mut stream_entries = Vec::new();
+        stream_entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
+            let mut sink = MdCountSink {
+                src: &data,
+                expect_tag: false,
+                h2: 0,
+                code: 0,
+                links: 0,
+            };
+            stury::formats::markdown::parse_markdown_with_sink(
+                &data,
+                &stury::formats::markdown::MarkdownOptions::flat(),
+                &stury::host::NeverCancel,
+                &mut sink,
+            )
+            .expect("stury markdown stream");
+            pack_md(sink.h2, sink.code, sink.links)
+        }));
+        stream_entries.push(measure_lib(
+            "pulldown-cmark",
+            Some("0.13"),
+            len,
+            cfg,
+            || {
+                let text = std::str::from_utf8(&data).expect("utf8 config.md");
+                let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
+                for ev in pulldown_cmark::Parser::new_ext(text, pd_opts) {
+                    if let pulldown_cmark::Event::Start(tag) = ev {
+                        match tag {
+                            pulldown_cmark::Tag::Heading {
+                                level: pulldown_cmark::HeadingLevel::H2,
+                                ..
+                            } => h2 += 1,
+                            pulldown_cmark::Tag::CodeBlock(_) => code += 1,
+                            pulldown_cmark::Tag::Link { .. } => links += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                pack_md(h2, code, links)
+            },
+        ));
+        let stream_parity = check_case_parity(&stream_entries);
+        cases.push(CaseRecord {
+            suite: "markup_config".into(),
+            case_id: "markdown_stream_500".into(),
+            description:
+                "Zero-DOM Markdown GFM streaming parse of 500 sections (stury DemandSink vs pulldown-cmark 0.13)"
+                    .into(),
+            input_bytes: len,
+            parity: stream_parity,
+            extra_note: Some(
+                "Zero-DOM streaming event count parity on (h2, code_block, link)".into(),
+            ),
+            entries: stream_entries,
+        });
     }
 
     // 9. Textproto parse (1,500 service messages): stury (schemaless) vs prost-reflect (schema-guided)

@@ -12,11 +12,11 @@ use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
     BufferedWriteSink, FormatWriter, WriteError, WriteOptions, WriteReport, check_facts_policy,
-    collect_markup_element, collect_obj_pairs_sorted, decode_tape_str_bytes as decode_tape_str,
+    collect_markup_children, collect_obj_pairs_sorted, decode_tape_str_bytes as decode_tape_str,
     emit_writer_doc, encode_base64_std_sink, finish_report, impl_buf_sink_deref, present_facts,
     validate_indent, write_f64_display_bytes, write_tape_num_bool, write_tape_temporal,
 };
-use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
+use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{
     QuotingPolicy, YamlScalarStyle, format_yaml_string_bytes, is_yaml_anchor_char,
@@ -548,37 +548,42 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
         match node.kind() {
             Some(NodeKind::Array) => self.emit_array(idx, indent, node_flow, depth, Some(&dec)),
             Some(NodeKind::Object) => self.emit_object(idx, indent, node_flow, depth, Some(&dec)),
-            Some(NodeKind::Document) => {
-                let (mut cur, end) = (
-                    idx + 1,
-                    idx.saturating_add(node.n() as usize).min(nodes.len()),
-                );
-                let mut root_elem = None;
-                while cur < end {
-                    match nodes[cur].kind() {
-                        Some(NodeKind::Element) if root_elem.is_none() => root_elem = Some(cur),
-                        Some(NodeKind::Comment) => {
-                            self.dropped_extra.insert(FactMask::COMMENT);
-                        }
-                        _ => {}
-                    }
-                    cur = if nodes[cur].role() == Some(NodeRole::Key) {
-                        cur + 2
-                    } else {
-                        self.tape.next_sibling(cur)
-                    };
+            Some(NodeKind::Document) => match self.tape.doc_element_roots(idx) {
+                DocElemRoots::Multi => {
+                    self.emit_markup_container(idx, true, indent, node_flow, depth)
                 }
-                if let Some(el) = root_elem {
+                DocElemRoots::Single(el) => {
+                    self.record_dropped_doc_comments(idx, node);
                     self.emit_element(el, indent, node_flow, depth)
-                } else {
+                }
+                DocElemRoots::Empty => {
+                    self.record_dropped_doc_comments(idx, node);
                     self.sink.push_bytes(b"null")
                 }
-            }
+            },
             Some(NodeKind::Element) => self.emit_element(idx, indent, node_flow, depth),
             _ => {
                 self.emit_props(idx, Some(&dec), true)?;
                 self.emit_scalar(node, node_flow, false, indent, dec.scalar_style)
             }
+        }
+    }
+
+    fn record_dropped_doc_comments(&mut self, idx: usize, node: Node) {
+        let nodes = self.tape.nodes();
+        let (mut cur, end) = (
+            idx + 1,
+            idx.saturating_add(node.n() as usize).min(nodes.len()),
+        );
+        while cur < end {
+            if nodes[cur].kind() == Some(NodeKind::Comment) {
+                self.dropped_extra.insert(FactMask::COMMENT);
+            }
+            cur = if nodes[cur].role() == Some(NodeRole::Key) {
+                cur + 2
+            } else {
+                self.tape.next_sibling(cur)
+            };
         }
     }
 
@@ -906,13 +911,30 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
         flow: bool,
         depth: usize,
     ) -> Result<(), WriteError> {
+        self.emit_markup_container(idx, false, indent, flow, depth)
+    }
+
+    fn emit_markup_container(
+        &mut self,
+        idx: usize,
+        is_doc: bool,
+        indent: usize,
+        flow: bool,
+        depth: usize,
+    ) -> Result<(), WriteError> {
         if depth > MAX_YAML_WRITE_DEPTH {
             return Err(WriteError::UnsupportedValue(
                 "YAML nesting depth limit exceeded",
             ));
         }
-        let (_, mut children, text, has_comment) =
-            collect_markup_element(self.tape, idx, false, Some(b"item"), &mut Vec::new());
+        let (_, mut children, text, has_comment) = collect_markup_children(
+            self.tape,
+            idx,
+            is_doc,
+            false,
+            Some(b"item"),
+            &mut Vec::new(),
+        );
         if has_comment {
             self.dropped_extra.insert(FactMask::COMMENT);
         }
@@ -927,10 +949,24 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
         if flow {
             self.sink.push_byte(b'{')?;
         }
-        for (i, (tag, list)) in children.iter().enumerate() {
-            if i > 0 {
+        let mut emitted_fields = 0usize;
+        if is_doc && !text.is_empty() {
+            self.sink.emit_key_str(b"#text", flow, indent)?;
+            self.sink.push_bytes(b": ")?;
+            self.sink.emit_string(
+                &text,
+                flow,
+                false,
+                if flow { indent } else { child_ind },
+                None,
+            )?;
+            emitted_fields += 1;
+        }
+        for (tag, list) in &children {
+            if emitted_fields > 0 {
                 self.sink.push_sep(!flow, b"\n", b", ", indent)?;
             }
+            emitted_fields += 1;
             self.sink.emit_key_str(tag, flow, indent)?;
             if list.len() == 1 {
                 let ci = if flow { indent } else { child_ind };

@@ -18,7 +18,7 @@ use crate::model::write::{
     impl_buf_sink_deref, present_facts, validate_indent, write_f64_display_bytes,
     write_tape_num_bool, write_tape_temporal,
 };
-use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
+use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{is_valid_ncname, is_valid_qname, is_xml_char};
 
@@ -88,6 +88,9 @@ pub struct XmlWriteOptions {
     pub root_tag: String,
     /// Row wrapper element tag used by [`XmlBatchWriter`] (default `"row"`).
     pub row_tag: String,
+    /// Wrap empty or multi-element [`NodeKind::Document`] roots in `<{root_tag}>` instead of
+    /// returning an error (default `false` for strict XML/HTML-fragment conformance).
+    pub wrap_multi_root: bool,
 }
 
 impl Default for XmlWriteOptions {
@@ -98,6 +101,7 @@ impl Default for XmlWriteOptions {
             xml_declaration: false,
             root_tag: String::from("root"),
             row_tag: String::from("row"),
+            wrap_multi_root: false,
         }
     }
 }
@@ -557,32 +561,97 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
         }
     }
 
-    fn emit_document(&mut self, doc_idx: usize) -> Result<(), WriteError> {
+    fn emit_document(
+        &mut self,
+        doc_idx: usize,
+        root_tag: &str,
+        wrap_multi_root: bool,
+    ) -> Result<(), WriteError> {
         let nodes = self.tape.nodes();
         let end = doc_idx
             .saturating_add(nodes[doc_idx].n() as usize)
             .min(nodes.len());
-        let (mut scan, mut elem_count) = (doc_idx + 1, 0usize);
-        while scan < end {
-            if nodes[scan].kind() == Some(NodeKind::Element) {
-                elem_count += 1;
+        if !wrap_multi_root {
+            let (mut scan, mut elem_count) = (doc_idx + 1, 0usize);
+            while scan < end {
+                if nodes[scan].kind() == Some(NodeKind::Element) {
+                    elem_count += 1;
+                }
+                scan = if is_pi_at(nodes, scan, end) {
+                    scan + 2
+                } else {
+                    self.tape.next_sibling(scan)
+                };
             }
-            scan = if is_pi_at(nodes, scan, end) {
-                scan + 2
-            } else {
-                self.tape.next_sibling(scan)
-            };
+            if elem_count != 1 {
+                return Err(WriteError::UnsupportedValue(
+                    "XML document must have exactly one root element",
+                ));
+            }
+            let (mut cur, mut emitted) = (doc_idx + 1, false);
+            while cur < end {
+                cur = self.emit_markup_child((cur, end), 0, (false, false, true), &mut emitted)?;
+            }
+            return Ok(());
         }
-        if elem_count != 1 {
-            return Err(WriteError::UnsupportedValue(
-                "XML document must have exactly one root element",
-            ));
+
+        if matches!(
+            self.tape.doc_element_roots(doc_idx),
+            DocElemRoots::Single(_)
+        ) {
+            let (mut cur, mut emitted) = (doc_idx + 1, false);
+            while cur < end {
+                cur = self.emit_markup_child((cur, end), 0, (false, false, true), &mut emitted)?;
+            }
+            return Ok(());
         }
+
         let (mut cur, mut emitted) = (doc_idx + 1, false);
         while cur < end {
-            cur = self.emit_markup_child((cur, end), 0, (false, false, true), &mut emitted)?;
+            let n = nodes[cur];
+            if matches!(n.kind(), Some(NodeKind::Doctype | NodeKind::Comment))
+                || is_pi_at(nodes, cur, end)
+            {
+                cur = self.emit_markup_child((cur, end), 0, (false, false, true), &mut emitted)?;
+            } else if n.kind() == Some(NodeKind::Text) && n.is_ws_only() {
+                cur += 1;
+            } else {
+                break;
+            }
         }
-        Ok(())
+        if emitted && !self.sink.compact {
+            self.sink.push_byte(b'\n')?;
+        }
+
+        let mut scan = cur;
+        let (mut has_markup, mut has_text, mut has_any) = (false, false, false);
+        while scan < end {
+            let n = nodes[scan];
+            if is_pi_at(nodes, scan, end) {
+                (has_markup, has_any, scan) = (true, true, scan + 2);
+            } else if matches!(n.kind(), Some(NodeKind::Element | NodeKind::Comment)) {
+                (has_markup, has_any, scan) = (true, true, self.tape.next_sibling(scan));
+            } else if n.kind() == Some(NodeKind::Text) && !n.is_ws_only() {
+                (has_text, has_any, scan) = (true, true, scan + 1);
+            } else {
+                scan = self.tape.next_sibling(scan);
+            }
+        }
+        let tag = root_tag.as_bytes();
+        if !has_any {
+            return self.sink.push_tag(b"<", tag, b"/>");
+        }
+        self.sink.push_tag(b"<", tag, b">")?;
+        let pretty = !self.sink.compact && has_markup && !has_text;
+        let mut body_emitted = false;
+        while cur < end {
+            cur =
+                self.emit_markup_child((cur, end), 1, (pretty, false, false), &mut body_emitted)?;
+        }
+        if pretty {
+            self.sink.push_indent(0)?;
+        }
+        self.sink.push_tag(b"</", tag, b">")
     }
 
     fn check_qname_prefix(&self, elem_idx: u32, name: &[u8]) -> Result<(), WriteError> {
@@ -955,10 +1024,11 @@ impl FormatWriter for XmlWriter {
     ) -> Result<WriteReport, WriteError> {
         let dropped = present_facts(tape, facts) - FormatId::Xml.caps().native_facts;
         let root_tag = self.opts.root_tag.clone();
+        let wrap_multi_root = self.opts.wrap_multi_root;
         self.write_doc(out, dropped, |sink| {
             let mut em = XmlTapeEmitter::new(tape, facts, sink);
             match tape.nodes().first().and_then(|n| n.kind()) {
-                Some(NodeKind::Document) => em.emit_document(0),
+                Some(NodeKind::Document) => em.emit_document(0, &root_tag, wrap_multi_root),
                 Some(NodeKind::Element) => em.emit_element(0, 0, false),
                 _ => em.emit_data_root(&root_tag),
             }
@@ -1125,5 +1195,52 @@ impl FormatBatchWriter for XmlBatchWriter {
         })?;
         self.finished = true;
         finish_report(out, self.bytes_written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DemandSink, TapeSink, hash_name16, node_ns, pack_element_lo};
+
+    #[test]
+    fn wrap_multi_root_preserves_doctype_after_prolog_comment() {
+        let mut sink = TapeSink::new(b"");
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+        (regs, _) = sink.on_scalar_bytes(regs, b" c ", NodeKind::Comment, NodeRole::Value, 0);
+        (regs, _) = sink.on_scalar_bytes(regs, b"html", NodeKind::Doctype, NodeRole::Value, 0);
+        for (tag, text) in [(b"p".as_slice(), b"a".as_slice()), (b"p", b"b")] {
+            (regs, _) = sink.on_open(
+                regs,
+                pack_element_lo(0, 0, node_ns::NONE, hash_name16(tag)),
+                NodeKind::Element,
+                NodeRole::Value,
+            );
+            (regs, _) = sink.on_scalar_bytes(regs, tag, NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_scalar_bytes(regs, text, NodeKind::Text, NodeRole::Value, 0);
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
+        }
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        sink.finish_regs(regs);
+        let tape = sink.finish(0).unwrap();
+
+        let opts = XmlWriteOptions {
+            base: WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+            root_tag: String::from("document"),
+            wrap_multi_root: true,
+            ..XmlWriteOptions::default()
+        };
+        let mut writer = XmlWriter::with_options(opts).unwrap();
+        let mut out = Vec::new();
+        writer.write_tree(&tape, None, &mut out).unwrap();
+        let xml = core::str::from_utf8(&out).unwrap();
+        assert_eq!(
+            xml,
+            "<!-- c --><!DOCTYPE html><document><p>a</p><p>b</p></document>\n"
+        );
     }
 }

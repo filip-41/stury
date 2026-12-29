@@ -606,7 +606,8 @@ fn for_each_rs_stream_dyn(
 }
 
 pub(crate) fn is_table(f: F) -> bool {
-    f.caps().flags.contains(C::READ_TABLE) && !matches!(f, F::Ndjson | F::Rfc7464 | F::Logfmt)
+    f.caps().flags.contains(C::READ_TABLE)
+        && !matches!(f, F::Ndjson | F::Rfc7464 | F::Logfmt | F::Markdown)
 }
 
 fn dsv_delim(o: &CliOptions, fmt: F) -> u8 {
@@ -953,6 +954,7 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> Result<ReadOptions, E> {
         yaml_schema: o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8),
         duplicates: Some(super::parity::yaml_dup_u8(o.dups)),
         logfmt_mode: o.logfmt_mode,
+        md_view: None,
         proto,
     })
 }

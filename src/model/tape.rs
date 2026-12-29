@@ -329,6 +329,21 @@ impl Node {
     }
 }
 
+/// Cardinality of direct content children under a [`NodeKind::Document`] node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocElemRoots {
+    /// Document contains zero direct `Element` children and zero non-whitespace top-level `Text`
+    /// nodes (empty, comment-only, or whitespace-only).
+    Empty,
+    /// Document contains exactly one direct `Element` child at preorder index `idx` and zero
+    /// top-level non-whitespace `Text` nodes (standard XML 1.0 and full HTML5 documents).
+    Single(usize),
+    /// Document contains two or more direct `Element` children, OR top-level non-whitespace
+    /// `Text` with zero or more `Element` children (e.g., raw-HTML-only Markdown docs or top-level
+    /// raw HTML + single `<section>`), so top-level raw HTML is never silently dropped.
+    Multi,
+}
+
 /// Flat, preorder-indexed parsed document borrowing the original input bytes.
 ///
 /// Scalar values stay zero-copy slices into [`TreeTape::src`] unless decoding or format conversion
@@ -392,6 +407,91 @@ impl<'src> TreeTape<'src> {
         fn root_close -> u64 = |s| s.root_close;
         /// Returns the sparse read-only XML namespace scope table attached to this tape, if any.
         fn ns_scopes -> Option<&facts::NsScopeTable> = |s| s.ns_scopes.as_deref();
+    }
+
+    /// Classifies the direct content children of `doc_idx` in O(children), terminating immediately
+    /// once [`DocElemRoots::Multi`] is determined.
+    #[inline]
+    #[must_use]
+    pub fn doc_element_roots(&self, doc_idx: usize) -> DocElemRoots {
+        let nodes = self.nodes();
+        let Some(&doc) = nodes.get(doc_idx) else {
+            return DocElemRoots::Empty;
+        };
+        if doc.kind() != Some(NodeKind::Document) {
+            return DocElemRoots::Empty;
+        }
+        let end = doc_idx.saturating_add(doc.n() as usize).min(nodes.len());
+        let mut cur = doc_idx + 1;
+        let mut first: Option<usize> = None;
+        while cur < end {
+            let n = nodes[cur];
+            if n.kind() == Some(NodeKind::Element) {
+                if first.is_some() {
+                    return DocElemRoots::Multi;
+                }
+                first = Some(cur);
+                cur = self.next_sibling(cur);
+            } else if n.kind() == Some(NodeKind::Text) && !n.is_ws_only() {
+                return DocElemRoots::Multi;
+            } else if n.kind() == Some(NodeKind::String)
+                && n.role() == Some(NodeRole::Key)
+                && cur + 1 < end
+                && nodes[cur + 1].kind() == Some(NodeKind::Pi)
+            {
+                cur += 2;
+            } else {
+                cur = self.next_sibling(cur);
+            }
+        }
+        first.map_or(DocElemRoots::Empty, DocElemRoots::Single)
+    }
+
+    /// Collects direct `Element` children of a multi-root `Document` (grouped in first-seen tag
+    /// order using [`TagGroups`]) and direct non-whitespace `Text` node indices, skipping
+    /// processing-instruction `(Key, Pi)` pairs safely within `doc_idx`'s bounds.
+    #[allow(dead_code)]
+    pub(crate) fn collect_doc_multi_children(
+        &self,
+        doc_idx: usize,
+    ) -> (TagGroupList<'_>, Vec<usize>) {
+        let nodes = self.nodes();
+        let Some(&doc) = nodes.get(doc_idx) else {
+            return (Vec::new(), Vec::new());
+        };
+        if doc.kind() != Some(NodeKind::Document) {
+            return (Vec::new(), Vec::new());
+        }
+        let end = doc_idx.saturating_add(doc.n() as usize).min(nodes.len());
+        let mut groups: TagGroups<&[u8]> = TagGroups::new();
+        let mut text_nodes: Vec<usize> = Vec::new();
+        let mut cur = doc_idx + 1;
+        while cur < end {
+            let cn = nodes[cur];
+            match cn.kind() {
+                Some(NodeKind::String)
+                    if cn.role() == Some(NodeRole::Key)
+                        && cur + 1 < end
+                        && nodes[cur + 1].kind() == Some(NodeKind::Pi) =>
+                {
+                    cur += 2;
+                }
+                Some(NodeKind::Element) => {
+                    let tag = nodes
+                        .get(cur + 1)
+                        .and_then(|tn| self.raw_bytes(*tn))
+                        .unwrap_or(&[]);
+                    groups.push(tag, cur);
+                    cur = self.next_sibling(cur);
+                }
+                Some(NodeKind::Text) if !cn.is_ws_only() => {
+                    text_nodes.push(cur);
+                    cur += 1;
+                }
+                _ => cur = self.next_sibling(cur),
+            }
+        }
+        (groups.into_vec(), text_nodes)
     }
 
     /// Returns the index immediately past the subtree rooted at `idx` (`idx + n` for containers,
@@ -671,20 +771,53 @@ impl<'src> TreeTape<'src> {
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default(),
             ),
-            Some(NodeKind::Document) => {
-                let end = idx.saturating_add(n.n() as usize).min(self.nodes.len());
-                let mut cur = idx + 1;
-                while cur < end {
-                    if self.nodes[cur].kind() == Some(NodeKind::Element) {
-                        return self.to_scalar_depth(cur, depth + 1);
-                    }
-                    cur = self.next_sibling(cur);
-                }
-                ScalarValue::Null
-            }
+            Some(NodeKind::Document) => match self.doc_element_roots(idx) {
+                DocElemRoots::Single(el) => self.to_scalar_depth(el, depth + 1),
+                DocElemRoots::Empty => ScalarValue::Null,
+                DocElemRoots::Multi => self.document_multi_to_scalar(idx, depth),
+            },
             Some(NodeKind::Element) => self.element_to_scalar(idx, depth),
             _ => ScalarValue::Null,
         }
+    }
+
+    #[cfg(feature = "__columnar")]
+    fn document_multi_to_scalar(&self, idx: usize, depth: usize) -> super::columnar::ScalarValue {
+        use super::columnar::ScalarValue;
+        use alloc::boxed::Box;
+        use alloc::string::String;
+
+        let (children, text_nodes) = self.collect_doc_multi_children(idx);
+        let mut non_ws_text = String::new();
+        for ti in text_nodes {
+            if let Some(b) = self.raw_bytes(self.nodes[ti]) {
+                non_ws_text.push_str(&String::from_utf8_lossy(b));
+            }
+        }
+        if children.is_empty() {
+            return ScalarValue::Utf8(non_ws_text);
+        }
+        let mut fields = Vec::with_capacity(children.len() + usize::from(!non_ws_text.is_empty()));
+        if !non_ws_text.is_empty() {
+            fields.push((Box::from("#text"), ScalarValue::Utf8(non_ws_text)));
+        }
+        for (tag, indices) in children {
+            let val = if indices.len() == 1 {
+                self.to_scalar_depth(indices[0], depth + 1)
+            } else {
+                ScalarValue::List(
+                    indices
+                        .into_iter()
+                        .map(|ci| self.to_scalar_depth(ci, depth + 1))
+                        .collect(),
+                )
+            };
+            fields.push((
+                String::from_utf8_lossy(tag).into_owned().into_boxed_str(),
+                val,
+            ));
+        }
+        ScalarValue::Struct(fields)
     }
 
     #[cfg(feature = "__columnar")]
@@ -697,7 +830,7 @@ impl<'src> TreeTape<'src> {
             .saturating_add(self.nodes[idx].n() as usize)
             .min(self.nodes.len());
         let mut attrs: Vec<(Box<str>, ScalarValue)> = Vec::new();
-        let mut children: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut children: TagGroups<&[u8]> = TagGroups::new();
         let mut all_text = String::new();
         let mut non_ws_text = String::new();
         let mut buf = Vec::new();
@@ -722,13 +855,8 @@ impl<'src> TreeTape<'src> {
                         .nodes
                         .get(cur + 1)
                         .and_then(|tn| self.raw_bytes(*tn))
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
-                    if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
-                        list.push(cur);
-                    } else {
-                        children.push((tag, alloc::vec![cur]));
-                    }
+                        .unwrap_or(&[]);
+                    children.push(tag, cur);
                     cur = self.next_sibling(cur);
                 }
                 Some(NodeKind::Text) => {
@@ -744,6 +872,7 @@ impl<'src> TreeTape<'src> {
                 _ => cur = self.next_sibling(cur),
             }
         }
+        let children = children.into_vec();
         if attrs.is_empty() && children.is_empty() {
             return ScalarValue::Utf8(all_text);
         }
@@ -764,8 +893,121 @@ impl<'src> TreeTape<'src> {
                         .collect(),
                 )
             };
-            fields.push((tag.into_boxed_str(), val));
+            fields.push((
+                String::from_utf8_lossy(tag).into_owned().into_boxed_str(),
+                val,
+            ));
         }
         ScalarValue::Struct(fields)
+    }
+}
+
+/// Insertion-ordered tag-to-node-index groups (`(raw_tag_bytes, element_node_indices)`).
+pub(crate) type TagGroupList<'a> = Vec<(&'a [u8], Vec<usize>)>;
+
+/// Insertion-ordered tag-to-node-index grouping with a zero-allocation linear fast path for
+/// `<= 16` distinct keys and automatic `BTreeMap` indexing above that threshold to avoid `O(K^2)`
+/// scans on wide multi-root documents or elements.
+#[derive(Debug, Default)]
+pub(crate) struct TagGroups<K> {
+    groups: Vec<(K, Vec<usize>)>,
+    index: Option<alloc::collections::BTreeMap<K, usize>>,
+}
+
+impl<K: Ord + Copy> TagGroups<K> {
+    const INDEX_THRESHOLD: usize = 16;
+
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            groups: Vec::new(),
+            index: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, tag: K, node_idx: usize) {
+        if let Some(map) = self.index.as_mut() {
+            if let Some(&pos) = map.get(&tag) {
+                self.groups[pos].1.push(node_idx);
+            } else {
+                let pos = self.groups.len();
+                self.groups.push((tag, alloc::vec![node_idx]));
+                map.insert(tag, pos);
+            }
+        } else if let Some((_, list)) = self.groups.iter_mut().find(|(t, _)| *t == tag) {
+            list.push(node_idx);
+        } else {
+            self.groups.push((tag, alloc::vec![node_idx]));
+            if self.groups.len() == Self::INDEX_THRESHOLD {
+                let mut map = alloc::collections::BTreeMap::new();
+                for (i, (t, _)) in self.groups.iter().enumerate() {
+                    map.insert(*t, i);
+                }
+                self.index = Some(map);
+            }
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<(K, Vec<usize>)> {
+        self.groups
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DemandSink, TapeSink};
+    use alloc::format;
+    use alloc::string::String;
+
+    #[test]
+    fn doc_element_roots_returns_empty_for_non_document() {
+        let mut sink = TapeSink::new(b"hello");
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+        (regs, _) = sink.on_scalar(regs, 0, 5, NodeKind::String, NodeRole::Value, 0);
+        (regs, _) = sink.on_close(regs, 5, NodeKind::Array);
+        sink.finish_regs(regs);
+        let tape = sink.finish(5).unwrap();
+        assert_eq!(tape.doc_element_roots(0), DocElemRoots::Empty);
+        assert_eq!(tape.doc_element_roots(1), DocElemRoots::Empty);
+        assert_eq!(tape.doc_element_roots(99), DocElemRoots::Empty);
+    }
+
+    #[test]
+    fn tag_groups_preserves_order_across_btree_upgrade() {
+        let names: Vec<String> = (0..40).map(|i| format!("tag_{i:02}")).collect();
+        let mut groups: TagGroups<&[u8]> = TagGroups::new();
+        for (i, name) in names.iter().enumerate() {
+            groups.push(name.as_bytes(), i);
+        }
+        // Interleave duplicates across both pre-upgrade and post-upgrade keys.
+        for (i, name) in names.iter().enumerate().step_by(3) {
+            groups.push(name.as_bytes(), 100 + i);
+        }
+        let out = groups.into_vec();
+        assert_eq!(out.len(), 40);
+        for (i, (tag, idxs)) in out.iter().enumerate() {
+            assert_eq!(*tag, names[i].as_bytes());
+            if i % 3 == 0 {
+                assert_eq!(idxs, &[i, 100 + i]);
+            } else {
+                assert_eq!(idxs, &[i]);
+            }
+        }
     }
 }

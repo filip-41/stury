@@ -4,7 +4,10 @@
 
 #[allow(unused_imports)]
 use alloc::format;
-#[cfg(all(feature = "__columnar", feature = "fmt-json"))]
+#[cfg(all(
+    feature = "__columnar",
+    any(feature = "fmt-json", feature = "fmt-markdown")
+))]
 use alloc::string::String;
 #[cfg(any(
     feature = "fmt-parquet",
@@ -12,7 +15,8 @@ use alloc::string::String;
     feature = "fmt-arrow",
     feature = "fmt-avro",
     feature = "fmt-sty",
-    feature = "fmt-sqlite"
+    feature = "fmt-sqlite",
+    all(feature = "__columnar", feature = "fmt-markdown")
 ))]
 use alloc::sync::Arc;
 #[cfg(feature = "__columnar")]
@@ -63,6 +67,18 @@ pub(super) fn ed(fmt: F, e: crate::model::diag::EditError) -> SourceError {
 ))]
 fn ed_at(fmt: F, e: crate::model::diag::EditError, offset: usize) -> SourceError {
     ed(fmt, e).with_offset(offset as u64)
+}
+
+/// Maps a Markdown frontmatter language tag (`"yaml"`, `"toml"`, `"json"`) to its [`FormatId`].
+#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
+#[inline]
+fn frontmatter_format(lang: &str) -> Option<F> {
+    match lang {
+        "yaml" | "yml" => Some(F::Yaml),
+        "toml" => Some(F::Toml),
+        "json" => Some(F::Json),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "fmt-yaml")]
@@ -274,6 +290,7 @@ fn with_doc_tape_dyn(
                 max_nodes: opts
                     .max_nodes
                     .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
+                preserve_styles: opts.preserve_facts,
                 ..Default::default()
             };
             let (t, fa) =
@@ -945,7 +962,7 @@ pub fn validate_bytes(
         )
         .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-markdown")]
-        F::Markdown => {
+        F::Markdown if !has_node_cap => {
             let mo = fmts::markdown::MarkdownOptions {
                 max_depth: opts
                     .max_depth
@@ -1069,7 +1086,8 @@ pub(crate) fn read_table_batches(
         feature = "fmt-arrow",
         feature = "fmt-avro",
         feature = "fmt-sty",
-        feature = "fmt-sqlite"
+        feature = "fmt-sqlite",
+        feature = "fmt-markdown"
     ))]
     let rd = || -> Arc<dyn crate::host::ReadAt> {
         Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec()))
@@ -1209,6 +1227,75 @@ pub(crate) fn read_table_batches(
                 names,
                 schema,
                 batches,
+            })
+        }
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => {
+            let view = opts
+                .md_view
+                .and_then(fmts::markdown::MarkdownView::from_u8)
+                .unwrap_or_else(|| {
+                    if opts.sheet.is_some() {
+                        fmts::markdown::MarkdownView::Tables
+                    } else {
+                        fmts::markdown::MarkdownView::Sections
+                    }
+                });
+            let md_opts = fmts::markdown::MarkdownOptions {
+                max_depth: opts
+                    .max_depth
+                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
+                max_nodes: opts
+                    .max_nodes
+                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
+                ..Default::default()
+            };
+            let index = alloc::sync::Arc::new(
+                fmts::markdown::scan_markdown_bytes(bytes, &md_opts, cancel)
+                    .map_err(SourceError::from)?,
+            );
+            let mut frontmatter_override: Option<String> = None;
+            if view == fmts::markdown::MarkdownView::Sections
+                && let Some(fm) = &index.frontmatter
+                && fm.body_end.saturating_sub(fm.body_start) <= 64 * 1024
+                && let Some(fm_fmt) = frontmatter_format(fm.lang)
+                && let Some(body_slice) = bytes.get(fm.body_start as usize..fm.body_end as usize)
+            {
+                let fm_ro = ReadOptions {
+                    max_depth: opts.max_depth,
+                    max_nodes: opts.max_nodes,
+                    ..ReadOptions::default()
+                };
+                if let Ok(json_s) =
+                    with_doc_tape::<String, SourceError>(body_slice, fm_fmt, &fm_ro, |tape, _| {
+                        let mut s = String::new();
+                        crate::model::write::format_scalar_json(&tape.to_scalar(0), &mut s);
+                        Ok(s)
+                    })
+                {
+                    frontmatter_override = Some(json_s);
+                }
+            }
+            let tbl_opts = fmts::markdown::MarkdownTableOptions {
+                view,
+                sheet: opts.sheet.clone(),
+                all_sheets: false,
+                all_strings: opts.csv_all_strings,
+                max_section_bytes: None,
+                frontmatter_override,
+            };
+            let res = fmts::markdown::read_markdown_table_batches_with_index(
+                rd(),
+                index,
+                &md_opts,
+                &tbl_opts,
+                exec,
+                cancel,
+            )?;
+            Ok(TableBatches {
+                names: res.names,
+                schema: res.schema,
+                batches: res.batches,
             })
         }
         _ => Err(se(fmt, K::Unsupported, "feature not enabled: table reader")),

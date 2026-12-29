@@ -67,6 +67,7 @@ fn refuse_facts_msg(dropped: FactMask) -> &'static str {
         YAML_ANCHOR => "yaml-anchor", YAML_ALIAS => "yaml-alias", STYLE => "style",
         COMMENT => "comment", CBOR_TAG => "cbor-tag", MSGPACK_EXT => "msgpack-ext",
         RAW_NUMERIC => "raw-numeric", TEMPLATE_EXPR => "template-expr",
+        FRONTMATTER => "frontmatter",
     }
 }
 
@@ -118,9 +119,19 @@ impl FormatWriter for RefuseFactsWriter {
 
 /// Constructs a streaming [`FormatWriter`] for `fmt`, validating `opts` against `fmt.caps()`.
 pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWriter>, WriteError> {
+    make_tree_writer_for_src(None, fmt, opts)
+}
+
+/// Constructs a streaming [`FormatWriter`] for `fmt` with optional source-format context
+/// (e.g., enabling multi-root XML `<document>` wrapping when converting from `Markdown`).
+pub(crate) fn make_tree_writer_for_src(
+    src_fmt: Option<F>,
+    fmt: F,
+    opts: WriteOptions,
+) -> Result<Box<dyn FormatWriter>, WriteError> {
     chk_w(fmt, C::WRITE_TREE, &opts, "tree writer not implemented")?;
     let refuse = opts.facts_policy == FactsPolicy::Refuse;
-    let _ = &opts;
+    let _ = (&opts, src_fmt);
     let writer: Result<Box<dyn FormatWriter>, WriteError> = match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464 => {
@@ -132,6 +143,15 @@ pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWrit
         F::Hcl => bx!(fmts::hcl::write::HclWriter::new(opts)),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml => bx!(fmts::yaml::write::YamlWriter::new(opts)),
+        #[cfg(feature = "fmt-xml")]
+        F::Xml if src_fmt == Some(F::Markdown) => bx!(fmts::xml::write::XmlWriter::with_options(
+            fmts::xml::write::XmlWriteOptions {
+                base: opts,
+                root_tag: alloc::string::String::from("document"),
+                wrap_multi_root: true,
+                ..Default::default()
+            }
+        )),
         #[cfg(feature = "fmt-xml")]
         F::Xml => bx!(fmts::xml::write::XmlWriter::new(opts)),
         #[cfg(feature = "fmt-html")]

@@ -10,11 +10,11 @@ use crate::kern::utf8::validate_utf8;
 use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
 use crate::model::write::{
-    self as mw, WriteError, WriteOptions, collect_markup_element, find_first_elem,
-    write_date32_bytes,
+    self as mw, WriteError, WriteOptions, collect_markup_children, write_date32_bytes,
 };
 use crate::model::{
-    DemandSink, NodeKind as NK, NodeRole, SinkAction, TreeTape, ValidateSink, node_flags,
+    DemandSink, DocElemRoots, NodeKind as NK, NodeRole, SinkAction, TreeTape, ValidateSink,
+    node_flags,
 };
 
 #[cfg(feature = "__columnar")]
@@ -772,6 +772,48 @@ pub(crate) fn write_typed_shared<C: BinaryCodec + ?Sized>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_markup_container<C: BinaryCodec>(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    idx: usize,
+    is_doc: bool,
+    opts: C::WriteOpts,
+    depth: usize,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), C::Err> {
+    let (attrs, children, text, _) =
+        collect_markup_children(tape, idx, is_doc, !is_doc, None, scratch);
+    if attrs.is_empty() && children.is_empty() {
+        C::write_str(&text, out)?;
+    } else {
+        let mut pairs = Vec::with_capacity(attrs.len() + 1 + children.len());
+        for (k, v) in attrs {
+            let mut vb = Vec::with_capacity(v.len() + 5);
+            C::write_str(v, &mut vb)?;
+            pairs.push(C::str_entry(k.as_bytes(), vb)?);
+        }
+        if !text.is_empty() {
+            let mut vb = Vec::with_capacity(text.len() + 5);
+            C::write_str(&text, &mut vb)?;
+            pairs.push(C::str_entry(b"#text", vb)?);
+        }
+        for (tag, list) in children {
+            let mut vb = Vec::new();
+            if list.len() != 1 {
+                C::write_container_head(false, list.len(), &mut vb)?;
+            }
+            for el in list {
+                encode_tree_node::<C>(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
+            }
+            pairs.push(C::str_entry(tag, vb)?);
+        }
+        C::finish_map(pairs, opts, out)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_tree_node<C: BinaryCodec>(
     tape: &TreeTape<'_>,
     facts: Option<&TreeFacts>,
@@ -850,38 +892,17 @@ pub(crate) fn encode_tree_node<C: BinaryCodec>(
             }
         }
         Some(NK::Bytes) => C::write_bin(tape.raw_bytes(node).unwrap_or(&[]), out)?,
-        Some(NK::Document) => match find_first_elem(tape, idx) {
-            Some(el) => encode_tree_node::<C>(tape, facts, el, opts, depth, out, scratch)?,
-            None => out.push(C::NULL_BYTE),
+        Some(NK::Document) => match tape.doc_element_roots(idx) {
+            DocElemRoots::Empty => out.push(C::NULL_BYTE),
+            DocElemRoots::Single(el) => {
+                encode_tree_node::<C>(tape, facts, el, opts, depth, out, scratch)?
+            }
+            DocElemRoots::Multi => {
+                encode_markup_container::<C>(tape, facts, idx, true, opts, depth, out, scratch)?
+            }
         },
         Some(NK::Element) => {
-            let (attrs, children, text, _) = collect_markup_element(tape, idx, true, None, scratch);
-            if attrs.is_empty() && children.is_empty() {
-                C::write_str(&text, out)?;
-            } else {
-                let mut pairs = Vec::with_capacity(attrs.len() + 1 + children.len());
-                for (k, v) in attrs {
-                    let mut vb = Vec::with_capacity(v.len() + 5);
-                    C::write_str(v, &mut vb)?;
-                    pairs.push(C::str_entry(k.as_bytes(), vb)?);
-                }
-                if !text.is_empty() {
-                    let mut vb = Vec::with_capacity(text.len() + 5);
-                    C::write_str(&text, &mut vb)?;
-                    pairs.push(C::str_entry(b"#text", vb)?);
-                }
-                for (tag, list) in children {
-                    let mut vb = Vec::new();
-                    if list.len() != 1 {
-                        C::write_container_head(false, list.len(), &mut vb)?;
-                    }
-                    for el in list {
-                        encode_tree_node::<C>(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
-                    }
-                    pairs.push(C::str_entry(tag, vb)?);
-                }
-                C::finish_map(pairs, opts, out)?;
-            }
+            encode_markup_container::<C>(tape, facts, idx, false, opts, depth, out, scratch)?
         }
         Some(k) => write_typed_shared::<C>(node.lo(), node.n(), k, ctx, opts, out, scratch)?,
         None => out.push(C::NULL_BYTE),
