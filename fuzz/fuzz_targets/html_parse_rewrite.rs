@@ -34,11 +34,9 @@ fuzz_target!(|data: &[u8]| {
         scripting: (b1 & 1) != 0,
     };
 
-    let write_opts = WriteOptions {
-        indent: (b1 >> 1) & 3,
-        compact: (b1 & 8) != 0,
-        ..WriteOptions::default()
-    };
+    let mut write_opts = WriteOptions::default();
+    write_opts.indent = (b1 >> 1) & 3;
+    write_opts.compact = (b1 & 8) != 0;
 
     // 1. Document parse + write_html + re-parse round-trip.
     if let Ok(doc) = parse_html_with_options(html, &parse_opts)

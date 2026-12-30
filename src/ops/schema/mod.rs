@@ -15,6 +15,7 @@ use core::fmt;
 
 /// Multi-target type and schema code generator (Rust, TypeScript, Python, SQL DDL, JSON Schema 2020-12).
 #[cfg(feature = "schema-tools")]
+#[doc(hidden)]
 pub mod codegen;
 // Schema evolution impact analyzer and phased SQL migration planner.
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
@@ -40,13 +41,12 @@ mod subsumption;
 // 3-tier schema validator (Tier 1 streaming JSON, Tier 2 `TreeTape`/XSD/`VectorBatch`, Tier 3 dynamic/annotations).
 mod validate;
 #[cfg(feature = "schema-tools")]
-pub use codegen::{
-    CodegenDecl, CodegenField, CodegenIr, CodegenOptions, CodegenTarget, CodegenType,
-    CodegenVariant, PythonStyle, emit as codegen_emit, lower as codegen_lower,
-};
+pub use codegen::{CodegenOptions, CodegenTarget, PythonStyle, emit as codegen_emit};
+#[cfg(feature = "fmt-xml")]
+#[doc(hidden)]
+pub use dtd::{extract_internal_dtd_subset, parse_dtd};
 #[cfg(feature = "fmt-xml")]
 pub use dtd::{
-    extract_internal_dtd_subset, parse_dtd, validate_xml_internal_dtd,
     validate_xml_internal_dtd_with_options, validate_xml_internal_dtd_with_options_and_cancel,
 };
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
@@ -71,18 +71,16 @@ pub use infer::{
 pub(crate) use ir::Constraint;
 #[cfg(feature = "schema-tools")]
 pub(crate) use ir::SchemaType;
-pub use ir::{
-    Decimal128, ExecTier, NodeMeta, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId,
-    StringFormat, SymbolId, SymbolPool,
-};
-#[cfg(feature = "fmt-sty")]
-pub use parse_ddl::from_logical_columns;
-pub use parse_ddl::{
-    parse_ddl_schema, parse_ddl_schema_with_options, parse_ddl_tables,
-    parse_ddl_tables_with_options,
-};
+pub use ir::{Decimal128, SchemaDoc, StringFormat};
+#[doc(hidden)]
+pub use ir::{ExecTier, NodeMeta, SchemaLiteral, SchemaNode, SchemaNodeId, SymbolId, SymbolPool};
+pub use parse_ddl::parse_ddl_schema_with_options;
+#[doc(hidden)]
+pub use parse_ddl::parse_ddl_tables;
+#[doc(hidden)]
 pub use parse_json::parse_json_schema;
 #[cfg(feature = "fmt-xml")]
+#[doc(hidden)]
 pub use parse_xsd::parse_xsd_schema;
 #[cfg(feature = "schema-tools")]
 pub use subsumption::{
@@ -98,6 +96,7 @@ pub use validate::{validate_batch, validate_batch_named, validate_batch_named_wi
 pub use validate::{validate_xml_bytes, validate_xml_bytes_with_cancel};
 /// Source schema language / specification dialect.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Debug)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum SchemaDialect {
     /// JSON Schema Draft-04 (`http://json-schema.org/draft-04/schema#`).
@@ -377,11 +376,6 @@ pub fn load_json_schema(
 /// Parses and compiles a SQL DDL schema (`CREATE TABLE` with folded `ALTER TABLE` statements).
 pub fn load_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
     parse_ddl::parse_ddl_schema(sql)
-}
-/// Converts native `.sty` file metadata into a compiled [`SchemaDoc`].
-#[cfg(feature = "fmt-sty")]
-pub fn from_sty_meta(meta: &crate::formats::sty::StyFileMeta) -> Result<SchemaDoc, SchemaError> {
-    parse_ddl::from_sty_meta(meta)
 }
 /// Parses and compiles a W3C XSD 1.0 schema document.
 #[cfg(feature = "fmt-xml")]

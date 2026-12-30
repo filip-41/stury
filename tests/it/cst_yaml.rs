@@ -2572,13 +2572,11 @@ fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
             }
         }
 
-        let mut writer = JsonWriter::new(
-            FormatId::Json,
-            WriteOptions {
-                compact: true,
-                ..WriteOptions::default()
-            },
-        )
+        let mut writer = JsonWriter::new(FormatId::Json, {
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
+        })
         .unwrap();
         let mut out = VecWriter(Vec::new());
         writer.write_tree(&tape, None, &mut out).unwrap();

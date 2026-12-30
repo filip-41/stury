@@ -368,6 +368,7 @@ def main() -> int:
         deploy_yaml = tmp / "deploy.yaml"
         page_html = tmp / "page.html"
         doc_xml = tmp / "doc.xml"
+        doc_md = tmp / "doc.md"
         schema_json = tmp / "schema.json"
 
         data_json.write_text('{"id":1,"name":"ada","items":[1,2,3]}\n', encoding="utf-8")
@@ -384,6 +385,10 @@ def main() -> int:
         )
         doc_xml.write_text(
             '<catalog><book id="1"><title>Stury</title></book></catalog>\n',
+            encoding="utf-8",
+        )
+        doc_md.write_text(
+            "# Guide\n\n```rust\nfn main() {}\n```\n\nSee [home](https://example.com).\n",
             encoding="utf-8",
         )
         schema_json.write_text(
@@ -412,6 +417,20 @@ def main() -> int:
             ("inspect", ["inspect", str(users_csv)], b"", 0, "csv"),
             ("schema infer", ["schema", "infer", str(data_json)], b"", 0, '"properties"'),
             ("completions bash", ["completions", "bash"], b"", 0, "stury"),
+            (
+                "md-view code sql",
+                ["--md-view", "code", "--sql", "SELECT lang FROM _", str(doc_md)],
+                b"",
+                0,
+                "rust",
+            ),
+            (
+                "md-view links fmt csv",
+                ["fmt", "--md-view", "links", "--to", "csv", str(doc_md)],
+                b"",
+                0,
+                "https://example.com",
+            ),
             ("help formats", ["help", "formats"], b"", 0, "json"),
             (
                 "piped json jq",

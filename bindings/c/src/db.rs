@@ -797,6 +797,7 @@ db_ref_fns! {
         let state = match st.state {
             EngineState::Ready => "ready", EngineState::ReadOnly => "read_only",
             EngineState::IoPoisoned => "io_poisoned", EngineState::Closed => "closed",
+            _ => "unknown",
         };
         let tables: Vec<_> = st.tables.iter().map(|t| sv_obj!("table_id" => t.def.table_id, "name" => t.def.name.as_str(), "segment_count" => t.segment_count, "row_count_estimate" => t.row_count_estimate)).collect();
         let mut fs: Vec<(Box<str>, ScalarValue)> = vec![("state".into(), ScalarValue::Utf8(state.into()))];

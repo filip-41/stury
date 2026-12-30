@@ -165,7 +165,7 @@ struct ShapeCluster {
     const_strs: BTreeMap<String, String>,
 }
 fn sort_shapes(v: &mut [ShapeCluster]) {
-    v.sort_by(|a, b| {
+    crate::model::sort_by_cold(v, &mut |a, b| {
         b.count
             .cmp(&a.count)
             .then_with(|| a.key_counts.keys().cmp(b.key_counts.keys()))

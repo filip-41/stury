@@ -549,7 +549,7 @@ fn serialize_tape(
                         acur += 2;
                     }
                     if attrs_buf.len() > 1 {
-                        attrs_buf.sort_by_key(|&(k, _)| k);
+                        crate::model::sort_by_cold(&mut attrs_buf, &mut |a, b| a.0.cmp(b.0));
                     }
                     for &(k, vi) in &attrs_buf {
                         sink.push_wrapped(b" ", k, b"=\"")?;

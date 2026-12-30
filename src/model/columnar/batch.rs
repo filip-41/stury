@@ -163,12 +163,16 @@ pub struct VectorBatch<'src> {
     /// Unfiltered physical row count across all columns.
     pub raw_len: usize,
     /// Monotonic primary batch sequence number for deterministic order preservation.
+    #[doc(hidden)]
     pub batch_seq: u64,
     /// Secondary sub-batch sequence number ordering 1:N expansions within the same `batch_seq`.
+    #[doc(hidden)]
     pub batch_sub_seq: u32,
     /// Elidable per-row outlier bitset (`1` = outlier row requiring VM fallback).
+    #[doc(hidden)]
     pub outlier_mask: Option<ValidityBitmap>,
     /// Sparse `(row_idx, raw_record_view)` entries owning their own backing buffers.
+    #[doc(hidden)]
     pub outlier_rows: Option<OutlierRows<'src>>,
 }
 

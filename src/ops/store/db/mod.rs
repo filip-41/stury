@@ -558,7 +558,7 @@ fn fetch_batched_sty(
     rows.resize(slots, None);
     for (sid, mut list) in reqs {
         ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-        list.sort_unstable_by_key(|&(_, o)| o);
+        crate::model::sort_by_cold(&mut list, &mut |a, b| a.1.cmp(&b.1));
         let ords: Vec<u64> = list.iter().map(|&(_, o)| o).collect();
         let b = get_sty(sid)?.fetch_rows(&ords, Some(proj), &StyReadOptions::default(), cancel)?;
         ensure!(

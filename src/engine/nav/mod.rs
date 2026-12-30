@@ -196,6 +196,50 @@ pub fn eval_nodes(tape: &TreeTape<'_>, plan: &NavPlan) -> Result<Vec<u32>, NavEr
         .into_nodes())
 }
 
+fn css_pseudo_s(cp: &crate::ir::nav::CssPseudo, d: usize) -> String {
+    use crate::ir::nav::CssPseudo as P;
+    match cp {
+        P::Root => "Root".into(),
+        P::Empty => "Empty".into(),
+        P::FirstChild => "FirstChild".into(),
+        P::LastChild => "LastChild".into(),
+        P::OnlyChild => "OnlyChild".into(),
+        P::FirstOfType => "FirstOfType".into(),
+        P::LastOfType => "LastOfType".into(),
+        P::OnlyOfType => "OnlyOfType".into(),
+        P::NthChild {
+            a,
+            b,
+            from_end,
+            of_filter,
+        } => {
+            let of = of_filter.as_deref().map_or_else(
+                || "None".into(),
+                |p| format!("Some({})", fmt_pred(p, d + 1)),
+            );
+            format!("NthChild {{ a: {a}, b: {b}, from_end: {from_end}, of_filter: {of} }}")
+        }
+        P::NthOfType { a, b, from_end } => {
+            format!("NthOfType {{ a: {a}, b: {b}, from_end: {from_end} }}")
+        }
+        P::Checked => "Checked".into(),
+        P::Disabled => "Disabled".into(),
+        P::Enabled => "Enabled".into(),
+        P::Contains(s) => format!("Contains({s:?})"),
+        P::IContains(s) => format!("IContains({s:?})"),
+        P::DirectContains(s) => format!("DirectContains({s:?})"),
+        P::DirectIContains(s) => format!("DirectIContains({s:?})"),
+        P::Matches {
+            pattern,
+            case_insensitive,
+            dot_all,
+            multiline,
+        } => format!(
+            "Matches {{ pattern: {pattern:?}, case_insensitive: {case_insensitive}, dot_all: {dot_all}, multiline: {multiline} }}"
+        ),
+    }
+}
+
 /// Formats a compiled [`NavPlan`] with dialect, execution strategy, order, and step list.
 #[must_use]
 pub fn format_nav_plan(plan: &NavPlan) -> String {
@@ -301,7 +345,7 @@ fn fmt_pred(p: &NavPred, d: usize) -> String {
         P::Class(c) => format!(".{c}"),
         P::Id(id) => format!("#{id}"),
         P::NodeTest(t) => fmt_test(t),
-        P::CssPseudo(cp) => format!(":{cp:?}"),
+        P::CssPseudo(cp) => format!(":{}", css_pseudo_s(cp, d)),
         P::XPathFunc(g, xs) => format!("{g:?}({})", fmt_args(xs, d + 1)),
         P::JsonPathFunc(g, xs) => format!("{g:?}({})", fmt_args(xs, d + 1)),
         P::IRegexpMatch { input, pattern, .. } => format!("regex({}, {})", f(input), f(pattern)),

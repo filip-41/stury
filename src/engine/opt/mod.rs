@@ -409,6 +409,18 @@ const fn bin_info(op: BinaryOp) -> (u8, &'static str, bool) {
         B::RegexMatch => (3, "~", false),
     }
 }
+fn asof_tol_s(t: crate::ir::AsofTolerance) -> String {
+    match t {
+        crate::ir::AsofTolerance::Int(v) => format!("Int({v})"),
+        crate::ir::AsofTolerance::Float(f) => format!("Float({f})"),
+        crate::ir::AsofTolerance::Interval(iv) => {
+            format!(
+                "Interval(FrameInterval {{ months: {}, days: {}, nanos: {} }})",
+                iv.months, iv.days, iv.nanos
+            )
+        }
+    }
+}
 fn expr_s(a: &ExprArena, id: ExprId, ns: &[String], pp: u8, d: usize) -> String {
     use ExprNode as E;
     use UnaryOp as U;
@@ -446,7 +458,7 @@ fn expr_s(a: &ExprArena, id: ExprId, ns: &[String], pp: u8, d: usize) -> String 
                 _ => format!("TRY({}, {})", e(b, 0), e(fb, 0)),
             }
         }
-        E::Call(bi, s, n) => format!("{bi:?}({})", jmap(a.args(s, n), |&x| e(x, 0))),
+        E::Call(bi, s, n) => format!("{}({})", bi.debug_name(), jmap(a.args(s, n), |&x| e(x, 0))),
         E::PathGet(b, s, n) => format!(
             "{}.{}",
             e(b, 7),
@@ -604,7 +616,7 @@ fn join_on(p: &PlanArena, l: PlanId, r: PlanId, sp: &JoinSpec) -> String {
             col(rn, a.right_col)
         );
         if let Some(t) = a.tolerance {
-            let _ = write!(s, " tol={t:?}");
+            let _ = write!(s, " tol={}", asof_tol_s(t));
         }
     }
     if let Some(r) = sp.range {

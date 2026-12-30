@@ -243,7 +243,18 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
                 let ends = after_num & !num & !(u64::from(q == p));
                 let seps = open | comma;
                 if let Some((r2, act)) = sink.emit_number_block_unchecked(
-                    regs, base, q, start, has_dot, ends, dot, seps, open, close, opens,
+                    crate::model::InternalToken(()),
+                    regs,
+                    base,
+                    q,
+                    start,
+                    has_dot,
+                    ends,
+                    dot,
+                    seps,
+                    open,
+                    close,
+                    opens,
                 ) {
                     regs = r2;
                     if act == SinkAction::Abort {

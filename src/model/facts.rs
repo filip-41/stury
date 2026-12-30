@@ -147,6 +147,7 @@ impl fmt::Display for FactMask {
 }
 
 /// Byte span pointing into either the document's source bytes or [`TreeFacts::arena`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FactSpan {
     /// Starting byte offset.
@@ -198,6 +199,7 @@ impl FactSpan {
 }
 
 /// Interned XML namespace prefix identifier.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct PrefixId(pub u32);
@@ -212,6 +214,7 @@ impl PrefixId {
 }
 
 /// Interned XML namespace URI identifier.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
 pub struct NamespaceId(pub u32);
@@ -239,6 +242,7 @@ pub(crate) const HTML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/1999/xhtml";
 pub(crate) const XML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/XML/1998/namespace";
 
 /// Single prefix-to-URI namespace declaration inside an [`NsScope`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NsBinding {
     /// Declared prefix (`PrefixId::DEFAULT` for `xmlns="..."`).
@@ -248,6 +252,7 @@ pub struct NsBinding {
 }
 
 /// Preorder XML namespace scope covering tape nodes `[node, end)`.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NsScope {
     /// Preorder tape index of the declaring element.

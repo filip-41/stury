@@ -1,5 +1,9 @@
-//! Embedded ACID/MVCC directory database (`.dbsty/` v1.0) built over [`crate::host::StoreVfs`]
-//! and `.sty` columnar segments.
+//! **Experimental:** Embedded ACID/MVCC directory database (`.dbsty/` v1.0) built over
+//! [`crate::host::StoreVfs`] and `.sty` columnar segments.
+//!
+//! > **Stability note:** Both the `.dbsty/` on-disk wire format and the `ops::store` Rust API are
+//! > **experimental** and exempt from the initial `1.0.0` SemVer / wire-format freeze (see
+//! > `STABILITY.md`).
 //!
 //! All modules enforce `#![forbid(unsafe_code)]`, `#![no_std] + alloc`, zero ambient OS I/O or
 //! mutable globals, checked arithmetic, and `wasm32`-safe fallible allocations.
@@ -45,6 +49,7 @@ pub(crate) type PageId = u64;
 
 /// Commit durability policy controlling whether foreground commits flush the WAL before returning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Durability {
     /// Sync VLog and WAL data to durable storage before acknowledging a commit.
     Immediate,
@@ -54,6 +59,7 @@ pub enum Durability {
 
 /// Lifecycle and health state of an open database engine instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EngineState {
     /// Open and accepting read and write transactions.
     #[default]
@@ -79,6 +85,7 @@ pub struct ColumnSpec {
 
 /// Kind of secondary index maintained over a table's columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum IndexKind {
     /// Unique B+Tree secondary index (SQL NULL-distinct).
@@ -112,6 +119,7 @@ impl IndexKind {
 }
 
 /// Validates and converts floating-point BM25F column weights into fixed-point `x16` `u16` values.
+#[doc(hidden)]
 pub fn quantize_index_weights(
     kind: IndexKind,
     col_count: usize,
@@ -353,6 +361,7 @@ const fn ts_unit_ns(unit: TimeUnit) -> i128 {
 }
 
 /// Losslessly rescales a signed 128-bit decimal value into `(prec, dst_scale)`.
+#[doc(hidden)]
 #[must_use]
 pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Option<ScalarValue> {
     if prec == 0 || prec > 38 {
@@ -380,6 +389,7 @@ pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Opt
 }
 
 /// Coerces an arbitrary [`ScalarValue`] to match `col`'s logical type and nullability.
+#[doc(hidden)]
 pub fn coerce_scalar_to_col(
     val: ScalarValue,
     col: &ColumnSpec,
@@ -478,6 +488,7 @@ pub fn coerce_scalar_to_col(
 }
 
 /// Decodes a single scalar or list value into coerced key column values for a PK or index.
+#[doc(hidden)]
 pub fn decode_key_scalar(
     def: &TableDef,
     col_idxs: &[usize],

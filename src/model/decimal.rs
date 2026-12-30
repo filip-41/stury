@@ -15,7 +15,7 @@ pub const POW10_I128: [i128; 39] = {
 };
 
 /// Exact IEEE-754 `f64` powers of 10 from `10^0` through `10^22` (`5^22 < 2^53 < 5^23`).
-const POW10_F64_EXACT: [f64; 23] = [
+pub(crate) static POW10_F64_EXACT: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];

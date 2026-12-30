@@ -669,7 +669,7 @@ where
         if chunks.is_empty() {
             return Err(ParseError::new(covered_end, ParseErrorKind::Cancelled));
         }
-        chunks.sort_unstable_by_key(|c| c.chunk_seq);
+        crate::model::sort_by_cold(&mut chunks, &mut |a, b| a.chunk_seq.cmp(&b.chunk_seq));
         for chunk in chunks {
             if let Some(res) = apply(chunk, &mut stats, &mut covered_end) {
                 return res;

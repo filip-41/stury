@@ -310,6 +310,14 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--schema-draft requires 'check --schema' or 'schema'";
         o.proto_message.is_some() && o.proto_file.is_none()
             => "--proto-message requires --proto <FILE>";
+        o.md_view.is_some() && !matches!(o.subcommand, Subcommand::Query | Subcommand::Fmt)
+            => "--md-view is only supported with query or 'fmt'";
+        o.md_view.is_some() && matches!(o.lang, QueryLang::XPath | QueryLang::Css)
+            => "--md-view cannot be combined with --xpath or --css";
+        o.md_view.is_some_and(|v| v != stury::formats::markdown::MarkdownView::Tables)
+            && (o.sheet.is_some() || o.all_sheets)
+            && o.with_tables.is_empty()
+            => "--sheet/--all-sheets with --md-view requires '--md-view tables'";
     }
 
     if let Some(every_ns) = o.every_ns {
@@ -321,10 +329,14 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 => "--every cannot mix stdin ('-') with named files";
         }
         if let Some(window_ns) = o.window_ns {
+            #[cfg(not(target_family = "wasm"))]
+            let max_panes = crate::cli::follow_window::MAX_PANES as u64;
+            #[cfg(target_family = "wasm")]
+            let max_panes = 360u64;
             deny! {
                 window_ns < every_ns => "--window must be >= --every";
                 !window_ns.is_multiple_of(every_ns) => "--window must be an integer multiple of --every";
-                (window_ns / every_ns) > crate::cli::follow_window::MAX_PANES as u64
+                (window_ns / every_ns) > max_panes
                     => "--window/--every pane count exceeds maximum (360)";
             }
         }

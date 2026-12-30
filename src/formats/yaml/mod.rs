@@ -4,14 +4,17 @@
 #![forbid(unsafe_code)]
 
 /// Lossless YAML 1.2 CST parser, scalar codec, tape/facts projector, and edit driver.
+#[doc(hidden)]
 pub mod cst;
 /// Streaming YAML 1.2 document and columnar batch writers.
+#[doc(hidden)]
 pub mod write;
 
 use crate::model::diag::EditError;
 
 /// YAML tag-resolution schema dialect for reader/writer configuration (`--yaml-schema`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum YamlSchema {
     /// YAML 1.2 Core Schema (default).

@@ -7,6 +7,7 @@
 #[doc(hidden)]
 pub mod dates;
 /// Excel/ODS formula parser, evaluator, dependency DAG, cycle detector, and recalculator.
+#[doc(hidden)]
 pub mod formula;
 mod ods;
 /// Surgical OOXML/ODS writeback and fresh `.xlsx`/`.ods` workbook writers.
@@ -18,7 +19,7 @@ mod xlsx;
 pub mod zip {
     use alloc::vec::Vec;
 
-    pub use crate::io::zip::{METHOD_DEFLATE, METHOD_STORE, ZipEntry, crc32_ieee};
+    pub use crate::io::zip::{METHOD_STORE, ZipEntry, crc32_ieee};
 
     use super::{SheetError, SheetLimits};
 
@@ -117,7 +118,7 @@ use formula::recalculate_workbook;
 use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
 
-pub use formula::{BinaryOp, CellRef, Expr, RecalcReport, UnaryOp, eval_expr, parse_formula};
+pub use formula::{BinaryOp, CellRef, Expr, UnaryOp, eval_expr, parse_formula};
 pub use write::{
     CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, SheetWriteOptions, XlsxWriteOptions,
     patch_ods, patch_workbook, patch_xlsx, write_ods_batches, write_ods_batches_with_options,
@@ -148,8 +149,6 @@ const DEFAULT_MAX_DENSE_CELLS: usize = 16_777_216;
 pub enum SheetError {
     /// Underlying [`crate::host::IoError`].
     Io(IoError),
-    /// Underlying [`crate::io::compress::CompressError`].
-    Compress(CompressError),
     /// Underlying [`crate::model::ParseError`] while projecting to [`TreeTape`].
     Parse(ParseError),
     /// Malformed, truncated, checksum-failing, or unsafe ZIP / ZIP64 archive.
@@ -176,7 +175,6 @@ impl fmt::Display for SheetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "spreadsheet I/O error: {e}"),
-            Self::Compress(e) => write!(f, "spreadsheet compression error: {e}"),
             Self::Parse(e) => write!(f, "spreadsheet tape build error: {e}"),
             Self::InvalidZip(m) => write!(f, "invalid spreadsheet ZIP archive: {m}"),
             Self::InvalidXml(m) => write!(f, "invalid spreadsheet XML: {m}"),
@@ -195,7 +193,6 @@ impl core::error::Error for SheetError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::Compress(e) => Some(e),
             Self::Parse(e) => Some(e),
             _ => None,
         }
@@ -216,8 +213,9 @@ impl From<CompressError> for SheetError {
     #[inline]
     fn from(err: CompressError) -> Self {
         match err {
+            CompressError::Corrupt(m) => Self::InvalidZip(m),
+            CompressError::Unsupported(m) => Self::Unsupported(m),
             CompressError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Compress(other),
         }
     }
 }
@@ -796,7 +794,6 @@ pub fn letters_to_col(letters: &str) -> Option<u32> {
 }
 
 /// Parses an Excel A1 reference (`"A1"`, `"$B$12"`, `"XFD1048576"`) into a [`CellCoord`].
-#[doc(hidden)]
 #[must_use]
 pub fn parse_a1(s: &str) -> Option<CellCoord> {
     formula::parse_cell_ref_token(s, None).map(|c| CellCoord::new(c.row, c.col))

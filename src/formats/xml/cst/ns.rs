@@ -53,7 +53,7 @@ pub(crate) fn finalize_xml_tape<'a>(
     use crate::model::DemandSink as _;
     sink.finish_regs(regs);
     if !pending_scopes.is_empty() {
-        pending_scopes.sort_by_key(|(node, _, _)| *node);
+        crate::model::sort_by_cold(&mut pending_scopes, &mut |a, b| a.0.cmp(&b.0));
         for (node, end, bindings) in pending_scopes {
             facts.push_namespace_scope(
                 node,

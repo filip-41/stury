@@ -45,15 +45,22 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 #[cfg(feature = "__columnar")]
-pub use backing::*;
+#[doc(hidden)]
+pub use backing::TrackedBuf;
 #[cfg(feature = "__columnar")]
-pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch, concat_batches};
+pub use backing::{BufferBacking, BufferBackingList};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use batch::{BatchSeq, OutlierRows};
+#[cfg(feature = "__columnar")]
+pub use batch::{OwnedBatch, VectorBatch, concat_batches};
 #[cfg(feature = "__columnar")]
 pub use bitmap::ValidityBitmap;
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use decoded::{DecodedSlice, EncodingMap, PhysData};
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use dynamic_filter::{
     DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SelectivityGate,
     apply_dynamic_filters_to_batch,
@@ -65,10 +72,10 @@ pub(crate) use dynamic_filter::{
     TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64, prefetch_read,
 };
 #[allow(unused_imports)]
-pub(crate) use hash::{DEFAULT_HASH_SEED, mersenne_residue_u64};
+pub(crate) use hash::{DEFAULT_HASH_SEED, cmp_i64_f64, mersenne_residue_u64};
 #[doc(hidden)]
 pub use hash::{
-    MERSENNE_P, cmp_i64_f64, cmp_u64_f64, mersenne_residue_decimal128, mersenne_residue_f64,
+    MERSENNE_P, cmp_u64_f64, mersenne_residue_decimal128, mersenne_residue_f64,
     mersenne_residue_i64,
 };
 #[cfg(feature = "__columnar")]
@@ -78,31 +85,43 @@ pub use hash::{hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash
 #[allow(unused_imports)]
 pub(crate) use morsel::impl_format_morsel_source;
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
 #[cfg(feature = "__columnar")]
+pub use predicate::CmpOp;
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use predicate::{
-    CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, PruningStats,
-    ScanPredicate, TableStats, apply_scan_predicates, eval_column_predicate,
+    ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, PruningStats,
+    ScanPredicate, TableStats, eval_column_predicate,
 };
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use predicate::{
-    cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match, eval_stats_op_may_match,
+    apply_scan_predicates, cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match,
+    eval_stats_op_may_match,
 };
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use project_sink::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
 };
 #[cfg(feature = "__columnar")]
-pub use scalar::*;
+pub use scalar::{LogicalType, ScalarValue, TimeUnit, TimezoneTable};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use scalar::{coerce_scalar_to_type, widen_logical_type};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use scalar::{frame_variant_into, timestamp_to_nanos};
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use string_view::BufIdxRemap;
+#[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use string_view::MAX_BUFFER_CHUNK_BYTES;
 #[cfg(feature = "__columnar")]
-pub use string_view::{BufIdxRemap, StringView};
+pub use string_view::StringView;
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub use variant::encode_variant_metadata;
@@ -110,11 +129,13 @@ pub use variant::encode_variant_metadata;
 #[allow(unused_imports)]
 pub(crate) use variant::*;
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use variant::{
-    NumericDriftMode, VARIANT_EMPTY_METADATA, VariantArrayRef, VariantColumn, VariantMeta,
-    VariantMetadataBuilder, VariantObjectRef, VariantRef, VariantSubtreeEncoder, merge_and_promote,
-    variant_enc,
+    NumericDriftMode, VARIANT_EMPTY_METADATA, VariantArrayRef, VariantMetadataBuilder,
+    VariantObjectRef, VariantRef, VariantSubtreeEncoder, merge_and_promote, variant_enc,
 };
+#[cfg(feature = "__columnar")]
+pub use variant::{VariantColumn, VariantMeta};
 #[cfg(feature = "__columnar")]
 pub use vector::{ColumnData, ColumnVector, DictKeys};
 
@@ -125,6 +146,7 @@ pub const BATCH_SIZE: usize = 2048;
 ///
 /// Defined in `crate::model::columnar` so higher modules (such as `crate::engine::BudgetPool`) can
 /// attach memory reservations to owned buffers without creating an upward module dependency.
+#[doc(hidden)]
 pub trait BudgetAccount: Send + Sync {
     /// Atomically reserves `bytes`, returning `true` on success or `false` if the budget would be
     /// exceeded.
@@ -135,6 +157,7 @@ pub trait BudgetAccount: Send + Sync {
 }
 
 /// RAII reservation guard charging temporary decode/scan buffers to an optional [`BudgetAccount`].
+#[doc(hidden)]
 pub struct BudgetLease {
     acct: Option<Arc<dyn BudgetAccount>>,
     bytes: usize,
@@ -250,6 +273,7 @@ impl Drop for BudgetLease {
 /// Python PyCapsule streams) reconcile upstream batch schema drift against a fixed output schema.
 #[cfg(feature = "__columnar")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StreamSchemaPolicy {
     /// Pin the output schema from the query plan / source metadata upfront and coerce compatible
     /// later batches to match it (failing on incompatible drift).

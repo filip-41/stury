@@ -141,6 +141,7 @@ pub(super) fn default_json_parse_hook() -> Option<&'static dyn JsonParseHook> {
 #[cfg(feature = "fmt-json")]
 impl QueryEngine {
     /// Returns the built-in strict RFC 8259 [`JsonParseHook`] backed by `formats::json`.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn json_parse_hook() -> &'static dyn JsonParseHook {
@@ -148,11 +149,13 @@ impl QueryEngine {
     }
 
     /// Parses one strict RFC 8259 JSON value into `store` (zero-copy when borrowing `chunk_src`).
+    #[doc(hidden)]
     pub fn parse_json_strict_to_handle(src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
         parse_json_persistent_to_handle(src, store)
     }
 
     /// Parses one strict RFC 8259 JSON line into `store`'s reusable warm single-line tape buffer.
+    #[doc(hidden)]
     pub fn parse_json_line_into_tape(src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
         let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
         let opts = strict_json_opts();

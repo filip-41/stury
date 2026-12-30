@@ -19,7 +19,15 @@ use crate::host::CancelToken;
 #[cfg(target_arch = "aarch64")]
 use crate::kern::json::Arm64Neon;
 use crate::kern::json::JsonKernel;
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri))))]
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )
+)))]
 use crate::kern::json::Portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::kern::json::WasmSimd128;
@@ -273,7 +281,15 @@ macro_rules! impl_parser_tier {
     };
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri))))]
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )
+)))]
 impl_parser_tier!(PortableTier, Portable);
 
 #[cfg(target_arch = "aarch64")]
@@ -312,11 +328,20 @@ macro_rules! dispatch_parser_tier {
             // SAFETY: `target_feature = "neon"` is enabled at compile time on this aarch64 build.
             unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) }
         }
-        #[cfg(not(all(
-            target_arch = "aarch64",
-            target_feature = "neon",
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
             not(test),
             not(miri)
+        ))]
+        {
+            let _ = $tier;
+            // SAFETY: `target_feature = "simd128"` is enabled at compile time on this wasm32 build.
+            unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+            all(target_arch = "wasm32", target_feature = "simd128", not(test), not(miri))
         )))]
         {
             let tier = $tier.clamp_supported();
@@ -368,11 +393,20 @@ macro_rules! dispatch_parser_tier_cold {
             // SAFETY: `target_feature = "neon"` is enabled at compile time on this aarch64 build.
             unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) }
         }
-        #[cfg(not(all(
-            target_arch = "aarch64",
-            target_feature = "neon",
+        #[cfg(all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
             not(test),
             not(miri)
+        ))]
+        {
+            let _ = $tier;
+            // SAFETY: `target_feature = "simd128"` is enabled at compile time on this wasm32 build.
+            unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+            all(target_arch = "wasm32", target_feature = "simd128", not(test), not(miri))
         )))]
         {
             let tier = $tier.clamp_supported();

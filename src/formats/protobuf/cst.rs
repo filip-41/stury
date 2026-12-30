@@ -66,14 +66,24 @@ pub fn parse_textproto_cst_with_options(
     src: SourceBuf,
     opts: ProtobufOptions,
 ) -> Result<CstTree, EE> {
+    parse_textproto_cst_with_options_offset(src, opts).map_err(|(e, _)| e)
+}
+
+/// Parses a `.textproto` source buffer into a lossless [`CstTree`] under `opts`, returning the
+/// failing byte offset on error.
+pub fn parse_textproto_cst_with_options_offset(
+    src: SourceBuf,
+    opts: ProtobufOptions,
+) -> Result<CstTree, (EE, usize)> {
     let max_depth = if opts.max_depth == 0 {
         DEFAULT_MAX_DEPTH
     } else {
         opts.max_depth
     };
     let mut b = CstBuilder::new(FormatId::Textproto, src);
-    b.start_node(SK::ROOT, 0, 0)?;
-    b.start_node(SK::OBJECT, 0, 0)?;
+    b.start_node(SK::ROOT, 0, 0).map_err(|e| (EE::from(e), 0))?;
+    b.start_node(SK::OBJECT, 0, 0)
+        .map_err(|e| (EE::from(e), 0))?;
     {
         let mut p = CstParser {
             pos: 0,
@@ -82,11 +92,14 @@ pub fn parse_textproto_cst_with_options(
             nodes: 0,
             b: &mut b,
         };
-        p.parse_members(None, 0)?;
+        if let Err(e) = p.parse_members(None, 0) {
+            return Err((e, p.pos));
+        }
     }
-    b.finish_node()?;
-    b.finish_node()?;
-    Ok(b.finish()?)
+    let end = b.source_bytes().len();
+    b.finish_node().map_err(|e| (EE::from(e), end))?;
+    b.finish_node().map_err(|e| (EE::from(e), end))?;
+    b.finish().map_err(|e| (EE::from(e), end))
 }
 
 /// Projects a [`CstTree`] into a [`TreeTape`], optional [`TreeFacts`], and 1:1 [`TapeProvenance`].

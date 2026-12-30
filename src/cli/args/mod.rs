@@ -2,12 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(target_family = "wasm", allow(unused_imports))]
 mod flags_def;
 mod help;
 mod parse;
 mod validate;
 
-pub(crate) use flags_def::{KNOWN_FLAG_NAMES as KNOWN_FLAGS, for_each_cli_flag};
+pub(crate) use flags_def::KNOWN_FLAG_NAMES as KNOWN_FLAGS;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use flags_def::for_each_cli_flag;
 
 use std::fmt::Display;
 
@@ -19,14 +22,52 @@ use stury::model::write::BinaryFormat;
 use stury::ops::diff::MergeFavor;
 use stury::ops::schema::SchemaDialect;
 
-use super::completions::Shell;
 use super::diag::CliError;
 
-pub(crate) use help::{HELP_TEXT, HELP_TOPICS, HelpTopic, parse_help_topic, subcommand_help};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use help::{HELP_FORMATS, HELP_LANGUAGES, HELP_TOPICS, parse_help_topic};
+pub(crate) use help::{HELP_TEXT, HelpTopic, subcommand_help};
 #[cfg(test)]
 pub(crate) use parse::parse_args_from;
 pub(crate) use parse::parse_args_raw;
 pub(crate) use validate::validate_option_matrix;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    Pwsh,
+    Elvish,
+}
+
+pub(crate) const SHELL_NAMES: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
+
+impl Shell {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "bash" => Some(Self::Bash),
+            "zsh" => Some(Self::Zsh),
+            "fish" => Some(Self::Fish),
+            "powershell" | "pwsh" | "ps" => Some(Self::Pwsh),
+            "elvish" => Some(Self::Elvish),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn validate_shell_or_err(s: &str) -> Result<Shell, CliError> {
+    if let Some(sh) = Shell::parse(s) {
+        return Ok(sh);
+    }
+    let hint = stury::lang::did_you_mean(&s.to_ascii_lowercase(), SHELL_NAMES.iter().copied())
+        .map(|c| format!(" (did you mean '{c}'?)"))
+        .unwrap_or_default();
+    Err(CliError::usage(format!(
+        "stury: unknown shell '{s}'{hint} (expected: {})",
+        SHELL_NAMES.join(", ")
+    )))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SchemaSubcmd {
@@ -505,6 +546,7 @@ pub(crate) struct CliOptions {
     pub(crate) xml_with_attrs: bool,
     pub(crate) yaml_schema: Option<YamlSchema>,
     pub(crate) out_yaml_schema: Option<YamlSchema>,
+    pub(crate) md_view: Option<stury::formats::markdown::MarkdownView>,
     pub(crate) proto_file: Option<String>,
     pub(crate) proto_message: Option<String>,
     pub(crate) all_sheets: bool,

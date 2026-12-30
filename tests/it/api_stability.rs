@@ -1,11 +1,25 @@
 //! Verifies the public stability contract documented in `STABILITY.md`:
-//! `'static + Send + Sync` handle bounds and smoke calls across crate-root facade entry points.
+//! `'static + Send + Sync` handle bounds, `#[non_exhaustive]` guarantees, cleaned-up public API
+//! contracts, and smoke calls across crate-root facade entry points.
 
-use stury::model::cst::CstTree;
-use stury::ops::store::{DbEngine, OptimisticTx, ReadTx, WriteTx};
+use std::sync::Arc;
+
+use stury::formats::arrow::ArrowError;
+use stury::formats::avro::AvroError;
+use stury::formats::logfmt::LogfmtMode;
+use stury::formats::protobuf::parse_proto;
+use stury::formats::sheet::SheetError;
+use stury::formats::sty::StyError;
+use stury::formats::yaml::YamlSchema;
+use stury::model::cst::{CstLimitError, CstTree};
+use stury::model::write::BinaryFormat;
+use stury::ops::store::{
+    DbEngine, Durability, EngineState, IndexKind, OptimisticTx, ReadTx, WriteTx,
+};
 use stury::{
-    EditSession, Error, ErrorKind, FormatId, MergeResult, QueryEngine, ReadOptions, SchemaDoc,
-    WriteOptions, convert, diff, edit, format, merge, patch, sniff, validate,
+    EditError, EditSession, Error, ErrorKind, FactsPolicy, FormatId, MergeResult, OutlineReport,
+    PathStyle, ProtoReadOptions, QueryEngine, ReadOptions, SchemaDialect, SchemaDoc, WriteOptions,
+    convert, diff, edit, format, merge, parse_a1, patch, sniff, validate,
 };
 
 fn assert_handle_bounds<T: 'static + Send + Sync>() {}
@@ -24,7 +38,15 @@ fn public_handles_are_static_send_sync() {
     assert_handle_bounds::<ErrorKind>();
     assert_handle_bounds::<FormatId>();
     assert_handle_bounds::<ReadOptions>();
+    assert_handle_bounds::<ProtoReadOptions>();
     assert_handle_bounds::<WriteOptions>();
+    assert_handle_bounds::<OutlineReport>();
+    assert_handle_bounds::<CstLimitError>();
+    assert_handle_bounds::<EditError>();
+    assert_handle_bounds::<ArrowError>();
+    assert_handle_bounds::<AvroError>();
+    assert_handle_bounds::<SheetError>();
+    assert_handle_bounds::<StyError>();
 }
 
 #[test]
@@ -33,16 +55,10 @@ fn crate_root_facade_contract_smoke() {
     assert_eq!(sniff(input).format, Some(FormatId::Json));
     validate(input, FormatId::Json).expect("validate");
 
-    let formatted = format(
-        input,
-        FormatId::Json,
-        &WriteOptions {
-            compact: true,
-            sort_keys: true,
-            ..Default::default()
-        },
-    )
-    .expect("format");
+    let mut wo = WriteOptions::default();
+    wo.compact = true;
+    wo.sort_keys = true;
+    let formatted = format(input, FormatId::Json, &wo).expect("format");
     assert_eq!(formatted, b"{\"a\":1,\"b\":2}\n");
 
     let converted = convert(
@@ -85,6 +101,147 @@ fn crate_root_facade_contract_smoke() {
     )
     .expect("merge");
     assert!(matches!(merged, MergeResult::Clean(_)));
+
+    let coord = parse_a1("B12").expect("parse_a1");
+    assert_eq!((coord.row, coord.col), (11, 1));
+}
+
+#[test]
+fn non_exhaustive_and_proto_read_options_contract() {
+    // Verify `#[non_exhaustive]` on public enums by matching every known variant plus a wildcard
+    // under `#[deny(unreachable_patterns)]`: if any enum lost `#[non_exhaustive]`, the wildcard
+    // would fail compilation as unreachable.
+    #[deny(unreachable_patterns)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_non_exhaustive(
+        cl: CstLimitError,
+        ee: EditError,
+        fp: FactsPolicy,
+        bf: BinaryFormat,
+        ps: PathStyle,
+        sd: SchemaDialect,
+        lm: LogfmtMode,
+        ys: YamlSchema,
+        du: Durability,
+        es: EngineState,
+        ik: IndexKind,
+    ) {
+        match cl {
+            CstLimitError::SourceTooLarge
+            | CstLimitError::TokenTooLarge
+            | CstLimitError::SyntheticArenaTooLarge
+            | CstLimitError::NodeLimitExceeded
+            | CstLimitError::TokenLimitExceeded
+            | CstLimitError::ChildLimitExceeded
+            | CstLimitError::TriviaLimitExceeded
+            | CstLimitError::InvalidUtf16
+            | CstLimitError::InvalidUtf8
+            | CstLimitError::DepthExceeded
+            | CstLimitError::UnbalancedTree => {}
+            _ => {}
+        }
+        match ee {
+            EditError::UnspellableValue
+            | EditError::BadName
+            | EditError::BadXmlComment
+            | EditError::EmptyMarkupArray
+            | EditError::RootShape
+            | EditError::AliasUnshare
+            | EditError::LayoutConflict
+            | EditError::FormulaProtected
+            | EditError::NotFound
+            | EditError::InvalidTarget
+            | EditError::Limit(_)
+            | EditError::SyntaxError
+            | EditError::InvalidResult => {}
+            _ => {}
+        }
+        match fp {
+            FactsPolicy::Drop | FactsPolicy::Refuse => {}
+            _ => {}
+        }
+        match bf {
+            BinaryFormat::Base64 | BinaryFormat::Hex => {}
+            _ => {}
+        }
+        match ps {
+            PathStyle::Jq | PathStyle::Sq | PathStyle::JsonPointer => {}
+            _ => {}
+        }
+        match sd {
+            SchemaDialect::JsonDraft04
+            | SchemaDialect::JsonDraft06
+            | SchemaDialect::JsonDraft07
+            | SchemaDialect::JsonDraft201909
+            | SchemaDialect::JsonDraft202012
+            | SchemaDialect::Xsd10
+            | SchemaDialect::SqlDdl
+            | SchemaDialect::StyMeta
+            | SchemaDialect::XmlDtd => {}
+            _ => {}
+        }
+        match lm {
+            LogfmtMode::Auto | LogfmtMode::Logfmt | LogfmtMode::Clf => {}
+            _ => {}
+        }
+        match ys {
+            YamlSchema::Core | YamlSchema::Json | YamlSchema::Failsafe | YamlSchema::Yaml11 => {}
+            _ => {}
+        }
+        match du {
+            Durability::Immediate | Durability::Buffered => {}
+            _ => {}
+        }
+        match es {
+            EngineState::Ready
+            | EngineState::ReadOnly
+            | EngineState::IoPoisoned
+            | EngineState::Closed => {}
+            _ => {}
+        }
+        match ik {
+            IndexKind::Unique | IndexKind::Secondary | IndexKind::Search => {}
+            _ => {}
+        }
+    }
+
+    check_non_exhaustive(
+        CstLimitError::DepthExceeded,
+        EditError::NotFound,
+        FactsPolicy::Drop,
+        BinaryFormat::Base64,
+        PathStyle::Jq,
+        SchemaDialect::JsonDraft202012,
+        LogfmtMode::Auto,
+        YamlSchema::Core,
+        Durability::Immediate,
+        EngineState::Ready,
+        IndexKind::Secondary,
+    );
+
+    // ProtoReadOptions attaches a pre-parsed ProtoSchema via public method without leaking
+    // hidden CachedProtoSchema.
+    let schema_src = "syntax = \"proto3\"; message Ping { string msg = 1; }";
+    let parsed = Arc::new(parse_proto(schema_src).expect("parse proto"));
+    let mut po = ProtoReadOptions::default();
+    po.schema = schema_src.to_string();
+    po.message = Some("Ping".to_string());
+    let po = po.with_parsed_schema(Arc::clone(&parsed));
+    assert!(po.parsed_schema().is_some());
+    assert_eq!(po.resolve_schema().expect("resolve"), parsed);
+
+    let mut ro = ReadOptions::default();
+    ro.max_depth = Some(64);
+    ro.proto = Some(Box::new(po));
+    assert_eq!(ro.max_depth, Some(64));
+
+    // Verify STABILITY.md reconciles §2 and §6 for experimental formats::sty and ops::store.
+    let stability = include_str!("../../STABILITY.md");
+    assert!(
+        stability.contains("Experimental surfaces (exempt from `1.0.0` freeze)"),
+        "STABILITY.md §2 must prominently mark experimental surfaces"
+    );
+    assert!(stability.contains("`formats::sty`") && stability.contains("`ops::store`"));
 }
 
 #[test]

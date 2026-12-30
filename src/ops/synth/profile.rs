@@ -61,6 +61,7 @@ pub struct SynthProfile {
     /// Whether raw category strings were intentionally included.
     pub includes_categories: bool,
     /// Per-path profiles in deterministic sorted order.
+    #[doc(hidden)]
     pub paths: Vec<PathProfile>,
 }
 

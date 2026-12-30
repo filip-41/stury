@@ -366,6 +366,7 @@ impl EditSession {
     /// scalar `Set` and/or key `Rename` operations, returning `Ok(Some(commit))` when applicable
     /// or `Ok(None)` when the caller should fall back to [`EditSession::parse_encoded`].
     #[cfg(feature = "fmt-json")]
+    #[doc(hidden)]
     pub fn try_fast_json_commit(
         raw: &[u8],
         ops: &[BatchEditOp<'_>],
@@ -379,6 +380,7 @@ impl EditSession {
     /// `Ok(Some(commit))` when applicable or `Ok(None)` when the caller should fall back to
     /// [`EditSession::parse_encoded`].
     #[cfg(feature = "fmt-config")]
+    #[doc(hidden)]
     pub fn try_fast_hcl_commit(
         raw: &[u8],
         ops: &[BatchEditOp<'_>],
@@ -416,6 +418,7 @@ impl EditSession {
     /// Attempts a lossless, zero-CST byte-span edit on HTML5 `raw` bytes for a batch of
     /// [`BatchEditOp`] mutations, preserving 100% of untouched bytes verbatim.
     #[cfg(feature = "fmt-html")]
+    #[doc(hidden)]
     pub fn try_fast_html_commit(
         raw: &[u8],
         ops: &[BatchEditOp<'_>],

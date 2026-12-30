@@ -116,7 +116,8 @@ pub(crate) fn decode_utf16_into(
 
 /// Decodes a UTF-16LE or UTF-16BE byte slice into a UTF-8 [`String`], strictly rejecting odd
 /// byte lengths and unpaired surrogates.
-pub fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, SqliteError> {
+#[cfg(test)]
+fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, SqliteError> {
     let mut out = String::new();
     decode_utf16_into(bytes, little_endian, &mut out)?;
     Ok(out)

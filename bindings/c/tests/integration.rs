@@ -3052,3 +3052,195 @@ fn arrow_release_in_place_is_idempotent() {
     stream.release_in_place();
     assert!(stream.release.is_none() && stream.private_data.is_null());
 }
+
+#[test]
+fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
+    use stury::FormatId;
+    use stury::formats::dispatch::ReadOptions;
+    use stury::host::{InlineExecutor, NeverCancel};
+    use stury_c::doc::OwnedTape;
+    use stury_c::edit::{stury_edit_commit, stury_edit_free, stury_fmt_range};
+    use stury_c::ops::table_source_from_bytes_with_options;
+
+    // 1. Markdown SQL via C ABI uses structured Markdown tabular views (Sections by default, Tables
+    //    when sheet is set) AND parses YAML/TOML/JSON frontmatter into JSON with option parity.
+    let md = b"---\nauthor: ada\nk: first\nk: second\n---\n\n# Intro\n\nHello world.\n\n| id | name |\n| --- | --- |\n| 1 | alice |\n| 2 | bob |\n";
+    let mut ro_sec = ReadOptions::default();
+    let sec_src = table_source_from_bytes_with_options(md, FormatId::Markdown, &ro_sec).unwrap();
+    let sec_cols: Vec<String> = sec_src
+        .table_schema()
+        .columns
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert!(
+        sec_cols.iter().any(|c| c == "heading"),
+        "expected Markdown Sections columns, got: {sec_cols:?}"
+    );
+    let fm_idx = sec_cols
+        .iter()
+        .position(|c| c == "frontmatter")
+        .expect("expected frontmatter column");
+    let sec_bs = sec_src
+        .scan(None, &[], &InlineExecutor, &NeverCancel)
+        .unwrap();
+    assert_eq!(
+        sec_bs[0].columns[fm_idx].slice_row_typed_scalar(0),
+        stury::ScalarValue::Utf8(String::from(r#"{"author":"ada","k":"second"}"#))
+    );
+    // Forwarding `duplicates = Some(1)` (First) into YAML frontmatter parsing matches dispatch/CLI.
+    let mut ro_fm_first = ReadOptions::default();
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        ro_fm_first.duplicates = Some(1);
+    }
+    let fm_first_src =
+        table_source_from_bytes_with_options(md, FormatId::Markdown, &ro_fm_first).unwrap();
+    let fm_first_bs = fm_first_src
+        .scan(None, &[], &InlineExecutor, &NeverCancel)
+        .unwrap();
+    assert_eq!(
+        fm_first_bs[0].columns[fm_idx].slice_row_typed_scalar(0),
+        stury::ScalarValue::Utf8(String::from(r#"{"author":"ada","k":"first"}"#))
+    );
+    ro_sec.sheet = Some(String::from("0"));
+    let tbl_src = table_source_from_bytes_with_options(md, FormatId::Markdown, &ro_sec).unwrap();
+    let tbl_cols: Vec<String> = tbl_src
+        .table_schema()
+        .columns
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(tbl_cols, vec!["id", "name"]);
+
+    // 2. Logfmt table_source_from_bytes_with_options forwards duplicate-key policy (`First` vs `Last`)
+    //    and preserves structured SourceError codes (e.g. max_nodes -> STURY_ERR_LIMIT).
+    let logfmt = b"k=first k=second\n";
+    let mut ro_first = ReadOptions::default();
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        ro_first.duplicates = Some(1); // First
+    }
+    let lf_src = table_source_from_bytes_with_options(logfmt, FormatId::Logfmt, &ro_first).unwrap();
+    let lf_bs = lf_src
+        .scan(None, &[], &InlineExecutor, &NeverCancel)
+        .unwrap();
+    assert_eq!(
+        lf_bs[0].columns[0].slice_row_typed_scalar(0),
+        stury::ScalarValue::Utf8(String::from("first"))
+    );
+    let mut ro_lim = ReadOptions::default();
+    #[allow(clippy::field_reassign_with_default)]
+    {
+        ro_lim.max_nodes = Some(1);
+    }
+    let lf_lim_err = table_source_from_bytes_with_options(logfmt, FormatId::Logfmt, &ro_lim)
+        .err()
+        .expect("expected Logfmt max_nodes error");
+    assert_eq!(lf_lim_err.code, stury_c::error::STURY_ERR_LIMIT);
+
+    // 3. OwnedTape::parse decodes SQLite natively without JSON conversion roundtrip, and preserves
+    //    non-syntax SourceError codes (e.g. unsupported format version -> STURY_ERR_UNSUPPORTED).
+    let mut unsupported_db = vec![0u8; 512];
+    unsupported_db[..16].copy_from_slice(b"SQLite format 3\0");
+    unsupported_db[16..18].copy_from_slice(&512u16.to_be_bytes());
+    unsupported_db[18] = 3; // unsupported write version
+    unsupported_db[19] = 1;
+    let sqlite_unsup = OwnedTape::parse(&unsupported_db, FormatId::Sqlite)
+        .err()
+        .expect("expected unsupported SQLite version error");
+    assert_eq!(sqlite_unsup.code, stury_c::error::STURY_ERR_UNSUPPORTED);
+    let sqlite_tbl_unsup = table_source_from_bytes_with_options(
+        &unsupported_db,
+        FormatId::Sqlite,
+        &ReadOptions::default(),
+    )
+    .err()
+    .expect("expected unsupported SQLite table error");
+    assert_eq!(sqlite_tbl_unsup.code, stury_c::error::STURY_ERR_UNSUPPORTED);
+    let mut db = vec![0u8; 1024];
+    db[..16].copy_from_slice(b"SQLite format 3\0");
+    db[16..18].copy_from_slice(&512u16.to_be_bytes());
+    db[18] = 1;
+    db[19] = 1;
+    db[21] = 64;
+    db[22] = 32;
+    db[23] = 32;
+    db[28..32].copy_from_slice(&2u32.to_be_bytes());
+    db[44..48].copy_from_slice(&4u32.to_be_bytes());
+    db[56..60].copy_from_slice(&1u32.to_be_bytes());
+    let ddl = b"CREATE TABLE t (a INT, b TEXT)";
+    let mut rec1 = vec![6, 23, 15, 15, 1, (ddl.len() * 2 + 13) as u8];
+    rec1.extend_from_slice(b"tablett");
+    rec1.push(2);
+    rec1.extend_from_slice(ddl);
+    let cell1_off = 512 - (2 + rec1.len());
+    db[100] = 0x0D;
+    db[103..105].copy_from_slice(&1u16.to_be_bytes());
+    db[105..107].copy_from_slice(&(cell1_off as u16).to_be_bytes());
+    db[108..110].copy_from_slice(&(cell1_off as u16).to_be_bytes());
+    db[cell1_off] = rec1.len() as u8;
+    db[cell1_off + 1] = 1;
+    db[cell1_off + 2..cell1_off + 2 + rec1.len()].copy_from_slice(&rec1);
+    let rec2 = [3u8, 9, 17, b'o', b'k'];
+    let cell2_off = 512 - (2 + rec2.len());
+    db[512] = 0x0D;
+    db[515..517].copy_from_slice(&1u16.to_be_bytes());
+    db[517..519].copy_from_slice(&(cell2_off as u16).to_be_bytes());
+    db[520..522].copy_from_slice(&(cell2_off as u16).to_be_bytes());
+    db[512 + cell2_off] = rec2.len() as u8;
+    db[512 + cell2_off + 1] = 1;
+    db[512 + cell2_off + 2..512 + cell2_off + 2 + rec2.len()].copy_from_slice(&rec2);
+    let sql_tape = OwnedTape::parse(&db, FormatId::Sqlite).unwrap();
+    let root_sv = sql_tape.tape().to_scalar(0);
+    assert!(
+        matches!(root_sv, stury::ScalarValue::Struct(ref fs) if fs.iter().any(|(k, _)| k.as_ref() == "t")),
+        "expected SQLite table 't' in native tape, got: {root_sv:?}"
+    );
+
+    // 4. C ABI lossless HTML edit + range formatting succeed cleanly.
+    let html = b"<div><p id=\"a\">old</p></div>";
+    // SAFETY: All pointers reference valid stack slices and out-params.
+    unsafe {
+        let mut ed = std::ptr::null_mut();
+        assert_eq!(
+            stury_edit_open(html.as_ptr(), html.len(), STURY_FORMAT_HTML, &mut ed),
+            STURY_OK
+        );
+        let ptr = c"/div/p";
+        let val = b"\"new\"";
+        assert_eq!(
+            stury_edit_set(ed, ptr.as_ptr(), 6, val.as_ptr(), val.len()),
+            STURY_OK
+        );
+        let attr_ptr = c"/div/p/@id";
+        let attr_val = b"\"b\"";
+        assert_eq!(
+            stury_edit_set(ed, attr_ptr.as_ptr(), 10, attr_val.as_ptr(), attr_val.len()),
+            STURY_OK
+        );
+        let mut committed = SturyBytes::empty();
+        assert_eq!(
+            stury_edit_commit(ed, STURY_FORMAT_UNKNOWN, 0, &mut committed),
+            STURY_OK
+        );
+        stury_edit_free(ed);
+        let out_str = String::from_utf8(take_bytes(committed)).unwrap();
+        assert_eq!(out_str, "<div><p id=\"b\">new</p></div>");
+
+        let mut rf = SturyBytes::empty();
+        assert_eq!(
+            stury_fmt_range(
+                html.as_ptr(),
+                html.len(),
+                STURY_FORMAT_HTML,
+                5,
+                22,
+                0,
+                &mut rf
+            ),
+            STURY_OK
+        );
+        let _ = take_bytes(rf);
+    }
+}

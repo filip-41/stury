@@ -35,9 +35,9 @@ use super::diag::{CliError as E, EXIT_OK, EXIT_RUNTIME, auto_detect_hint, line_c
 use super::input::{
     DocCtx, Item, OptExit, ReadLineOutcome, Res, batch_row_struct, check_tape_node_cap,
     drive_inputs, emit_analyze, existing_file_filter_hint, finish_out, for_each_doc,
-    for_each_rs_stream, input_files, into_br, is_table, jline_err, jopts, load_table, make_engine,
-    map_source_err, map_write_err, read_bounded_line, read_opts_from_cli, resolve_bindings,
-    resolve_filter, scan_table_to_scalar_rows, table_source_from_input,
+    for_each_rs_stream, input_files, into_br, is_table_for, jline_err, jopts, load_table,
+    make_engine, map_source_err, map_write_err, read_bounded_line, read_opts_from_cli,
+    resolve_bindings, resolve_filter, scan_table_to_scalar_rows, table_source_from_input,
 };
 use super::io::{
     ByteReadToStd, FsModuleLoader, InputSource, LazyExecutor, detect_format_from_path,
@@ -1237,7 +1237,7 @@ impl<'a> CliLazyInputStream<'a> {
                 })?;
                 LazyFileState::buffered(items, name, fidx)
             }
-            f if is_table(f) => {
+            f if is_table_for(f, &eff) => {
                 let tbl = table_source_from_input(src, f, &eff, self.qg.as_mut())?;
                 let col_names: Vec<String> = tbl
                     .table_schema()
@@ -2024,7 +2024,7 @@ fn jq_hybrid_eligibility(
         _ if h.prefix.iterates_root => Err("iterates-root"),
         _ if o.files.len() > 1 => Err("multi-file"),
         _ if out_skip.is_some() => Err(out_skip.unwrap()),
-        _ if fmt.is_some_and(is_table) => Ok(true),
+        _ if fmt.is_some_and(|f| is_table_for(f, o)) => Ok(true),
         _ if o.files.is_empty() => Err("stdin-input"),
         _ if fmt.is_some_and(|f| f != F::Ndjson) => Err("non-tabular-format"),
         _ if o.max_depth.is_some() || o.max_nodes.is_some() => Err("parse-limits"),

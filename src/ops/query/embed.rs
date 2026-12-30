@@ -837,6 +837,7 @@ impl QueryEngine {
 
     /// Evaluates a compiled [`crate::engine::auto::PegEngine`] against `raw`, applying field-level and (when
     /// `apply_post` is `true`) trailing `post_embeds`. Returns `Ok(None)` on `NoMatch`.
+    #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn eval_peg_bytes(
         &self,

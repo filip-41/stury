@@ -610,6 +610,10 @@ pub(crate) fn is_table(f: F) -> bool {
         && !matches!(f, F::Ndjson | F::Rfc7464 | F::Logfmt | F::Markdown)
 }
 
+pub(crate) fn is_table_for(f: F, o: &CliOptions) -> bool {
+    is_table(f) || (f == F::Markdown && o.md_view.is_some())
+}
+
 fn dsv_delim(o: &CliOptions, fmt: F) -> u8 {
     o.delimiter
         .unwrap_or(if fmt == F::Tsv { b'\t' } else { b',' })
@@ -922,41 +926,39 @@ pub(crate) fn read_opts_from_cli(o: &CliOptions) -> Result<ReadOptions, E> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or(path);
-            let parsed = stury::formats::protobuf::parse_proto_named_with_resolver(
+            let mut po = stury::ProtoReadOptions::default();
+            po.schema = schema;
+            po.message = o.proto_message.clone();
+            po.imports = imports;
+            if let Ok(parsed) = stury::formats::protobuf::parse_proto_named_with_resolver(
                 root_key,
-                &schema,
+                &po.schema,
                 &mut resolver,
-            )
-            .ok()
-            .map(|s| stury::formats::dispatch::CachedProtoSchema(Arc::new(s)));
-            Some(Box::new(stury::ProtoReadOptions {
-                schema,
-                message: o.proto_message.clone(),
-                imports,
-                parsed,
-            }))
+            ) {
+                po = po.with_parsed_schema(Arc::new(parsed));
+            }
+            Some(Box::new(po))
         }
         None => None,
     };
-    Ok(ReadOptions {
-        preserve_facts: false,
-        delimiter: o.delimiter,
-        max_depth: o.max_depth,
-        max_nodes: o.max_nodes,
-        sheet: o.sheet.clone(),
-        eval_formulas: o.eval_formulas,
-        dotenv_expand: o.expand_env,
-        csv_header: o.header.or(o.no_header.then_some(false)),
-        csv_quote: o.quote,
-        csv_all_strings: o.all_strings,
-        csv_comment: o.comment,
-        toml_spec: o.toml_spec,
-        yaml_schema: o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8),
-        duplicates: Some(super::transform::yaml_dup_u8(o.dups)),
-        logfmt_mode: o.logfmt_mode,
-        md_view: None,
-        proto,
-    })
+    let mut ro = ReadOptions::default();
+    ro.delimiter = o.delimiter;
+    ro.max_depth = o.max_depth;
+    ro.max_nodes = o.max_nodes;
+    ro.sheet = o.sheet.clone();
+    ro.eval_formulas = o.eval_formulas;
+    ro.dotenv_expand = o.expand_env;
+    ro.csv_header = o.header.or(o.no_header.then_some(false));
+    ro.csv_quote = o.quote;
+    ro.csv_all_strings = o.all_strings;
+    ro.csv_comment = o.comment;
+    ro.toml_spec = o.toml_spec;
+    ro.yaml_schema = o.yaml_schema.map(stury::formats::yaml::YamlSchema::to_u8);
+    ro.duplicates = Some(super::transform::yaml_dup_u8(o.dups));
+    ro.logfmt_mode = o.logfmt_mode;
+    ro.md_view = o.md_view.map(stury::formats::markdown::MarkdownView::as_u8);
+    ro.proto = proto;
+    Ok(ro)
 }
 
 pub(crate) fn with_tape<R>(
@@ -1203,7 +1205,7 @@ fn drive_inputs_dyn(
     }
     if let Some(p) = pt
         && p.from_stdin
-        && is_table(p.fmt)
+        && is_table_for(p.fmt, o)
     {
         return visit(Item::Table(Arc::clone(&p.table)), DocCtx("<stdin>", 0, 1));
     }
@@ -1213,7 +1215,7 @@ fn drive_inputs_dyn(
         if fi == 0
             && let Some(p) = pt
             && !p.from_stdin
-            && (is_table(p.fmt) || (ndjson_tbl && p.fmt == F::Ndjson))
+            && (is_table_for(p.fmt, o) || (ndjson_tbl && p.fmt == F::Ndjson))
         {
             if let Some(e) = visit(
                 Item::Table(Arc::clone(&p.table)),
@@ -1335,10 +1337,12 @@ fn drive_inputs_dyn(
                     },
                 )?
             }
-            f if is_table(f) && !(matches!(f, F::Xlsx | F::Ods) && eff.all_sheets) => visit(
-                Item::Table(table_source_from_input(src, f, &eff, qg.as_mut())?),
-                DocCtx(&nm, fidx, 1),
-            )?,
+            f if is_table_for(f, &eff) && !(matches!(f, F::Xlsx | F::Ods) && eff.all_sheets) => {
+                visit(
+                    Item::Table(table_source_from_input(src, f, &eff, qg.as_mut())?),
+                    DocCtx(&nm, fidx, 1),
+                )?
+            }
             F::Json => {
                 let raw = src.read_all_bounded(eff.max_memory)?;
                 for_each_json(
@@ -1607,12 +1611,8 @@ pub(crate) fn table_source_from_input_ex(
             stury::ops::query::StyTableSource::from_read_at(ra(src)?).map_err(rt)?,
         )),
         F::Logfmt => {
-            let duplicates = match super::transform::yaml_dup_u8(o.dups) {
-                1 => stury::model::format::Duplicates::First,
-                2 => stury::model::format::Duplicates::Refuse,
-                3 => stury::model::format::Duplicates::All,
-                _ => stury::model::format::Duplicates::Last,
-            };
+            let duplicates =
+                stury::formats::dispatch::duplicates_from_u8(super::transform::yaml_dup_u8(o.dups));
             let lopts = stury::formats::logfmt::LogfmtOptions {
                 mode: o.logfmt_mode.unwrap_or_default(),
                 duplicates,
@@ -1633,34 +1633,15 @@ pub(crate) fn table_source_from_input_ex(
             .map_err(rt)?,
         )),
         F::Markdown => {
-            let md_opts = stury::formats::markdown::MarkdownOptions {
-                max_depth: o
-                    .max_depth
-                    .unwrap_or(stury::formats::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
-                max_nodes: o
-                    .max_nodes
-                    .unwrap_or(stury::formats::markdown::DEFAULT_MARKDOWN_MAX_NODES),
-                ..Default::default()
-            };
-            let tbl_opts = stury::formats::markdown::MarkdownTableOptions {
-                view: if o.sheet.is_some() || o.all_sheets {
-                    stury::formats::markdown::MarkdownView::Tables
-                } else {
-                    stury::formats::markdown::MarkdownView::Sections
-                },
-                sheet: o.sheet.clone(),
-                all_sheets: o.all_sheets,
-                all_strings: o.all_strings,
-                ..Default::default()
-            };
-            let res = stury::formats::markdown::read_markdown_table_batches(
+            let ro = read_opts_from_cli(o)?;
+            let res = stury::formats::dispatch::read_markdown_table_read_at(
                 ra(src)?,
-                &md_opts,
-                &tbl_opts,
+                &ro,
+                o.all_sheets,
                 &stury::host::InlineExecutor,
                 cancel::token(),
             )
-            .map_err(|e| E::rt_at(&nm, e))?;
+            .map_err(|e| map_source_err(&nm, e))?;
             let schema =
                 stury::lang::sql::TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
             Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
@@ -1910,7 +1891,7 @@ pub(crate) fn probe_primary(
                     && eff.dups == CliDupsPolicy::Default
                     && len.is_some_and(|l| eff.max_memory.is_none_or(|c| l < (c as u64) / 2))
                     && starts_obj;
-                if !is_table(fmt) && !ok_nd {
+                if !is_table_for(fmt, &eff) && !ok_nd {
                     return Ok(None);
                 }
             }
@@ -1936,10 +1917,10 @@ pub(crate) fn probe_primary(
             from_stdin: false,
         }));
     }
-    if !io::stdin().is_terminal() && (!tab_only || o.from.is_some_and(is_table)) {
+    if !io::stdin().is_terminal() && (!tab_only || o.from.is_some_and(|f| is_table_for(f, o))) {
         let mut src = open_input_cli(None, o)?;
         let fmt = src.detect_format(o.from, None);
-        if tab_only && !is_table(fmt) {
+        if tab_only && !is_table_for(fmt, o) {
             return Ok(None);
         }
         let b = src.read_all_bounded(o.max_memory)?;

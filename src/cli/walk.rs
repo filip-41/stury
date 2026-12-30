@@ -473,7 +473,7 @@ impl<'a> Walker<'a> {
                 Some((it.file_name().to_string_lossy().into_owned(), k))
             })
             .collect();
-        entries.sort_by(walk_before);
+        stury::model::sort_by_cold(&mut entries, &mut walk_before);
 
         let mark = self.root.ignores.len();
         if self.use_ignore {

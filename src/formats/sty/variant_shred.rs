@@ -502,9 +502,11 @@ fn infer_schema(refs: &[VariantRef<'_>], cfg: &ShredConfig, rem: usize) -> Shred
                         .flatten()
                 })
                 .collect();
-            cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            crate::model::sort_by_cold(&mut cands, &mut |a, b| {
+                b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0))
+            });
             cands.truncate(cfg.max_object_fields);
-            cands.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            crate::model::sort_by_cold(&mut cands, &mut |a, b| a.0.cmp(b.0));
             let fs: Vec<_> = cands
                 .into_iter()
                 .map(|(k, _, vs)| (Box::from(k), infer_schema(&vs, cfg, rem - 1)))
@@ -907,7 +909,7 @@ fn normalize_schema(schema: &ShredSchema, depth: usize) -> Result<ShredSchema, S
                 .iter()
                 .map(|(k, s)| Ok((k.clone(), normalize_schema(s, depth + 1)?)))
                 .collect::<Result<_, StyError>>()?;
-            sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            crate::model::sort_by_cold(&mut sorted, &mut |a, b| a.0.cmp(&b.0));
             if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
                 return Err(StyError::CorruptFormat("dup field"));
             }

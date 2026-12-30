@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::ir::{BinaryOp, JoinKind, NullTreatment, SetOpKind, UnaryOp, WindowFrame};
 use crate::model::columnar::{LogicalType, ScalarValue};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum Stmt {
     With {
         recursive: bool,
@@ -24,7 +24,7 @@ pub(super) enum Stmt {
     Explain(bool, Box<Stmt>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct SetOpStmt {
     pub kind: SetOpKind,
     pub all: bool,
@@ -37,7 +37,7 @@ pub(super) struct SetOpStmt {
     pub offset: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Cte {
     pub name: String,
     pub columns: Vec<String>,
@@ -45,7 +45,7 @@ pub(super) struct Cte {
     pub body: Stmt,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) enum DistinctClause {
     #[default]
     None,
@@ -53,7 +53,7 @@ pub(super) enum DistinctClause {
     On(Vec<SqlExpr>),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct SelectStmt {
     pub distinct: DistinctClause,
     pub items: Vec<SelectItem>,
@@ -69,7 +69,7 @@ pub(super) struct SelectStmt {
     pub offset: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum SelectItem {
     Expr(SqlExpr, Option<String>),
     Wildcard {
@@ -91,7 +91,7 @@ impl SelectItem {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) enum GroupByClause {
     #[default]
     None,
@@ -99,7 +99,7 @@ pub(super) enum GroupByClause {
     Items(Vec<GroupByItem>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum GroupByItem {
     Expr(SqlExpr),
     Rollup(Vec<SqlExpr>),
@@ -107,13 +107,13 @@ pub(super) enum GroupByItem {
     GroupingSets(Vec<Vec<SqlExpr>>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedWindow {
     pub name: String,
     pub spec: WindowClause,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct WindowClause {
     pub base_name: Option<String>,
     pub partition_by: Vec<SqlExpr>,
@@ -121,14 +121,14 @@ pub(super) struct WindowClause {
     pub frame: Option<WindowFrame>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct OrderByItem {
     pub expr: SqlExpr,
     pub descending: bool,
     pub nulls_first: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum TableFactor {
     /// `(name, path, is_str_literal)`.
     Table(String, Vec<String>, bool),
@@ -141,7 +141,7 @@ pub(super) enum TableFactor {
     Unpivot(Box<UnpivotStmt>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum TableRef {
     Factor {
         kind: TableFactor,
@@ -162,7 +162,7 @@ pub(super) enum TableRef {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct PivotStmt {
     pub input: TableRef,
     pub on_expr: SqlExpr,
@@ -172,7 +172,7 @@ pub(super) struct PivotStmt {
     pub offset: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct UnpivotStmt {
     pub input: TableRef,
     pub on_cols: Vec<String>,
@@ -182,7 +182,7 @@ pub(super) struct UnpivotStmt {
     pub offset: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct SqlExpr {
     pub kind: ExprKind,
     pub offset: usize,
@@ -195,7 +195,7 @@ pub(super) enum PatternKind {
     SimilarTo,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum ExprKind {
     Ident(String, bool),
     CompoundIdent(Vec<(String, bool)>),

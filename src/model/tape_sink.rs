@@ -756,6 +756,7 @@ impl DemandSink for TapeSink<'_> {
     #[allow(clippy::too_many_arguments)]
     unsafe fn emit_number_block_unchecked(
         &mut self,
+        _seal: crate::model::InternalToken,
         regs: TapeRegs,
         base: *const u8,
         q: *const u8,
@@ -1250,6 +1251,7 @@ mod tests {
                 // every byte in `src[off..off + 64]` is an ASCII digit or `,`, and `depth == 1`.
                 let fast = unsafe {
                     sink.emit_number_block_unchecked(
+                        crate::model::InternalToken(()),
                         regs,
                         base,
                         base.add(off),

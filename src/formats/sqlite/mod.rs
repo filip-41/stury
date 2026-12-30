@@ -7,14 +7,15 @@
 
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
 pub mod btree;
-pub mod columnar;
-pub mod header;
-pub mod record;
-pub mod schema;
+pub(crate) mod columnar;
+pub(crate) mod header;
+pub(crate) mod record;
+pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
-pub mod varint;
+pub(crate) mod varint;
 
 use alloc::format;
 use alloc::string::String;
@@ -28,16 +29,19 @@ use crate::model::typed_model::TapeBuilder;
 use crate::model::{SourceError, SourceErrorKind, TreeTape};
 
 pub(crate) use btree::PageBitset;
-pub use btree::{
+#[allow(unused_imports)]
+pub(crate) use btree::{
     BtreeCell, BtreeCellRef, BtreeCursor, BtreePartition, BtreeSubtree,
     MAX_PARTITION_TRAILING_BYTES, OwnedBtreeCursor, partition_root_subtrees,
 };
-pub use columnar::{
-    SqliteBatchBuilder, SqliteTableBatches, affinity_default_type, read_sqlite_batches,
-    read_sqlite_batches_projected, sqlite_column_stream_type, table_stream_schema,
-};
+#[doc(hidden)]
+pub use columnar::affinity_default_type;
+pub(crate) use columnar::{SqliteBatchBuilder, table_stream_schema};
+pub use columnar::{SqliteTableBatches, read_sqlite_batches, read_sqlite_batches_projected};
 use header::SQLITE_HEADER_LEN;
-pub use header::{SQLITE_MAGIC, SqliteEncoding, SqliteHeader};
+#[doc(hidden)]
+pub use header::SQLITE_MAGIC;
+pub use header::{SqliteEncoding, SqliteHeader};
 pub use schema::{
     SqliteAffinity, SqliteCatalog, SqliteColumnInfo, SqliteIndexInfo, SqliteTableInfo,
 };
@@ -123,6 +127,7 @@ pub enum SqliteValue {
 
 /// Returns a human-readable warning when a WAL-mode database may have uncheckpointed frames in a
 /// companion `-wal` file.
+#[doc(hidden)]
 #[must_use]
 pub fn wal_companion_warning(path: &str) -> String {
     let escaped = path.replace('\'', "'\\''");
@@ -771,7 +776,7 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
 
     /// Fills `builder` with up to `max_rows` rows directly from borrowed B-tree cells,
     /// eliminating intermediate `Vec<SqliteValue>` and `Vec<Vec<ScalarValue>>` allocations.
-    pub fn fill_batch(
+    pub(crate) fn fill_batch(
         &mut self,
         builder: &mut SqliteBatchBuilder,
         max_rows: usize,

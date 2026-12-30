@@ -735,8 +735,12 @@ pub(super) fn cmp_values_jq_with_work(
                                 ka.as_bytes(store, &mut Vec::new())
                                     .cmp(kb.as_bytes(store, &mut Vec::new()))
                             };
-                            ea.sort_unstable_by(|(ka, _), (kb, _)| cmp_k(ka, kb));
-                            eb.sort_unstable_by(|(ka, _), (kb, _)| cmp_k(ka, kb));
+                            crate::model::sort_by_cold(&mut ea, &mut |(ka, _), (kb, _)| {
+                                cmp_k(ka, kb)
+                            });
+                            crate::model::sort_by_cold(&mut eb, &mut |(ka, _), (kb, _)| {
+                                cmp_k(ka, kb)
+                            });
                             let ko = ea
                                 .iter()
                                 .zip(&eb)

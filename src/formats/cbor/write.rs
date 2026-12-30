@@ -277,9 +277,11 @@ impl BinaryCodec for CborCodec {
         write_head(5, enc.len() as u64, out);
         if opts.deterministic {
             if opts.legacy_length_first_keys {
-                enc.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+                crate::model::sort_by_cold(&mut enc, &mut |a, b| {
+                    a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0))
+                });
             } else {
-                enc.sort_by(|a, b| a.0.cmp(&b.0));
+                crate::model::sort_by_cold(&mut enc, &mut |a, b| a.0.cmp(&b.0));
             }
             if enc.windows(2).any(|w| w[0].0 == w[1].0) {
                 return Err(CborError::DuplicateCanonicalKey);

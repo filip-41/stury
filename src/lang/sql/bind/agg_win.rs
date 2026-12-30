@@ -12,7 +12,7 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 use super::super::SqlError;
 use super::super::ast::*;
 use super::expr::{
-    canonical_expr_key, expand_select_aliases, ident_expr, infer_expr_name, map_sql_expr,
+    canonical_expr, expand_select_aliases, ident_expr, infer_expr_name, map_sql_expr,
     visit_sql_expr,
 };
 use super::{AliasedExpr, Binder, BoundCol, Scope, sem, unbounded_rows_frame};
@@ -91,14 +91,14 @@ pub(super) fn expr_contains_agg(expr: &SqlExpr) -> bool {
     found
 }
 
-fn collect_agg_exprs(expr: &SqlExpr, out: &mut Vec<(String, SqlExpr)>) {
+fn collect_agg_exprs(expr: &SqlExpr, out: &mut Vec<(SqlExpr, SqlExpr)>) {
     visit_sql_expr(expr, &mut |e| {
         if let ExprKind::Call {
             name, over: None, ..
         } = &e.kind
             && is_agg_name(name)
         {
-            let sig = canonical_expr_key(e);
+            let sig = canonical_expr(e);
             if !out.iter().any(|(k, _)| k == &sig) {
                 out.push((sig, e.clone()));
             }
@@ -114,18 +114,18 @@ fn push_uniq(v: &mut Vec<usize>, x: usize) {
     }
 }
 
-fn win_sig_key(e: &SqlExpr, resolved: &WindowClause) -> String {
+fn win_sig_key(e: &SqlExpr, resolved: &WindowClause) -> SqlExpr {
     let mut call = e.clone();
     if let ExprKind::Call { over, .. } = &mut call.kind {
         *over = Some(resolved.clone());
     }
-    canonical_expr_key(&call)
+    canonical_expr(&call)
 }
 
 fn collect_win_exprs(
     expr: &SqlExpr,
     named: &[NamedWindow],
-    out: &mut Vec<(String, SqlExpr, WindowClause)>,
+    out: &mut Vec<(SqlExpr, SqlExpr, WindowClause)>,
 ) -> Result<(), SqlError> {
     let mut err: Option<SqlError> = None;
     visit_sql_expr(expr, &mut |e| {
@@ -174,7 +174,7 @@ fn collect_win_exprs(
 fn rewrite_win_expr(
     expr: &SqlExpr,
     named: &[NamedWindow],
-    win_map: &[(String, String)],
+    win_map: &[(SqlExpr, String)],
 ) -> SqlExpr {
     map_sql_expr(expr, &mut |e| {
         if let ExprKind::Call { over: Some(ov), .. } = &e.kind
@@ -288,12 +288,12 @@ fn expect_win_i64(e: &SqlExpr, name: &str, what: &str) -> Result<i64, SqlError> 
 struct GroupExpr {
     expr: SqlExpr,
     name: String,
-    key: String,
+    key: SqlExpr,
     col_idx: Option<usize>,
 }
 
 fn find_group(ge: &[GroupExpr], expr: &SqlExpr, in_scope: &Scope) -> Option<usize> {
-    let (key, col_idx) = (canonical_expr_key(expr), in_scope.find_expr_col(expr));
+    let (key, col_idx) = (canonical_expr(expr), in_scope.find_expr_col(expr));
     ge.iter()
         .position(|g| g.key == key || (col_idx.is_some() && g.col_idx == col_idx))
 }
@@ -328,7 +328,7 @@ fn build_group_exprs(
         ge.push(GroupExpr {
             expr: resolved.clone(),
             name,
-            key: canonical_expr_key(resolved),
+            key: canonical_expr(resolved),
             col_idx: in_scope.find_expr_col(resolved),
         });
         ge.len() - 1
@@ -778,7 +778,7 @@ impl<'a> Binder<'a> {
                 } = &sub.kind
                     && is_agg_name(name)
                 {
-                    let sig = canonical_expr_key(sub);
+                    let sig = canonical_expr(sub);
                     if let Some((_, col_name)) = agg_sigs.iter().find(|(k, _)| k == &sig) {
                         return Some(ident_expr(col_name, sub.offset));
                     }
@@ -865,7 +865,7 @@ impl<'a> Binder<'a> {
         {
             collect_win_exprs(e, &sel.windows, &mut win_calls)?;
         }
-        let mut win_map: Vec<(String, String)> = Vec::new();
+        let mut win_map: Vec<(SqlExpr, String)> = Vec::new();
         for (wi, (sig_key, call_expr, clause)) in win_calls.iter().enumerate() {
             let (mut extra_exprs, mut extra_cols) = (Vec::new(), Vec::new());
             let mut part_cols = Vec::with_capacity(clause.partition_by.len());
@@ -941,11 +941,8 @@ impl<'a> Binder<'a> {
                 continue;
             }
             if matches!(sel.distinct, DistinctClause::All) {
-                let ok_key = canonical_expr_key(&oi.expr);
-                if let Some(pos) = items
-                    .iter()
-                    .position(|(e, _)| canonical_expr_key(e) == ok_key)
-                {
+                let ok_key = canonical_expr(&oi.expr);
+                if let Some(pos) = items.iter().position(|(e, _)| canonical_expr(e) == ok_key) {
                     hidden_order_cols.push(Some(pos));
                     continue;
                 }

@@ -719,11 +719,9 @@ pub(crate) fn verify_staged_edit(
                 format!("schema verification failed ({schema_label}){doc_s}{where_s}: {first}")
             };
         if matches!(edit.format, F::Json | F::Xml) {
-            let ro = stury::formats::dispatch::ReadOptions {
-                max_depth: cfg.max_depth,
-                max_nodes: cfg.max_nodes,
-                ..Default::default()
-            };
+            let mut ro = stury::formats::dispatch::ReadOptions::default();
+            ro.max_depth = cfg.max_depth;
+            ro.max_nodes = cfg.max_nodes;
             let rep = super::schema::validate_doc_bytes(
                 doc,
                 edit.format,
@@ -737,11 +735,9 @@ pub(crate) fn verify_staged_edit(
                 return Err(format_err(None, &rep));
             }
         } else {
-            let ro = stury::formats::dispatch::ReadOptions {
-                max_depth: cfg.max_depth,
-                max_nodes: cfg.max_nodes,
-                ..Default::default()
-            };
+            let mut ro = stury::formats::dispatch::ReadOptions::default();
+            ro.max_depth = cfg.max_depth;
+            ro.max_nodes = cfg.max_nodes;
             let is_multi = edit.format.caps().flags.contains(C::MULTI_DOC);
             let mut doc_idx = 0usize;
             let mut schema_fail: Option<String> = None;

@@ -744,7 +744,7 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
             }
         } else {
             let mut attrs: Vec<usize> = (idx + 2..attr_end).step_by(2).collect();
-            attrs.sort_unstable_by(|&ka, &kb| {
+            crate::model::sort_by_cold(&mut attrs, &mut |&ka, &kb| {
                 self.tape
                     .raw_bytes(nodes[ka])
                     .cmp(&self.tape.raw_bytes(nodes[kb]))

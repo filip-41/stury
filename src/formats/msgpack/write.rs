@@ -229,7 +229,9 @@ impl BinaryCodec for MsgPackCodec {
     ) -> Result<(), Self::Err> {
         Self::write_container_head(true, enc.len(), out)?;
         if opts.sort_keys {
-            enc.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            crate::model::sort_by_cold(&mut enc, &mut |a, b| {
+                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+            });
         }
         for (_, kb, vb) in enc {
             out.extend_from_slice(&kb);

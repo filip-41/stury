@@ -358,30 +358,27 @@ pub(crate) fn build_write_options_for(o: &CliOptions, fmt: FormatId) -> WriteOpt
     } else {
         fmt.caps().default_framing
     };
-    WriteOptions {
-        indent: o.explicit_indent.filter(|&n| n >= 0).map_or(2, |n| n as u8),
-        tab: o.tab,
-        compact: o.compact || matches!(fmt, FormatId::Ndjson | FormatId::Rfc7464),
-        sort_keys: o.sort_keys,
-        ascii: o.ascii_output,
-        raw_output: raw,
-        join_output: o.join_output,
-        nul_terminated: o.raw_output0,
-        color,
-        jq_colors: color.then(|| env::var("JQ_COLORS").ok()).flatten(),
-        framing,
-        delimiter: o.out_delimiter.or(o.delimiter),
-        write_header: !o.out_no_header && !o.no_header,
-        facts_policy: match o.facts_policy {
-            CliFactsPolicy::Strict => FactsPolicy::Refuse,
-            CliFactsPolicy::Preserve | CliFactsPolicy::Drop | CliFactsPolicy::Warn => {
-                FactsPolicy::Drop
-            }
-        },
-        binary_format: o.binary_format,
-        show_tags: o.show_tags,
-        ..Default::default()
-    }
+    let mut wo = WriteOptions::default();
+    wo.indent = o.explicit_indent.filter(|&n| n >= 0).map_or(2, |n| n as u8);
+    wo.tab = o.tab;
+    wo.compact = o.compact || matches!(fmt, FormatId::Ndjson | FormatId::Rfc7464);
+    wo.sort_keys = o.sort_keys;
+    wo.ascii = o.ascii_output;
+    wo.raw_output = raw;
+    wo.join_output = o.join_output;
+    wo.nul_terminated = o.raw_output0;
+    wo.color = color;
+    wo.jq_colors = color.then(|| env::var("JQ_COLORS").ok()).flatten();
+    wo.framing = framing;
+    wo.delimiter = o.out_delimiter.or(o.delimiter);
+    wo.write_header = !o.out_no_header && !o.no_header;
+    wo.facts_policy = match o.facts_policy {
+        CliFactsPolicy::Strict => FactsPolicy::Refuse,
+        CliFactsPolicy::Preserve | CliFactsPolicy::Drop | CliFactsPolicy::Warn => FactsPolicy::Drop,
+    };
+    wo.binary_format = o.binary_format;
+    wo.show_tags = o.show_tags;
+    wo
 }
 
 pub(crate) fn build_write_options(o: &CliOptions) -> (FormatId, WriteOptions) {
@@ -674,10 +671,8 @@ pub(super) fn push_csv_field(s: &str, delim: u8, out: &mut Vec<u8>) {
 /// Serializes any [`ScalarValue`] as compact single-line JSON (without trailing newline).
 pub(crate) fn compact_json_scalar(v: &ScalarValue) -> String {
     let mut buf = Vec::new();
-    let wo = WriteOptions {
-        compact: true,
-        ..Default::default()
-    };
+    let mut wo = WriteOptions::default();
+    wo.compact = true;
     if let Ok(mut w) = make_tree_writer(FormatId::Json, wo) {
         let _ = w.write_scalar(v, &mut buf);
     }
@@ -690,11 +685,9 @@ pub(crate) fn compact_json_scalar(v: &ScalarValue) -> String {
 /// Serializes any [`ScalarValue`] as pretty 2-space indented JSON ending with `\n`.
 pub(crate) fn pretty_json_scalar(v: &ScalarValue) -> String {
     let mut buf = Vec::new();
-    let wo = WriteOptions {
-        indent: 2,
-        compact: false,
-        ..Default::default()
-    };
+    let mut wo = WriteOptions::default();
+    wo.indent = 2;
+    wo.compact = false;
     if let Ok(mut w) = make_tree_writer(FormatId::Json, wo) {
         let _ = w.write_scalar(v, &mut buf);
     }

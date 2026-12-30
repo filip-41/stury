@@ -112,6 +112,15 @@ macro_rules! define_builtins {
             /// Total number of registered built-in functions.
             pub const COUNT: usize = 0usize $(+ { let _ = Self::$var; 1 })*;
 
+            /// Returns the variant name of this built-in without pulling `core::fmt::Debug`.
+            #[inline]
+            #[must_use]
+            pub(crate) const fn debug_name(self) -> &'static str {
+                match self {
+                    $(Self::$var => stringify!($var),)*
+                }
+            }
+
             /// Resolves a case-insensitive function name (including standard SQL aliases) to a [`BuiltinId`].
             #[must_use]
             pub fn from_name(name: &str) -> Option<Self> {

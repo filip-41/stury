@@ -4,24 +4,34 @@
 pub(crate) mod anonymize;
 pub(crate) mod args;
 pub(crate) mod baseline;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) mod cancel;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod completions;
 pub(crate) mod config;
 pub(crate) mod db;
 pub(crate) mod diag;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) mod edit;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) mod eval;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod follow;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod follow_window;
 pub(crate) mod glob;
 pub(crate) mod highlight;
 pub(crate) mod input;
 pub(crate) mod inspect;
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(crate) mod io;
 pub(crate) mod jail;
 pub(crate) mod jq;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod jsonrpc;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod lsp;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod merge_git;
 pub(crate) mod nav_peg;
 pub(crate) mod out;
@@ -29,10 +39,12 @@ pub(crate) mod outline;
 pub(crate) mod partition_write;
 pub(crate) mod quarantine;
 pub(crate) mod render;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod repl;
 pub(crate) mod report_ci;
 pub(crate) mod rewrite;
 pub(crate) mod schema;
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod serve;
 pub(crate) mod sq;
 pub(crate) mod sql;
@@ -42,6 +54,13 @@ pub(crate) mod table;
 pub(crate) mod transform;
 pub(crate) mod walk;
 pub(crate) mod xinclude;
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn wasm_unsupported(feature: &str) -> diag::CliError {
+    diag::CliError::usage(format!(
+        "stury: '{feature}' is not supported in WebAssembly/WASI builds"
+    ))
+}
 
 use std::io::{self as stdio, Write};
 
@@ -83,7 +102,10 @@ fn run_edit_dispatch(o: &CliOptions, cfg: Option<&config::ProjectConfig>) -> inp
 
 fn run_query(o: &CliOptions, cfg: Option<&config::ProjectConfig>) -> input::Res {
     if o.follow || o.every_ns.is_some() {
+        #[cfg(not(target_family = "wasm"))]
         return follow::run_follow(o);
+        #[cfg(target_family = "wasm")]
+        return Err(wasm_unsupported("--follow / --every"));
     }
     if o.in_place || o.check {
         return run_edit_dispatch(o, cfg);
@@ -221,12 +243,27 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Db(None) => unreachable!("validated in args::validate_option_matrix"),
         Subcommand::Schema(Some(schema_sub)) => schema::run_schema(&opts, schema_sub),
         Subcommand::Schema(None) => unreachable!("validated in args::validate_option_matrix"),
+        #[cfg(not(target_family = "wasm"))]
         Subcommand::Completions(Some(shell)) => completions::run_completions(&opts, shell),
+        #[cfg(target_family = "wasm")]
+        Subcommand::Completions(Some(_)) => Err(wasm_unsupported("completions")),
         Subcommand::Completions(None) => unreachable!("validated in args::validate_option_matrix"),
+        #[cfg(not(target_family = "wasm"))]
         Subcommand::Repl => repl::run_repl(&opts),
+        #[cfg(target_family = "wasm")]
+        Subcommand::Repl => Err(wasm_unsupported("repl")),
+        #[cfg(not(target_family = "wasm"))]
         Subcommand::Serve => serve::run_serve(&opts),
+        #[cfg(target_family = "wasm")]
+        Subcommand::Serve => Err(wasm_unsupported("serve")),
+        #[cfg(not(target_family = "wasm"))]
         Subcommand::Mcp => serve::run_mcp(&opts),
+        #[cfg(target_family = "wasm")]
+        Subcommand::Mcp => Err(wasm_unsupported("mcp")),
+        #[cfg(not(target_family = "wasm"))]
         Subcommand::Lsp => lsp::run_lsp(&opts),
+        #[cfg(target_family = "wasm")]
+        Subcommand::Lsp => Err(wasm_unsupported("lsp")),
         Subcommand::Query => run_query(&opts, cfg.as_ref()),
     };
 

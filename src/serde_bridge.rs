@@ -30,7 +30,7 @@ use crate::model::{
 };
 
 /// Default maximum container nesting depth for recursive [`TapeDeserializer`] calls.
-pub const DEFAULT_TAPE_MAX_DEPTH: usize = 128;
+pub(crate) const DEFAULT_TAPE_MAX_DEPTH: usize = 128;
 const MAX_TAPE_RECURSIVE_DEPTH: usize = 256;
 
 /// Error returned by `serde` serialization or deserialization through [`crate::serde_bridge`].

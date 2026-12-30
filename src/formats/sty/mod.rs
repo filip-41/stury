@@ -1,5 +1,10 @@
-//! Native `.sty` (`STYF v1.0`) single-file columnar binary container (`#![no_std] + alloc`,
-//! `#![forbid(unsafe_code)]`, zero-panic adversarial reader, deterministic parallel stripe writer).
+//! **Experimental:** Native `.sty` (`STYF v1.0`) single-file columnar binary container
+//! (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`, zero-panic adversarial reader, deterministic
+//! parallel stripe writer).
+//!
+//! > **Stability note:** Both the `.sty` on-disk wire format and the `formats::sty` Rust API are
+//! > **experimental** and exempt from the initial `1.0.0` SemVer / wire-format freeze (see
+//! > `STABILITY.md`).
 //!
 //! Provides 64-byte SIMD-aligned framing, a 10-section `STFD` footer with strict monotonic
 //! disjoint-interval validation, two-stage encoding cascades (`MAX_CASCADE = 2`), typed zone maps,
@@ -111,8 +116,6 @@ pub fn decode_raw_frame_stage(mode: u8, data: &[u8]) {
 pub enum StyError {
     /// Underlying host I/O error.
     Io(IoError),
-    /// Block compression or decompression error.
-    Compress(CompressError),
     /// Malformed magic, framing, bounds, intervals, UTF-8, or encoded payload.
     CorruptFormat(&'static str),
     /// Masked Castagnoli CRC32C checksum mismatch.
@@ -139,7 +142,6 @@ impl fmt::Display for StyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "sty I/O error: {e}"),
-            Self::Compress(e) => write!(f, "sty compression error: {e}"),
             Self::CorruptFormat(m) => write!(f, "corrupt sty container: {m}"),
             Self::ChecksumMismatch(m) => write!(f, "sty checksum mismatch: {m}"),
             Self::InvalidReservedBytes(m) => write!(f, "sty non-zero reserved bytes: {m}"),
@@ -160,7 +162,6 @@ impl core::error::Error for StyError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::Compress(e) => Some(e),
             _ => None,
         }
     }
@@ -182,7 +183,7 @@ impl From<CompressError> for StyError {
         match err {
             CompressError::OutOfMemory => Self::OutOfMemory,
             CompressError::Unsupported(m) => Self::UnsupportedCapability(m),
-            CompressError::Corrupt(_) => Self::Compress(err),
+            CompressError::Corrupt(m) => Self::CorruptFormat(m),
         }
     }
 }
@@ -209,8 +210,7 @@ impl From<StyError> for SourceError {
             | StyError::ChecksumMismatch(_)
             | StyError::InvalidReservedBytes(_)
             | StyError::InvalidCascadeSpec(_)
-            | StyError::DecompressionBombOrMismatch(_)
-            | StyError::Compress(_) => SourceErrorKind::Corrupt,
+            | StyError::DecompressionBombOrMismatch(_) => SourceErrorKind::Corrupt,
         };
         Self::new("sty", kind, format!("{err}"))
     }

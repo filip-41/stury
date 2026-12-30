@@ -669,6 +669,7 @@ impl ShadowOracle {
                 CommitDurability::DurableAcked
             }
             Durability::Buffered => CommitDurability::InFlight,
+            _ => unreachable!("unexpected durability variant"),
         };
         self.history.push(CommitRecord {
             seq,

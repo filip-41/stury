@@ -760,7 +760,7 @@ fn append_si_elem(dst: &mut Vec<u8>, p: &str, s: &str) {
 }
 
 fn apply_byte_splices(src: &[u8], mut splices: Vec<(usize, usize, Vec<u8>)>) -> Vec<u8> {
-    splices.sort_by_key(|(lo, hi, _)| (*lo, *hi));
+    crate::model::sort_by_cold(&mut splices, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     let (mut out, mut cursor) = (Vec::with_capacity(src.len() + 256), 0usize);
     for (lo, hi, repl) in splices {
         if lo >= cursor && hi <= src.len() {

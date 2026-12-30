@@ -146,6 +146,7 @@ const fn state_name(state: EngineState) -> &'static str {
         EngineState::ReadOnly => "read_only",
         EngineState::IoPoisoned => "io_poisoned",
         EngineState::Closed => "closed",
+        _ => "unknown",
     }
 }
 

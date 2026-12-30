@@ -496,7 +496,7 @@ impl SchemaLiteral {
     /// Constructs a canonical [`SchemaLiteral::Object`] with entries sorted by key.
     #[must_use]
     pub fn object(mut entries: Vec<(String, Self)>) -> Self {
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
         Self::Object(entries)
     }
 }
@@ -578,7 +578,7 @@ pub(crate) fn format_literal_json(
                 .map(|(k, v)| (k.as_str(), format_literal_json(v, enc, spaced)))
                 .collect();
             if spaced {
-                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                crate::model::sort_by_cold(&mut pairs, &mut |a, b| a.0.cmp(b.0));
             }
             format!(
                 "{{{}}}",
@@ -1269,12 +1269,15 @@ pub(crate) enum Constraint<'a> {
 #[derive(Clone, Default, Debug)]
 pub struct SchemaDoc {
     /// Entry-point root schema node.
+    #[doc(hidden)]
     pub root: SchemaNodeId,
     /// Primary source dialect of this schema.
     pub dialect: SchemaDialect,
     /// Interned UTF-8 symbol table.
+    #[doc(hidden)]
     pub symbols: SymbolPool,
     /// Sparse per-node metadata side table (`title`, `description`, `default`, `name_hint`).
+    #[doc(hidden)]
     pub meta: BTreeMap<SchemaNodeId, NodeMeta>,
     pub(crate) nodes: Vec<SchemaNode>,
     pub(crate) node_lists: Vec<SchemaNodeId>,
@@ -1300,7 +1303,9 @@ pub struct SchemaDoc {
     pub(crate) regex_specs: Vec<NormalizedPattern>,
     pub(crate) compiled_nums: Vec<CompiledNum>,
     pub(crate) compiled_objs: Vec<CompiledObj>,
+    pub(crate) ddl_keys: Vec<(bool, Vec<String>)>,
     /// `true` once [`Self::compile`] has completed sorting, fusion, SCC tiering, and regex build.
+    #[doc(hidden)]
     pub compiled: bool,
 }
 
@@ -1337,6 +1342,7 @@ macro_rules! push_side {
 
 impl SchemaDoc {
     /// Creates a new uncompiled [`SchemaDoc`] for `dialect`.
+    #[doc(hidden)]
     #[must_use]
     pub fn new(dialect: SchemaDialect) -> Self {
         Self {
@@ -1346,10 +1352,12 @@ impl SchemaDoc {
         }
     }
     /// Interns a symbol string and returns its [`SymbolId`].
+    #[doc(hidden)]
     pub fn intern(&mut self, s: &str) -> SymbolId {
         self.symbols.intern(s)
     }
     /// Resolves a [`SymbolId`] to its string slice.
+    #[doc(hidden)]
     #[must_use]
     pub fn sym(&self, id: SymbolId) -> Option<&str> {
         self.symbols.get(id)
@@ -1488,6 +1496,7 @@ impl SchemaDoc {
         Ok(id)
     }
     /// Returns a reference to node `id`, or `None` if out of bounds.
+    #[doc(hidden)]
     #[must_use]
     pub fn node(&self, id: SchemaNodeId) -> Option<&SchemaNode> {
         self.nodes.get(id.index()?)
@@ -1519,11 +1528,13 @@ impl SchemaDoc {
         slice_range(&self.node_lists, node.payload_a, node.payload_b as usize)
     }
     /// Returns the execution tier assigned to node `id`.
+    #[doc(hidden)]
     #[must_use]
     pub fn node_tier(&self, id: SchemaNodeId) -> ExecTier {
         self.node(id).map_or(ExecTier::Tier1Stream, |n| n.tier)
     }
     /// Returns the highest execution tier required across the entire compiled schema.
+    #[doc(hidden)]
     #[must_use]
     pub fn max_tier(&self) -> ExecTier {
         self.nodes
@@ -1604,6 +1615,7 @@ impl SchemaDoc {
     }
     /// Finalizes the schema IR: sorts lookup tables, runs peephole scalar fusion, compiles regex
     /// DFAs, classifies execution tiers via Tarjan SCC, and builds fast-path validation tables.
+    #[doc(hidden)]
     pub fn compile(&mut self) -> Result<(), SchemaError> {
         self.sort_tables();
         self.peephole_fuse();
@@ -1908,7 +1920,7 @@ impl SchemaDoc {
                 }
             }
             if !built {
-                slots.sort_unstable_by(|a, b| {
+                crate::model::sort_by_cold(&mut slots, &mut |a, b| {
                     self.symbols
                         .get_bytes(a.sym)
                         .unwrap_or(&[])
@@ -1961,15 +1973,15 @@ impl SchemaDoc {
     fn sort_tables(&mut self) {
         for res in &mut self.resources {
             for anchors in [&mut res.static_anchors, &mut res.dynamic_anchors] {
-                anchors.sort_by_key(|&(s, _)| s);
+                crate::model::sort_by_cold(anchors, &mut |a, b| a.0.cmp(&b.0));
                 anchors.dedup_by_key(|e| e.0);
             }
         }
         for cx in &mut self.xsd_complex {
-            cx.attrs.sort_by_key(|a| a.qname);
+            crate::model::sort_by_cold(&mut cx.attrs, &mut |a, b| a.qname.cmp(&b.qname));
         }
         for obj in &mut self.obj_specs {
-            obj.props.sort_by_key(|p| p.name);
+            crate::model::sort_by_cold(&mut obj.props, &mut |a, b| a.name.cmp(&b.name));
             obj.required.sort();
             obj.required.dedup();
             for dep in &mut obj.dep_required {

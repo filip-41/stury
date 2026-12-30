@@ -387,7 +387,7 @@ pub(crate) fn check_disjoint(
     intervals: &mut [(u64, u64)],
     msg: &'static str,
 ) -> Result<(), StyError> {
-    intervals.sort_unstable_by_key(|&(s, _)| s);
+    crate::model::sort_by_cold(intervals, &mut |a, b| a.0.cmp(&b.0));
     if intervals.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(StyError::CorruptFormat(msg));
     }

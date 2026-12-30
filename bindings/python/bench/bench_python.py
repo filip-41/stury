@@ -13,6 +13,7 @@ import importlib
 import json
 import resource
 import statistics
+import sys
 import time
 from typing import Any, Callable
 
@@ -74,11 +75,20 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=2, help="Warmup iterations")
     ap.add_argument("--rounds", type=int, default=7, help="Timed iterations")
     ap.add_argument("--json", dest="json_out", default="", help="Optional JSON output path")
+    ap.add_argument(
+        "--require-stury",
+        action="store_true",
+        help="Exit non-zero if `import stury` fails",
+    )
     args = ap.parse_args()
 
     stury = _try_import("stury")
     if stury is None:
-        print("stury Python module not installed; build with `maturin develop --release --manifest-path bindings/python/Cargo.toml`")
+        msg = "stury Python module not installed; build with `maturin develop --release --manifest-path bindings/python/Cargo.toml`"
+        if args.require_stury:
+            print(f"error: {msg}", file=sys.stderr)
+            return 1
+        print(msg)
         return 0
 
     orjson = _try_import("orjson")
@@ -205,6 +215,10 @@ def main() -> int:
     if pa is not None:
         stream = stury.query_arrow(ndjson_bytes, sql, lang="sql", format="ndjson")
         tbl = pa.table(stream)
+        expected_rows = (args.rows + 1) // 2
+        assert tbl.num_rows == expected_rows, (
+            f"arrow_query_ndjson returned {tbl.num_rows} rows, expected {expected_rows}"
+        )
         buf_addr = tbl.column(0).chunk(0).buffers()[1].address
         print(f"arrow_pycapsule_check            pyarrow            rows={tbl.num_rows} col0_buf_addr=0x{buf_addr:x}")
     if pl is not None:

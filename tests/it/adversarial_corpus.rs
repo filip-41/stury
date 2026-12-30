@@ -753,9 +753,10 @@ fn yaml_sort_keys_null_key() {
             && let Ok((tape, facts, _)) = project_yaml_tape(&tree)
         {
             let mut out = Vec::new();
-            let mut w = YamlWriter::new(WriteOptions {
-                sort_keys: true,
-                ..WriteOptions::default()
+            let mut w = YamlWriter::new({
+                let mut __o = WriteOptions::default();
+                __o.sort_keys = true;
+                __o
             })
             .expect("yaml writer");
             if w.write_tree(&tape, facts.as_ref(), &mut out).is_ok() && w.finish(&mut out).is_ok() {

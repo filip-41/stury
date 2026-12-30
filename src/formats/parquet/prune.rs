@@ -378,7 +378,7 @@ pub(crate) fn coalesce_row_ranges(ranges: &mut Vec<RowRange>) {
         ranges.retain(|r| !r.is_empty());
         return;
     }
-    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    crate::model::sort_by_cold(ranges, &mut |a, b| (a.start, a.end).cmp(&(b.start, b.end)));
     let mut write = 0usize;
     for read in 0..ranges.len() {
         let cur = ranges[read];

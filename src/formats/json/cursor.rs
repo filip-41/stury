@@ -47,6 +47,7 @@ pub enum JsonKind {
 
 /// Content state returned by [`JsonCursor::begin_adjacent_tag`].
 #[derive(Debug)]
+#[doc(hidden)]
 pub enum AdjacentContent<'a> {
     /// No `content` key was present (enclosing object already closed).
     None,
@@ -583,6 +584,7 @@ fn key_hash_bit(k: &str) -> u64 {
 
 /// Pre-indexed key/value-offset view over a JSON object for `#[stury(flatten)]`.
 #[derive(Debug)]
+#[doc(hidden)]
 pub struct FlatObject<'a> {
     base: JsonCursor<'a>,
     start_off: usize,
@@ -906,11 +908,7 @@ pub fn to_json_vec<T: SturyEncode + ?Sized>(val: &T) -> Vec<u8> {
     enc.into_bytes()
 }
 
-/// Exact powers of 10 representable with zero rounding error in IEEE-754 `f64` (`10^0..=10^22`).
-static POW10_F64: [f64; 23] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-];
+use crate::model::decimal::POW10_F64_EXACT as POW10_F64;
 
 const EL_Q_MAX: i32 = 308;
 

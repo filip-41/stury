@@ -41,6 +41,16 @@ cargo install stury --locked
 brew install filip-41/tap/stury
 ```
 
+### `pipx` / `uvx` (`stury-cli` binary wheel)
+
+Zero-dependency prebuilt CLI wheels are published separately from the Python library as `stury-cli`:
+
+```sh
+pipx install stury-cli
+# or run without installing:
+uvx --from stury-cli stury --version
+```
+
 ### Linux packages (`.deb`, `.rpm`, `.apk`)
 
 Download the package for your distro and architecture (`amd64`/`x86_64` or `arm64`/`aarch64`) from [GitHub Releases](https://github.com/filip-41/stury/releases):

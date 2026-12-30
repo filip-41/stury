@@ -632,7 +632,8 @@ pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
 
 /// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
 /// validates the XML document against it with default options.
-pub fn validate_xml_internal_dtd(xml: &[u8]) -> Res<ValidationReport> {
+#[cfg(test)]
+fn validate_xml_internal_dtd(xml: &[u8]) -> Res<ValidationReport> {
     validate_xml_internal_dtd_with_options(
         xml,
         &SchemaLoadOptions::default(),

@@ -133,22 +133,30 @@ impl ChildId {
 }
 
 /// 24-byte internal CST branch node stored in a contiguous slab.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(4))]
 pub struct CstNode {
     /// Parent [`NodeId`] (`u32::MAX` for root).
+    #[doc(hidden)]
     pub parent: u32,
     /// Starting index in [`CstTree::children_slab`].
+    #[doc(hidden)]
     pub child_start: u32,
     /// Number of direct children.
+    #[doc(hidden)]
     pub child_len: u32,
     /// [`SyntaxKind`] discriminant.
+    #[doc(hidden)]
     pub kind: u16,
     /// Bitflags (see [`node_flags`]).
+    #[doc(hidden)]
     pub flags: u16,
     /// Format-defined 32-bit metadata slot (e.g. block indent info or scope id).
+    #[doc(hidden)]
     pub meta: u32,
     /// Epoch-0 byte offset of the earliest byte covered by this subtree at parse time.
+    #[doc(hidden)]
     pub origin_lo: u32,
 }
 
@@ -164,21 +172,28 @@ impl CstNode {
 }
 
 /// 16-byte CST leaf token stored in a contiguous slab.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(8))]
 pub struct CstToken {
     /// Backing source or synthetic byte span.
+    #[doc(hidden)]
     pub span: SpanRef,
     /// Starting index in the trivia slab, or index in `CstTree::trivia_overflow` when
     /// `leading_len` or `trailing_len` equals `TRIVIA_OVERFLOW_SENTINEL`.
+    #[doc(hidden)]
     pub trivia_start: u32,
     /// [`TokenKind`] discriminant.
+    #[doc(hidden)]
     pub kind: u8,
     /// Bitflags (see [`token_flags`]).
+    #[doc(hidden)]
     pub flags: u8,
     /// Leading trivia count (`255` = overflow sentinel).
+    #[doc(hidden)]
     pub leading_len: u8,
     /// Trailing trivia count (`255` = overflow sentinel).
+    #[doc(hidden)]
     pub trailing_len: u8,
 }
 
@@ -522,8 +537,10 @@ impl CstTree {
         /// Immutable epoch-0 source buffer.
         fn source -> &SourceBuf = |s| &s.source;
         /// Contiguous branch-node slab.
+        #[doc(hidden)]
         fn nodes -> &[CstNode] = |s| &s.nodes;
         /// Contiguous leaf-token slab.
+        #[doc(hidden)]
         fn tokens -> &[CstToken] = |s| &s.tokens;
         /// Contiguous child-reference slab.
         fn children_slab -> &[ChildId] = |s| &s.children;
@@ -560,8 +577,10 @@ impl CstTree {
 
     pub_tree_fns!(
         /// Returns branch node `id`.
+        #[doc(hidden)]
         fn node(&self, id: NodeId) -> Option<&CstNode> = self.nodes.get(id.0 as usize);
         /// Returns leaf token `id`.
+        #[doc(hidden)]
         fn token(&self, id: TokenId) -> Option<&CstToken> = self.tokens.get(id.0 as usize);
         /// Raw lexeme bytes for token `id`.
         fn token_bytes(&self, id: TokenId) -> &[u8] = self.token(id).map_or(&[], |t| self.span_bytes(t.span));

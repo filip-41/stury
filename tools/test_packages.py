@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/packages.py (Homebrew, nFPM, AUR PKGBUILD, Scoop, and winget)."""
+"""Unit tests for tools/packages.py (Homebrew, nFPM, AUR PKGBUILD, Scoop, winget, and stury-cli wheels)."""
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import csv
+import email.parser
 import hashlib
 import io
 import json
@@ -29,15 +32,42 @@ def make_macho(major: int, minor: int = 0) -> bytes:
     return header + load_cmd + b"\x00" * 16
 
 
+def make_macho_version_min(major: int, minor: int = 0) -> bytes:
+    """Build a minimal 64-bit little-endian Mach-O header with one LC_VERSION_MIN_MACOSX load command."""
+    cmd_size = 16
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x01000007, 3, 2, 1, cmd_size, 0, 0)
+    ver = (major << 16) | (minor << 8)
+    load_cmd = struct.pack("<IIII", packages.LC_VERSION_MIN_MACOSX, cmd_size, ver, ver)
+    return header + load_cmd + b"\x00" * 16
+
+
 def make_elf(glibc_versions: tuple[str, ...] = ("2.17", "2.34", "2.35")) -> bytes:
     """Build a synthetic ELF blob containing versioned GLIBC symbol markers."""
     symbols = b"\x00".join(f"GLIBC_{v}".encode("ascii") for v in glibc_versions)
     return b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + symbols + b"\x00"
 
 
+def _make_elf64_with_phdrs(p_types: tuple[int, ...], tail: bytes = b"") -> bytes:
+    """Build a minimal 64-bit little-endian ELF executable with the given program header p_types."""
+    ehdr = bytearray(64)
+    ehdr[0:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 2, 62, 1, 0, 64, 0, 0, 64, 56, len(p_types), 0, 0, 0)
+    phdrs = bytearray()
+    for pt in p_types:
+        ph = bytearray(56)
+        struct.pack_into("<I", ph, 0, pt)
+        phdrs.extend(ph)
+    return bytes(ehdr) + bytes(phdrs) + tail
+
+
 def make_static_musl_elf() -> bytes:
-    """Build a synthetic static musl ELF blob with zero GLIBC symbol references."""
-    return b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"musl-static-stury\x00"
+    """Build a synthetic static musl ELF64 binary with PT_LOAD only and zero GLIBC references."""
+    return _make_elf64_with_phdrs((1,), b"musl-static-stury\x00")
+
+
+def make_dynamic_musl_elf() -> bytes:
+    """Build a synthetic dynamically-linked musl ELF64 binary with PT_INTERP and zero GLIBC references."""
+    return _make_elf64_with_phdrs((1, packages.PT_INTERP), b"/lib/ld-musl-x86_64.so.1\x00")
 
 
 def make_release_files(binary_name: str, binary_bytes: bytes, version: str) -> dict[str, bytes]:
@@ -115,6 +145,8 @@ class PackagesTest(unittest.TestCase):
     def test_binary_floor_parsers(self) -> None:
         self.assertEqual(packages.macos_floor(make_macho(15, 2)), (15, 2))
         self.assertEqual(packages.macos_floor(make_macho(26, 0)), (26, 0))
+        self.assertEqual(packages.macos_floor(make_macho_version_min(10, 15)), (10, 15))
+        self.assertEqual(packages.macos_floor(make_macho_version_min(11, 0)), (11, 0))
         self.assertEqual(packages.glibc_floor(make_elf(("2.17", "2.35", "2.34"))), (2, 35))
         packages.validate_musl_elf(make_static_musl_elf())
         with self.assertRaises(ValueError):
@@ -127,6 +159,8 @@ class PackagesTest(unittest.TestCase):
             packages.validate_musl_elf(b"not-an-elf")
         with self.assertRaises(ValueError):
             packages.validate_musl_elf(make_elf(("2.17", "2.35")))
+        with self.assertRaises(ValueError):
+            packages.validate_musl_elf(make_dynamic_musl_elf())
 
     def test_non_linux_musl_archive_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -399,6 +433,142 @@ class PackagesTest(unittest.TestCase):
             sidecar.write_text(f"not-a-sha256  {archive.name}\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 packages.Archive(str(archive))
+
+    def test_cli_wheels_generation_and_pep427_integrity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            out = root / "wheels"
+            dist.mkdir()
+            populate_dist(dist, version="0.7.0", macos_major=11, macos_minor=0, include_musl=True)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                packages.main(["cli-wheels", str(dist), str(out)])
+
+            expected_wheels = sorted(
+                [
+                    "stury_cli-0.7.0-py3-none-manylinux_2_17_x86_64.musllinux_1_1_x86_64.whl",
+                    "stury_cli-0.7.0-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl",
+                    "stury_cli-0.7.0-py3-none-macosx_11_0_arm64.whl",
+                    "stury_cli-0.7.0-py3-none-macosx_11_0_x86_64.whl",
+                    "stury_cli-0.7.0-py3-none-win_amd64.whl",
+                ]
+            )
+            actual_wheels = sorted(p.name for p in out.glob("*.whl"))
+            self.assertEqual(actual_wheels, expected_wheels)
+
+            for whl_name in expected_wheels:
+                whl_path = out / whl_name
+                sha_path = out / f"{whl_name}.sha256"
+                self.assertTrue(sha_path.is_file())
+                expected_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+                self.assertEqual(sha_path.read_text(encoding="utf-8"), f"{expected_sha}  {whl_name}\n")
+
+                is_win = whl_name.endswith("win_amd64.whl")
+                bin_name = "stury.exe" if is_win else "stury"
+                script_path = f"stury_cli-0.7.0.data/scripts/{bin_name}"
+                dist_info = "stury_cli-0.7.0.dist-info"
+
+                with zipfile.ZipFile(whl_path, "r") as zf:
+                    names = set(zf.namelist())
+                    self.assertIn(script_path, names)
+                    self.assertIn(f"{dist_info}/METADATA", names)
+                    self.assertIn(f"{dist_info}/WHEEL", names)
+                    self.assertIn(f"{dist_info}/LICENSE", names)
+                    self.assertIn(f"{dist_info}/THIRD_PARTY_NOTICES.md", names)
+                    self.assertIn(f"{dist_info}/RECORD", names)
+
+                    # Verify 0o755 executable bit on script entry.
+                    bin_info = zf.getinfo(script_path)
+                    self.assertEqual(bin_info.create_system, 3)
+                    self.assertEqual(stat.S_IMODE(bin_info.external_attr >> 16), 0o755)
+                    self.assertTrue(stat.S_ISREG(bin_info.external_attr >> 16))
+
+                    # Verify strict Core Metadata 2.1 RFC 822 headers (no invalid License-File under 2.1).
+                    meta = zf.read(f"{dist_info}/METADATA").decode("utf-8")
+                    msg = email.parser.Parser().parsestr(meta)
+                    self.assertEqual(msg.defects, [])
+                    self.assertEqual(msg["Metadata-Version"], "2.1")
+                    self.assertEqual(msg["Name"], "stury-cli")
+                    self.assertEqual(msg["Version"], "0.7.0")
+                    self.assertEqual(msg["Summary"], packages.DESC)
+                    self.assertEqual(msg["License"], "MIT")
+                    self.assertIsNone(msg.get_all("License-File"))
+                    allowed_21_headers = {
+                        "metadata-version",
+                        "name",
+                        "version",
+                        "summary",
+                        "home-page",
+                        "project-url",
+                        "author-email",
+                        "license",
+                        "requires-python",
+                        "description-content-type",
+                    }
+                    self.assertTrue({k.lower() for k in msg.keys()}.issubset(allowed_21_headers))
+                    self.assertTrue(msg.get_payload().strip())
+
+                    # Verify WHEEL tags (separate Tag: line per platform tag per PEP 427).
+                    wheel_txt = zf.read(f"{dist_info}/WHEEL").decode("utf-8")
+                    self.assertIn("Wheel-Version: 1.0\n", wheel_txt)
+                    self.assertIn("Root-Is-Purelib: false\n", wheel_txt)
+                    plat_part = whl_name.removeprefix("stury_cli-0.7.0-py3-none-").removesuffix(".whl")
+                    for single_tag in plat_part.split("."):
+                        self.assertIn(f"Tag: py3-none-{single_tag}\n", wheel_txt)
+
+                    # Verify every RECORD hash & size matches actual archive contents.
+                    rec_text = zf.read(f"{dist_info}/RECORD").decode("utf-8")
+                    rows = list(csv.reader(io.StringIO(rec_text)))
+                    self.assertEqual({r[0] for r in rows}, names)
+                    for entry_path, rec_hash, rec_size in rows:
+                        if entry_path == f"{dist_info}/RECORD":
+                            self.assertEqual(rec_hash, "")
+                            self.assertEqual(rec_size, "")
+                        else:
+                            payload = zf.read(entry_path)
+                            want_hash = (
+                                "sha256="
+                                + base64.urlsafe_b64encode(hashlib.sha256(payload).digest())
+                                .rstrip(b"=")
+                                .decode("ascii")
+                            )
+                            self.assertEqual(rec_hash, want_hash)
+                            self.assertEqual(int(rec_size), len(payload))
+
+        # Verify macOS LC_BUILD_VERSION minos (e.g., 15.2) is reflected in macOS wheel tags.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dist = root / "dist"
+            out = root / "wheels"
+            dist.mkdir()
+            populate_dist(dist, version="0.7.0", macos_major=15, macos_minor=2, include_musl=True)
+            packages.write_cli_wheels(packages.load_archives(str(dist)), str(out))
+            self.assertTrue((out / "stury_cli-0.7.0-py3-none-macosx_15_2_arm64.whl").is_file())
+            self.assertTrue((out / "stury_cli-0.7.0-py3-none-macosx_15_2_x86_64.whl").is_file())
+
+        # Missing musl archives should fail cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            populate_dist(dist, version="0.7.0", include_musl=False)
+            with self.assertRaises(SystemExit):
+                packages.write_cli_wheels(packages.load_archives(str(dist)), str(Path(tmp) / "wheels"))
+
+        # Musl archive with glibc references or PT_INTERP (dynamically linked) should fail cleanly.
+        for bad_musl in (make_elf(("2.35",)), make_dynamic_musl_elf()):
+            with tempfile.TemporaryDirectory() as tmp:
+                dist = Path(tmp) / "dist"
+                dist.mkdir()
+                populate_dist(dist, version="0.7.0", include_musl=True)
+                write_tar_gz(
+                    dist,
+                    "stury-0.7.0-linux-x86_64-musl",
+                    make_release_files("stury", bad_musl, "0.7.0"),
+                )
+                with self.assertRaises(ValueError):
+                    packages.write_cli_wheels(packages.load_archives(str(dist)), str(Path(tmp) / "wheels"))
 
 
 if __name__ == "__main__":

@@ -17,23 +17,27 @@ mod rle;
 #[cfg(test)]
 mod tests;
 /// Streaming Apache ORC v0.12 columnar batch writer.
-pub mod write;
+pub(crate) mod write;
 
 use core::fmt;
 
 use crate::host::IoError;
 use crate::io::compress::CompressError;
 
-pub use container::{OrcColumnMeta, OrcFileMeta, has_orc_magic_and_tail};
+#[doc(hidden)]
+pub use container::has_orc_magic_and_tail;
+pub use container::{OrcColumnMeta, OrcFileMeta};
+pub use proto::OrcCodec;
+#[doc(hidden)]
 pub use proto::{
-    OrcBucketStats, OrcCodec, OrcColumnStats, OrcDateStats, OrcDecimalStats, OrcDoubleStats,
-    OrcFooter, OrcIntStats, OrcMetadata, OrcPostScript, OrcStringStats, OrcStripeInfo,
-    OrcTimestampStats, OrcType, OrcTypeKind,
+    OrcBucketStats, OrcColumnStats, OrcDateStats, OrcDecimalStats, OrcDoubleStats, OrcFooter,
+    OrcIntStats, OrcStringStats, OrcStripeInfo, OrcTimestampStats, OrcType, OrcTypeKind,
 };
-pub use reader::{
-    OrcMorsel, OrcMorselSource, OrcReadOptions, OrcSource, OrcWorkerState, read_orc_batches,
-    read_orc_source_batches,
-};
+#[allow(unused_imports)]
+pub(crate) use proto::{OrcMetadata, OrcPostScript};
+#[allow(unused_imports)]
+pub(crate) use reader::{OrcMorsel, OrcMorselSource, OrcWorkerState};
+pub use reader::{OrcReadOptions, OrcSource, read_orc_batches, read_orc_source_batches};
 pub use write::{OrcBatchWriter, OrcWriteOptions};
 
 /// Error returned while opening, planning, decoding, or writing an Apache ORC file.

@@ -299,6 +299,7 @@ fn status_to_pydict(py: Python<'_>, st: &DbStatus) -> PyResult<Py<PyAny>> {
         EngineState::ReadOnly => "read_only",
         EngineState::IoPoisoned => "io_poisoned",
         EngineState::Closed => "closed",
+        _ => "unknown",
     };
     d.set_item("db_uuid", format_uuid_hex(&st.db_uuid))?;
     d.set_item("state", state)?;

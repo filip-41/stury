@@ -152,6 +152,12 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = "symbols"
+
+[profile.release-wasm]
+inherits = "release-cli"
+opt-level = "s"
+strip = "symbols"
 
 [profile.bench]
 inherits = "release"

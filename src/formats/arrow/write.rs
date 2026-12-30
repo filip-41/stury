@@ -1020,7 +1020,6 @@ fn err_to_write(err: ArrowError) -> WriteError {
         ArrowError::OutOfMemory => WriteError::Io(crate::host::IoError::OutOfMemory),
         ArrowError::InvalidArgument(m) => WriteError::BadOption(m),
         ArrowError::Unsupported(m) | ArrowError::Corrupt(m) => WriteError::UnsupportedValue(m),
-        ArrowError::Compress(_) => WriteError::UnsupportedValue("Arrow compression failed"),
         ArrowError::Cancelled => WriteError::UnsupportedValue("Arrow write cancelled"),
     }
 }

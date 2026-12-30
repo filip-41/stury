@@ -2847,7 +2847,7 @@ fn collect_object_fields(
         };
     }
     if sort_keys {
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::model::sort_by_cold(&mut pairs, &mut |a, b| a.0.cmp(&b.0));
     }
     pairs
 }

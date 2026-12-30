@@ -755,11 +755,9 @@ impl ServerState {
     fn op_convert(&self, p: &SV) -> Result<SV, OpError> {
         let tf = Self::parse_fmt(p, "to", F::Json)?;
         let (raw, ff, _) = self.resolve_doc_input(p, "path", "from", false, false)?;
-        let wo = WriteOptions {
-            compact: s_bool(p, "compact"),
-            sort_keys: s_bool(p, "sort_keys"),
-            ..Default::default()
-        };
+        let mut wo = WriteOptions::default();
+        wo.compact = s_bool(p, "compact");
+        wo.sort_keys = s_bool(p, "sort_keys");
         let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
         let out = stury::convert_with_read_options(&raw, ff, tf, &ro, &wo).map_err(OpError::rt)?;
         Ok(obj([

@@ -5,10 +5,10 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "cst")]
-pub mod cst;
-pub mod proto;
-pub mod textproto;
-pub mod wire;
+pub(crate) mod cst;
+pub(crate) mod proto;
+pub(crate) mod textproto;
+pub(crate) mod wire;
 
 #[cfg(test)]
 mod tests;
@@ -37,7 +37,8 @@ pub use wire::{
 #[cfg(feature = "cst")]
 pub use cst::{
     TextprotoCstAdapter, parse_textproto_cst, parse_textproto_cst_with_options,
-    project_textproto_tape, project_textproto_tape_with_options,
+    parse_textproto_cst_with_options_offset, project_textproto_tape,
+    project_textproto_tape_with_options,
 };
 
 /// Default maximum nesting depth for wire binary and textproto decoding.

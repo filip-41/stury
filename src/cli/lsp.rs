@@ -1360,11 +1360,9 @@ fn sort_json_tape_if_unsorted(tape: &TreeTape<'_>) -> Option<String> {
         return None;
     }
     let mut out = Vec::new();
-    let opts = WriteOptions {
-        compact: true,
-        sort_keys: true,
-        ..Default::default()
-    };
+    let mut opts = WriteOptions::default();
+    opts.compact = true;
+    opts.sort_keys = true;
     write_tape_json_at(tape, 0, &opts, &mut out).ok()?;
     if out.ends_with(b"\n") {
         out.pop();

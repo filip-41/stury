@@ -3,6 +3,7 @@
 //! CRC-32C helpers (`no_std + alloc`, `#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
+#![allow(dead_code)]
 #![deny(missing_docs)]
 
 use alloc::string::String;

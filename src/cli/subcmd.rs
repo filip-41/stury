@@ -29,10 +29,9 @@ use super::input::{
     parse_custom_doc_scalar, read_opts_from_cli, scan_table_to_scalar_rows, source_err_to_cli, ss,
     su, table_source_from_input,
 };
-use super::io::{
-    InputSource, LazyExecutor, detect_format_from_path, open_input_cli, open_input_raw,
-    refuse_compressed_in_place, write_in_place_atomic,
-};
+use super::io::{InputSource, LazyExecutor, open_input_cli, refuse_compressed_in_place};
+#[cfg(not(target_family = "wasm"))]
+use super::io::{detect_format_from_path, open_input_raw, write_in_place_atomic};
 use super::out::{
     OutWriter, build_write_options_for, check_binary_stdout_tty, compact_json_scalar,
     has_sheet_write_opts, is_batch_only, is_table_output, make_cli_batch_writer,
@@ -317,15 +316,17 @@ fn format_one(
     let (ff, tf) = (in_f.caps().flags, out_f.caps().flags);
     let wo = build_write_options_for(o, out_f);
     let at = |e: &dyn Display| E::rt_at(&nm, e);
-    let custom_tbl = (matches!(in_f, F::Csv | F::Tsv)
-        && (qg.is_some()
-            || o.no_header
-            || o.ragged
-            || o.delimiter.is_some()
-            || o.header.is_some()
-            || o.quote.is_some()
-            || o.all_strings
-            || o.comment.is_some()))
+    let md_table_view = in_f == F::Markdown && o.md_view.is_some();
+    let custom_tbl = md_table_view
+        || (matches!(in_f, F::Csv | F::Tsv)
+            && (qg.is_some()
+                || o.no_header
+                || o.ragged
+                || o.delimiter.is_some()
+                || o.header.is_some()
+                || o.quote.is_some()
+                || o.all_strings
+                || o.comment.is_some()))
         || (matches!(in_f, F::Xlsx | F::Ods)
             && !o.all_sheets
             && (o.no_header || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o)));
@@ -344,7 +345,8 @@ fn format_one(
         && out_f != F::Json
         && !need_custom_tree
         && (!(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
-            || in_f == F::Ndjson && is_batch_only(out_f));
+            || (in_f == F::Ndjson && is_batch_only(out_f))
+            || md_table_view);
 
     if table_to_batch {
         let (src, orig) = capture_orig(src, &nm, o)?;
@@ -490,8 +492,10 @@ pub(crate) fn run_fmt(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         refuse_compressed_in_place(&src, &eff)?;
         let nm = src.name().to_owned();
         let in_f = src.detect_format(eff.from, fp);
+        let md_table_view = in_f == F::Markdown && eff.md_view.is_some();
         let markup_to_markdown = eff.to == Some(OutputFormat::Markdown)
             && eff.max_width.is_none()
+            && !md_table_view
             && in_f.caps().flags.contains(C::MARKUP_TREE);
         if is_table_output(&eff) && !markup_to_markdown {
             let mut rows = Vec::new();
@@ -557,7 +561,8 @@ pub(crate) fn run_fmt(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
             && tf.contains(C::WRITE_BATCH)
             && out_f != F::Json
             && (!(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
-                || (in_f == F::Ndjson && is_batch_only(out_f)));
+                || (in_f == F::Ndjson && is_batch_only(out_f))
+                || md_table_view);
         if stream_direct {
             let wo = build_write_options_for(&eff, out_f);
             let writer = out
@@ -1201,7 +1206,14 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         merge_values,
     };
     if o.merge_install_git || o.merge_uninstall_git {
+        #[cfg(not(target_family = "wasm"))]
         return super::merge_git::run_merge_git_install(o);
+        #[cfg(target_family = "wasm")]
+        return Err(super::wasm_unsupported("merge --install-git"));
+    }
+    #[cfg(target_family = "wasm")]
+    if o.merge_git {
+        return Err(super::wasm_unsupported("merge --git"));
     }
     if o.files.len() != 3 {
         return Err(E::usage(
@@ -1213,11 +1225,13 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         o.files[1].as_str(),
         o.files[2].as_str(),
     );
+    #[cfg(not(target_family = "wasm"))]
     if o.merge_git {
         for p in [pb, po, pt] {
             super::merge_git::check_packaged_extension(p)?;
         }
     }
+    #[cfg(not(target_family = "wasm"))]
     let (sb, mut so, st) = if o.merge_git {
         (
             open_input_raw(Some(pb), o.max_memory, o.from)?,
@@ -1231,6 +1245,12 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
             open_input_cli(Some(pt), o)?,
         )
     };
+    #[cfg(target_family = "wasm")]
+    let (sb, mut so, st) = (
+        open_input_cli(Some(pb), o)?,
+        open_input_cli(Some(po), o)?,
+        open_input_cli(Some(pt), o)?,
+    );
     if o.merge_git {
         refuse_compressed_in_place(&sb, o)?;
         refuse_compressed_in_place(&so, o)?;
@@ -1245,6 +1265,7 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         MS::Theirs => CS::Theirs,
         MS::ConflictMarkers => CS::Markers,
     };
+    #[cfg(not(target_family = "wasm"))]
     let explicit_or_ext = o.from.or_else(|| detect_format_from_path(Some(po)));
     let non_git_fmt = if o.merge_git {
         None
@@ -1256,6 +1277,7 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         so.read_all_bounded(o.max_memory)?,
         st.read_all_bounded(o.max_memory)?,
     );
+    #[cfg(not(target_family = "wasm"))]
     let fmt = if o.merge_git {
         super::merge_git::check_git_merge_buffer(pb, &base, explicit_or_ext)?;
         super::merge_git::check_git_merge_buffer(po, &ours, explicit_or_ext)?;
@@ -1267,6 +1289,8 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
     } else {
         non_git_fmt.unwrap_or(F::Json)
     };
+    #[cfg(target_family = "wasm")]
+    let fmt = non_git_fmt.unwrap_or(F::Json);
     if !o.merge_git {
         check_binary_stdout_tty(o, fmt)?;
     }
@@ -1290,6 +1314,7 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
     };
     let mut out = OutWriter::for_options(o)?;
     let emit_merged = |out: &mut OutWriter, bytes: &[u8]| -> Result<Option<RunExit>, E> {
+        #[cfg(not(target_family = "wasm"))]
         if o.merge_git {
             write_in_place_atomic(po, bytes)?;
             return Ok(None);

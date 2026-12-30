@@ -10,6 +10,7 @@ use core::fmt;
 /// Capacity, index-space, or encoding error returned during format parsing, CST construction,
 /// or editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CstLimitError {
     /// Source buffer exceeds 4 GiB (`u32::MAX`).
     SourceTooLarge,
@@ -72,6 +73,7 @@ pub enum RefusalGroup {
 /// Format-neutral error returned by text/config parsers, CST layout operations, and structural
 /// edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EditError {
     /// Value cannot be spelled in the target format.
     UnspellableValue,

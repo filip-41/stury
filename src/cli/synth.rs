@@ -372,7 +372,7 @@ fn generate_morsel(
         return Err(super::cancel::cancelled_error());
     }
     let mut results = collected.into_inner().unwrap_or_else(|e| e.into_inner());
-    results.sort_unstable_by_key(|(lo, _)| *lo);
+    stury::model::sort_by_cold(&mut results, &mut |a, b| a.0.cmp(&b.0));
     let mut all_rows = Vec::with_capacity(count);
     let mut total_fb = 0u64;
     for (_, res) in results {
@@ -465,11 +465,9 @@ impl CsvRowScratch {
     fn format_row(&mut self, row_bytes: &[u8], delim: u8) -> Result<(), CliError> {
         let tape = stury::formats::json::build(row_bytes)
             .map_err(|e| CliError::runtime(format!("stury: synth internal JSON error: {e}")))?;
-        let json_opts = WriteOptions {
-            compact: true,
-            join_output: true,
-            ..Default::default()
-        };
+        let mut json_opts = WriteOptions::default();
+        json_opts.compact = true;
+        json_opts.join_output = true;
         self.cell_arena.clear();
         self.line_buf.clear();
 
@@ -496,7 +494,7 @@ impl CsvRowScratch {
                     cur = tape.next_sibling(cur + 1);
                 }
             }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            stury::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
             entries.dedup_by(|a, b| {
                 if a.0 == b.0 {
                     b.1 = a.1;

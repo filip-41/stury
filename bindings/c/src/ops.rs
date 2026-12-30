@@ -35,7 +35,9 @@ use crate::arrow::stream::{
 };
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, req_str, write_json_out, write_out};
 use crate::doc::OwnedTape;
-use crate::error::{FfiError, STURY_ERR_CANCELLED, STURY_ERR_SYNTAX, SturyErr};
+use crate::error::{
+    FfiError, STURY_ERR_CANCELLED, STURY_ERR_IO, STURY_ERR_LIMIT, STURY_ERR_SYNTAX, SturyErr,
+};
 use crate::{STURY_FORMAT_UNKNOWN, ffi_free_fn, ffi_guard, format_from_c, impl_poisonable};
 
 /// Write option flags for [`stury_convert`] and [`stury_arrow_to_format`].
@@ -73,18 +75,17 @@ pub fn parse_lang_name(name: &str) -> Result<SturyLang, FfiError> {
 }
 
 pub(crate) fn write_options_from_flags(flags: u32) -> WriteOptions {
-    WriteOptions {
-        compact: (flags & STURY_WRITE_COMPACT) != 0,
-        sort_keys: (flags & STURY_WRITE_SORT_KEYS) != 0,
-        ascii: (flags & STURY_WRITE_ASCII) != 0,
-        tab: (flags & STURY_WRITE_TAB) != 0,
-        facts_policy: if (flags & STURY_WRITE_REFUSE_FACTS) != 0 {
-            FactsPolicy::Refuse
-        } else {
-            FactsPolicy::Drop
-        },
-        ..WriteOptions::default()
-    }
+    let mut wo = WriteOptions::default();
+    wo.compact = (flags & STURY_WRITE_COMPACT) != 0;
+    wo.sort_keys = (flags & STURY_WRITE_SORT_KEYS) != 0;
+    wo.ascii = (flags & STURY_WRITE_ASCII) != 0;
+    wo.tab = (flags & STURY_WRITE_TAB) != 0;
+    wo.facts_policy = if (flags & STURY_WRITE_REFUSE_FACTS) != 0 {
+        FactsPolicy::Refuse
+    } else {
+        FactsPolicy::Drop
+    };
+    wo
 }
 
 pub(crate) fn resolve_format(bytes: &[u8], fmt: u32) -> Result<FormatId, FfiError> {
@@ -99,13 +100,9 @@ pub(crate) fn resolve_format(bytes: &[u8], fmt: u32) -> Result<FormatId, FfiErro
 
 /// Serializes a single [`ScalarValue`] as compact UTF-8 JSON bytes.
 pub fn scalar_to_json_bytes(val: &ScalarValue) -> Result<Vec<u8>, FfiError> {
-    let mut writer = make_tree_writer(
-        FormatId::Json,
-        WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
-        },
-    )?;
+    let mut wo = WriteOptions::default();
+    wo.compact = true;
+    let mut writer = make_tree_writer(FormatId::Json, wo)?;
     let mut out = Vec::new();
     writer.write_scalar(val, &mut out)?;
     writer.finish(&mut out)?;
@@ -113,6 +110,18 @@ pub fn scalar_to_json_bytes(val: &ScalarValue) -> Result<Vec<u8>, FfiError> {
         out.pop();
     }
     Ok(out)
+}
+
+fn engine_err_to_ffi(e: stury::engine::EngineError) -> FfiError {
+    use stury::engine::EngineError;
+    match e {
+        EngineError::Source(src) => FfiError::from(src),
+        EngineError::OutOfMemory => FfiError::new(STURY_ERR_LIMIT, e.to_string()),
+        EngineError::Cancelled => FfiError::new(STURY_ERR_CANCELLED, e.to_string()),
+        EngineError::Io(_) => FfiError::new(STURY_ERR_IO, e.to_string()),
+        EngineError::TypeMismatch(_) => FfiError::type_mismatch(e.to_string()),
+        other => FfiError::query(other.to_string()),
+    }
 }
 
 /// Builds a [`TableSource`] for any format supported by stury (tabular native or tree-backed),
@@ -151,9 +160,25 @@ pub fn table_source_from_bytes_with_options(
             )
             .map_err(|e| syn(&e))?,
         )),
-        FormatId::Logfmt => Ok(Arc::new(
-            LogfmtTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
-        )),
+        FormatId::Logfmt => {
+            let mut lo = stury::formats::logfmt::LogfmtOptions::default();
+            if let Some(m) = ro.logfmt_mode {
+                lo.mode = m;
+            }
+            if let Some(d) = ro.duplicates {
+                lo.duplicates = dispatch::duplicates_from_u8(d);
+            }
+            if let Some(d) = ro.max_depth {
+                lo.max_depth = d;
+            }
+            if let Some(n) = ro.max_nodes {
+                lo.max_nodes = n;
+            }
+            let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
+            Ok(Arc::new(
+                LogfmtTableSource::from_read_at_with_options(r, lo).map_err(engine_err_to_ffi)?,
+            ))
+        }
         FormatId::Parquet => Ok(Arc::new(
             ParquetTableSource::from_read_at(Arc::new(stury::host::OwnedReadAt::new(Arc::from(
                 bytes,
@@ -178,7 +203,7 @@ pub fn table_source_from_bytes_with_options(
                 bytes.to_vec(),
                 ro.sheet.as_deref(),
             )
-            .map_err(|e| syn(&e))?,
+            .map_err(engine_err_to_ffi)?,
         )),
         FormatId::Xlsx | FormatId::Ods => {
             let mut sro = stury::formats::sheet::SheetReadOptions {
@@ -204,6 +229,13 @@ pub fn table_source_from_bytes_with_options(
             Ok(Arc::new(
                 SheetTableSource::from_bytes_with_options(bytes, sro).map_err(|e| syn(&e))?,
             ))
+        }
+        FormatId::Markdown => {
+            let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
+            let res =
+                dispatch::read_markdown_table_read_at(r, ro, false, &InlineExecutor, &NeverCancel)?;
+            let schema = TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
+            Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
         }
         other => dispatch::with_doc_tape::<Arc<dyn TableSource>, FfiError>(
             bytes,
@@ -379,15 +411,9 @@ fn eval_compiled_jq_cancel(
         }
         Ok(res.values)
     } else {
-        let json = stury::convert(
-            bytes,
-            format,
-            FormatId::Json,
-            &WriteOptions {
-                compact: true,
-                ..WriteOptions::default()
-            },
-        )?;
+        let mut wo = WriteOptions::default();
+        wo.compact = true;
+        let json = stury::convert(bytes, format, FormatId::Json, &wo)?;
         eval_jq_json_compiled(&eng, compiled, &json, cancel)
     }
 }

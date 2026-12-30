@@ -607,6 +607,7 @@ impl OrcMorselSource {
     }
 
     /// Returns a reference to the underlying [`OrcSource`].
+    #[allow(dead_code)]
     #[inline]
     #[must_use]
     pub const fn inner(&self) -> &OrcSource {
@@ -718,7 +719,9 @@ pub fn read_orc_source_batches(
         return Err(err);
     }
     let mut batches = collected.into_inner();
-    batches.sort_by_key(|b| (b.batch_seq, b.batch_sub_seq));
+    crate::model::sort_by_cold(&mut batches, &mut |a, b| {
+        (a.batch_seq, a.batch_sub_seq).cmp(&(b.batch_seq, b.batch_sub_seq))
+    });
     Ok(batches)
 }
 

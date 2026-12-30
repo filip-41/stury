@@ -464,7 +464,9 @@ fn eval_keys(input: VH, sorted: bool, store: &mut VmStore<'_>) -> Result<VH, Str
         Some(ASK::Object(o)) => {
             let mut ks: Vec<_> = o.entries.iter().map(|&(k, _)| k).collect();
             if sorted {
-                ks.sort_by(|a, b| store.str_bytes(a).cmp(store.str_bytes(b)));
+                crate::model::sort_by_cold(&mut ks, &mut |a, b| {
+                    store.str_bytes(a).cmp(store.str_bytes(b))
+                });
             }
             Ok(store.alloc_array(ks))
         }

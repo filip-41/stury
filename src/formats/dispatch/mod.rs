@@ -26,9 +26,12 @@ pub(crate) use cst::{CstFormatError, cst_driver, try_format_json_cst};
 #[cfg(feature = "__columnar")]
 pub(crate) use read::read_table_batches;
 pub use read::{
-    for_each_doc_tape, is_truncated_rs_number, parse_json_stream_tape, validate_bytes,
-    with_doc_tape,
+    duplicates_from_u8, for_each_doc_tape, is_truncated_rs_number, parse_json_stream_tape,
+    validate_bytes, with_doc_tape,
 };
+#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
+#[doc(hidden)]
+pub use read::{parse_markdown_frontmatter_json, read_markdown_table_read_at};
 pub(crate) use stream::{
     StreamConvertError, StreamConvertOutcome, try_convert_stream, validate_stream_dyn,
 };
@@ -46,7 +49,9 @@ pub(crate) use write::{emit_batches_to, write_batches_to_tree};
 /// so per-file/per-message dispatch never re-parses `.proto` source text.
 #[cfg(feature = "fmt-protobuf")]
 #[derive(Debug, Clone)]
-pub struct CachedProtoSchema(pub alloc::sync::Arc<crate::formats::protobuf::ProtoSchema>);
+pub(crate) struct CachedProtoSchema(
+    pub(crate) alloc::sync::Arc<crate::formats::protobuf::ProtoSchema>,
+);
 
 #[cfg(feature = "fmt-protobuf")]
 impl PartialEq for CachedProtoSchema {
@@ -61,6 +66,7 @@ impl Eq for CachedProtoSchema {}
 /// Schema options for typed [`crate::model::format::FormatId::Protobuf`] wire decoding.
 #[cfg(feature = "fmt-protobuf")]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct ProtoReadOptions {
     /// `.proto` schema source text.
     pub schema: String,
@@ -69,11 +75,32 @@ pub struct ProtoReadOptions {
     /// Preloaded `(import_path, source_text)` entries resolved offline during `.proto` parsing.
     pub imports: Vec<(String, String)>,
     /// Optional pre-parsed [`crate::formats::protobuf::ProtoSchema`] cache.
-    pub parsed: Option<CachedProtoSchema>,
+    pub(crate) parsed: Option<CachedProtoSchema>,
 }
 
 #[cfg(feature = "fmt-protobuf")]
 impl ProtoReadOptions {
+    /// Attaches a pre-parsed [`crate::formats::protobuf::ProtoSchema`] so dispatch avoids
+    /// re-parsing [`Self::schema`] on every call.
+    #[inline]
+    #[must_use]
+    pub fn with_parsed_schema(
+        mut self,
+        schema: alloc::sync::Arc<crate::formats::protobuf::ProtoSchema>,
+    ) -> Self {
+        self.parsed = Some(CachedProtoSchema(schema));
+        self
+    }
+
+    /// Returns the pre-parsed [`crate::formats::protobuf::ProtoSchema`] cache, if attached.
+    #[inline]
+    #[must_use]
+    pub fn parsed_schema(
+        &self,
+    ) -> Option<&alloc::sync::Arc<crate::formats::protobuf::ProtoSchema>> {
+        self.parsed.as_ref().map(|c| &c.0)
+    }
+
     /// Returns the cached parsed schema or parses [`Self::schema`] with [`Self::imports`].
     pub fn resolve_schema(
         &self,
@@ -96,6 +123,7 @@ impl ProtoReadOptions {
 
 /// Format-agnostic options passed to dispatch readers and validators.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct ReadOptions {
     /// Preserve semantic facts (`TreeFacts`) when `true`; allow direct zero-CST fast paths
     /// (e.g. `toml::parse_toml_tape`, zero-CST YAML) when `false`.
@@ -858,5 +886,14 @@ mod tests {
 
         // Comment-only file must record its comment exactly once.
         assert_eq!(collect_comments(b"# only\n"), vec!["# only"]);
+
+        // Textproto CST parse with preserve_facts keeps exact syntax error byte offset.
+        let bad = b"ok: 1\nbad: {\n";
+        let err =
+            with_doc_tape::<(), SourceError>(bad, F::Textproto, &ro, |_, _| Ok(())).unwrap_err();
+        assert!(
+            err.offset > Some(0),
+            "textproto CST error should keep byte offset: {err:?}"
+        );
     }
 }

@@ -348,6 +348,7 @@ impl<'src> VariantColumn<'src> {
     }
 
     /// Returns a zero-allocation [`VariantRef`] cursor for physical row `row`.
+    #[doc(hidden)]
     #[inline]
     #[must_use]
     pub fn value_ref(&self, row: usize) -> Option<VariantRef<'_>> {

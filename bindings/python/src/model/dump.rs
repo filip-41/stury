@@ -1263,10 +1263,8 @@ pub fn dump_to_bytes(
                 dump_value_to_py(py, obj.clone(), opts)?
             };
             let caps = other.caps().flags;
-            let write_opts = WriteOptions {
-                compact: opts.compact,
-                ..WriteOptions::default()
-            };
+            let mut write_opts = WriteOptions::default();
+            write_opts.compact = opts.compact;
             if caps.contains(CapFlags::WRITE_TREE) {
                 let scalar = py_to_strict_scalar(py, &dumped, opts.allow_inf_nan)?;
                 let mut writer = make_tree_writer(other, write_opts)

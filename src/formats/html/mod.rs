@@ -8,6 +8,7 @@ mod arena;
 pub(crate) mod atoms;
 #[cfg(feature = "cst")]
 pub(crate) mod cst;
+#[doc(hidden)]
 pub mod edit;
 pub(crate) mod tokenizer;
 mod tree_builder;
@@ -23,8 +24,8 @@ pub use atoms::Namespace;
 #[doc(hidden)]
 pub use atoms::is_void_element;
 pub use edit::{
-    AttrQuote, ByteSpan, HtmlAttrSpan, HtmlChildSpec, HtmlCommitResult, HtmlEditError, HtmlEditOp,
-    HtmlEditor, HtmlElementSpan, HtmlInsertPos, HtmlNodeId, HtmlSplice,
+    AttrQuote, ByteSpan, HtmlChildSpec, HtmlCommitResult, HtmlEditError, HtmlEditOp, HtmlEditor,
+    HtmlInsertPos, HtmlNodeId,
 };
 pub use write::{HtmlWriter, write_html};
 

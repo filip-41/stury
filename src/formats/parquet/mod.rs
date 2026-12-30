@@ -14,6 +14,7 @@ mod reader;
 mod tests_nested;
 mod thrift;
 /// Streaming Apache Parquet 2.x columnar batch writer.
+#[doc(hidden)]
 pub mod write;
 
 use core::fmt;
@@ -22,14 +23,17 @@ use crate::host::IoError;
 use crate::io::compress::CompressError;
 
 use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
+#[doc(hidden)]
 pub use prune::{ColumnMeta, RowGroupColumnStats};
 pub use reader::{
     ParquetColumnChunkMeta, ParquetFileMeta, ParquetReadOptions, ParquetRowGroupMeta,
-    ParquetScanStats, ParquetSource, read_parquet_batches,
+    ParquetSource, read_parquet_batches,
 };
 #[doc(hidden)]
-pub use reader::{ParquetMorsel, ParquetWorkerState};
-pub use thrift::{CompressionCodec, Encoding, PhysicalType};
+pub use reader::{ParquetMorsel, ParquetScanStats, ParquetWorkerState};
+#[doc(hidden)]
+pub use thrift::PhysicalType;
+pub use thrift::{CompressionCodec, Encoding};
 pub use write::{ParquetBatchWriter, ParquetWriteOptions};
 
 /// Error returned while opening, planning, or decoding an Apache Parquet file.
@@ -88,6 +92,7 @@ impl From<ParquetError> for crate::model::SourceError {
 }
 
 /// [`crate::model::columnar::MorselSource`] adapter wrapping [`ParquetSource`] with cached schema.
+#[doc(hidden)]
 pub struct ParquetMorselSource {
     inner: ParquetSource,
     schema: alloc::vec::Vec<crate::model::columnar::LogicalType>,

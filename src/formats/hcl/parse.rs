@@ -139,7 +139,7 @@ fn splice_edits(
     mut raw: Vec<(usize, usize, Vec<u8>)>,
     encoding: SourceEncoding,
 ) -> Option<HclFastEdit> {
-    raw.sort_by_key(|&(s, _, _)| s);
+    crate::model::sort_by_cold(&mut raw, &mut |a, b| a.0.cmp(&b.0));
     if raw.windows(2).any(|w| w[0].1 >= w[1].0) {
         return None;
     }

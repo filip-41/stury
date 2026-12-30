@@ -11,14 +11,19 @@ Subcommands:
   python3 tools/packages.py pkgbuild DIST OUT   Write Arch Linux AUR PKGBUILD and .SRCINFO into OUT.
   python3 tools/packages.py scoop DIST          Print the Windows Scoop manifest (stury.json).
   python3 tools/packages.py winget DIST OUT     Write Windows winget 1.6.0 manifests into OUT.
+  python3 tools/packages.py cli-wheels DIST OUT Package native stury-cli PEP 427 binary wheels (.whl + .sha256) into OUT.
 """
 
 from __future__ import annotations
 
+import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import tarfile
@@ -45,7 +50,18 @@ MACOS_NAMES = {
     15: "sequoia",
     26: "tahoe",
 }
+LC_VERSION_MIN_MACOSX = 0x24
 LC_BUILD_VERSION = 0x32
+PT_INTERP = 3
+
+
+def _sha256_file(path: str) -> str:
+    """Return the lowercase hex SHA-256 digest of a file using chunked reads."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def read_archive(path: str) -> dict[str, bytes]:
@@ -94,11 +110,7 @@ class Archive:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError(f"{sha_path} has invalid sha256 {digest!r}")
 
-        h = hashlib.sha256()
-        with open(path, "rb") as af:
-            while chunk := af.read(65536):
-                h.update(chunk)
-        actual = h.hexdigest()
+        actual = _sha256_file(path)
         if actual != digest:
             raise ValueError(
                 f"SHA-256 mismatch for {path}: sidecar={digest}, actual={actual}"
@@ -150,12 +162,13 @@ def load_archives(dist_dir: str) -> list[Archive]:
 
 
 def macos_floor(binary: bytes) -> tuple[int, int]:
-    """Return the `(major, minor)` minimum macOS version from a 64-bit Mach-O `LC_BUILD_VERSION`."""
+    """Return the `(major, minor)` minimum macOS version from a 64-bit Mach-O `LC_BUILD_VERSION` or `LC_VERSION_MIN_MACOSX`."""
     if len(binary) < 32:
         raise ValueError("not a 64-bit little-endian Mach-O binary")
     magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IiiIIIII", binary)
     if magic != 0xFEEDFACF:
         raise ValueError("not a 64-bit little-endian Mach-O binary")
+    fallback: tuple[int, int] | None = None
     at = 32
     for _ in range(ncmds):
         if at + 8 > len(binary):
@@ -166,8 +179,13 @@ def macos_floor(binary: bytes) -> tuple[int, int]:
         if cmd == LC_BUILD_VERSION and size >= 16:
             minos = struct.unpack_from("<I", binary, at + 12)[0]
             return minos >> 16, (minos >> 8) & 0xFF
+        if cmd == LC_VERSION_MIN_MACOSX and size >= 12 and fallback is None:
+            ver = struct.unpack_from("<I", binary, at + 8)[0]
+            fallback = (ver >> 16, (ver >> 8) & 0xFF)
         at += size
-    raise ValueError("the binary names no LC_BUILD_VERSION")
+    if fallback is not None:
+        return fallback
+    raise ValueError("the binary names no LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX")
 
 
 def macos_formula_name(major: int) -> str:
@@ -196,11 +214,22 @@ def glibc_floor(binary: bytes) -> tuple[int, int]:
 
 
 def validate_musl_elf(binary: bytes) -> None:
-    """Verify a Linux musl binary is an ELF executable without versioned glibc symbol references."""
+    """Verify a Linux musl binary is a static ELF executable without glibc symbols or PT_INTERP."""
     if not binary.startswith(b"\x7fELF"):
         raise ValueError("not an ELF binary")
     if re.search(rb"GLIBC_\d+\.\d+(?![.\d])", binary):
         raise ValueError("musl binary unexpectedly references versioned glibc symbols")
+    if len(binary) >= 64 and binary[4] == 2 and binary[5] in (1, 2):
+        endian = "<" if binary[5] == 1 else ">"
+        e_phoff = struct.unpack_from(f"{endian}Q", binary, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from(f"{endian}HH", binary, 54)
+        if e_phnum > 0:
+            if e_phentsize < 4 or e_phoff + e_phnum * e_phentsize > len(binary):
+                raise ValueError("truncated ELF64 program header table")
+            for i in range(e_phnum):
+                p_type = struct.unpack_from(f"{endian}I", binary, e_phoff + i * e_phentsize)[0]
+                if p_type == PT_INTERP:
+                    raise ValueError("musl binary has PT_INTERP (dynamically linked)")
 
 
 def render_formula(found: list[Archive]) -> str:
@@ -534,6 +563,147 @@ def render_winget(found: list[Archive]) -> dict[str, str]:
     }
 
 
+def _pep440_version(version: str) -> str:
+    """Convert a Cargo semver string (e.g. `0.7.0` or `0.7.0-rc.1`) to PEP 440."""
+    m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.?(\d+))?", version)
+    if m:
+        base, pre, num = m.groups()
+        if pre is None:
+            return base
+        tag = {"alpha": "a", "beta": "b", "rc": "rc"}[pre]
+        return f"{base}{tag}{num}"
+    return version.replace("-", ".")
+
+
+def _wheel_record_hash(data: bytes) -> str:
+    digest = hashlib.sha256(data).digest()
+    return "sha256=" + base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _wheel_zipinfo(path: str, mode: int) -> zipfile.ZipInfo:
+    zi = zipfile.ZipInfo(path, date_time=(2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.create_system = 3  # Unix permissions respected by pip/uv/pipx
+    zi.external_attr = (stat.S_IFREG | mode) << 16
+    return zi
+
+
+def _cli_wheel_platform_tag(a: Archive) -> str:
+    """Return the PEP 427 platform tag (compressed if multi-tag) for a release archive."""
+    binary = a.files.get(a.binary)
+    if binary is None:
+        raise ValueError(f"archive {a.path} is missing required binary {a.binary}")
+    if a.os == "linux" and a.is_musl:
+        validate_musl_elf(binary)
+        if a.arch == "x86_64":
+            return "manylinux_2_17_x86_64.musllinux_1_1_x86_64"
+        if a.arch == "aarch64":
+            return "manylinux_2_17_aarch64.musllinux_1_1_aarch64"
+    elif a.os == "macos":
+        major, minor = macos_floor(binary)
+        mac_arch = "arm64" if a.arch == "aarch64" else "x86_64"
+        return f"macosx_{major}_{minor}_{mac_arch}"
+    elif a.os == "windows" and a.arch == "x86_64":
+        return "win_amd64"
+    raise ValueError(f"unsupported cli-wheel target {a.target}")
+
+
+def write_cli_wheels(found: list[Archive], out: str) -> list[str]:
+    """Package prebuilt PGO binaries into 5 zero-dependency PEP 427 `stury-cli` wheels + `.sha256`."""
+    by_target = {a.target: a for a in found}
+    required_targets = (
+        "linux-x86_64-musl",
+        "linux-aarch64-musl",
+        "macos-aarch64",
+        "macos-x86_64",
+        "windows-x86_64",
+    )
+    missing = [t for t in required_targets if t not in by_target]
+    if missing:
+        raise SystemExit(f"cli-wheels packaging needs archives for: {', '.join(missing)}")
+
+    os.makedirs(out, exist_ok=True)
+    written: list[str] = []
+    for target in required_targets:
+        a = by_target[target]
+        ver = _pep440_version(a.version)
+        plat_tag = _cli_wheel_platform_tag(a)
+        binary = a.files[a.binary]
+        if "LICENSE" not in a.files:
+            raise ValueError(f"archive {a.path} is missing required file LICENSE")
+
+        dist_info = f"stury_cli-{ver}.dist-info"
+        data_dir = f"stury_cli-{ver}.data"
+        whl_name = f"stury_cli-{ver}-py3-none-{plat_tag}.whl"
+        whl_path = os.path.join(out, whl_name)
+
+        readme = a.files.get("README.md")
+        long_desc = (
+            readme.decode("utf-8", errors="replace").strip()
+            if readme is not None
+            else f"# stury-cli\n\n{DESC}.\n\nSee https://github.com/{REPOSITORY}.\n"
+        )
+        metadata_lines = [
+            "Metadata-Version: 2.1",
+            "Name: stury-cli",
+            f"Version: {ver}",
+            f"Summary: {DESC}",
+            f"Home-page: https://github.com/{REPOSITORY}",
+            f"Project-URL: Repository, https://github.com/{REPOSITORY}",
+            f"Project-URL: Changelog, https://github.com/{REPOSITORY}/blob/main/CHANGELOG.md",
+            f"Author-email: {MAINTAINER}",
+            "License: MIT",
+            "Requires-Python: >=3.8",
+            "Description-Content-Type: text/markdown",
+            "",
+            long_desc,
+            "",
+        ]
+        metadata_bytes = "\n".join(metadata_lines).encode("utf-8")
+
+        wheel_lines = [
+            "Wheel-Version: 1.0",
+            "Generator: stury-packages",
+            "Root-Is-Purelib: false",
+            *[f"Tag: py3-none-{t}" for t in plat_tag.split(".")],
+            "",
+        ]
+        wheel_bytes = "\n".join(wheel_lines).encode("utf-8")
+
+        entries: list[tuple[str, bytes, int]] = [
+            (f"{data_dir}/scripts/{a.binary}", binary, 0o755),
+            (f"{dist_info}/LICENSE", a.files["LICENSE"], 0o644),
+        ]
+        if "THIRD_PARTY_NOTICES.md" in a.files:
+            entries.append(
+                (f"{dist_info}/THIRD_PARTY_NOTICES.md", a.files["THIRD_PARTY_NOTICES.md"], 0o644)
+            )
+        entries.extend(
+            [
+                (f"{dist_info}/METADATA", metadata_bytes, 0o644),
+                (f"{dist_info}/WHEEL", wheel_bytes, 0o644),
+            ]
+        )
+
+        rec_buf = io.StringIO()
+        rec_writer = csv.writer(rec_buf, lineterminator="\n")
+        for path, payload, _ in entries:
+            rec_writer.writerow([path, _wheel_record_hash(payload), str(len(payload))])
+        record_path = f"{dist_info}/RECORD"
+        rec_writer.writerow([record_path, "", ""])
+        record_bytes = rec_buf.getvalue().encode("utf-8")
+
+        with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for path, payload, mode in entries:
+                zf.writestr(_wheel_zipinfo(path, mode), payload)
+            zf.writestr(_wheel_zipinfo(record_path, 0o644), record_bytes)
+
+        with open(whl_path + ".sha256", "w", encoding="utf-8", newline="\n") as sf:
+            sf.write(f"{_sha256_file(whl_path)}  {whl_name}\n")
+        written.append(whl_path)
+    return written
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 2 and argv[0] == "formula":
         sys.stdout.write(render_formula(load_archives(argv[1])))
@@ -561,6 +731,10 @@ def main(argv: list[str]) -> int:
             path = os.path.join(argv[2], name)
             with open(path, "w", encoding="utf-8", newline="\n") as f:
                 f.write(body)
+            print(path)
+        return 0
+    if len(argv) == 3 and argv[0] == "cli-wheels":
+        for path in write_cli_wheels(load_archives(argv[1]), argv[2]):
             print(path)
         return 0
     raise SystemExit(__doc__)

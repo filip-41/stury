@@ -833,7 +833,7 @@ impl TextprotoWriter {
             Ok(())
         })?;
         if self.opts.sort_keys {
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            crate::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
         }
         let compact = self.opts.compact;
         let sep = if compact { b' ' } else { b'\n' };

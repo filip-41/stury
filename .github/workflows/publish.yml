@@ -1,7 +1,8 @@
 name: publish
 
-# Publishes crates.io packages (stury-derive + stury), PyPI wheels (trusted publishing OIDC),
-# and multi-arch GHCR container images once a GitHub Release is published (or via dry-run dispatch).
+# Publishes crates.io packages (stury-derive + stury), PyPI wheels (stury + stury-cli via
+# OIDC trusted publishing), npm (@stury/wasm), and multi-arch GHCR container images once a
+# GitHub Release is published (or via dry-run dispatch).
 on:
   release:
     types: [published]
@@ -100,23 +101,23 @@ jobs:
         run: |
           set -euo pipefail
           wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets \
-            --jq '[.assets[].name | select(endswith(".whl")) | select((contains("pyodide") or contains("emscripten") or contains("wasm32")) | not)] | length')
+            --jq '[.assets[].name | select(startswith("stury-") and endswith(".whl")) | select((contains("pyodide") or contains("emscripten") or contains("wasm32")) | not)] | length')
           if [ "${wheel_count:-0}" -eq 0 ]; then
             echo "has_wheels=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           mkdir -p dist-wheels
-          gh release download "$TAG" -R "$REPO" -p '*.whl' -p '*.whl.sha256' -D dist-wheels
+          gh release download "$TAG" -R "$REPO" -p 'stury-*.whl' -p 'stury-*.whl.sha256' -D dist-wheels
           rm -f dist-wheels/*pyodide*.whl* dist-wheels/*emscripten*.whl* dist-wheels/*wasm32*.whl*
           shopt -s nullglob
-          whls=(dist-wheels/*.whl)
+          whls=(dist-wheels/stury-*.whl)
           if [ "${#whls[@]}" -eq 0 ]; then
             echo "::error::Expected Python wheels for release ${TAG}, but none were downloaded" >&2
             exit 1
           fi
           (
             cd dist-wheels
-            for sha in *.whl.sha256; do
+            for sha in stury-*.whl.sha256; do
               [ -f "$sha" ] && sha256sum -c "$sha"
             done
             rm -f -- *.sha256
@@ -127,6 +128,115 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist-wheels/
+
+  pypi-cli:
+    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi-cli
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download and verify stury-cli wheels from release
+        id: cli_wheels
+        run: |
+          set -euo pipefail
+          wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets \
+            --jq '[.assets[].name | select(startswith("stury_cli-") and endswith(".whl"))] | length')
+          if [ "${wheel_count:-0}" -eq 0 ]; then
+            echo "has_wheels=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p dist-cli-wheels
+          gh release download "$TAG" -R "$REPO" -p 'stury_cli-*.whl' -p 'stury_cli-*.whl.sha256' -D dist-cli-wheels
+          shopt -s nullglob
+          whls=(dist-cli-wheels/stury_cli-*.whl)
+          if [ "${#whls[@]}" -eq 0 ]; then
+            echo "::error::Expected stury-cli wheels for release ${TAG}, but none were downloaded" >&2
+            exit 1
+          fi
+          (
+            cd dist-cli-wheels
+            for sha in stury_cli-*.whl.sha256; do
+              [ -f "$sha" ] && sha256sum -c "$sha"
+            done
+            rm -f -- *.sha256
+          )
+          echo "has_wheels=true" >> "$GITHUB_OUTPUT"
+      - name: Publish stury-cli wheels to PyPI (OIDC trusted publishing)
+        if: steps.cli_wheels.outputs.has_wheels == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-cli-wheels/
+
+  npm:
+    if: github.event_name == 'release' || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Download and verify @stury/wasm tarball from release
+        id: tarball
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          mkdir -p dist-npm
+          gh release download "$TAG" -R "$REPO" -p 'stury-wasm-*.tgz*' -D dist-npm
+          tgz="stury-wasm-${ver}.tgz"
+          if [ ! -f "dist-npm/${tgz}" ] || [ ! -f "dist-npm/${tgz}.sha256" ]; then
+            echo "::error::Expected dist-npm/${tgz} and .sha256 for release ${TAG}" >&2
+            exit 1
+          fi
+          (cd dist-npm && sha256sum -c "${tgz}.sha256")
+          echo "ver=${ver}" >> "$GITHUB_OUTPUT"
+          echo "tgz=dist-npm/${tgz}" >> "$GITHUB_OUTPUT"
+      - name: Dry-run publish @stury/wasm
+        if: env.DRY_RUN == 'true'
+        run: |
+          set -euo pipefail
+          npm publish --dry-run --registry https://registry.npmjs.org --access public "${{ steps.tarball.outputs.tgz }}"
+      - name: Publish @stury/wasm to npm (OIDC trusted publishing with token fallback)
+        if: env.DRY_RUN != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          ver="${{ steps.tarball.outputs.ver }}"
+          tgz="${{ steps.tarball.outputs.tgz }}"
+          registry="https://registry.npmjs.org"
+          if npm view "@stury/wasm@${ver}" version --registry "${registry}" >/dev/null 2>&1; then
+            echo "@stury/wasm@${ver} already published on npm; skipping"
+            exit 0
+          fi
+          tmp_npmrc=""
+          trap '[ -n "$tmp_npmrc" ] && rm -f "$tmp_npmrc"' EXIT
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            tmp_npmrc=$(mktemp "${RUNNER_TEMP:-/tmp}/stury-npmrc.XXXXXX")
+            chmod 600 "$tmp_npmrc"
+            printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$tmp_npmrc"
+            export NPM_CONFIG_USERCONFIG="$tmp_npmrc"
+          else
+            # Use npm OIDC Trusted Publishing when NPM_TOKEN is not configured (requires npm >= 11.5.1).
+            unset NODE_AUTH_TOKEN
+            npm i -g npm@11.6.2
+          fi
+          npm publish "${tgz}" --registry "${registry}" --access public --provenance
 
   docker:
     if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')

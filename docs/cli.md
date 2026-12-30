@@ -270,7 +270,7 @@ When `--from` is omitted, `stury` detects the format from the file extension (af
 | SQLite 3 | `sqlite`, `sqlite3`, `sqlite-db`, `db` | `.sqlite`, `.sqlite3`, `.db` | Tree/Table | — | No | Pure-Rust read-only SQLite 3 reader (`--sheet NAME` selects table; virtual tables unsupported, generated cols read as `NULL`). |
 | Excel (XLSX) | `xlsx`, `xlsm`, `excel` | `.xlsx`, `.xlsm` | Tree/Table | Batch | No | Office Open XML workbook (`--sheet`, `--eval-formulas`). |
 | OpenDocument (ODS) | `ods`, `odf`, `opendocument` | `.ods` | Tree/Table | Batch | No | OpenDocument Spreadsheet (`--sheet`, `--eval-formulas`). |
-| Markdown | `markdown`, `md` | `.md`, `.markdown` | Markup Tree | Tree/Batch | No | CommonMark / GFM markup tree (default `max_nodes = 1M`, raw `<frontmatter lang="...">`), or GFM pipe table on tabular/JSON outputs (`--max-width`). |
+| Markdown | `markdown`, `md` | `.md`, `.markdown` | Markup Tree / Table | Tree/Batch | No | CommonMark / GFM markup tree (default `max_nodes = 1M`, raw `<frontmatter lang="...">`), tabular views (`--md-view sections\|tables\|code\|links`), or GFM pipe table on tabular/JSON outputs (`--max-width`). |
 | Aligned table | `table` (`--to` only, or `--table`) | — | — | Display | — | Aligned terminal table (Unicode/ASCII box borders, CJK/emoji widths, `COLUMNS`/`--max-width` clamping, right-aligned numbers, dimmed `null`). |
 | Raw output | `raw` (`--to` only) | — | — | Scalar | — | Unquoted raw scalar strings (compact JSON for non-strings). |
 
@@ -309,6 +309,7 @@ Writing a binary format (`cbor`, `msgpack`, `protobuf`, `parquet`, `orc`, `arrow
 | `--with-attrs` | XML / HTML | Materialize XML attributes as `@name` keys in projected values. |
 | `--yaml-schema MODE` | YAML | Input YAML schema dialect: `core` (default), `json`, `failsafe`, or `1.1`. |
 | `--out-yaml-schema MODE` | YAML (`--to yaml`) | Output YAML schema dialect for quoting/typing: `core`, `json`, `failsafe`, or `1.1`. |
+| `--md-view VIEW` | Markdown (query / `fmt`) | Project Markdown as a relational table (`sections`, `tables`, `code`, or `links`) across `--sql`, `--sq`, `--jq`, `--table`, and `fmt`. Use `--sheet` / `--all-sheets` with `--md-view tables` to select or union GFM pipe tables. |
 | `--proto FILE` | Protobuf | `.proto` (proto2/proto3) schema file for typed binary wire decoding/encoding (jailed offline `import` resolution relative to `FILE`'s directory). |
 | `--proto-message NAME` | Protobuf (with `--proto`) | Root message name inside `--proto FILE` (full name or unambiguous short name). |
 | `--canonical-jcs` | JSON (`check`/`fmt`/query) | Validate strict RFC 8785 Canonical JSON or emit JCS output (also `--to json:jcs`). |

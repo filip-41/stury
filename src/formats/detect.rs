@@ -355,8 +355,7 @@ fn sniff_zip(b: &[u8]) -> SniffResult {
                 let end = b
                     .len()
                     .min(ds.saturating_add(if csz > 0 { csz } else { 4096 }));
-                let dec = miniz_oxide::inflate::decompress_to_vec_with_limit(&b[ds..end], 8192)
-                    .unwrap_or_else(|e| e.output);
+                let dec = crate::io::compress::decompress_deflate_raw_prefix(&b[ds..end], 8192);
                 is_xlsx = has_ss(&dec);
             }
         }
@@ -1016,7 +1015,7 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
     if cands.is_empty() {
         return res(None, Sc::Unknown, Ck::None, Te::Utf8, 0);
     }
-    cands.sort_by_key(|b| core::cmp::Reverse(b.1));
+    crate::model::sort_by_cold(&mut cands, &mut |a, b| b.1.cmp(&a.1));
     let (best, sc) = cands[0];
     let amb = cands
         .get(1)
@@ -1807,8 +1806,7 @@ fn looks_like_markdown(t: &str) -> Option<u8> {
     None
 }
 
-/// Validates a trailing Apache ORC protobuf `PostScript` whose field `8000` equals `"ORC"`,
-/// reusing [`crate::model::wire::PbWireCursor`].
+/// Validates a trailing Apache ORC protobuf `PostScript` whose field `8000` equals `"ORC"`.
 #[must_use]
 pub fn has_orc_postscript_tail(tail: &[u8]) -> bool {
     let Some(&ps_len_b) = tail.last() else {

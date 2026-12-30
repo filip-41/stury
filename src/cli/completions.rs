@@ -12,33 +12,10 @@ use super::RunExit;
 use super::args::{
     CONFIG_SUBCMDS, CliOptions, DB_SUBCMDS, HELP_TOPICS, KNOWN_FORMATS, SCHEMA_SUBCMDS,
 };
-use super::diag::{CliError as E, EXIT_OK};
+pub(crate) use super::args::{HELP_FORMATS, HELP_LANGUAGES, SHELL_NAMES, Shell};
+use super::diag::EXIT_OK;
 use super::input::{Res, map_write_err};
 use super::out::OutWriter;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shell {
-    Bash,
-    Zsh,
-    Fish,
-    Pwsh,
-    Elvish,
-}
-
-pub(crate) const SHELL_NAMES: &[&str] = &["bash", "zsh", "fish", "powershell", "elvish"];
-
-impl Shell {
-    pub(crate) fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "bash" => Some(Self::Bash),
-            "zsh" => Some(Self::Zsh),
-            "fish" => Some(Self::Fish),
-            "powershell" | "pwsh" | "ps" => Some(Self::Pwsh),
-            "elvish" => Some(Self::Elvish),
-            _ => None,
-        }
-    }
-}
 
 const SUBCOMMANDS: &[(&str, &str)] = &[
     ("validate", "Validate syntax of structured data files"),
@@ -124,6 +101,7 @@ enum VK {
     XmlMixed,
     YamlSchema,
     SchemaDraft,
+    MdView,
 }
 
 impl VK {
@@ -141,6 +119,7 @@ impl VK {
             Self::XmlMixed => Some("preserve text structured"),
             Self::YamlSchema => Some("core json failsafe 1.1"),
             Self::SchemaDraft => Some("4 6 7 2019-09 2020-12"),
+            Self::MdView => Some("sections tables code links"),
             _ => None,
         }
     }
@@ -226,6 +205,7 @@ fn gen_bash() -> String {
             VK::XmlMixed,
             VK::YamlSchema,
             VK::SchemaDraft,
+            VK::MdView,
         ]
         .into_iter()
         .map(|k| {
@@ -720,101 +700,6 @@ EXIT CODES:
 SEE ALSO:
   stury help config, stury help all, stury help exit-codes
 ";
-
-pub(crate) const HELP_FORMATS: &str = "\
-stury help formats - supported structured data formats (--from / --to)
-
-TEXT & DOCUMENT FORMATS:
-  json          Strict RFC 8259 JSON
-  jsonc         JSON with comments and trailing commas
-  json5         JSON5 (unquoted keys, single quotes, trailing commas)
-  ndjson        Newline-delimited JSON (alias: jsonl)
-  logfmt        Structured logfmt & CLF/Combined access logs (aliases: clf, combined-log, access-log)
-  json-seq      RFC 7464 RS-delimited JSON text sequences (--seq)
-  yaml          YAML 1.2 (multi-doc, anchors/aliases, comments, --yaml-schema)
-  toml          TOML 1.1 (use --from toml:1.0 for strict TOML 1.0)
-  hcl           HCL2 / Terraform (.hcl, .tf, .tfvars)
-  xml           XML 1.0 (--xinclude, --xml-arrays, --xml-mixed, --with-attrs, --dtd)
-  html          HTML5 (also streaming 'stury rewrite --html')
-  markdown      CommonMark / GitHub-Flavored Markdown (alias: md)
-  ini           INI sections & key-values
-  dotenv        .env key-values (--expand-env)
-  properties    Java .properties
-  lua           Data-only Lua 5.4 tables
-
-TABULAR, COLUMNAR & BINARY FORMATS:
-  csv / tsv     Delimited tables (--header/--no-header, --delimiter, --quote, --ragged)
-  parquet       Apache Parquet columnar files
-  orc           Apache ORC v0.12 columnar files
-  arrow         Apache Arrow IPC file (--to arrow:stream for IPC stream)
-  avro          Apache Avro 1.11.1 Object Container File (.avro)
-  sty           Native stury columnar container (.sty)
-  sqlite        SQLite 3 database (read-only; --sheet selects table)
-  xlsx / ods    Excel & OpenDocument spreadsheets (--sheet, --all-sheets, --eval-formulas)
-  cbor          RFC 8949 CBOR binary
-  msgpack       MessagePack binary
-  protobuf      Protocol Buffers wire binary (.pb, .binpb; --proto, --proto-message)
-  textproto     Protocol Buffers TextFormat (.textproto, .txtpb, .pbtxt)
-
-OUTPUT-ONLY RENDERERS (--to):
-  table         Aligned terminal table (--table)
-  raw           Unquoted raw scalar strings (-r)
-  (Note: --to markdown / md renders GFM tables for tabular data or full Markdown for markup.)
-
-COMPRESSION & ENCODING:
-  Input:  auto-decompresses .gz/.zst/.lz4/.bz2/.xz (or --decompress) and UTF-16/32,
-          Latin-1, or Windows-1252 (--encoding)
-  Output: --compress none|gzip|zstd|lz4 with optional --compress-level N
-";
-
-pub(crate) const HELP_LANGUAGES: &str = "\
-stury help languages - query languages (mutually exclusive; default: --jq)
-  Override the project default via defaults.query_lang in stury.toml.
-
-  --jq        jq 1.8.2 compatible filters (default), exact 64-bit ints, --stream, -L modules
-              Example: stury '.items[] | select(.n > 0) | .name' data.json
-              Note: NDJSON/CSV/Parquet emit one object per row; pass -s/--slurp for an array.
-  --sq        Stury Query: readable pipelines, joins (--with -> sources.<name>), update {}, check {}
-              Example: stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
-  --sql       Stateless SQL over any format (table name: _ or input; --with NAME=[FORMAT:]PATH)
-              Example: stury --sql 'SELECT team, COUNT(*) FROM _ GROUP BY team' data.csv
-  --jsonpath  RFC 9535 JSONPath navigation
-              Example: stury --jsonpath '$.items[?@.n > 0].name' data.json
-  --xpath     W3C XPath 1.0 over XML/HTML (--xpath-ns PREFIX=URI)
-              Example: stury --xpath '//item[@active=\"true\"]/text()' feed.xml
-  --css       CSS selectors with display suffixes: text{}, attr{name}, html{}, json{}, table{}
-              Example: stury --css 'a[href] attr{href}' page.html
-  --peg       PEG grammar extraction over raw text (-R) or documents
-
-Run 'stury help <jq|sq|sql|jsonpath|xpath|css|peg>' for syntax & examples of a specific language.
-";
-
-pub(crate) const HELP_EXIT_CODES: &str = "\
-stury help exit-codes - CLI exit status codes
-
-  0    Success (or valid / documents equal / clean under --check)
-  1    Falsy result under -e, differences found (diff/merge conflict),
-       schema/check findings, or dirty files under --check / --diff
-  2    CLI usage error, invalid flag/option, config error, or I/O open error
-  3    Query, edit, or grammar compile error
-  4    No output produced under -e
-  5    Runtime, parse, validation, or resource-budget limit error
-  130  Interrupted by SIGINT / Ctrl-C
-  143  Terminated by SIGTERM
-";
-
-pub(crate) fn validate_shell_or_err(s: &str) -> Result<Shell, E> {
-    if let Some(sh) = Shell::parse(s) {
-        return Ok(sh);
-    }
-    let hint = stury::lang::did_you_mean(&s.to_ascii_lowercase(), SHELL_NAMES.iter().copied())
-        .map(|c| format!(" (did you mean '{c}'?)"))
-        .unwrap_or_default();
-    Err(E::usage(format!(
-        "stury: unknown shell '{s}'{hint} (expected: {})",
-        SHELL_NAMES.join(", ")
-    )))
-}
 
 #[cfg(test)]
 mod tests {

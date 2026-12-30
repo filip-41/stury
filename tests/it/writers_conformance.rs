@@ -171,13 +171,11 @@ nested:
 
     // Compact / flow style round-trip (preserving key order).
     let mut out_flow = Vec::new();
-    let mut wf = make_tree_writer(
-        FormatId::Yaml,
-        WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
-        },
-    )
+    let mut wf = make_tree_writer(FormatId::Yaml, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
+    })
     .unwrap();
     wf.write_tree(&tape, facts.as_ref(), &mut out_flow).unwrap();
     wf.finish(&mut out_flow).unwrap();
@@ -187,14 +185,12 @@ nested:
 
     // Sorted-keys flow style round-trip.
     let mut out_sorted = Vec::new();
-    let mut ws = make_tree_writer(
-        FormatId::Yaml,
-        WriteOptions {
-            compact: true,
-            sort_keys: true,
-            ..WriteOptions::default()
-        },
-    )
+    let mut ws = make_tree_writer(FormatId::Yaml, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o.sort_keys = true;
+        __o
+    })
     .unwrap();
     ws.write_tree(&tape, facts.as_ref(), &mut out_sorted)
         .unwrap();
@@ -204,9 +200,10 @@ nested:
 
     // ASCII escaping (`-a`) round-trip.
     let mut out_ascii = Vec::new();
-    let mut wa = YamlWriter::new(WriteOptions {
-        ascii: true,
-        ..WriteOptions::default()
+    let mut wa = YamlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.ascii = true;
+        __o
     })
     .unwrap();
     wa.write_scalar(&ScalarValue::Utf8(String::from("café 🚀")), &mut out_ascii)
@@ -217,9 +214,10 @@ nested:
 
     // Tab indentation is forbidden in YAML 1.2.
     assert!(matches!(
-        YamlWriter::new(WriteOptions {
-            tab: true,
-            ..WriteOptions::default()
+        YamlWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.tab = true;
+            __o
         }),
         Err(WriteError::BadOption(_))
     ));
@@ -334,9 +332,10 @@ fn yaml_batch_writer_streams_rows() {
     let s = String::from_utf8(out).unwrap();
     assert!(s.contains("id: 10\nlabel: \"true\"\n---\nid: 20\nlabel: hello\n"));
 
-    let mut bw2 = YamlBatchWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut bw2 = YamlBatchWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     let mut out2 = Vec::new();
@@ -450,9 +449,10 @@ fn xml_roundtrip_attrs_namespaces_cdata_pis_doctype_and_comments() {
     let dt_tree = b.finish().unwrap();
     let (dt_tape, dt_facts, _) = project_xml_tape(&dt_tree).unwrap();
     let mut dt_out = Vec::new();
-    let mut dw = XmlWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut dw = XmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     dw.write_tree(&dt_tape, dt_facts.as_ref(), &mut dt_out)
@@ -1665,9 +1665,10 @@ fn yaml_block_scalar_root_doc_markers_and_custom_indents() {
             ScalarValue::Utf8("  hello\nworld".into()),
         )]);
         let mut out = Vec::new();
-        let mut w = YamlWriter::new(WriteOptions {
-            indent,
-            ..WriteOptions::default()
+        let mut w = YamlWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.indent = indent;
+            __o
         })
         .unwrap();
         w.write_scalar(&val, &mut out).unwrap();
@@ -1700,9 +1701,10 @@ fn yaml_xml_element_conversion_nested_block_mappings() {
     let xml_list = b"<root><a><b>1</b><c>2</c></a><a><b>3</b><c>4</c></a></root>";
     let (tape_list, _) = parse_xml_to_tape(xml_list).unwrap();
     let mut out_list = Vec::new();
-    let mut w4 = YamlWriter::new(WriteOptions {
-        indent: 4,
-        ..WriteOptions::default()
+    let mut w4 = YamlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.indent = 4;
+        __o
     })
     .unwrap();
     w4.write_tree(&tape_list, None, &mut out_list).unwrap();
@@ -1771,9 +1773,10 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
     let cst = parse_yaml_cst(SourceBuf::from_utf8(redef.as_bytes().to_vec()).unwrap()).unwrap();
     let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
     let mut out = Vec::new();
-    let mut w = YamlWriter::new(WriteOptions {
-        sort_keys: true,
-        ..WriteOptions::default()
+    let mut w = YamlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.sort_keys = true;
+        __o
     })
     .unwrap();
     let rep = w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
@@ -1792,9 +1795,10 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
         parse_yaml_cst(SourceBuf::from_utf8(commented.as_bytes().to_vec()).unwrap()).unwrap();
     let (ctape, cfacts, _) = project_yaml_tape(&ccst).unwrap();
     let mut drop_out = Vec::new();
-    let mut wd = YamlWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut wd = YamlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     let drep = wd
@@ -1804,9 +1808,10 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
 
     let mut ref_out = Vec::new();
     let mut wr = YamlWriter::with_options(YamlWriteOptions {
-        base: WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
+        base: {
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
         },
         facts_policy: FactsPolicy::Refuse,
         ..YamlWriteOptions::default()
@@ -2009,9 +2014,10 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
     // Nested lists `{"m": [[1, 2], [3, 4]]}` must preserve 2D structure, not flatten to 4 `<m>`s.
     let nested_tape = stury::formats::json::build(br#"{"m":[[1,2],[3,4]]}"#).unwrap();
     let mut out_nested = Vec::new();
-    let mut wn = XmlWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut wn = XmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     wn.write_tree(&nested_tape, None, &mut out_nested).unwrap();
@@ -2032,9 +2038,10 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
         ]),
     )]);
     let mut out_sc = Vec::new();
-    let mut wsc = XmlWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut wsc = XmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     wsc.write_scalar(&nested_sc, &mut out_sc).unwrap();
@@ -2263,9 +2270,10 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
     let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
     let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
     let mut out = Vec::new();
-    let mut w = YamlWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut w = YamlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
@@ -2281,9 +2289,10 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
     let long_key = "k".repeat(1100);
     for compact in [false, true] {
         let mut sout = Vec::new();
-        let mut sw = YamlWriter::new(WriteOptions {
-            compact,
-            ..WriteOptions::default()
+        let mut sw = YamlWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = compact;
+            __o
         })
         .unwrap();
         sw.write_scalar(
@@ -2307,9 +2316,10 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
             1,
         );
         let mut bout = Vec::new();
-        let mut bw = YamlBatchWriter::new(WriteOptions {
-            compact,
-            ..WriteOptions::default()
+        let mut bw = YamlBatchWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = compact;
+            __o
         })
         .unwrap();
         bw.begin(&[long_key.as_str()], &[LogicalType::Int64], &mut bout)
@@ -2362,9 +2372,10 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
     let (ntape, nfacts) = parse_xml_to_tape(valid_ns).unwrap();
     for pass_facts in [true, false] {
         let mut out = Vec::new();
-        let mut w = XmlWriter::new(WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
+        let mut w = XmlWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
         })
         .unwrap();
         w.write_tree(
@@ -2434,9 +2445,10 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
         let tree = make_doctype_tree(ok_dt);
         let (tape, facts, _) = project_xml_tape(&tree).unwrap();
         let mut out = Vec::new();
-        let mut w = XmlWriter::new(WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
+        let mut w = XmlWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
         })
         .unwrap();
         w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
@@ -2702,9 +2714,10 @@ fn xml_writer_fast_escape_names_and_escaped_keys_parity() {
     for sort_keys in [false, true] {
         let mut out = Vec::new();
         let mut w = XmlWriter::with_options(XmlWriteOptions {
-            base: WriteOptions {
-                sort_keys,
-                ..WriteOptions::default()
+            base: {
+                let mut __o = WriteOptions::default();
+                __o.sort_keys = sort_keys;
+                __o
             },
             ..XmlWriteOptions::default()
         })

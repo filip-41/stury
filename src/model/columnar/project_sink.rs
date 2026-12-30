@@ -829,7 +829,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn reset_descendants(&mut self, node_idx: u16, regs: &mut ProjectRegs) {
         let node = &self.plan.nodes[node_idx as usize];
         for n in node_idx..node.node_hi {
@@ -871,6 +872,52 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         }
     }
 
+    #[inline(never)]
+    fn decode_fixed_encoded_scalar(
+        &mut self,
+        spec: ColSpec,
+        raw: &[u8],
+        kind: NodeKind,
+        flags: u16,
+    ) -> DecodedScalar {
+        let bytes = match (spec, kind) {
+            (ColSpec::Decimal128 { .. }, NodeKind::Number) => Some(raw),
+            (_, NodeKind::String) => {
+                Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch)
+            }
+            _ => None,
+        };
+        bytes
+            .and_then(|b| match spec {
+                ColSpec::Date32 => parse_date32_ymd(b).map(i128::from),
+                ColSpec::Timestamp64 { unit, tz_id } => {
+                    parse_timestamp64_iso8601(b, unit, tz_id != 0).map(i128::from)
+                }
+                ColSpec::Decimal128 { precision, scale } => {
+                    parse_decimal128_exact(b, precision, scale)
+                }
+                _ => None,
+            })
+            .map_or(DecodedScalar::Outlier, DecodedScalar::FixedInt)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_escaped_string_scalar(&mut self, slot: usize, raw: &[u8]) -> DecodedScalar {
+        if unescape_json_string(raw, &mut self.state.unesc_scratch).is_ok() {
+            let r = self.row_idx;
+            let sv = StringView::try_new_inline(&self.state.unesc_scratch).unwrap_or_else(|| {
+                let dec = core::mem::take(&mut self.state.unesc_scratch);
+                self.state.record_pending(slot, r, &dec);
+                self.state.unesc_scratch = dec;
+                StringView::EMPTY
+            });
+            DecodedScalar::Value(VariantScalar::Str(sv))
+        } else {
+            DecodedScalar::Outlier
+        }
+    }
+
     #[inline(always)]
     fn decode_scalar_common(
         &mut self,
@@ -885,27 +932,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         }
         let spec = self.plan.leaf_specs[slot];
         if spec.is_fixed_encoded() {
-            let bytes = match (spec, kind) {
-                (ColSpec::Decimal128 { .. }, NodeKind::Number) => Some(raw),
-                (_, NodeKind::String) => {
-                    Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch)
-                }
-                _ => None,
-            };
-            return bytes
-                .and_then(|b| match spec {
-                    ColSpec::Date32 => parse_date32_ymd(b).map(i128::from),
-                    ColSpec::Timestamp64 { unit, tz_id } => {
-                        parse_timestamp64_iso8601(b, unit, tz_id != 0).map(i128::from)
-                    }
-                    ColSpec::Decimal128 { precision, scale } => {
-                        parse_decimal128_exact(b, precision, scale)
-                    }
-                    _ => None,
-                })
-                .map_or(DecodedScalar::Outlier, DecodedScalar::FixedInt);
+            return self.decode_fixed_encoded_scalar(spec, raw, kind, flags);
         }
-        let r = self.row_idx;
         match kind {
             NodeKind::True | NodeKind::False => {
                 DecodedScalar::Value(VariantScalar::Bool(kind == NodeKind::True))
@@ -927,27 +955,65 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             NodeKind::String if (flags & node_flags::NEEDS_DECODE) == 0 => {
                 DecodedScalar::Value(VariantScalar::Str(on_raw_str(self, raw)))
             }
-            NodeKind::String
-                if unescape_json_string(raw, &mut self.state.unesc_scratch).is_ok() =>
-            {
-                let sv =
-                    StringView::try_new_inline(&self.state.unesc_scratch).unwrap_or_else(|| {
-                        let dec = core::mem::take(&mut self.state.unesc_scratch);
-                        self.state.record_pending(slot, r, &dec);
-                        self.state.unesc_scratch = dec;
-                        StringView::EMPTY
-                    });
-                DecodedScalar::Value(VariantScalar::Str(sv))
-            }
+            NodeKind::String => self.decode_escaped_string_scalar(slot, raw),
             _ => DecodedScalar::Outlier,
         }
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn mark_bad_leaf(&mut self, slot: u16) {
         bit_set(&mut self.state.bad_type_leaves, slot);
         self.state.has_bad_type = true;
         reset_cell_default(&mut self.batch.columns[slot as usize], self.row_idx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen_i64_to_f64(&mut self, slot: usize, r: usize, f: f64) {
+        let col = &mut self.batch.columns[slot];
+        if let ColumnData::FlatI64(v) = &col.data {
+            let mut fvec: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+            fvec[r] = f;
+            *col = ColumnVector::with_validity_and_absent(
+                LogicalType::Float64,
+                ColumnData::FlatF64(fvec),
+                col.validity().cloned(),
+                col.absent().cloned().map(alloc::boxed::Box::new),
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn write_variant_fallback(&mut self, slot: usize, spec: ColSpec, val: VariantScalar) {
+        let r = self.row_idx;
+        if !matches!(
+            (spec, val),
+            (ColSpec::AdaptiveNumeric | ColSpec::Dynamic, _)
+                | (ColSpec::Int64, VariantScalar::I64(_))
+                | (
+                    ColSpec::Float64,
+                    VariantScalar::I64(_) | VariantScalar::F64(_)
+                )
+                | (ColSpec::Bool, VariantScalar::Bool(_))
+                | (ColSpec::Utf8, VariantScalar::Str(_))
+        ) {
+            bit_set(&mut self.state.bad_type_leaves, slot as u16);
+            self.state.has_bad_type = true;
+        }
+        promote_flat_to_variant(&mut self.batch.columns[slot], r);
+        self.state.has_runtime_variant = true;
+        if let ColumnData::Variant(vc) = &mut self.batch.columns[slot].data
+            && !write_variant_scalar_inline(vc, r, val)
+            && let VariantScalar::Str(sv) = val
+        {
+            if let Some(bytes) = sv.inline_bytes()
+                && !bytes.is_empty()
+            {
+                self.state.record_pending(slot, r, bytes);
+            }
+            vc.values[r] = VariantColumn::null_view();
+        }
     }
 
     #[inline(always)]
@@ -987,20 +1053,12 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                     self.state.has_gt_2p53[slot] = true;
                 }
             }
-            (ColumnData::FlatI64(v), VariantScalar::F64(f))
+            (ColumnData::FlatI64(_), VariantScalar::F64(f))
                 if spec == ColSpec::AdaptiveNumeric
                     && sql_drift
                     && !self.state.has_gt_2p53[slot] =>
             {
-                let mut fvec: Vec<f64> = v.iter().map(|&x| x as f64).collect();
-                fvec[r] = f;
-                let col = &mut self.batch.columns[slot];
-                *col = ColumnVector::with_validity_and_absent(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(fvec),
-                    col.validity().cloned(),
-                    col.absent().cloned().map(alloc::boxed::Box::new),
-                );
+                self.widen_i64_to_f64(slot, r, f);
             }
             (ColumnData::FlatF64(v), VariantScalar::F64(f)) => v[r] = f,
             (ColumnData::FlatF64(v), VariantScalar::I64(n))
@@ -1010,35 +1068,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                 v[r] = n as f64;
             }
             (ColumnData::StringView { views, .. }, VariantScalar::Str(sv)) => views[r] = sv,
-            _ => {
-                if !matches!(
-                    (spec, val),
-                    (ColSpec::AdaptiveNumeric | ColSpec::Dynamic, _)
-                        | (ColSpec::Int64, VariantScalar::I64(_))
-                        | (
-                            ColSpec::Float64,
-                            VariantScalar::I64(_) | VariantScalar::F64(_)
-                        )
-                        | (ColSpec::Bool, VariantScalar::Bool(_))
-                        | (ColSpec::Utf8, VariantScalar::Str(_))
-                ) {
-                    bit_set(&mut self.state.bad_type_leaves, slot as u16);
-                    self.state.has_bad_type = true;
-                }
-                promote_flat_to_variant(&mut self.batch.columns[slot], r);
-                self.state.has_runtime_variant = true;
-                if let ColumnData::Variant(vc) = &mut self.batch.columns[slot].data
-                    && !write_variant_scalar_inline(vc, r, val)
-                    && let VariantScalar::Str(sv) = val
-                {
-                    if let Some(bytes) = sv.inline_bytes()
-                        && !bytes.is_empty()
-                    {
-                        self.state.record_pending(slot, r, bytes);
-                    }
-                    vc.values[r] = VariantColumn::null_view();
-                }
-            }
+            _ => self.write_variant_fallback(slot, spec, val),
         }
     }
 
@@ -1060,12 +1090,28 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             if self.plan.dups == Duplicates::First && bit_get(&self.state.seen_nodes, child) {
                 return (regs, SinkAction::SkipSubtree);
             }
-            if self.plan.dups == Duplicates::Last {
+            if self.plan.dups == Duplicates::Last
+                && self.state.has_seen_nodes
+                && bit_get(&self.state.seen_nodes, child)
+            {
                 self.reset_descendants(child, &mut regs);
             }
         }
         regs.matched_slot = target;
         (regs, SinkAction::Continue)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_key_escaped(&mut self, regs: ProjectRegs, raw: &[u8]) -> (ProjectRegs, SinkAction) {
+        let mut tmp = core::mem::take(&mut self.state.unesc_scratch);
+        let res = if unescape_json_string(raw, &mut tmp).is_ok() {
+            self.handle_key_bytes(regs, &tmp)
+        } else {
+            (regs, SinkAction::SkipSubtree)
+        };
+        self.state.unesc_scratch = tmp;
+        res
     }
 
     #[inline(always)]
@@ -1078,14 +1124,36 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         if (flags & node_flags::NEEDS_DECODE) == 0 {
             return self.handle_key_bytes(regs, raw);
         }
-        let mut tmp = core::mem::take(&mut self.state.unesc_scratch);
-        let res = if unescape_json_string(raw, &mut tmp).is_ok() {
-            self.handle_key_bytes(regs, &tmp)
-        } else {
-            (regs, SinkAction::SkipSubtree)
-        };
-        self.state.unesc_scratch = tmp;
-        res
+        self.handle_key_escaped(regs, raw)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_node_target_scalar(
+        &mut self,
+        mut regs: ProjectRegs,
+        target: u16,
+        kind: NodeKind,
+    ) -> (ProjectRegs, SinkAction) {
+        let child = target & !NODE_BIT;
+        bit_set(&mut self.state.seen_nodes, child);
+        self.state.has_seen_nodes = true;
+        if self.plan.is_strict() {
+            if kind == NodeKind::Null {
+                let node = &self.plan.nodes[child as usize];
+                let r = self.row_idx;
+                for slot in node.leaf_lo..node.leaf_hi {
+                    self.mark_leaf_seen(&mut regs, slot);
+                    self.state.invalidate_pending(slot as usize);
+                    set_col_null(&mut self.batch.columns[slot as usize], r);
+                }
+                return (regs, self.after_leaf_action(&regs));
+            } else {
+                bit_set(&mut self.state.bad_type_nodes, child);
+                self.state.has_bad_type = true;
+            }
+        }
+        (regs, SinkAction::Continue)
     }
 
     #[inline(always)]
@@ -1101,25 +1169,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             return (regs, SinkAction::Continue);
         }
         if (target & NODE_BIT) != 0 {
-            let child = target & !NODE_BIT;
-            bit_set(&mut self.state.seen_nodes, child);
-            self.state.has_seen_nodes = true;
-            if self.plan.is_strict() {
-                if kind == NodeKind::Null {
-                    let node = &self.plan.nodes[child as usize];
-                    let r = self.row_idx;
-                    for slot in node.leaf_lo..node.leaf_hi {
-                        self.mark_leaf_seen(&mut regs, slot);
-                        self.state.invalidate_pending(slot as usize);
-                        set_col_null(&mut self.batch.columns[slot as usize], r);
-                    }
-                    return (regs, self.after_leaf_action(&regs));
-                } else {
-                    bit_set(&mut self.state.bad_type_nodes, child);
-                    self.state.has_bad_type = true;
-                }
-            }
-            return (regs, SinkAction::Continue);
+            return self.handle_node_target_scalar(regs, target, kind);
         }
         let slot = target as usize;
         self.state.invalidate_pending(slot);
@@ -1141,7 +1191,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         (regs, act)
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn handle_root_scalar(
         &self,
         mut regs: ProjectRegs,
@@ -1155,7 +1206,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         (regs, SinkAction::Continue)
     }
 
-    #[inline]
+    #[inline(never)]
     fn feed_variant_scalar(&mut self, raw: &[u8], kind: NodeKind, role: NodeRole, flags: u16) {
         let enc = &mut self.state.variant_enc;
         if role == NodeRole::Key {
@@ -1238,7 +1289,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         SinkAction::Continue
     }
 
-    #[inline]
+    #[inline(never)]
     fn finish_variant_subtree(&mut self, mut regs: ProjectRegs) -> (ProjectRegs, SinkAction) {
         regs.flags &= !FLAG_IN_VARIANT;
         let slot_u16 = self.state.variant_slot;
@@ -1277,6 +1328,8 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         self.complete_leaf(regs, slot_u16)
     }
 
+    #[cold]
+    #[inline(never)]
     fn capture_raw_outlier(&mut self, row: usize) {
         let raw = self.parse_base;
         if raw.len() > MAX_SCALAR_LEN || raw.len() > MAX_BUFFER_CHUNK_BYTES {
@@ -1307,30 +1360,9 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             self.state.record_pending_outlier(row as u32, raw);
         }
     }
-}
-
-impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
-    const IS_NOOP: bool = false;
-    const CAN_SKIP: bool = true;
-    type Regs = ProjectRegs;
-
-    #[inline(always)]
-    fn init_regs(&mut self) -> Self::Regs {
-        ProjectRegs {
-            matched_slot: NO_MATCH,
-            ..ProjectRegs::default()
-        }
-    }
-
-    #[inline(always)]
-    fn finish_regs(&mut self, regs: Self::Regs) {
+    #[inline(never)]
+    fn finish_regs_cold(&mut self, root_null: bool, root_outlier: bool, bad: bool) -> bool {
         let r = self.row_idx;
-        let root_null = (regs.flags & FLAG_ROOT_NULL) != 0;
-        let root_outlier = (regs.flags & FLAG_ROOT_OUTLIER) != 0;
-        let bad = root_outlier
-            || (self.state.has_bad_type
-                && ((self.plan.is_strict() && self.state.bad_type_nodes.iter().any(|&w| w != 0))
-                    || self.state.bad_type_leaves.iter().any(|&w| w != 0)));
         if !root_null && bad {
             self.batch.mark_outlier(r);
             self.capture_raw_outlier(r);
@@ -1361,8 +1393,54 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
             }
             self.state.row_variant_meta.clear();
             if root_null || root_outlier {
-                return;
+                return true;
             }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_regs_ext_absent(&mut self) {
+        let r = self.row_idx;
+        for slot in 0..self.plan.leaf_specs.len() {
+            if !bit_get(&self.state.seen_leaves_ext, slot as u16) {
+                self.batch.columns[slot].set_absent(r);
+            }
+        }
+    }
+}
+
+impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
+    const IS_NOOP: bool = false;
+    const CAN_SKIP: bool = true;
+    type Regs = ProjectRegs;
+
+    #[inline(always)]
+    fn init_regs(&mut self) -> Self::Regs {
+        ProjectRegs {
+            matched_slot: NO_MATCH,
+            ..ProjectRegs::default()
+        }
+    }
+
+    #[inline(always)]
+    fn finish_regs(&mut self, regs: Self::Regs) {
+        let r = self.row_idx;
+        let root_null = (regs.flags & FLAG_ROOT_NULL) != 0;
+        let root_outlier = (regs.flags & FLAG_ROOT_OUTLIER) != 0;
+        let bad = root_outlier
+            || (self.state.has_bad_type
+                && ((self.plan.is_strict() && self.state.bad_type_nodes.iter().any(|&w| w != 0))
+                    || self.state.bad_type_leaves.iter().any(|&w| w != 0)));
+        if (root_null
+            || root_outlier
+            || bad
+            || self.plan.has_variant_col
+            || self.state.has_runtime_variant)
+            && self.finish_regs_cold(root_null, root_outlier, bad)
+        {
+            return;
         }
         if self.plan.use_inline_mask {
             let mut m = self.plan.all_leaves_mask & !regs.seen_mask;
@@ -1371,11 +1449,7 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                 m &= m - 1;
             }
         } else {
-            for slot in 0..self.plan.leaf_specs.len() {
-                if !bit_get(&self.state.seen_leaves_ext, slot as u16) {
-                    self.batch.columns[slot].set_absent(r);
-                }
-            }
+            self.finish_regs_ext_absent();
         }
     }
 

@@ -215,7 +215,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
         let fname = entry.file_name().to_string_lossy().into_owned();
         entries.push((fname, entry.path()));
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    stury::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
 
     let walk_res = (|| -> Result<(), E> {
         for (fname, path) in entries {

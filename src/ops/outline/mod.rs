@@ -40,6 +40,7 @@ pub const DEFAULT_MAX_SAMPLE_ROWS: usize = 2048;
 
 /// Path notation emitted for copyable node paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum PathStyle {
     /// `jq`-style paths: `.`, `.foo`, `."foo.bar"`, `.items[0]`.
     #[default]
@@ -186,6 +187,7 @@ pub struct OutlineColumn {
 
 /// Structured outline result renderable to concise text or strict JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OutlineReport {
     /// Detected or declared format name (e.g. `"json"`, `"csv"`, `"parquet"`).
     pub format: String,
@@ -290,6 +292,7 @@ pub(super) fn push_json_str(out: &mut String, s: &str) {
 }
 
 /// Truncates `s` to at most `budget` bytes on a valid UTF-8 char boundary.
+#[doc(hidden)]
 #[must_use]
 pub fn truncate_to_utf8_budget(s: &str, budget: usize) -> String {
     if s.len() <= budget {

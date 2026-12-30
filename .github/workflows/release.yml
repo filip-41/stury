@@ -411,15 +411,39 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-wasm
+      - name: Cache Binaryen
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/tools/binaryen
+          key: binaryen-version_123-linux-x86_64
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          set -euo pipefail
+          if [ ! -x build/tools/binaryen/bin/wasm-opt ]; then
+            mkdir -p build/tools/binaryen
+            curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" -o build/tools/binaryen.tar.gz
+            echo "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe  build/tools/binaryen.tar.gz" | sha256sum -c -
+            tar -xzf build/tools/binaryen.tar.gz --strip-components=1 -C build/tools/binaryen
+            rm -f build/tools/binaryen.tar.gz
+          fi
+          echo "$PWD/build/tools/binaryen/bin" >> "$GITHUB_PATH"
       - name: Build WASI stury.wasm
         env:
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
         run: |
           set -euo pipefail
-          cargo build --locked --target wasm32-wasip1 --bin stury --profile release-cli
+          cargo build --locked --target wasm32-wasip1 --bin stury --profile release-wasm
           ver="${VERSION#v}"
           out="stury-${ver}-wasm32-wasip1.wasm"
-          cp target/wasm32-wasip1/release-cli/stury.wasm "$out"
+          wasm-opt -Oz \
+            --skip-pass=memory-packing \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            target/wasm32-wasip1/release-wasm/stury.wasm \
+            -o "$out"
           STURY_WASM="$PWD/$out" node playground/check.mjs
           sha256sum "$out" > "${out}.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -454,6 +478,22 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: wasm-pack
+      - name: Cache Binaryen
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: build/tools/binaryen
+          key: binaryen-version_123-linux-x86_64
+      - name: Install Binaryen (wasm-opt)
+        run: |
+          set -euo pipefail
+          if [ ! -x build/tools/binaryen/bin/wasm-opt ]; then
+            mkdir -p build/tools/binaryen
+            curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" -o build/tools/binaryen.tar.gz
+            echo "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe  build/tools/binaryen.tar.gz" | sha256sum -c -
+            tar -xzf build/tools/binaryen.tar.gz --strip-components=1 -C build/tools/binaryen
+            rm -f build/tools/binaryen.tar.gz
+          fi
+          echo "$PWD/build/tools/binaryen/bin" >> "$GITHUB_PATH"
       - name: Build, optimize, test, and pack @stury/wasm
         working-directory: bindings/wasm
         env:
@@ -463,10 +503,22 @@ jobs:
           set -euo pipefail
           npm run build:core
           npm run build:all
-          if command -v wasm-opt >/dev/null 2>&1; then
-            wasm-opt -O2 --skip-pass=memory-packing pkg/stury_wasm_bg.wasm -o pkg/stury_wasm_bg.wasm
-            wasm-opt -O2 --skip-pass=memory-packing pkg-all/stury_wasm_bg.wasm -o pkg-all/stury_wasm_bg.wasm
-          fi
+          wasm-opt -Oz \
+            --skip-pass=memory-packing \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            pkg/stury_wasm_bg.wasm -o pkg/stury_wasm_bg.wasm
+          wasm-opt -Oz \
+            --skip-pass=memory-packing \
+            --enable-simd \
+            --enable-bulk-memory \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            pkg-all/stury_wasm_bg.wasm -o pkg-all/stury_wasm_bg.wasm
           node test/smoke.mjs
           rm -f pkg/.gitignore pkg-all/.gitignore
           ver="${VERSION#v}"
@@ -730,6 +782,10 @@ jobs:
               sha256sum "$pkg" > "${pkg}.sha256"
             done
           )
+      - name: Package stury-cli binary wheels (.whl)
+        run: |
+          set -euo pipefail
+          python3 tools/packages.py cli-wheels dist dist
       - name: Generate combined SHA256SUMS.txt
         run: |
           set -euo pipefail

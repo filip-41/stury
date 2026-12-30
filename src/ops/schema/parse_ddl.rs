@@ -59,6 +59,8 @@ struct TableDef {
     name: String,
     columns: Vec<ColDef>,
     table_checks: Vec<(String, Vec<Token>)>,
+    primary_key_cols: Vec<String>,
+    unique_groups: Vec<Vec<String>>,
 }
 
 impl TableDef {
@@ -66,6 +68,63 @@ impl TableDef {
         self.columns
             .iter_mut()
             .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    fn resolve_key_col_list(&self, toks: &[Token]) -> Vec<String> {
+        let mut cols = Vec::new();
+        let mut expect_col = true;
+        for t in toks {
+            if t.kind == Tok::Comma {
+                expect_col = true;
+            } else if expect_col {
+                if let Some(cn) = t.kind.ident_str()
+                    && let Some(c) = self
+                        .columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(cn))
+                {
+                    cols.push(c.name.clone());
+                }
+                expect_col = false;
+            }
+        }
+        cols
+    }
+
+    fn key_constraints(&self) -> Vec<(bool, Vec<String>)> {
+        let mut out: Vec<(bool, Vec<String>)> = Vec::new();
+        let mut seen_sets: Vec<Vec<String>> = Vec::new();
+        let mut push_unique = |is_pk: bool, cols: Vec<String>| {
+            if cols.is_empty() {
+                return;
+            }
+            let mut key: Vec<String> = cols.iter().map(|s| s.to_ascii_lowercase()).collect();
+            key.sort();
+            key.dedup();
+            if !seen_sets.contains(&key) {
+                seen_sets.push(key);
+                out.push((is_pk, cols));
+            }
+        };
+        let pk_cols = if !self.primary_key_cols.is_empty() {
+            self.primary_key_cols.clone()
+        } else {
+            self.columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        push_unique(true, pk_cols);
+        for c in &self.columns {
+            if c.unique {
+                push_unique(false, vec![c.name.clone()]);
+            }
+        }
+        for grp in &self.unique_groups {
+            push_unique(false, grp.clone());
+        }
+        out
     }
 }
 
@@ -304,6 +363,8 @@ impl DdlParser<'_> {
                     name: name.clone(),
                     columns: Vec::new(),
                     table_checks: Vec::new(),
+                    primary_key_cols: Vec::new(),
+                    unique_groups: Vec::new(),
                 };
                 let mut closed = false;
                 while let Some(tok) = self.cur.peek() {
@@ -353,20 +414,26 @@ impl DdlParser<'_> {
             let _ = self.expect_ident()?;
         }
         if self.cur.eat_kws(&["PRIMARY", "KEY"]) {
-            for t in self.parse_paren_tokens()?.1 {
-                if let Some(cn) = t.kind.ident_str()
-                    && let Some(c) = table.find_col_mut(cn)
-                {
+            let toks = self.parse_paren_tokens()?.1;
+            let cols = table.resolve_key_col_list(&toks);
+            for cn in &cols {
+                if let Some(c) = table.find_col_mut(cn) {
                     (c.primary_key, c.not_null) = (true, true);
                 }
             }
+            if !cols.is_empty() {
+                table.primary_key_cols = cols;
+            }
         } else if self.cur.eat_kw("UNIQUE") {
             if let Some(toks) = self.parse_opt_parens()? {
-                let ids: Vec<&str> = toks.iter().filter_map(|t| t.kind.ident_str()).collect();
-                if ids.len() == 1
-                    && let Some(c) = table.find_col_mut(ids[0])
+                let cols = table.resolve_key_col_list(&toks);
+                if cols.len() == 1
+                    && let Some(c) = table.find_col_mut(&cols[0])
                 {
                     c.unique = true;
+                }
+                if !cols.is_empty() {
+                    table.unique_groups.push(cols);
                 }
             }
         } else if self.cur.eat_kw("CHECK") {
@@ -401,6 +468,19 @@ impl DdlParser<'_> {
                 let _ = self.cur.eat_kws(&["IF", "EXISTS"]);
                 let cn = self.expect_ident()?;
                 table.columns.retain(|c| !c.name.eq_ignore_ascii_case(&cn));
+                if table
+                    .primary_key_cols
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&cn))
+                {
+                    table.primary_key_cols.clear();
+                    for c in &mut table.columns {
+                        c.primary_key = false;
+                    }
+                }
+                table
+                    .unique_groups
+                    .retain(|g| !g.iter().any(|c| c.eq_ignore_ascii_case(&cn)));
             } else {
                 self.cur.pos += 1;
                 let _ = self.expect_ident();
@@ -529,6 +609,16 @@ pub fn parse_ddl_tables_with_options(
     .collect()
 }
 
+impl SchemaDoc {
+    /// Returns table-level `PRIMARY KEY` (`true`) and `UNIQUE` (`false`) column constraints
+    /// recorded when compiling a SQL DDL schema (including composite keys and folded `ALTER TABLE`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn ddl_key_constraints(&self) -> &[(bool, Vec<String>)] {
+        &self.ddl_keys
+    }
+}
+
 fn lower_table_to_schema(
     sql: &str,
     table: &TableDef,
@@ -629,6 +719,7 @@ fn lower_table_to_schema(
             ..NodeMeta::default()
         },
     );
+    doc.ddl_keys = table.key_constraints();
     doc.root = root;
     doc.compile()?;
     Ok(doc)
@@ -1322,6 +1413,73 @@ mod tests {
             .unwrap()
             .schema;
         assert_ne!(doc.node(c1).unwrap().flags & node_flags::UNIQUE_COLUMN, 0);
+    }
+
+    #[test]
+    fn ddl_key_constraints_single_composite_and_alter() {
+        let sql = r#"
+            CREATE TABLE memberships (
+                tenant_id INT NOT NULL,
+                user_id INT NOT NULL,
+                email TEXT UNIQUE,
+                code TEXT,
+                tag TEXT,
+                obsolete TEXT UNIQUE,
+                PRIMARY KEY (tenant_id ASC, user_id DESC),
+                UNIQUE (code, tag)
+            );
+            ALTER TABLE memberships ADD CONSTRAINT uq_email UNIQUE (email);
+            ALTER TABLE memberships ADD COLUMN handle TEXT UNIQUE;
+            ALTER TABLE memberships DROP COLUMN obsolete;
+        "#;
+        let doc = parse_ddl_schema(sql).unwrap();
+        assert_eq!(
+            doc.ddl_key_constraints(),
+            &[
+                (true, vec!["tenant_id".into(), "user_id".into()]),
+                (false, vec!["email".into()]),
+                (false, vec!["handle".into()]),
+                (false, vec!["code".into(), "tag".into()]),
+            ]
+        );
+
+        let single_sql = "CREATE TABLE t (id INT PRIMARY KEY UNIQUE, name TEXT UNIQUE);";
+        let single_doc = parse_ddl_schema(single_sql).unwrap();
+        assert_eq!(
+            single_doc.ddl_key_constraints(),
+            &[(true, vec!["id".into()]), (false, vec!["name".into()])]
+        );
+    }
+
+    #[test]
+    fn alter_drop_column_on_composite_pk_clears_remaining_pk_flag() {
+        let sql = r#"
+            CREATE TABLE pairs (
+                a INT NOT NULL,
+                b INT NOT NULL,
+                v TEXT,
+                PRIMARY KEY (a, b)
+            );
+            ALTER TABLE pairs DROP COLUMN a;
+        "#;
+        let doc = parse_ddl_schema(sql).unwrap();
+        assert!(
+            doc.ddl_key_constraints().is_empty(),
+            "dropping a composite PK column must not promote surviving column to standalone PK: {:?}",
+            doc.ddl_key_constraints()
+        );
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected Object");
+        };
+        let b_id = obj
+            .find_prop(doc.symbols.lookup("b").unwrap())
+            .unwrap()
+            .schema;
+        assert_eq!(
+            doc.node(b_id).unwrap().flags & node_flags::PRIMARY_KEY,
+            0,
+            "surviving column b must not retain PRIMARY_KEY node flag"
+        );
     }
 
     #[cfg(feature = "fmt-sty")]

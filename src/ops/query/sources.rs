@@ -78,6 +78,7 @@ pub struct ScanHint {
 ///
 /// Sequential columnar sources return `None`; indexed storage engines (e.g. `.dbsty/`) can
 /// implement this trait to serve point lookups directly from primary/secondary indexes.
+#[doc(hidden)]
 pub trait RowLookup: Send + Sync {
     /// Looks up rows matching `key` on `key_col`, optionally projecting `projection`.
     fn lookup_rows(

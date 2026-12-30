@@ -878,7 +878,7 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
             return self.sink.emit_string(&text, flow, false, indent, None);
         }
         if self.sink.cfg.sort_keys {
-            children.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            crate::model::sort_by_cold(&mut children, &mut |a, b| a.0.cmp(b.0));
         }
         let step = self.sink.cfg.indent_step;
         let child_ind = indent + step;

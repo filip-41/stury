@@ -1615,6 +1615,29 @@ pub(crate) fn decompress_deflate_raw_portable_exact(
     decompress_deflate_raw_portable_inner(src, out, max_bytes, true)
 }
 
+/// Best-effort raw RFC 1951 deflate prefix decompressor for format detection (`[Content_Types].xml`),
+/// returning up to `limit` decoded bytes even if `src` is a truncated prefix.
+/// Uses `zlib-rs` on native targets so `miniz_oxide` is not linked into native builds.
+#[cfg(feature = "io-gzip")]
+pub(crate) fn decompress_deflate_raw_prefix(src: &[u8], limit: usize) -> Vec<u8> {
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    {
+        if src.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut dst = alloc::vec![0u8; limit];
+        let mut inf = zlib_rs::Inflate::new(false, 15);
+        let _ = inf.decompress(src, &mut dst, zlib_rs::InflateFlush::NoFlush);
+        let produced = (inf.total_out() as usize).min(dst.len());
+        dst.truncate(produced);
+        dst
+    }
+    #[cfg(any(target_family = "wasm", miri))]
+    {
+        miniz_oxide::inflate::decompress_to_vec_with_limit(src, limit).unwrap_or_else(|e| e.output)
+    }
+}
+
 /// Decompresses a raw RFC 1951 deflate stream (no zlib or gzip wrapper) into `out`, enforcing
 /// `max_bytes` against decompression bombs and rejecting trailing garbage bytes.
 pub fn decompress_deflate_raw(

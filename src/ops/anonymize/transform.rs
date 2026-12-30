@@ -471,7 +471,7 @@ const fn civil_from_days(z: i64) -> (i32, u32, u32) {
 const MIN_CIVIL_DAYS: i64 = days_from_civil(1, 1, 1);
 const MAX_CIVIL_DAYS: i64 = days_from_civil(9999, 12, 31);
 /// Maximum supported absolute day shift across the Gregorian `[0001-01-01, 9999-12-31]` range.
-pub const MAX_DATE_SHIFT_DAYS: i32 = 3_652_059;
+pub(crate) const MAX_DATE_SHIFT_DAYS: i32 = 3_652_059;
 
 #[inline]
 const fn is_leap_year(y: i32) -> bool {

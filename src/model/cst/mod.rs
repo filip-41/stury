@@ -23,24 +23,29 @@ pub mod tree;
 #[doc(hidden)]
 pub mod trivia;
 
+pub use editor::TextEdit;
 #[allow(unused_imports)]
 pub(crate) use editor::{BatchEditor, CommitStats};
-pub use editor::{TapeProvenance, TextEdit, apply_edits};
+#[doc(hidden)]
+pub use editor::{TapeProvenance, apply_edits};
+pub use layout::EditError;
 #[allow(unused_imports)]
 pub(crate) use layout::{BlockIndentInfo, DelimitedFlow, IndentedBlock, QuoteStyle};
-pub use layout::{EditError, RefusalGroup, ScalarEdit};
+#[doc(hidden)]
+pub use layout::{RefusalGroup, ScalarEdit};
 #[allow(unused_imports)]
 pub(crate) use source::SyntheticArena;
-pub use source::{OffsetMap, SourceBuf, SourceEncoding, SpanRef};
+#[doc(hidden)]
+pub use source::{OffsetMap, SpanRef};
+pub use source::{SourceBuf, SourceEncoding};
 #[allow(unused_imports)]
 pub(crate) use tree::{
     CONTAINER_INDEX_THRESHOLD, ContainerHashIndex, IndexKeyKind, TRIVIA_OVERFLOW_SENTINEL,
     TriviaOverflow,
 };
-pub use tree::{
-    ChildId, CstBuilder, CstNode, CstToken, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece,
-    node_flags, token_flags,
-};
+pub use tree::{ChildId, CstTree, NodeId, TokenId};
+#[doc(hidden)]
+pub use tree::{CstBuilder, CstNode, CstToken, TriviaKind, TriviaPiece, node_flags, token_flags};
 pub use trivia::CommentPolicy;
 #[allow(unused_imports)]
 pub(crate) use trivia::{

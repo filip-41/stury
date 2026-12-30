@@ -766,30 +766,48 @@ pub fn validate_utf8_with_tier(bytes: &[u8], tier: IsaTier) -> bool {
     if bytes.len() < 64 {
         return is_ascii_short(bytes) || validate_utf8_portable(bytes);
     }
-    let tier = tier.clamp_supported();
-    #[cfg(target_arch = "aarch64")]
-    if tier == IsaTier::Arm64Neon {
-        // SAFETY: `tier` was clamped to CPU-supported capabilities above.
-        return unsafe { neon_impl::validate_utf8_neon(bytes) };
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ))]
+    {
+        let _ = tier;
+        wasm_impl::validate_utf8_wasm(bytes)
     }
-    #[cfg(target_arch = "x86_64")]
-    match tier {
-        IsaTier::X86V4 | IsaTier::X86V3 => {
-            // SAFETY: `tier` was clamped to CPU-supported capabilities above (`X86V4` implies `X86V3`).
-            return unsafe { x86_impl::validate_utf8_avx2(bytes) };
-        }
-        IsaTier::X86V2 => {
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )))]
+    {
+        let tier = tier.clamp_supported();
+        #[cfg(target_arch = "aarch64")]
+        if tier == IsaTier::Arm64Neon {
             // SAFETY: `tier` was clamped to CPU-supported capabilities above.
-            return unsafe { x86_impl::validate_utf8_sse(bytes) };
+            return unsafe { neon_impl::validate_utf8_neon(bytes) };
         }
-        _ => {}
+        #[cfg(target_arch = "x86_64")]
+        match tier {
+            IsaTier::X86V4 | IsaTier::X86V3 => {
+                // SAFETY: `tier` was clamped to CPU-supported capabilities above (`X86V4` implies `X86V3`).
+                return unsafe { x86_impl::validate_utf8_avx2(bytes) };
+            }
+            IsaTier::X86V2 => {
+                // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+                return unsafe { x86_impl::validate_utf8_sse(bytes) };
+            }
+            _ => {}
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if tier == IsaTier::WasmSimd128 {
+            return wasm_impl::validate_utf8_wasm(bytes);
+        }
+        let _ = tier;
+        validate_utf8_portable(bytes)
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if tier == IsaTier::WasmSimd128 {
-        return wasm_impl::validate_utf8_wasm(bytes);
-    }
-    let _ = tier;
-    validate_utf8_portable(bytes)
 }
 
 /// Returns `true` iff `bytes` is valid UTF-8 using the highest CPU-supported [`IsaTier`].
@@ -972,7 +990,24 @@ pub(crate) fn scan_ascii_shufti(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]
         // SAFETY: Target compiles with mandatory `neon` feature enabled.
         unsafe { neon_impl::scan_ascii_shufti_neon(src, lo_lut, hi_lut) }
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ))]
+    {
+        wasm_impl::scan_ascii_shufti_wasm(src, lo_lut, hi_lut)
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(test),
+            not(miri)
+        )
+    )))]
     {
         scan_ascii_shufti_with_tier(src, lo_lut, hi_lut, detect_tier())
     }

@@ -1039,6 +1039,7 @@ impl SpillIo for MemSpillIo {
 }
 
 #[cfg(feature = "std")]
+#[allow(dead_code)]
 struct TempSpillFile {
     #[cfg(not(any(unix, windows)))]
     path: std::path::PathBuf,
@@ -1050,6 +1051,7 @@ struct TempSpillFile {
 
 /// Filesystem-backed [`SpillIo`] writing temporary files under an explicit directory.
 #[cfg(feature = "std")]
+#[allow(dead_code)]
 pub struct TempSpillIo {
     dir: std::path::PathBuf,
     seed: u64,
@@ -1069,6 +1071,7 @@ impl fmt::Debug for TempSpillIo {
 }
 
 #[cfg(feature = "std")]
+#[allow(dead_code)]
 impl TempSpillIo {
     /// Creates a new filesystem spill manager rooted in `dir`.
     #[must_use]

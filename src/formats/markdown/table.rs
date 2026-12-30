@@ -1917,7 +1917,9 @@ pub fn read_markdown_table_batches_with_index(
         },
         |m, st, out| src.next_batch(m, st, out, cancel),
     )?;
-    batches.sort_by_key(|b| (b.batch_seq, b.batch_sub_seq));
+    crate::model::sort_by_cold(&mut batches, &mut |a, b| {
+        (a.batch_seq, a.batch_sub_seq).cmp(&(b.batch_seq, b.batch_sub_seq))
+    });
     Ok(MarkdownTableResult {
         names,
         schema,

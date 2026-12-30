@@ -434,13 +434,11 @@ fuzz_target!(|data: &[u8]| {
     // 1. ChunkTranscoder + TranscodingReader across all encodings and chunk sizes 1..=17.
     fuzz_transcoders(payload, b0, b1);
 
-    let base_opts = WriteOptions {
-        indent: (b2 & 7).min(4),
-        compact: (b2 & 8) != 0,
-        sort_keys: (b2 & 16) != 0,
-        ascii: (b2 & 32) != 0,
-        ..WriteOptions::default()
-    };
+    let mut base_opts = WriteOptions::default();
+    base_opts.indent = (b2 & 7).min(4);
+    base_opts.compact = (b2 & 8) != 0;
+    base_opts.sort_keys = (b2 & 16) != 0;
+    base_opts.ascii = (b2 & 32) != 0;
 
     let mut u = Unstructured::new(payload);
     let mut scalar_budget = 48usize;
@@ -498,11 +496,10 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 3. XmlWriter + XmlBatchWriter.
+    let mut xml_base = base_opts;
+    xml_base.tab = (b0 & 64) != 0;
     let xml_opts = XmlWriteOptions {
-        base: WriteOptions {
-            tab: (b0 & 64) != 0,
-            ..base_opts
-        },
+        base: xml_base,
         xml_declaration: (b0 & 128) != 0,
         root_tag: String::from("root"),
         row_tag: String::from("row"),

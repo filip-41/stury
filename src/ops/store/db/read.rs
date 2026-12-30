@@ -1455,7 +1455,7 @@ impl ReadTx {
                     }
                 }
                 if !tfs.is_empty() {
-                    tfs.sort_unstable_by_key(|&(ti, fi, _)| (ti, fi));
+                    crate::model::sort_by_cold(&mut tfs, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
                     cands.push(Bm25fDocInput {
                         key: uk,
                         field_lens: flens,

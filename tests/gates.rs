@@ -209,13 +209,11 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
         assert!(tape.nodes().len() > DEEP_NEST_100K);
 
         let mut written = Vec::with_capacity(deep.len());
-        let mut writer = JsonWriter::new(
-            FormatId::Json,
-            WriteOptions {
-                compact: true,
-                ..WriteOptions::default()
-            },
-        )
+        let mut writer = JsonWriter::new(FormatId::Json, {
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
+        })
         .expect("json writer");
         // Writer enforces its own nesting depth guard or writes iteratively; either way zero
         // stack overflow on 100k-deep input.
@@ -226,13 +224,11 @@ fn gate_json_deep_nesting_100k_on_one_mib_stack() {
         let deep_4k = make_nested("[", "1", "]", 4_096);
         let tape_4k = build_with_options(&deep_4k, opts).expect("4k JSON build");
         let mut out_4k = Vec::with_capacity(deep_4k.len());
-        let mut writer_4k = JsonWriter::new(
-            FormatId::Json,
-            WriteOptions {
-                compact: true,
-                ..WriteOptions::default()
-            },
-        )
+        let mut writer_4k = JsonWriter::new(FormatId::Json, {
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
+        })
         .expect("json writer 4k");
         writer_4k
             .write_tree(&tape_4k, None, &mut out_4k)
@@ -310,9 +306,10 @@ fn gate_multiformat_deep_nesting_100k_on_one_mib_stack() {
         // YAML flow arrays (100k)
         let yaml = make_nested("[", "1", "]", depth);
         let _ = validate(&yaml, FormatId::Yaml);
-        let lifted_yaml = ReadOptions {
-            max_depth: Some(4_096),
-            ..ReadOptions::default()
+        let lifted_yaml = {
+            let mut __o = ReadOptions::default();
+            __o.max_depth = Some(4_096);
+            __o
         };
         let yaml_4k = make_nested("[", "1", "]", 2_048);
         assert!(
@@ -323,9 +320,10 @@ fn gate_multiformat_deep_nesting_100k_on_one_mib_stack() {
         // XML nested elements (100k default rejection + lifted iterative validate)
         let xml = make_nested("<a>", "x", "</a>", depth);
         assert!(validate(&xml, FormatId::Xml).is_err());
-        let lifted_xml = ReadOptions {
-            max_depth: Some(depth + 64),
-            ..ReadOptions::default()
+        let lifted_xml = {
+            let mut __o = ReadOptions::default();
+            __o.max_depth = Some(depth + 64);
+            __o
         };
         assert!(
             stury_validate_with_options(&xml, FormatId::Xml, &lifted_xml).is_ok(),

@@ -370,12 +370,10 @@ pub fn parse_read_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<ReadO
     }
 
     if let Some(schema) = proto_schema {
-        ro.proto = Some(Box::new(ProtoReadOptions {
-            schema,
-            message: proto_message,
-            imports: Vec::new(),
-            parsed: None,
-        }));
+        let mut po = ProtoReadOptions::default();
+        po.schema = schema;
+        po.message = proto_message;
+        ro.proto = Some(Box::new(po));
     } else if proto_message.is_some() {
         return Err(SturyInvalidOptionError::new_err(
             "'proto_message' requires 'proto_schema'",
@@ -392,18 +390,17 @@ pub fn make_write_options(
     tab: bool,
     refuse_facts: bool,
 ) -> WriteOptions {
-    WriteOptions {
-        compact,
-        sort_keys,
-        ascii,
-        tab,
-        facts_policy: if refuse_facts {
-            FactsPolicy::Refuse
-        } else {
-            FactsPolicy::Drop
-        },
-        ..WriteOptions::default()
-    }
+    let mut wo = WriteOptions::default();
+    wo.compact = compact;
+    wo.sort_keys = sort_keys;
+    wo.ascii = ascii;
+    wo.tab = tab;
+    wo.facts_policy = if refuse_facts {
+        FactsPolicy::Refuse
+    } else {
+        FactsPolicy::Drop
+    };
+    wo
 }
 
 /// Shared cached Python stdlib imports used across `convert`, `validators`, `input`, and `dump`.

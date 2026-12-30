@@ -139,24 +139,15 @@ fn resolve_depth(max_depth: usize) -> usize {
 
 fn decode_to_scalar(input: &[u8], fmt: FormatId, max_depth: usize) -> Result<ScalarValue, JsValue> {
     let eff_depth = resolve_depth(max_depth);
-    let ro = stury::ReadOptions {
-        max_depth: Some(eff_depth),
-        ..Default::default()
-    };
+    let mut ro = stury::ReadOptions::default();
+    ro.max_depth = Some(eff_depth);
     let json_bytes = if fmt == FormatId::Json {
         input.to_vec()
     } else {
-        stury::convert_with_read_options(
-            input,
-            fmt,
-            FormatId::Json,
-            &ro,
-            &WriteOptions {
-                compact: true,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| map_stury_err(&e))?
+        let mut wo = WriteOptions::default();
+        wo.compact = true;
+        stury::convert_with_read_options(input, fmt, FormatId::Json, &ro, &wo)
+            .map_err(|e| map_stury_err(&e))?
     };
     let tape = stury::formats::json::build_with_options(
         &json_bytes,
@@ -381,15 +372,9 @@ impl CompiledQuery {
                     .collect()
             }
         };
-        encode_scalars(
-            &values,
-            to_fmt,
-            WriteOptions {
-                compact: true,
-                ..Default::default()
-            },
-            max_output_bytes,
-        )
+        let mut wo = WriteOptions::default();
+        wo.compact = true;
+        encode_scalars(&values, to_fmt, wo, max_output_bytes)
     }
 }
 
@@ -525,16 +510,10 @@ impl CompiledSchema {
         } else if fmt == FormatId::Json {
             validate_json_bytes(&self.doc, input, &opts, &mut scratch)
         } else {
-            let json_bytes = stury::convert(
-                input,
-                fmt,
-                FormatId::Json,
-                &WriteOptions {
-                    compact: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| map_stury_err(&e))?;
+            let mut wo = WriteOptions::default();
+            wo.compact = true;
+            let json_bytes =
+                stury::convert(input, fmt, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
             validate_json_bytes(&self.doc, &json_bytes, &opts, &mut scratch)
         };
         Ok(rep.to_json_string())
@@ -588,10 +567,8 @@ pub fn format_bytes(
 ) -> Result<Vec<u8>, JsValue> {
     check_input_cap(input, max_input_bytes)?;
     let fmt = resolve_format_or_sniff(input, format)?;
-    let ro = stury::ReadOptions {
-        max_depth: Some(resolve_depth(max_depth)),
-        ..Default::default()
-    };
+    let mut ro = stury::ReadOptions::default();
+    ro.max_depth = Some(resolve_depth(max_depth));
     let wo = build_write_opts(indent, compact, sort_keys);
     let out = stury::convert_with_read_options(input, fmt, fmt, &ro, &wo)
         .map_err(|e| map_stury_err(&e))?;
@@ -616,10 +593,8 @@ pub fn convert_bytes(
     check_input_cap(input, max_input_bytes)?;
     let from_fmt = resolve_format_or_sniff(input, from)?;
     let to_fmt = parse_format(to)?;
-    let ro = stury::ReadOptions {
-        max_depth: Some(resolve_depth(max_depth)),
-        ..Default::default()
-    };
+    let mut ro = stury::ReadOptions::default();
+    ro.max_depth = Some(resolve_depth(max_depth));
     let wo = build_write_opts(indent, compact, sort_keys);
     let out = stury::convert_with_read_options(input, from_fmt, to_fmt, &ro, &wo)
         .map_err(|e| map_stury_err(&e))?;
@@ -771,10 +746,8 @@ pub fn outline_bytes_json(
     if budget_bytes > 0 {
         opts.budget_bytes = budget_bytes;
     }
-    let ro = stury::ReadOptions {
-        max_depth: Some(eff_depth),
-        ..Default::default()
-    };
+    let mut ro = stury::ReadOptions::default();
+    ro.max_depth = Some(eff_depth);
     let rep =
         outline_bytes(input, fmt, &ro, &opts).map_err(|e| err_json("runtime", &e.to_string()))?;
     let rendered = rep.render(&opts);
@@ -799,16 +772,10 @@ pub fn schema_infer_json(
         inf.observe_ndjson(input)
             .map_err(|e| err_json("parse", &e.to_string()))?;
     } else {
-        let json_bytes = stury::convert(
-            input,
-            fmt,
-            FormatId::Json,
-            &WriteOptions {
-                compact: true,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| map_stury_err(&e))?;
+        let mut wo = WriteOptions::default();
+        wo.compact = true;
+        let json_bytes =
+            stury::convert(input, fmt, FormatId::Json, &wo).map_err(|e| map_stury_err(&e))?;
         inf.observe_json(&json_bytes)
             .map_err(|e| err_json("parse", &e.to_string()))?;
     }

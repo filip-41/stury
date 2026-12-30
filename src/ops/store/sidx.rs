@@ -883,7 +883,7 @@ impl SidxReader {
                         _ => rest.push(c),
                     }
                 }
-                leaves.sort_unstable_by_key(|&(df, _)| df);
+                crate::model::sort_by_cold(&mut leaves, &mut |a, b| a.0.cmp(&b.0));
                 let mut acc = Cd::All(dc);
                 for (df, off) in leaves {
                     let flt = match &acc {
@@ -938,7 +938,7 @@ impl SidxReader {
             };
             terms.push(e);
         }
-        terms.sort_unstable_by_key(|e| e.doc_freq);
+        crate::model::sort_by_cold(&mut terms, &mut |a, b| a.doc_freq.cmp(&b.doc_freq));
         let p = self.postings()?;
         let (_, plen, _) = self.norms(&p)?;
         let dc = self.header.doc_count;
@@ -1065,7 +1065,9 @@ impl SidxReader {
                 }
                 _ => {
                     let mut order: Vec<usize> = (0..term_scores.len()).collect();
-                    order.sort_unstable_by_key(|&i| term_scores[i].len());
+                    crate::model::sort_by_cold(&mut order, &mut |&a, &b| {
+                        term_scores[a].len().cmp(&term_scores[b].len())
+                    });
                     let mut surviving: Vec<u32> =
                         term_scores[order[0]].iter().map(|&(d, _)| d).collect();
                     for &idx in &order[1..] {

@@ -617,6 +617,7 @@ pub(crate) use impl_kv_cst_adapter;
 macro_rules! define_kv_format_adapter {
     ($adapter:ident, $opts:ty, $driver_const:ident, $driver_fn:ident, $default_opts:expr, $parse_fn:ident, $project_fn:ident $(, $root_fn:ident)?) => {
         /// Validates `src` using default options.
+        #[allow(dead_code)]
         pub fn validate(src: &[u8]) -> Result<(), EditError> { validate_with_options(src, <$opts>::default()) }
         /// Validates `src` under `opts`.
         pub fn validate_with_options(src: &[u8], opts: $opts) -> Result<(), EditError> {

@@ -24,6 +24,11 @@ pub enum SinkAction {
     Abort = 4,
 }
 
+/// Opaque crate-internal witness sealing internal [`DemandSink`] fast-path hooks so external
+/// crates cannot invoke `unsafe` internal callbacks.
+#[doc(hidden)]
+pub struct InternalToken(pub(crate) ());
+
 /// Streaming event consumer driven directly by parsers without allocating a [`super::TreeTape`].
 ///
 /// Implement this trait to build custom projections, early-stopping searches, or typed decoders
@@ -178,6 +183,7 @@ pub trait DemandSink {
     #[allow(clippy::too_many_arguments)]
     unsafe fn emit_number_block_unchecked(
         &mut self,
+        _seal: InternalToken,
         _regs: Self::Regs,
         _base: *const u8,
         _q: *const u8,

@@ -22,7 +22,6 @@ use crate::io::compress::{CompressError, DEFAULT_MAX_DECOMPRESSED_BYTES};
 use crate::model::columnar::{LogicalType, TimeUnit, TimezoneTable};
 use crate::model::{SourceError, SourceErrorKind};
 
-pub use crate::model::columnar::TimezoneTable as ArrowTimezoneTable;
 pub use read::{
     ArrowFileSource, ArrowReadOptions, ArrowStreamReader, read_arrow_file, read_arrow_stream,
 };
@@ -372,8 +371,6 @@ impl ArrowSchema {
 pub enum ArrowError {
     /// Underlying [`crate::host::ReadAt`], [`crate::host::ByteRead`], or [`crate::host::ByteWrite`] error.
     Io(IoError),
-    /// Decompression or compression failure.
-    Compress(CompressError),
     /// Malformed or out-of-bounds FlatBuffers metadata, magic, framing, or column buffers.
     Corrupt(&'static str),
     /// Valid Arrow IPC feature outside the supported subset.
@@ -390,7 +387,6 @@ impl fmt::Display for ArrowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "arrow IPC I/O error: {e}"),
-            Self::Compress(e) => write!(f, "arrow IPC compression error: {e}"),
             Self::Corrupt(m) => write!(f, "corrupt arrow IPC data: {m}"),
             Self::Unsupported(m) => write!(f, "unsupported arrow IPC feature: {m}"),
             Self::InvalidArgument(m) => write!(f, "invalid arrow IPC argument: {m}"),
@@ -404,7 +400,6 @@ impl core::error::Error for ArrowError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::Compress(e) => Some(e),
             _ => None,
         }
     }
@@ -424,10 +419,10 @@ impl From<IoError> for ArrowError {
 impl From<CompressError> for ArrowError {
     #[inline]
     fn from(e: CompressError) -> Self {
-        if matches!(e, CompressError::OutOfMemory) {
-            Self::OutOfMemory
-        } else {
-            Self::Compress(e)
+        match e {
+            CompressError::Corrupt(m) => Self::Corrupt(m),
+            CompressError::Unsupported(m) => Self::Unsupported(m),
+            CompressError::OutOfMemory => Self::OutOfMemory,
         }
     }
 }
@@ -440,7 +435,7 @@ impl From<ArrowError> for SourceError {
             ArrowError::Io(e) => SourceErrorKind::Io(*e),
             ArrowError::InvalidArgument(_) => SourceErrorKind::InvalidArgument,
             ArrowError::Unsupported(_) => SourceErrorKind::Unsupported,
-            ArrowError::Corrupt(_) | ArrowError::Compress(_) => SourceErrorKind::Corrupt,
+            ArrowError::Corrupt(_) => SourceErrorKind::Corrupt,
         };
         Self::new("arrow", kind, alloc::format!("{err}"))
     }

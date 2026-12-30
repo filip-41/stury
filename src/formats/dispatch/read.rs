@@ -61,6 +61,7 @@ pub(super) fn ed(fmt: F, e: crate::model::diag::EditError) -> SourceError {
 
 #[cfg(any(
     all(feature = "fmt-json", feature = "cst"),
+    all(feature = "fmt-protobuf", feature = "cst"),
     feature = "fmt-xml",
     feature = "fmt-yaml",
     feature = "fmt-config"
@@ -69,7 +70,7 @@ fn ed_at(fmt: F, e: crate::model::diag::EditError, offset: usize) -> SourceError
     ed(fmt, e).with_offset(offset as u64)
 }
 
-/// Maps a Markdown frontmatter language tag (`"yaml"`, `"toml"`, `"json"`) to its [`FormatId`].
+/// Maps a Markdown frontmatter language tag (`"yaml"`, `"yml"`, `"toml"`, `"json"`) to its [`FormatId`].
 #[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
 #[inline]
 fn frontmatter_format(lang: &str) -> Option<F> {
@@ -78,6 +79,107 @@ fn frontmatter_format(lang: &str) -> Option<F> {
         "toml" => Some(F::Toml),
         "json" => Some(F::Json),
         _ => None,
+    }
+}
+
+/// Parses optional leading YAML/TOML/JSON frontmatter from a scanned [`fmts::markdown::MarkdownIndex`]
+/// into compact JSON, forwarding `max_depth`, `max_nodes`, `yaml_schema`, `toml_spec`, and
+/// `duplicates` from `opts`.
+#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
+#[doc(hidden)]
+pub fn parse_markdown_frontmatter_json(
+    reader: &dyn crate::host::ReadAt,
+    index: &fmts::markdown::MarkdownIndex,
+    opts: &ReadOptions,
+) -> Option<String> {
+    let fm = index.frontmatter.as_ref()?;
+    let len = fm.body_end.saturating_sub(fm.body_start);
+    if len > 64 * 1024 {
+        return None;
+    }
+    let fm_fmt = frontmatter_format(fm.lang)?;
+    let mut body = alloc::vec![0u8; len as usize];
+    reader.read_exact_at(fm.body_start, &mut body).ok()?;
+    let fm_ro = ReadOptions {
+        max_depth: opts.max_depth,
+        max_nodes: opts.max_nodes,
+        yaml_schema: opts.yaml_schema,
+        toml_spec: opts.toml_spec,
+        duplicates: opts.duplicates,
+        ..ReadOptions::default()
+    };
+    with_doc_tape::<String, SourceError>(&body, fm_fmt, &fm_ro, |tape, _| {
+        let mut s = String::new();
+        crate::model::write::format_scalar_json(&tape.to_scalar(0), &mut s);
+        Ok(s)
+    })
+    .ok()
+}
+
+/// Scans and reads a Markdown [`crate::host::ReadAt`] source into columnar batches using
+/// [`ReadOptions`], automatically parsing YAML/TOML/JSON frontmatter into JSON for the
+/// `Sections` view.
+#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
+#[doc(hidden)]
+pub fn read_markdown_table_read_at(
+    reader: Arc<dyn crate::host::ReadAt>,
+    opts: &ReadOptions,
+    all_sheets: bool,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<fmts::markdown::MarkdownTableResult, SourceError> {
+    let view = opts
+        .md_view
+        .and_then(fmts::markdown::MarkdownView::from_u8)
+        .unwrap_or_else(|| {
+            if opts.sheet.is_some() || all_sheets {
+                fmts::markdown::MarkdownView::Tables
+            } else {
+                fmts::markdown::MarkdownView::Sections
+            }
+        });
+    let md_opts = fmts::markdown::MarkdownOptions {
+        max_depth: opts
+            .max_depth
+            .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
+        max_nodes: opts
+            .max_nodes
+            .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
+        ..Default::default()
+    };
+    let index = Arc::new(
+        fmts::markdown::scan_markdown_read_at(reader.as_ref(), &md_opts, cancel)
+            .map_err(SourceError::from)?,
+    );
+    let frontmatter_override = if view == fmts::markdown::MarkdownView::Sections {
+        parse_markdown_frontmatter_json(reader.as_ref(), &index, opts)
+    } else {
+        None
+    };
+    let tbl_opts = fmts::markdown::MarkdownTableOptions {
+        view,
+        sheet: opts.sheet.clone(),
+        all_sheets,
+        all_strings: opts.csv_all_strings,
+        max_section_bytes: None,
+        frontmatter_override,
+    };
+    fmts::markdown::read_markdown_table_batches_with_index(
+        reader, index, &md_opts, &tbl_opts, exec, cancel,
+    )
+}
+
+/// Maps a [`ReadOptions::duplicates`] discriminant (`0` = Last, `1` = First, `2` = Refuse,
+/// `3` = All) into [`crate::model::format::Duplicates`].
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub const fn duplicates_from_u8(v: u8) -> crate::model::format::Duplicates {
+    match v {
+        1 => crate::model::format::Duplicates::First,
+        2 => crate::model::format::Duplicates::Refuse,
+        3 => crate::model::format::Duplicates::All,
+        _ => crate::model::format::Duplicates::Last,
     }
 }
 
@@ -99,12 +201,7 @@ fn yaml_err(fmt: F, info: fmts::yaml::cst::YamlErrorInfo) -> SourceError {
 
 #[cfg(feature = "fmt-logfmt")]
 fn logfmt_options(opts: &ReadOptions) -> fmts::logfmt::LogfmtOptions {
-    let duplicates = match opts.duplicates {
-        Some(1) => crate::model::format::Duplicates::First,
-        Some(2) => crate::model::format::Duplicates::Refuse,
-        Some(3) => crate::model::format::Duplicates::All,
-        _ => crate::model::format::Duplicates::Last,
-    };
+    let duplicates = opts.duplicates.map(duplicates_from_u8).unwrap_or_default();
     fmts::logfmt::LogfmtOptions {
         mode: opts.logfmt_mode.unwrap_or_default(),
         duplicates,
@@ -274,7 +371,7 @@ fn with_doc_tape_dyn(
                     fmts::html::HtmlError::DepthExceeded => K::Corrupt,
                     fmts::html::HtmlError::NodeLimitExceeded
                     | fmts::html::HtmlError::OutOfMemory => K::OutOfMemory,
-                    fmts::html::HtmlError::InvalidOption(_) => K::Unsupported,
+                    fmts::html::HtmlError::InvalidOption(_) => K::InvalidArgument,
                     _ => K::Corrupt,
                 };
                 se(fmt, k, &format!("{e}"))
@@ -453,11 +550,11 @@ fn with_doc_tape_dyn(
             };
             #[cfg(feature = "cst")]
             if opts.preserve_facts {
-                let tree = fmts::protobuf::cst::parse_textproto_cst_with_options(
+                let tree = fmts::protobuf::cst::parse_textproto_cst_with_options_offset(
                     source_buf(fmt, bytes)?,
                     po,
                 )
-                .map_err(|e| ed(fmt, e))?;
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
                 let (t, fa, _) =
                     fmts::protobuf::cst::project_textproto_tape_with_options(&tree, po)
                         .map_err(|e| ed(fmt, e))?;
@@ -1231,67 +1328,7 @@ pub(crate) fn read_table_batches(
         }
         #[cfg(feature = "fmt-markdown")]
         F::Markdown => {
-            let view = opts
-                .md_view
-                .and_then(fmts::markdown::MarkdownView::from_u8)
-                .unwrap_or_else(|| {
-                    if opts.sheet.is_some() {
-                        fmts::markdown::MarkdownView::Tables
-                    } else {
-                        fmts::markdown::MarkdownView::Sections
-                    }
-                });
-            let md_opts = fmts::markdown::MarkdownOptions {
-                max_depth: opts
-                    .max_depth
-                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_DEPTH),
-                max_nodes: opts
-                    .max_nodes
-                    .unwrap_or(fmts::markdown::DEFAULT_MARKDOWN_MAX_NODES),
-                ..Default::default()
-            };
-            let index = alloc::sync::Arc::new(
-                fmts::markdown::scan_markdown_bytes(bytes, &md_opts, cancel)
-                    .map_err(SourceError::from)?,
-            );
-            let mut frontmatter_override: Option<String> = None;
-            if view == fmts::markdown::MarkdownView::Sections
-                && let Some(fm) = &index.frontmatter
-                && fm.body_end.saturating_sub(fm.body_start) <= 64 * 1024
-                && let Some(fm_fmt) = frontmatter_format(fm.lang)
-                && let Some(body_slice) = bytes.get(fm.body_start as usize..fm.body_end as usize)
-            {
-                let fm_ro = ReadOptions {
-                    max_depth: opts.max_depth,
-                    max_nodes: opts.max_nodes,
-                    ..ReadOptions::default()
-                };
-                if let Ok(json_s) =
-                    with_doc_tape::<String, SourceError>(body_slice, fm_fmt, &fm_ro, |tape, _| {
-                        let mut s = String::new();
-                        crate::model::write::format_scalar_json(&tape.to_scalar(0), &mut s);
-                        Ok(s)
-                    })
-                {
-                    frontmatter_override = Some(json_s);
-                }
-            }
-            let tbl_opts = fmts::markdown::MarkdownTableOptions {
-                view,
-                sheet: opts.sheet.clone(),
-                all_sheets: false,
-                all_strings: opts.csv_all_strings,
-                max_section_bytes: None,
-                frontmatter_override,
-            };
-            let res = fmts::markdown::read_markdown_table_batches_with_index(
-                rd(),
-                index,
-                &md_opts,
-                &tbl_opts,
-                exec,
-                cancel,
-            )?;
+            let res = read_markdown_table_read_at(rd(), opts, false, exec, cancel)?;
             Ok(TableBatches {
                 names: res.names,
                 schema: res.schema,
@@ -1448,7 +1485,9 @@ pub(super) fn scan_json_stream_with_plan(
             })
         },
     )?;
-    batches.sort_by_key(|b| (b.batch_seq, b.batch_sub_seq));
+    crate::model::sort_by_cold(&mut batches, &mut |a, b| {
+        (a.batch_seq, a.batch_sub_seq).cmp(&(b.batch_seq, b.batch_sub_seq))
+    });
     Ok((
         out_schema,
         batches.into_iter().map(|b| b.into_owned()).collect(),

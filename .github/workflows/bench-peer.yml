@@ -170,3 +170,69 @@ jobs:
         with:
           name: bench-results-${{ matrix.label }}
           path: bench/results/
+
+  bench-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: linux-x86_64
+          - os: macos-15
+            label: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: bench-python-${{ matrix.label }}
+          workspaces: bindings/python
+      - name: Build Python bindings and run peer benchmark scorecard
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-py
+          .venv-py/bin/python -m pip install --upgrade pip \
+            "maturin>=1.7,<2.0" pytest pyarrow polars duckdb pandas pydantic msgspec orjson jsonschema
+          VIRTUAL_ENV="$PWD/.venv-py" .venv-py/bin/maturin develop --release --manifest-path bindings/python/Cargo.toml
+          mkdir -p bench/results
+          OUT_JSON="bench/results/bench-python-${{ matrix.label }}.json"
+          if [ "${{ inputs.quick }}" = "true" ]; then
+            ROWS=20000
+            WARMUP=1
+            ROUNDS=3
+          else
+            ROWS=100000
+            WARMUP=2
+            ROUNDS=7
+          fi
+          .venv-py/bin/python bindings/python/bench/bench_python.py \
+            --require-stury --rows "$ROWS" --warmup "$WARMUP" --rounds "$ROUNDS" --json "$OUT_JSON"
+      - name: Publish Python scorecard to GitHub Actions Step Summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "bench/results/bench-python-${{ matrix.label }}.json" "${{ matrix.label }}" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          label = sys.argv[2]
+          print(f"## {label} — Python Bindings Scorecard\n")
+          print("| Workload | Implementation | Median (ms) | IQR (ms) | Throughput (MiB/s) | RSS (MiB) |")
+          print("| --- | --- | ---: | ---: | ---: | ---: |")
+          for row in data:
+              print(
+                  f"| `{row['workload']}` | `{row['impl']}` | {row['median_ms']:.3f} | "
+                  f"{row['iqr_ms']:.3f} | {row['mib_per_s']:.1f} | {row['rss_mib']:.1f} |"
+              )
+          print()
+          PY
+      - name: Upload Python benchmark results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bench-python-results-${{ matrix.label }}
+          path: bench/results/bench-python-${{ matrix.label }}.json

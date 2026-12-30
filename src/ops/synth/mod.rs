@@ -6,8 +6,8 @@
 
 #![forbid(unsafe_code)]
 
-pub mod pattern;
-pub mod profile;
+pub(crate) mod pattern;
+pub(crate) mod profile;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -21,10 +21,14 @@ use crate::ops::schema::{
     Constraint, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StringFormat,
 };
 
+#[doc(hidden)]
 pub use pattern::generate_pattern;
-pub use profile::{PathProfile, SynthProfile};
+#[doc(hidden)]
+pub use profile::PathProfile;
+pub use profile::SynthProfile;
 
 /// Fixed row count per parallel morsel for order-preserving deterministic generation.
+#[doc(hidden)]
 pub const SYNTH_MORSEL_ROWS: usize = 2_048;
 
 /// Amplification and resource guardrails for synthetic data generation.
@@ -182,28 +186,28 @@ impl<'a> SynthSource<'a> {
     /// generation avoids O(N) path scans and per-cell sketch decoding.
     #[must_use]
     pub fn prepare(&self) -> PreparedSynthSource<'a> {
-        match *self {
-            Self::Schema(doc) => PreparedSynthSource::Schema(doc),
-            Self::Profile(prof) => PreparedSynthSource::Profile(PreparedProfile::new(prof)),
-        }
+        PreparedSynthSource(match *self {
+            Self::Schema(doc) => PreparedSynthSourceInner::Schema(doc),
+            Self::Profile(prof) => PreparedSynthSourceInner::Profile(PreparedProfile::new(prof)),
+        })
     }
 }
 
-/// Pre-processed synthetic source shared across rows and worker threads.
-pub enum PreparedSynthSource<'a> {
-    /// Compiled [`SchemaDoc`].
+enum PreparedSynthSourceInner<'a> {
     Schema(&'a SchemaDoc),
-    /// Pre-indexed [`PreparedProfile`] with pre-decoded [`DdSketch`]es.
     Profile(PreparedProfile<'a>),
 }
+
+/// Pre-processed synthetic source shared across rows and worker threads.
+pub struct PreparedSynthSource<'a>(PreparedSynthSourceInner<'a>);
 
 impl PreparedSynthSource<'_> {
     /// Returns deterministic sorted union of top-level object property names when statically
     /// known (used for stable CSV/TSV headers across optional or union fields).
     #[must_use]
     pub fn csv_headers(&self) -> Option<Vec<String>> {
-        match self {
-            Self::Schema(doc) => {
+        match &self.0 {
+            PreparedSynthSourceInner::Schema(doc) => {
                 if doc.root.is_none() {
                     return None;
                 }
@@ -212,7 +216,7 @@ impl PreparedSynthSource<'_> {
                 collect_schema_top_props(doc, doc.root, &mut visited, &mut cols, 0);
                 (!cols.is_empty()).then(|| cols.into_iter().collect())
             }
-            Self::Profile(prof) => {
+            PreparedSynthSourceInner::Profile(prof) => {
                 let props = prof.root_props();
                 (!props.is_empty()).then(|| props.into_iter().map(String::from).collect())
             }
@@ -260,7 +264,7 @@ struct PreparedPath<'a> {
 
 /// Indexed view over a [`SynthProfile`] with pre-decoded [`DdSketch`] bins.
 #[derive(Debug, Clone)]
-pub struct PreparedProfile<'a> {
+pub(crate) struct PreparedProfile<'a> {
     by_path: BTreeMap<&'a str, PreparedPath<'a>>,
 }
 
@@ -300,7 +304,7 @@ impl<'a> PreparedProfile<'a> {
 /// Derives a deterministic independent seed for morsel `morsel_idx`.
 #[inline]
 #[must_use]
-pub const fn derive_morsel_seed(base_seed: u64, morsel_idx: u64) -> u64 {
+pub(crate) const fn derive_morsel_seed(base_seed: u64, morsel_idx: u64) -> u64 {
     let mut z = base_seed ^ morsel_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -337,8 +341,8 @@ pub fn generate_row_json_prepared(
     let mut rng = SplitMix64::new(seed);
     let mut out = Vec::with_capacity(128);
     let mut refs_left = limits.max_ref_expansions_per_row;
-    match source {
-        PreparedSynthSource::Schema(doc) => {
+    match &source.0 {
+        PreparedSynthSourceInner::Schema(doc) => {
             let root = doc.root;
             emit_schema_node(
                 doc,
@@ -352,7 +356,7 @@ pub fn generate_row_json_prepared(
                 &mut out,
             )?;
         }
-        PreparedSynthSource::Profile(prof) => {
+        PreparedSynthSourceInner::Profile(prof) => {
             emit_profile_path(prof, "", &mut rng, &limits, 0, &mut out)?;
         }
     }

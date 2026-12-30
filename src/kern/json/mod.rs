@@ -6,6 +6,18 @@
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod par_scan;
+#[cfg_attr(
+    any(
+        all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+        all(
+            target_arch = "wasm32",
+            target_feature = "simd128",
+            not(test),
+            not(miri)
+        )
+    ),
+    allow(dead_code)
+)]
 mod portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
@@ -34,6 +46,26 @@ pub(crate) use par_scan::{
     SUM_ALL_DIGITS, SUM_ALL_SCALAR, SUM_ENDS_SCALAR_0, SUM_ENDS_SCALAR_1, SUM_HAS_BS_OR_CTRL,
     SUM_KL_UTF8_ERR, SUM_QUOTE_PARITY_0, SUM_STARTS_SCALAR_0,
 };
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )
+)))]
+pub(crate) use portable::Portable;
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri)),
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )
+))]
+#[allow(unused_imports)]
 pub(crate) use portable::Portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) use wasm::WasmSimd128;
@@ -589,36 +621,45 @@ pub(crate) trait JsonKernel {
 
 macro_rules! call_tier_kernel {
     ($tier:expr, $method:ident $(::< $($g:tt),+ >)? ( $($arg:expr),* $(,)? )) => {{
-        let tier = $tier;
-        #[cfg(target_arch = "aarch64")]
-        if tier == IsaTier::Arm64Neon {
-            // SAFETY: Caller verified `tier.is_supported()` (or clamped) and satisfies preconditions.
-            return unsafe { Arm64Neon::$method $(::< $($g),+ >)? ($($arg),*) };
-        }
-        #[cfg(target_arch = "x86_64")]
-        match tier {
-            IsaTier::X86V4 => {
-                // SAFETY: Caller verified AVX-512 support.
-                return unsafe { X86V4::$method $(::< $($g),+ >)? ($($arg),*) };
-            }
-            IsaTier::X86V3 => {
-                // SAFETY: Caller verified AVX2 support.
-                return unsafe { X86V3::$method $(::< $($g),+ >)? ($($arg),*) };
-            }
-            IsaTier::X86V2 => {
-                // SAFETY: Caller verified SSE4.2 support.
-                return unsafe { X86V2::$method $(::< $($g),+ >)? ($($arg),*) };
-            }
-            _ => {}
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if tier == IsaTier::WasmSimd128 {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(test), not(miri)))]
+        {
+            let _ = $tier;
             // SAFETY: Compiled with `+simd128`.
-            return unsafe { WasmSimd128::$method $(::< $($g),+ >)? ($($arg),*) };
+            unsafe { WasmSimd128::$method $(::< $($g),+ >)? ($($arg),*) }
         }
-        let _ = tier;
-        // SAFETY: `Portable` requires no ISA extensions.
-        unsafe { Portable::$method $(::< $($g),+ >)? ($($arg),*) }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(test), not(miri))))]
+        {
+            let tier = $tier;
+            #[cfg(target_arch = "aarch64")]
+            if tier == IsaTier::Arm64Neon {
+                // SAFETY: Caller verified `tier.is_supported()` (or clamped) and satisfies preconditions.
+                return unsafe { Arm64Neon::$method $(::< $($g),+ >)? ($($arg),*) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            match tier {
+                IsaTier::X86V4 => {
+                    // SAFETY: Caller verified AVX-512 support.
+                    return unsafe { X86V4::$method $(::< $($g),+ >)? ($($arg),*) };
+                }
+                IsaTier::X86V3 => {
+                    // SAFETY: Caller verified AVX2 support.
+                    return unsafe { X86V3::$method $(::< $($g),+ >)? ($($arg),*) };
+                }
+                IsaTier::X86V2 => {
+                    // SAFETY: Caller verified SSE4.2 support.
+                    return unsafe { X86V2::$method $(::< $($g),+ >)? ($($arg),*) };
+                }
+                _ => {}
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if tier == IsaTier::WasmSimd128 {
+                // SAFETY: Compiled with `+simd128`.
+                return unsafe { WasmSimd128::$method $(::< $($g),+ >)? ($($arg),*) };
+            }
+            let _ = tier;
+            // SAFETY: `Portable` requires no ISA extensions.
+            unsafe { Portable::$method $(::< $($g),+ >)? ($($arg),*) }
+        }
     }};
 }
 

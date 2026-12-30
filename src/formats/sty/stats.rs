@@ -1031,7 +1031,31 @@ pub(crate) fn try_hash_small_int_domain(
     Some((ndv, sbbf))
 }
 
-#[inline(always)]
+#[inline(never)]
+fn hash_slice_sparse<T: Copy, F: Fn(T) -> u64>(
+    slice: &[T],
+    col: &ColumnVector<'_>,
+    hash_fn: F,
+    mut ull: Option<&mut DenseUll12>,
+    mut sbbf: Option<&mut Sbbf256>,
+) -> usize {
+    let mut n = 0usize;
+    for (r, &x) in slice.iter().enumerate() {
+        if col.is_valid(r) {
+            n += 1;
+            let h = hash_fn(x);
+            if let Some(u) = ull.as_deref_mut() {
+                u.insert_hash(h);
+            }
+            if let Some(f) = sbbf.as_deref_mut() {
+                f.insert_hash(h);
+            }
+        }
+    }
+    n
+}
+
+#[inline(never)]
 fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
     slice: &[T],
     col: &ColumnVector<'_>,
@@ -1040,34 +1064,25 @@ fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
     ull: Option<&mut DenseUll12>,
     sbbf: Option<&mut Sbbf256>,
 ) -> usize {
-    macro_rules! run {
+    if !all_valid {
+        return hash_slice_sparse(slice, col, hash_fn, ull, sbbf);
+    }
+    macro_rules! run_dense {
         (|$h0:ident, $h1:ident, $h2:ident, $h3:ident| $emit4:expr, |$h:ident| $emit1:expr) => {{
-            if all_valid {
-                let (chunks, rem) = slice.as_chunks::<4>();
-                for &[a, b, c, d] in chunks {
-                    let ($h0, $h1, $h2, $h3) = (hash_fn(a), hash_fn(b), hash_fn(c), hash_fn(d));
-                    $emit4;
-                }
-                for &x in rem {
-                    let $h = hash_fn(x);
-                    $emit1;
-                }
-                slice.len()
-            } else {
-                let mut n = 0usize;
-                for (r, &x) in slice.iter().enumerate() {
-                    if col.is_valid(r) {
-                        n += 1;
-                        let $h = hash_fn(x);
-                        $emit1;
-                    }
-                }
-                n
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for &[a, b, c, d] in chunks {
+                let ($h0, $h1, $h2, $h3) = (hash_fn(a), hash_fn(b), hash_fn(c), hash_fn(d));
+                $emit4;
             }
+            for &x in rem {
+                let $h = hash_fn(x);
+                $emit1;
+            }
+            slice.len()
         }};
     }
     match (ull, sbbf) {
-        (Some(u), Some(f)) => run!(
+        (Some(u), Some(f)) => run_dense!(
             |h0, h1, h2, h3| {
                 u.insert_hash_4(h0, h1, h2, h3);
                 for h in [h0, h1, h2, h3] {
@@ -1079,9 +1094,9 @@ fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
                 f.insert_hash(h);
             }
         ),
-        (Some(u), None) => run!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
+        (Some(u), None) => run_dense!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
             .insert_hash(h)),
-        (None, Some(f)) => run!(
+        (None, Some(f)) => run_dense!(
             |h0, h1, h2, h3| {
                 for h in [h0, h1, h2, h3] {
                     f.insert_hash(h);
@@ -1091,6 +1106,103 @@ fn hash_slice_loop_4<T: Copy, F: Fn(T) -> u64>(
         ),
         (None, None) => 0,
     }
+}
+
+#[inline(never)]
+fn hash_f64_sparse(
+    v: &[f64],
+    col: &ColumnVector<'_>,
+    mut ull: Option<&mut DenseUll12>,
+    mut sbbf: Option<&mut Sbbf256>,
+) -> usize {
+    let mut n = 0usize;
+    for (r, &x) in v.iter().enumerate() {
+        if col.is_valid(r) && !x.is_nan() {
+            let h = hash_f64_canon(x);
+            if let Some(u) = ull.as_deref_mut() {
+                u.insert_hash(h);
+            }
+            if let Some(f) = sbbf.as_deref_mut() {
+                f.insert_hash(h);
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
+#[inline(never)]
+fn hash_f64_slice_fast(
+    v: &[f64],
+    col: &ColumnVector<'_>,
+    all_valid: bool,
+    ull: Option<&mut DenseUll12>,
+    sbbf: Option<&mut Sbbf256>,
+) -> usize {
+    if !all_valid {
+        return hash_f64_sparse(v, col, ull, sbbf);
+    }
+    let mut n = 0usize;
+    macro_rules! run_f64 {
+        (|$h0:ident, $h1:ident, $h2:ident, $h3:ident| $emit4:expr, |$h:ident| $emit1:expr) => {{
+            let (chunks, rem) = v.as_chunks::<4>();
+            for &[a, b, c, d] in chunks {
+                if !a.is_nan() && !b.is_nan() && !c.is_nan() && !d.is_nan() {
+                    let ($h0, $h1, $h2, $h3) = (
+                        hash_f64_canon(a),
+                        hash_f64_canon(b),
+                        hash_f64_canon(c),
+                        hash_f64_canon(d),
+                    );
+                    $emit4;
+                    n += 4;
+                } else {
+                    for x in [a, b, c, d] {
+                        if !x.is_nan() {
+                            let $h = hash_f64_canon(x);
+                            $emit1;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            for &x in rem {
+                if !x.is_nan() {
+                    let $h = hash_f64_canon(x);
+                    $emit1;
+                    n += 1;
+                }
+            }
+        }};
+    }
+    match (ull, sbbf) {
+        (Some(u), Some(f)) => run_f64!(
+            |h0, h1, h2, h3| {
+                u.insert_hash_4(h0, h1, h2, h3);
+                for h in [h0, h1, h2, h3] {
+                    f.insert_hash(h);
+                }
+            },
+            |h| {
+                u.insert_hash(h);
+                f.insert_hash(h);
+            }
+        ),
+        (Some(u), None) => {
+            run_f64!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
+                .insert_hash(h))
+        }
+        (None, Some(f)) => run_f64!(
+            |h0, h1, h2, h3| {
+                for h in [h0, h1, h2, h3] {
+                    f.insert_hash(h);
+                }
+            },
+            |h| f.insert_hash(h)
+        ),
+        (None, None) => {}
+    }
+    n
 }
 
 #[inline(always)]
@@ -1117,77 +1229,7 @@ pub(crate) fn hash_column_fast(
         ColumnData::FlatU64(v) => hs4!(v, |x: u64| xxh64_seed0_u64(x)),
         ColumnData::FlatI128(v) => hs4!(v, |x: i128| xxh64_seed0_fast(&x.to_le_bytes())),
         ColumnData::FlatF64(v) => {
-            let mut n = 0usize;
-            macro_rules! run_f64 {
-                (|$h0:ident, $h1:ident, $h2:ident, $h3:ident| $emit4:expr, |$h:ident| $emit1:expr) => {{
-                    if all_valid {
-                        let (chunks, rem) = v.as_chunks::<4>();
-                        for &[a, b, c, d] in chunks {
-                            if !a.is_nan() && !b.is_nan() && !c.is_nan() && !d.is_nan() {
-                                let ($h0, $h1, $h2, $h3) = (
-                                    hash_f64_canon(a),
-                                    hash_f64_canon(b),
-                                    hash_f64_canon(c),
-                                    hash_f64_canon(d),
-                                );
-                                $emit4;
-                                n += 4;
-                            } else {
-                                for x in [a, b, c, d] {
-                                    if !x.is_nan() {
-                                        let $h = hash_f64_canon(x);
-                                        $emit1;
-                                        n += 1;
-                                    }
-                                }
-                            }
-                        }
-                        for &x in rem {
-                            if !x.is_nan() {
-                                let $h = hash_f64_canon(x);
-                                $emit1;
-                                n += 1;
-                            }
-                        }
-                    } else {
-                        for (r, &x) in v.iter().enumerate() {
-                            if col.is_valid(r) && !x.is_nan() {
-                                let $h = hash_f64_canon(x);
-                                $emit1;
-                                n += 1;
-                            }
-                        }
-                    }
-                }};
-            }
-            match (dense_ull.as_mut(), sbbf.as_deref_mut()) {
-                (Some(u), Some(f)) => run_f64!(
-                    |h0, h1, h2, h3| {
-                        u.insert_hash_4(h0, h1, h2, h3);
-                        for h in [h0, h1, h2, h3] {
-                            f.insert_hash(h);
-                        }
-                    },
-                    |h| {
-                        u.insert_hash(h);
-                        f.insert_hash(h);
-                    }
-                ),
-                (Some(u), None) => {
-                    run_f64!(|h0, h1, h2, h3| u.insert_hash_4(h0, h1, h2, h3), |h| u
-                        .insert_hash(h))
-                }
-                (None, Some(f)) => run_f64!(
-                    |h0, h1, h2, h3| {
-                        for h in [h0, h1, h2, h3] {
-                            f.insert_hash(h);
-                        }
-                    },
-                    |h| f.insert_hash(h)
-                ),
-                (None, None) => {}
-            }
-            n
+            hash_f64_slice_fast(v, col, all_valid, dense_ull.as_mut(), sbbf.as_deref_mut())
         }
         ColumnData::StringView { views, buffers } => {
             let bufs = buffers.as_slice();

@@ -470,9 +470,15 @@ stury fmt --to markdown page.html -o page.md
 
 # Inspect frontmatter and heading counts without re-rendering
 stury inspect README.md
+
+# Query Markdown as relational tables via --md-view (sections, tables, code, links)
+stury --md-view sections --sql 'SELECT level, heading, frontmatter FROM _' docs/guide.md
+stury --md-view tables --sheet 0 --sql 'SELECT * FROM _' README.md
+stury --md-view code --jq 'select(.lang == "rust") | .body' README.md
+stury fmt --md-view links --to csv docs/guide.md
 ```
 
-When converting tabular data (`csv`, `parquet`, SQL results), `--to markdown` renders a GFM pipe table (respecting `--max-width`). When converting markup trees (`html`, `markdown`) without `--max-width`, `--to markdown` emits full Markdown. The Markdown parser defaults to `max_nodes = 1M`.
+When `--md-view` is omitted, `--css`, `--xpath`, `--jq`, `--sq`, and `fmt --to html|xml|markdown` read the markup tree while `--sql` defaults to `sections` (or `tables` when `--sheet` / `--all-sheets` is passed). When converting tabular data (`csv`, `parquet`, SQL results, or `--md-view`), `--to markdown` renders a GFM pipe table (respecting `--max-width`). When converting markup trees (`html`, `markdown`) without `--max-width` or `--md-view`, `--to markdown` emits full Markdown. The Markdown parser defaults to `max_nodes = 1M`.
 
 ## Lossless XML and HTML editing
 

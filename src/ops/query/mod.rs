@@ -43,15 +43,15 @@ pub use sources::OrcTableSource;
 pub use sources::ParquetTableSource;
 #[cfg(feature = "dbsty")]
 pub(crate) use sources::RowCountMorselSource;
+#[doc(hidden)]
+pub use sources::RowLookup;
 #[cfg(feature = "fmt-sheet")]
 pub use sources::SheetTableSource;
 #[cfg(feature = "fmt-sqlite")]
 pub use sources::SqliteTableSource;
 #[cfg(feature = "fmt-sty")]
 pub use sources::StyTableSource;
-pub use sources::{
-    BatchTableSource, RowLookup, ScanHint, TableSource, TextSearchHint, UnionTableSource,
-};
+pub use sources::{BatchTableSource, ScanHint, TableSource, TextSearchHint, UnionTableSource};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::collections::BTreeMap;
@@ -211,10 +211,13 @@ pub(super) fn rows_to_batch(
 #[derive(Debug, Clone, Default)]
 pub struct QueryOptions {
     /// SQL frontend options (`null_missing_columns`, `strict_string_number_cmp`, `max_depth`).
+    #[doc(hidden)]
     pub sql: SqlOptions,
     /// 3-stage optimizer configuration.
+    #[doc(hidden)]
     pub optimizer: OptimizerConfig,
     /// Vectorized execution engine configuration (memory limit, spill I/O, hash seed).
+    #[doc(hidden)]
     pub engine: EngineConfig,
     /// Static `(prefix, namespace_uri)` bindings forwarded to embedded `~xpath{...}` queries.
     pub xpath_ns: Vec<(String, String)>,
@@ -224,8 +227,10 @@ pub struct QueryOptions {
 #[derive(Debug, Clone)]
 pub struct QueryPlan {
     /// Unoptimized logical plan produced by the frontend.
+    #[doc(hidden)]
     pub logical_plan: PlanArena,
     /// Optimized physical plan + Stage 4 tier assignment.
+    #[doc(hidden)]
     pub optimized: OptimizedPlan,
     /// Output column names.
     pub output_names: Vec<String>,
@@ -277,6 +282,7 @@ pub struct QueryResult {
     /// Emitted columnar batches.
     pub batches: Vec<OwnedBatch>,
     /// Per-operator execution profile for `--explain-analyze`.
+    #[doc(hidden)]
     pub profile: QueryProfile,
 }
 
@@ -309,6 +315,7 @@ pub struct QueryStreamResult {
     /// Output logical column types.
     pub schema: Vec<LogicalType>,
     /// Per-operator execution profile for `--explain-analyze`.
+    #[doc(hidden)]
     pub profile: QueryProfile,
 }
 

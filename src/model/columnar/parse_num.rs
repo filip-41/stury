@@ -5,12 +5,7 @@
 //! Hinnant's exact civil-date formula for `Date32`/`Timestamp64`, and exact `i128` decimal scaling.
 
 use super::TimeUnit;
-
-/// Exact powers of 10 representable with zero rounding error in IEEE-754 `f64` (`10^0..=10^22`).
-static POW10_F64: [f64; 23] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-];
+use crate::model::decimal::POW10_F64_EXACT as POW10_F64;
 
 /// Parses 8 ASCII decimal digits into `0..=99_999_999` using branchless SWAR arithmetic.
 #[inline(always)]

@@ -4,33 +4,42 @@
 
 #![forbid(unsafe_code)]
 
-pub mod clf;
-pub mod parse;
+pub(crate) mod clf;
+pub(crate) mod parse;
 #[cfg(feature = "__columnar")]
-pub mod table;
-pub mod write;
+pub(crate) mod table;
+pub(crate) mod write;
 
 pub use clf::{ClfRecord, is_clf_line, parse_clf_line};
 pub use parse::{
-    LogfmtPair, LogfmtSummary, LogfmtValue, for_each_logfmt_tape, for_each_logfmt_tape_with_bom,
-    inspect_logfmt, is_strict_json_number, is_valid_logfmt_key, parse_logfmt_record_pairs,
-    parse_logfmt_tape, stream_logfmt_zero_dom, stream_logfmt_zero_dom_with_bom, validate_logfmt,
-    validate_logfmt_with_bom, validate_logfmt_with_options,
+    LogfmtPair, LogfmtSummary, LogfmtValue, for_each_logfmt_tape, inspect_logfmt,
+    parse_logfmt_record_pairs, parse_logfmt_tape, stream_logfmt_zero_dom, validate_logfmt,
+    validate_logfmt_with_options,
 };
+#[allow(unused_imports)]
+pub(crate) use parse::{for_each_logfmt_tape_with_bom, is_strict_json_number, is_valid_logfmt_key};
+#[doc(hidden)]
+pub use parse::{stream_logfmt_zero_dom_with_bom, validate_logfmt_with_bom};
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use table::supports_raw_byte_predicate;
 #[cfg(feature = "__columnar")]
 pub use table::{
     LogfmtProjectedCursor, LogfmtProjectedReader, LogfmtTableResult, read_logfmt_table_batches,
     read_logfmt_table_batches_parallel, read_logfmt_table_batches_parallel_with_budget,
-    sniff_logfmt_schema, supports_raw_byte_predicate,
+    sniff_logfmt_schema,
 };
 #[cfg(feature = "__columnar")]
 pub use write::LogfmtBatchWriter;
-pub use write::{LogfmtWriter, needs_quoting, write_logfmt_quoted};
+pub use write::LogfmtWriter;
+#[doc(hidden)]
+pub use write::needs_quoting;
 
 use crate::model::format::Duplicates;
 
 /// Line-parsing dialect selector for `FormatId::Logfmt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum LogfmtMode {
     /// Detect Apache/Nginx CLF/Combined lines automatically; otherwise parse as `logfmt`.
     #[default]

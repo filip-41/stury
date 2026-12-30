@@ -627,7 +627,7 @@ fn encode_node_variant(
                 encode_node_variant(v, store, meta, &mut vbuf, depth + 1)?;
                 fields.push((fid, vbuf));
             }
-            fields.sort_unstable_by_key(|&(id, _)| id);
+            crate::model::sort_by_cold(&mut fields, &mut |a, b| a.0.cmp(&b.0));
             let refs: Vec<(u32, &[u8])> =
                 fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
             variant_enc::encode_object(out, &refs);

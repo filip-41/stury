@@ -2131,13 +2131,11 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
         outlier_rows: None,
     };
     let mut out = Vec::new();
-    let mut writer = CsvBatchWriter::new(
-        FormatId::Csv,
-        WriteOptions {
-            write_header: false,
-            ..WriteOptions::default()
-        },
-    )
+    let mut writer = CsvBatchWriter::new(FormatId::Csv, {
+        let mut __o = WriteOptions::default();
+        __o.write_header = false;
+        __o
+    })
     .unwrap();
     writer.write_batch(&nested_batch, &mut out).unwrap();
     writer.finish(&mut out).unwrap();

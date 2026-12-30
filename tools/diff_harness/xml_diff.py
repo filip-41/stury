@@ -382,18 +382,30 @@ def run_xml_suite(
             else:
                 res.passed += 1
 
-        # 2. Internal DTD
+        # 2. Internal DTD (opt-in via --dtd; default XML check refuses DOCTYPE internal subsets)
         for cid, data in _INTERNAL_DTD_CASES:
             p = os.path.join(td, "dtd_int.xml")
             with open(p, "wb") as f:
                 f.write(data)
             xrc, _, xerr = run_cli(xmllint, ["--noout", "--nonet", "--valid", p])
-            src, _, serr = run_cli(env.stury_bin, ["check", "--from", "xml", p])
-            if _xmllint_ok(xrc, xerr) != (src == 0):
-                rp = repro.save("xml", cid, "internal_dtd_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0} ({serr.decode('utf-8','replace').strip()})", artifacts={"doc.xml": data})
-                res.note_failure(cid, "internal_dtd_mismatch", f"xmllint={_xmllint_ok(xrc, xerr)} stury={src==0}", rp)
+            x_ok = _xmllint_ok(xrc, xerr)
+            src, _, serr = run_cli(env.stury_bin, ["check", "--dtd", "--from", "xml", p])
+            if x_ok != (src == 0):
+                rp = repro.save("xml", cid, "internal_dtd_mismatch", f"xmllint={x_ok} stury={src==0} ({serr.decode('utf-8','replace').strip()})", artifacts={"doc.xml": data})
+                res.note_failure(cid, "internal_dtd_mismatch", f"xmllint={x_ok} stury={src==0}", rp)
             else:
                 res.passed += 1
+            if x_ok:
+                drc, _, derr = run_cli(env.stury_bin, ["check", "--from", "xml", p])
+                derr_s = derr.decode("utf-8", "replace").strip()
+                if drc != 0 and (
+                    "XML DOCTYPE internal subset forbidden" in derr_s
+                    or "syntax error in source document" in derr_s
+                ):
+                    res.note_ledger("default XML check refuses DOCTYPE internal subset without --dtd")
+                else:
+                    rp = repro.save("xml", f"{cid}_default_refusal", "internal_dtd_default_refusal", f"expected default refusal without --dtd, got rc={drc} ({derr_s})", artifacts={"doc.xml": data})
+                    res.note_failure(f"{cid}_default_refusal", "internal_dtd_default_refusal", f"rc={drc} err={derr_s[:120]}", rp)
 
         # 3. External DTD (scaled with --cases/--extended)
         dtd_path = os.path.join(td, "ext.dtd")

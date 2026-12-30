@@ -220,7 +220,7 @@ pub(crate) fn write_baseline(
     prev: Option<&Baseline>,
 ) -> Result<(usize, usize, usize), E> {
     let mut idxs: Vec<usize> = (0..report.findings.len()).collect();
-    idxs.sort_by(|&a, &b| {
+    stury::model::sort_by_cold(&mut idxs, &mut |&a, &b| {
         let (fa, fb) = (&report.findings[a], &report.findings[b]);
         (
             &fa.file,

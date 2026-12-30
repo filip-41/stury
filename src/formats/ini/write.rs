@@ -151,8 +151,8 @@ define_config_writer!(
             ));
         }
         if sort {
-            scalars.sort_by(|a, b| a.0.cmp(&b.0));
-            secs.sort_by(|a, b| a.0.cmp(&b.0));
+            crate::model::sort_by_cold(&mut scalars, &mut |a, b| a.0.cmp(&b.0));
+            crate::model::sort_by_cold(&mut secs, &mut |a, b| a.0.cmp(&b.0));
         }
         let sec_ind = if w.opts.compact {
             Vec::new()

@@ -26,13 +26,11 @@ use stury::model::{NodeKind, TreeTape};
 
 fn tape_to_json(tape: &TreeTape<'_>) -> String {
     let mut out = Vec::new();
-    let mut w = JsonWriter::new(
-        FormatId::Json,
-        WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
-        },
-    )
+    let mut w = JsonWriter::new(FormatId::Json, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
+    })
     .expect("json writer");
     w.write_tree(tape, None, &mut out).expect("write json");
     String::from_utf8(out).expect("utf8").trim_end().to_owned()
@@ -446,9 +444,10 @@ ip = "10.0.0.2"
     let report = write_toml(
         &tape,
         facts.as_ref(),
-        WriteOptions {
-            sort_keys: true,
-            ..WriteOptions::default()
+        {
+            let mut __o = WriteOptions::default();
+            __o.sort_keys = true;
+            __o
         },
         &mut out,
     )
@@ -473,14 +472,12 @@ ip = "10.0.0.2"
     let jt2 = stury::formats::json::build(j2.as_bytes()).unwrap();
     let mut s1 = Vec::new();
     let mut s2 = Vec::new();
-    let mut jw = JsonWriter::new(
-        FormatId::Json,
-        WriteOptions {
-            compact: true,
-            sort_keys: true,
-            ..WriteOptions::default()
-        },
-    )
+    let mut jw = JsonWriter::new(FormatId::Json, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o.sort_keys = true;
+        __o
+    })
     .unwrap();
     jw.write_tree(&jt1, None, &mut s1).unwrap();
     jw.write_tree(&jt2, None, &mut s2).unwrap();
@@ -2734,9 +2731,10 @@ fn hcl_unicode_escapes_in_template_strings_stay_literal_and_linear() {
 fn toml_and_hcl_writers_preserve_root_node_comments() {
     let lua_src = b"-- leading lua comment\nreturn { a = 1 }\n";
     let jsonc_src = b"// leading jsonc comment\n{\"a\": 1}\n";
-    let strict = WriteOptions {
-        facts_policy: stury::model::write::FactsPolicy::Refuse,
-        ..WriteOptions::default()
+    let strict = {
+        let mut __o = WriteOptions::default();
+        __o.facts_policy = stury::model::write::FactsPolicy::Refuse;
+        __o
     };
 
     for (src, from, expected_frag) in [

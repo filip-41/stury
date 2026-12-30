@@ -309,6 +309,7 @@ impl QueryEngine {
     }
 
     /// Optimizes a lowered `sq` relational [`crate::ir::PlanArena`] into a runnable [`QueryPlan`].
+    #[doc(hidden)]
     pub fn build_sq_query_plan(&self, plan: crate::ir::PlanArena) -> Result<QueryPlan, QueryError> {
         let (output_names, output_schema) = plan
             .root()

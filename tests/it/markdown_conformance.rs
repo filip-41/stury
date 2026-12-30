@@ -204,9 +204,10 @@ fn run() {}
 fn facts_policy_strict_passes_markdown_to_markdown_and_rejects_lossy_json() {
     let md = "# Title\n\n*em* and [a](https://example.com) <!-- note -->\n";
     let (tape, facts) = parse_markdown(md.as_bytes()).unwrap();
-    let strict_opts = WriteOptions {
-        facts_policy: FactsPolicy::Refuse,
-        ..Default::default()
+    let strict_opts = {
+        let mut __o = WriteOptions::default();
+        __o.facts_policy = FactsPolicy::Refuse;
+        __o
     };
     let mut w = stury::formats::make_tree_writer(FormatId::Markdown, strict_opts.clone()).unwrap();
     let mut out = Vec::new();
@@ -390,9 +391,10 @@ fn batch_writer_selection_vector_no_header_and_html_escaping() {
         .unwrap();
         // Filter via SelectionVector selecting rows 0 and 2.
         batches[0].sel = Some(vec![0, 2]);
-        let opts = WriteOptions {
-            write_header: false,
-            ..Default::default()
+        let opts = {
+            let mut __o = WriteOptions::default();
+            __o.write_header = false;
+            __o
         };
         let mut bw = stury::formats::markdown::MarkdownBatchWriter::new(opts).unwrap();
         let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
@@ -766,9 +768,10 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
             &stury::host::NeverCancel,
         )
         .unwrap();
-        let mut bw = stury::formats::markdown::MarkdownBatchWriter::new(WriteOptions {
-            sort_keys: true,
-            ..Default::default()
+        let mut bw = stury::formats::markdown::MarkdownBatchWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.sort_keys = true;
+            __o
         })
         .unwrap();
         let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
@@ -874,9 +877,10 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
         assert!(dropped.contains(stury::model::facts::FactMask::FRONTMATTER));
 
         // Strict facts policy refuses MD -> HTML with frontmatter.
-        let strict = WriteOptions {
-            facts_policy: FactsPolicy::Refuse,
-            ..Default::default()
+        let strict = {
+            let mut __o = WriteOptions::default();
+            __o.facts_policy = FactsPolicy::Refuse;
+            __o
         };
         assert!(
             stury::convert_with_read_options_report(
@@ -991,9 +995,10 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     }
 
     // 9. validate_bytes with max_nodes cap strictly enforces NodeLimitExceeded.
-    let capped = stury::ReadOptions {
-        max_nodes: Some(5),
-        ..Default::default()
+    let capped = {
+        let mut __o = stury::ReadOptions::default();
+        __o.max_nodes = Some(5);
+        __o
     };
     assert!(stury::validate_with_options(md, FormatId::Markdown, &capped).is_err());
 
@@ -2006,4 +2011,318 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
         retry_txt.contains("# Ok"),
         "expected shorter root heading to fit on retry:\n{retry_txt}"
     );
+}
+
+#[test]
+fn cli_md_view_all_views_frontmatter_fmt_conflicts_and_completions() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_stury");
+    let dir = std::env::temp_dir().join(format!("stury-md-view-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let md_path = dir.join("guide.md");
+    std::fs::write(
+        &md_path,
+        r#"---
+title: Guide
+meta:
+  owner: platform
+  tags:
+    - core
+    - docs
+---
+
+# Overview
+
+Read [Docs](https://example.com/docs "Ref") and [API](https://example.com/api).
+
+## Metrics
+
+| service | qps |
+| --- | ---: |
+| api | 420 |
+| worker | 180 |
+
+## Examples
+
+```rust
+fn greet() -> &'static str { "hi" }
+```
+
+```sql
+SELECT 1;
+```
+"#,
+    )
+    .unwrap();
+    let md_str = md_path.to_str().unwrap();
+
+    // 1. `--md-view sections` via `--sql` (including nested YAML frontmatter JSON override parity).
+    let out = Command::new(bin)
+        .args([
+            "--md-view",
+            "sections",
+            "--sql",
+            "SELECT level, heading, frontmatter FROM _ ORDER BY section_idx",
+            md_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sections --sql failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("Overview") && s.contains("Metrics") && s.contains("Examples"),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#"\"meta\":{\"owner\":\"platform\",\"tags\":[\"core\",\"docs\"]}"#),
+        "expected nested YAML frontmatter JSON override in sections view:\n{s}"
+    );
+
+    // 2. `--md-view tables` via `--sql`, `--jq`, and `fmt --to csv`.
+    let out = Command::new(bin)
+        .args([
+            "--md-view",
+            "tables",
+            "--sheet",
+            "0",
+            "--sql",
+            "SELECT service, qps FROM _ WHERE qps > 200",
+            md_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("api") && s.contains("420") && !s.contains("worker"),
+        "{s}"
+    );
+
+    let out = Command::new(bin)
+        .args(["--md-view", "tables", "--jq", "-r", ".service", md_str])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(s.lines().collect::<Vec<_>>(), vec!["api", "worker"]);
+
+    let out = Command::new(bin)
+        .args(["fmt", "--md-view", "tables", "--to", "csv", md_str])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("service,qps") && s.contains("api,420") && s.contains("worker,180"),
+        "{s}"
+    );
+
+    // 3. `--md-view code` via `--sql`, `--jq`, and `fmt --to csv`.
+    let out = Command::new(bin)
+        .args([
+            "--md-view",
+            "code",
+            "--sql",
+            "SELECT lang, body FROM _ ORDER BY block_idx",
+            md_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("rust") && s.contains("fn greet()") && s.contains("sql"),
+        "{s}"
+    );
+
+    let out = Command::new(bin)
+        .args([
+            "--md-view",
+            "code",
+            "--jq",
+            "-r",
+            "select(.lang == \"rust\") | .body",
+            md_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("fn greet()"));
+
+    let out = Command::new(bin)
+        .args(["fmt", "--md-view", "code", "--to", "csv", md_str])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("block_idx,lang,info,body") && s.contains("rust") && s.contains("sql"),
+        "{s}"
+    );
+
+    // 4. `--md-view links` via `--sql`, `--jq`, and `fmt --to csv`.
+    let out = Command::new(bin)
+        .args([
+            "--md-view",
+            "links",
+            "--sql",
+            "SELECT text, href, title FROM _ ORDER BY link_idx",
+            md_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("https://example.com/docs") && s.contains("https://example.com/api"),
+        "{s}"
+    );
+
+    let out = Command::new(bin)
+        .args(["--md-view", "links", "--jq", "-r", ".href", md_str])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["https://example.com/docs", "https://example.com/api"]
+    );
+
+    let out = Command::new(bin)
+        .args(["fmt", "--md-view", "links", "--to", "csv", md_str])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("link_idx,kind,text,href") && s.contains("https://example.com/docs"),
+        "{s}"
+    );
+
+    // 5. Conflict errors (exit code 2).
+    for (args, expected_err) in [
+        (
+            vec!["--md-view", "bogus", ".", md_str],
+            "--md-view: expected",
+        ),
+        (
+            vec!["--md-view", "sections", "--xpath", "//h1", md_str],
+            "--md-view cannot be combined with --xpath or --css",
+        ),
+        (
+            vec!["--md-view", "code", "--css", "h1", md_str],
+            "--md-view cannot be combined with --xpath or --css",
+        ),
+        (
+            vec![
+                "--md-view",
+                "sections",
+                "--sheet",
+                "0",
+                "--sql",
+                "SELECT * FROM _",
+                md_str,
+            ],
+            "--sheet/--all-sheets with --md-view requires '--md-view tables'",
+        ),
+        (
+            vec![
+                "--md-view",
+                "links",
+                "--all-sheets",
+                "--sql",
+                "SELECT * FROM _",
+                md_str,
+            ],
+            "--sheet/--all-sheets with --md-view requires '--md-view tables'",
+        ),
+        (
+            vec!["edit", "--md-view", "sections", ".a = 1", md_str],
+            "--md-view is only supported with query or 'fmt'",
+        ),
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(expected_err), "args={args:?} stderr={err}");
+    }
+
+    // 6. Shell completions advertise `--md-view` and all 4 view values.
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let out = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8_lossy(&out.stdout);
+        let flag_tok = if shell == "fish" {
+            "-l md-view"
+        } else {
+            "--md-view"
+        };
+        assert!(script.contains(flag_tok), "{shell} missing {flag_tok}");
+        for view in ["sections", "tables", "code", "links"] {
+            assert!(
+                script.contains(view),
+                "{shell} missing md-view choice {view}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -37,13 +37,11 @@ use stury::ops::edit::{EditStep, FactEdit, FactSelector, InsertSpec, Position, V
 use stury::model::columnar::ScalarValue;
 
 fn render_tape_json(tape: &TreeTape<'_>) -> String {
-    let mut w = make_tree_writer(
-        FormatId::Json,
-        WriteOptions {
-            compact: true,
-            ..Default::default()
-        },
-    )
+    let mut w = make_tree_writer(FormatId::Json, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
+    })
     .expect("json writer");
     let mut out = Vec::new();
     w.write_tree(tape, None, &mut out).expect("write json");
@@ -213,10 +211,11 @@ fn ini_writer_roundtrip_and_scalar() {
     let (tape, facts, _) = project_ini_tape(&tree).unwrap();
 
     let out = write_with(
-        IniWriter::new(WriteOptions {
-            sort_keys: true,
-            ascii: true,
-            ..Default::default()
+        IniWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.sort_keys = true;
+            __o.ascii = true;
+            __o
         })
         .expect("IniWriter::new"),
         &tape,
@@ -249,9 +248,10 @@ fn ini_writer_roundtrip_and_scalar() {
             "g = 7\n\n[sec]\n  flag = true\n"
         );
 
-        let mut wt = IniWriter::new(WriteOptions {
-            tab: true,
-            ..Default::default()
+        let mut wt = IniWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.tab = true;
+            __o
         })
         .unwrap();
         let mut tbuf = Vec::new();
@@ -262,9 +262,10 @@ fn ini_writer_roundtrip_and_scalar() {
             "g = 7\n\n[sec]\n\tflag = true\n"
         );
 
-        let mut wc = IniWriter::new(WriteOptions {
-            compact: true,
-            ..Default::default()
+        let mut wc = IniWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
         })
         .unwrap();
         let mut cbuf = Vec::new();
@@ -528,9 +529,10 @@ fn dotenv_writer_roundtrip_and_lossless_edits() {
     let (tape, facts, _) = project_dotenv_tape(&tree).unwrap();
 
     let out = write_with(
-        DotenvWriter::new(WriteOptions {
-            sort_keys: true,
-            ..Default::default()
+        DotenvWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.sort_keys = true;
+            __o
         })
         .expect("DotenvWriter::new"),
         &tape,
@@ -690,10 +692,11 @@ fn properties_duplicates_writer_and_lossless_edits() {
     let (tape, facts, _) = project_properties_tape(&tree).unwrap();
 
     let out = write_with(
-        PropertiesWriter::new(WriteOptions {
-            sort_keys: true,
-            ascii: true,
-            ..Default::default()
+        PropertiesWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.sort_keys = true;
+            __o.ascii = true;
+            __o
         })
         .expect("PropertiesWriter::new"),
         &tape,
@@ -765,9 +768,10 @@ fn properties_duplicates_writer_and_lossless_edits() {
     #[cfg(feature = "__columnar")]
     {
         let sv = ScalarValue::Struct(vec![("a=b".into(), ScalarValue::Utf8(" café".into()))]);
-        let mut w = PropertiesWriter::new(WriteOptions {
-            ascii: true,
-            ..Default::default()
+        let mut w = PropertiesWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.ascii = true;
+            __o
         })
         .unwrap();
         let mut buf = Vec::new();
@@ -913,11 +917,12 @@ fn lua_duplicates_writer_and_lossless_edits() {
     let tree = parse_lua_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
     let (tape, facts, _) = project_lua_tape(&tree).unwrap();
     let pretty = write_with(
-        LuaWriter::new(WriteOptions {
-            indent: 2,
-            sort_keys: true,
-            ascii: true,
-            ..Default::default()
+        LuaWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.indent = 2;
+            __o.sort_keys = true;
+            __o.ascii = true;
+            __o
         })
         .expect("LuaWriter::new"),
         &tape,
@@ -1000,9 +1005,10 @@ fn lua_duplicates_writer_and_lossless_edits() {
             "items".into(),
             ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::Bool(false)]),
         )]);
-        let mut w = LuaWriter::new(WriteOptions {
-            compact: true,
-            ..Default::default()
+        let mut w = LuaWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o
         })
         .unwrap();
         let mut buf = Vec::new();
@@ -2593,15 +2599,11 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
             .any(|e| matches!(e.kind, FactKind::Comment(_)))),
         "leading comment before `return` must be recorded in TreeFacts"
     );
-    let refused = stury::convert(
-        commented_lua,
-        FormatId::Lua,
-        FormatId::Json,
-        &WriteOptions {
-            facts_policy: FactsPolicy::Refuse,
-            ..Default::default()
-        },
-    );
+    let refused = stury::convert(commented_lua, FormatId::Lua, FormatId::Json, &{
+        let mut __o = WriteOptions::default();
+        __o.facts_policy = FactsPolicy::Refuse;
+        __o
+    });
     assert!(
         refused.is_err(),
         "Lua->JSON under FactsPolicy::Refuse must reject dropped leading comment"
@@ -2645,9 +2647,10 @@ fn hcl_template_expr_uses_dedicated_fact_mask_and_refuses_lossy_writes() {
     assert!(rep_lua.dropped_facts.contains(FactMask::TEMPLATE_EXPR));
 
     // FactsPolicy::Refuse must refuse HCL -> TOML/INI/Dotenv/Lua/YAML when TEMPLATE_EXPR is present.
-    let refuse = WriteOptions {
-        facts_policy: FactsPolicy::Refuse,
-        ..Default::default()
+    let refuse = {
+        let mut __o = WriteOptions::default();
+        __o.facts_policy = FactsPolicy::Refuse;
+        __o
     };
     for dst in [FormatId::Toml, FormatId::Ini, FormatId::Lua] {
         assert!(
@@ -2808,9 +2811,10 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
     let (ltape, lfacts, _) = project_lua_tape(&ltree).unwrap();
     for compact in [false, true] {
         let mut lout = Vec::new();
-        let lrep = LuaWriter::new(WriteOptions {
-            compact,
-            ..Default::default()
+        let lrep = LuaWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.compact = compact;
+            __o
         })
         .unwrap()
         .write_tree(&ltape, lfacts.as_ref(), &mut lout)

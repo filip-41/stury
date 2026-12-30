@@ -6,16 +6,18 @@
 #![forbid(unsafe_code)]
 
 mod block;
-pub mod chunk;
+pub(crate) mod chunk;
 pub(crate) mod frontmatter;
 mod inline;
 mod inline_fast;
 mod parser;
+#[doc(hidden)]
 pub mod scan;
 #[cfg(feature = "__columnar")]
-pub mod table;
+pub(crate) mod table;
 #[cfg(test)]
 mod tests;
+#[doc(hidden)]
 pub mod write;
 
 use alloc::collections::BTreeSet;
@@ -28,11 +30,12 @@ use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
 use crate::model::{DemandSink, SourceError, SourceErrorKind, TreeTape};
 
+#[doc(hidden)]
 pub use chunk::{
-    BM25F_FIELD_B, BM25F_FIELD_COUNT, BM25F_FIELD_NAMES, BM25F_FIELD_WEIGHTS, BM25F_K1,
-    DEFAULT_MAX_CHUNK_BYTES, FIELD_CODE_IDENTIFIERS, FIELD_DOC_TITLE, FIELD_FRONTMATTER_META,
-    FIELD_FRONTMATTER_TAGS, FIELD_HEADING_BREADCRUMB, FIELD_LINK_ANCHORS, FIELD_PROSE_BODY,
-    FIELD_SECTION_HEADING, FIELD_TABLE_HEADERS_CELLS, MarkdownSectionChunk, chunk_markdown_bytes,
+    BM25F_FIELD_B, BM25F_FIELD_NAMES, BM25F_FIELD_WEIGHTS, BM25F_K1, DEFAULT_MAX_CHUNK_BYTES,
+    FIELD_CODE_IDENTIFIERS, FIELD_DOC_TITLE, FIELD_FRONTMATTER_META, FIELD_FRONTMATTER_TAGS,
+    FIELD_HEADING_BREADCRUMB, FIELD_LINK_ANCHORS, FIELD_PROSE_BODY, FIELD_SECTION_HEADING,
+    FIELD_TABLE_HEADERS_CELLS, MarkdownSectionChunk, chunk_markdown_bytes,
     chunk_markdown_bytes_with_limit, chunk_markdown_with_index,
 };
 pub use scan::{

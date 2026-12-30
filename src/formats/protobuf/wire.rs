@@ -506,7 +506,11 @@ fn emit_raw_entries(arena: &[RawEntry<'_>], head: u32, len: u32, tb: &mut TapeBu
             cur = e.next;
         }
         if !strictly_sorted {
-            idxs[..n].sort_unstable_by_key(|&idx| arena[idx as usize].field_num);
+            crate::model::sort_by_cold(&mut idxs[..n], &mut |&a, &b| {
+                arena[a as usize]
+                    .field_num
+                    .cmp(&arena[b as usize].field_num)
+            });
         }
         let has_dup = !strictly_sorted
             && (1..n).any(|i| {

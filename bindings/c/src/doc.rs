@@ -223,16 +223,19 @@ impl OwnedTape {
                 stury::formats::protobuf::parse_textproto_cst,
                 stury::formats::protobuf::project_textproto_tape
             ),
-            other => {
-                let json = stury::convert(
+            FormatId::Sqlite => {
+                let tape = stury::formats::sqlite::parse_sqlite_tape(
                     input,
-                    other,
-                    FormatId::Json,
-                    &WriteOptions {
-                        compact: true,
-                        ..Default::default()
-                    },
-                )?;
+                    None,
+                    &stury::host::NeverCancel,
+                )
+                .map_err(stury::model::SourceError::from)?;
+                Ok(Self::from_owned_tape(tape, 0))
+            }
+            other => {
+                let mut wo = WriteOptions::default();
+                wo.compact = true;
+                let json = stury::convert(input, other, FormatId::Json, &wo)?;
                 Self::from_bytes(json, |s| {
                     stury::formats::json::build(s)
                         .map(|t| (t, 0))
@@ -468,15 +471,14 @@ pub unsafe extern "C" fn stury_doc_from_arrow(
             .iter()
             .map(|c| c.logical_type.clone())
             .collect();
+        let mut wo = WriteOptions::default();
+        wo.compact = true;
         let json = serialize_batches_to_format(
             &names,
             &types,
             std::slice::from_ref(&batch),
             FormatId::Json,
-            WriteOptions {
-                compact: true,
-                ..Default::default()
-            },
+            wo,
             Some(tz),
         )?;
         let doc = Box::new(SturyDoc {

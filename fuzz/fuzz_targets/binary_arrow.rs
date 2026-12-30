@@ -269,10 +269,9 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     }
 
     // Structured ScalarValue round-trip through CborWriter (non-det & deterministic).
-    if let Ok(mut w) = CborWriter::from_write_options(WriteOptions {
-        sort_keys: (flags & 8) != 0,
-        ..WriteOptions::default()
-    }) {
+    let mut cbor_wo = WriteOptions::default();
+    cbor_wo.sort_keys = (flags & 8) != 0;
+    if let Ok(mut w) = CborWriter::from_write_options(cbor_wo) {
         let mut out = Vec::new();
         if w.write_scalar(scalar, &mut out).is_ok() && w.finish(&mut out).is_ok() {
             parse_cbor(&out).expect("CborWriter::write_scalar output must parse");
@@ -378,10 +377,9 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         parse_msgpack(&out).expect("MsgPackWriter::write_scalar output must parse");
     }
 
-    if let Ok(mut w) = MsgPackWriter::from_write_options(WriteOptions {
-        sort_keys: (flags & 64) != 0,
-        ..WriteOptions::default()
-    }) {
+    let mut mp_wo = WriteOptions::default();
+    mp_wo.sort_keys = (flags & 64) != 0;
+    if let Ok(mut w) = MsgPackWriter::from_write_options(mp_wo) {
         let mut out2 = Vec::new();
         if w.write_scalar(scalar, &mut out2).is_ok() && w.finish(&mut out2).is_ok() {
             parse_msgpack(&out2).expect("MsgPackWriter::from_write_options output must parse");

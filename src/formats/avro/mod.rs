@@ -146,8 +146,6 @@ impl Default for AvroReadOptions {
 pub enum AvroError {
     /// Underlying [`crate::host::ReadAt`], [`crate::host::ByteRead`], or [`crate::host::ByteWrite`] error.
     Io(IoError),
-    /// Block decompression or compression error.
-    Compress(CompressError),
     /// Malformed or truncated OCF header, sync marker, varint, block, or binary datum.
     Corrupt(&'static str),
     /// Invalid or unsupported `avro.schema` JSON or type definition.
@@ -166,7 +164,6 @@ impl fmt::Display for AvroError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "avro I/O error: {e}"),
-            Self::Compress(e) => write!(f, "avro compression error: {e}"),
             Self::Corrupt(m) => write!(f, "corrupt avro data: {m}"),
             Self::Schema(m) => write!(f, "invalid avro schema: {m}"),
             Self::Unsupported(m) => write!(f, "unsupported avro feature: {m}"),
@@ -181,7 +178,6 @@ impl core::error::Error for AvroError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::Compress(e) => Some(e),
             _ => None,
         }
     }
@@ -201,10 +197,10 @@ impl From<IoError> for AvroError {
 impl From<CompressError> for AvroError {
     #[inline]
     fn from(e: CompressError) -> Self {
-        if matches!(e, CompressError::OutOfMemory) {
-            Self::OutOfMemory
-        } else {
-            Self::Compress(e)
+        match e {
+            CompressError::Corrupt(m) => Self::Corrupt(m),
+            CompressError::Unsupported(m) => Self::Unsupported(m),
+            CompressError::OutOfMemory => Self::OutOfMemory,
         }
     }
 }
@@ -217,9 +213,7 @@ impl From<AvroError> for SourceError {
             AvroError::Io(e) => SourceErrorKind::Io(*e),
             AvroError::InvalidArgument(_) => SourceErrorKind::InvalidArgument,
             AvroError::Unsupported(_) => SourceErrorKind::Unsupported,
-            AvroError::Corrupt(_) | AvroError::Schema(_) | AvroError::Compress(_) => {
-                SourceErrorKind::Corrupt
-            }
+            AvroError::Corrupt(_) | AvroError::Schema(_) => SourceErrorKind::Corrupt,
         };
         Self::new("avro", kind, alloc::format!("{err}"))
     }

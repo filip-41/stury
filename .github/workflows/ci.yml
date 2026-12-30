@@ -155,6 +155,7 @@ jobs:
           .venv-py/bin/python -m pip install --upgrade pip "maturin>=1.7,<2.0" pytest pyarrow polars duckdb pandas
           VIRTUAL_ENV="$PWD/.venv-py" .venv-py/bin/maturin develop --release --manifest-path bindings/python/Cargo.toml
           .venv-py/bin/pytest -v bindings/python/tests/
+          .venv-py/bin/python bindings/python/bench/bench_python.py --require-stury --rows 2000 --warmup 1 --rounds 2 --json /tmp/bench-python-smoke.json
 
   msrv:
     runs-on: ubuntu-latest

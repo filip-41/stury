@@ -1082,14 +1082,12 @@ fn library_streaming_writers_and_execute_into_sink() {
     // FormatCaps & make_tree_writer
     assert!(FormatId::Json.caps().flags.contains(CapFlags::WRITE_TREE));
     assert!(FormatId::Json.is_strict_subset_of(FormatId::Json5));
-    let mut w = make_tree_writer(
-        FormatId::Json,
-        WriteOptions {
-            compact: true,
-            sort_keys: true,
-            ..WriteOptions::default()
-        },
-    )
+    let mut w = make_tree_writer(FormatId::Json, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o.sort_keys = true;
+        __o
+    })
     .unwrap();
     let mut out_bytes = Vec::new();
     let tape = stury::formats::json::build(br#"{"b":1,"a":2}"#).unwrap();
@@ -1147,13 +1145,11 @@ fn library_streaming_writers_and_execute_into_sink() {
 
     // WriteScalar via ByteWrite Vec<u8>
     let mut out2 = Vec::new();
-    let mut jw2 = make_tree_writer(
-        FormatId::Json,
-        WriteOptions {
-            compact: true,
-            ..WriteOptions::default()
-        },
-    )
+    let mut jw2 = make_tree_writer(FormatId::Json, {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
+    })
     .unwrap();
     jw2.write_scalar(&ScalarValue::Int64(99), &mut out2)
         .unwrap();
@@ -2433,14 +2429,13 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
             .unwrap();
     let tree = stury::formats::yaml::cst::parse_yaml_cst(sb).unwrap();
     let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree).unwrap();
-    let mut jw = stury::formats::json::write::JsonWriter::new(
-        stury::model::format::FormatId::Json,
-        stury::model::write::WriteOptions {
-            compact: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut jw =
+        stury::formats::json::write::JsonWriter::new(stury::model::format::FormatId::Json, {
+            let mut __o = stury::model::write::WriteOptions::default();
+            __o.compact = true;
+            __o
+        })
+        .unwrap();
     let mut json_out = Vec::new();
     stury::model::write::FormatWriter::write_tree(&mut jw, &tape, None, &mut json_out).unwrap();
     assert_eq!(
@@ -3611,9 +3606,10 @@ fn facts_policy_refuse_enforced_across_tree_writers_and_tree_to_batch() {
     use stury::model::SourceError;
     use stury::{FactsPolicy, FormatId, WriteOptions};
 
-    let refuse = WriteOptions {
-        facts_policy: FactsPolicy::Refuse,
-        ..WriteOptions::default()
+    let refuse = {
+        let mut __o = WriteOptions::default();
+        __o.facts_policy = FactsPolicy::Refuse;
+        __o
     };
 
     assert!(
@@ -3626,9 +3622,10 @@ fn facts_policy_refuse_enforced_across_tree_writers_and_tree_to_batch() {
     );
 
     // Direct make_tree_writer enforces FactsPolicy::Refuse across all tree writers.
-    let ro = ReadOptions {
-        preserve_facts: true,
-        ..Default::default()
+    let ro = {
+        let mut __o = ReadOptions::default();
+        __o.preserve_facts = true;
+        __o
     };
     for target in [
         FormatId::Json,
@@ -7318,5 +7315,163 @@ fn cli_cross_language_embeds_all_hosts() {
         stdout_str(&sql_jq).contains("\"k\":\"ada\""),
         "stdout: {}",
         stdout_str(&sql_jq)
+    );
+}
+
+#[test]
+fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
+    let dir = TempDir::new("sql-ddl-check");
+    let ddl = dir.write(
+        "items.sql",
+        "CREATE TABLE items (\n\
+           id INTEGER PRIMARY KEY,\n\
+           qty INTEGER NOT NULL CHECK (qty >= 0 AND qty <= 100),\n\
+           max_qty INTEGER DEFAULT 100 CHECK (max_qty >= 0),\n\
+           name TEXT NOT NULL UNIQUE,\n\
+           code TEXT UNIQUE\n\
+         ) STRICT;\n",
+    );
+    let sp = ddl.to_str().unwrap();
+
+    // Single JSON object with omitted DEFAULT column succeeds.
+    let single = run_cli(
+        &["check", "--from", "json", "--schema", sp],
+        Some(br#"{"id":10,"qty":5,"name":"def"}"#),
+    );
+    assert_eq!(code_of(&single), 0, "stderr: {}", stderr_str(&single));
+
+    // JSON array: distinct PK/UNIQUE + multiple NULLs in nullable UNIQUE succeeds.
+    let arr_ok = run_cli(
+        &["check", "--from", "json", "--schema", sp],
+        Some(
+            br#"[{"id":1,"qty":5,"name":"a","code":null},{"id":2,"qty":10,"name":"b","code":null}]"#,
+        ),
+    );
+    assert_eq!(code_of(&arr_ok), 0, "stderr: {}", stderr_str(&arr_ok));
+
+    // JSON array duplicate PRIMARY KEY fails with exit 1 and row/pointer diagnostic.
+    let arr_pk_dup = run_cli(
+        &["check", "--from", "json", "--schema", sp],
+        Some(br#"[{"id":1,"qty":5,"name":"a"},{"id":1,"qty":6,"name":"b"}]"#),
+    );
+    assert_eq!(code_of(&arr_pk_dup), 1);
+    assert!(
+        stderr_str(&arr_pk_dup).contains("[primary-key]")
+            && stderr_str(&arr_pk_dup).contains("/1/id"),
+        "stderr: {}",
+        stderr_str(&arr_pk_dup)
+    );
+
+    // JSON array duplicate UNIQUE fails with exit 1.
+    let arr_uniq_dup = run_cli(
+        &["check", "--from", "json", "--schema", sp],
+        Some(br#"[{"id":1,"qty":5,"name":"same"},{"id":2,"qty":6,"name":"same"}]"#),
+    );
+    assert_eq!(code_of(&arr_uniq_dup), 1);
+    assert!(
+        stderr_str(&arr_uniq_dup).contains("[unique]")
+            && stderr_str(&arr_uniq_dup).contains("/1/name"),
+        "stderr: {}",
+        stderr_str(&arr_uniq_dup)
+    );
+
+    // CSV: ok, PK dup, UNIQUE dup.
+    let csv_ok = run_cli(
+        &["check", "--from", "csv", "--schema", sp],
+        Some(b"id,qty,max_qty,name,code\n1,5,10,a,\n2,3,10,b,\n"),
+    );
+    assert_eq!(code_of(&csv_ok), 0, "stderr: {}", stderr_str(&csv_ok));
+
+    let csv_pk_dup = run_cli(
+        &["check", "--from", "csv", "--schema", sp],
+        Some(b"id,qty,max_qty,name,code\n1,5,10,a,x\n1,3,10,b,y\n"),
+    );
+    assert_eq!(code_of(&csv_pk_dup), 1);
+    assert!(
+        stderr_str(&csv_pk_dup).contains("[primary-key]"),
+        "stderr: {}",
+        stderr_str(&csv_pk_dup)
+    );
+
+    let csv_uniq_dup = run_cli(
+        &["check", "--from", "csv", "--schema", sp],
+        Some(b"id,qty,max_qty,name,code\n1,5,10,same,x\n2,3,10,same,y\n"),
+    );
+    assert_eq!(code_of(&csv_uniq_dup), 1);
+    assert!(
+        stderr_str(&csv_uniq_dup).contains("[unique]"),
+        "stderr: {}",
+        stderr_str(&csv_uniq_dup)
+    );
+
+    // NDJSON: duplicate PK fails, NULL UNIQUE passes.
+    let nd_ok = run_cli(
+        &["check", "--from", "ndjson", "--schema", sp],
+        Some(b"{\"id\":1,\"qty\":5,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":6,\"name\":\"b\",\"code\":null}\n"),
+    );
+    assert_eq!(code_of(&nd_ok), 0, "stderr: {}", stderr_str(&nd_ok));
+
+    let nd_dup = run_cli(
+        &["check", "--from", "ndjson", "--schema", sp],
+        Some(b"{\"id\":1,\"qty\":5,\"name\":\"a\"}\n{\"id\":1,\"qty\":6,\"name\":\"b\"}\n"),
+    );
+    assert_eq!(code_of(&nd_dup), 1);
+    assert!(
+        stderr_str(&nd_dup).contains("[primary-key]"),
+        "stderr: {}",
+        stderr_str(&nd_dup)
+    );
+
+    // Quarantine with >64 duplicate rows quarantines row #65+ (never silently accepted as GOOD).
+    let q_file = dir.path("quarantine.ndjson");
+    let nd_70: String = (0..70)
+        .map(|i| format!(r#"{{"id":1,"qty":5,"name":"n{i}"}}"#))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let q_run = run_cli(
+        &[
+            "check",
+            "--from",
+            "ndjson",
+            "--schema",
+            sp,
+            "--quarantine",
+            q_file.to_str().unwrap(),
+        ],
+        Some(nd_70.as_bytes()),
+    );
+    assert_eq!(code_of(&q_run), 0, "stderr: {}", stderr_str(&q_run));
+    let q_count = std::fs::read_to_string(&q_file)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(q_count, 69, "all 69 duplicate rows must be quarantined");
+
+    // Multi-constraint transactionality: failing UNIQUE on row 2 must not poison PK for row 3.
+    let tx = run_cli(
+        &["check", "--from", "json", "--schema", sp],
+        Some(
+            br#"[{"id":1,"qty":5,"name":"dup"},{"id":2,"qty":5,"name":"dup"},{"id":2,"qty":5,"name":"ok"}]"#,
+        ),
+    );
+    assert_eq!(code_of(&tx), 1);
+    assert!(
+        stderr_str(&tx).contains("[unique]") && !stderr_str(&tx).contains("[primary-key]"),
+        "stderr: {}",
+        stderr_str(&tx)
+    );
+
+    // --dups first respects first occurrence of key within a row.
+    let dups_first = run_cli(
+        &["check", "--from", "json", "--dups", "first", "--schema", sp],
+        Some(br#"[{"id":1,"id":2,"qty":5,"name":"a"},{"id":2,"qty":6,"name":"b"}]"#),
+    );
+    assert_eq!(
+        code_of(&dups_first),
+        0,
+        "stderr: {}",
+        stderr_str(&dups_first)
     );
 }

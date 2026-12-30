@@ -4058,9 +4058,10 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
                 (false, build_nested_variant_array(depth)),
             ] {
                 let sv = ScalarValue::variant(&meta, &val);
-                let opts = WriteOptions {
-                    compact: true,
-                    ..WriteOptions::default()
+                let opts = {
+                    let mut __o = WriteOptions::default();
+                    __o.compact = true;
+                    __o
                 };
 
                 // 1. JsonWriter::write_scalar
@@ -4105,9 +4106,10 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
             // Depth > MAX_JSON_WRITE_DEPTH (10_000) returns clean Err(UnsupportedValue) without crashing.
             let (too_meta, too_val) = build_nested_variant_object(10_005);
             let too_sv = ScalarValue::variant(&too_meta, &too_val);
-            let opts = WriteOptions {
-                compact: true,
-                ..WriteOptions::default()
+            let opts = {
+                let mut __o = WriteOptions::default();
+                __o.compact = true;
+                __o
             };
             let mut sink = Vec::new();
             let mut jw = JsonWriter::new(FormatId::Json, opts.clone()).unwrap();
@@ -4154,9 +4156,10 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
         outlier_mask: None,
         outlier_rows: None,
     };
-    let opts = WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let opts = {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     };
     let mut jb_out = Vec::new();
     let mut jbw = JsonBatchWriter::new(FormatId::Ndjson, opts.clone()).unwrap();
@@ -4207,14 +4210,12 @@ fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
     let (tape, _, _) = session.project_tape().unwrap();
     for sort_keys in [false, true] {
         let mut out = Vec::new();
-        let mut w = JsonWriter::new(
-            FormatId::Json,
-            WriteOptions {
-                compact: true,
-                sort_keys,
-                ..WriteOptions::default()
-            },
-        )
+        let mut w = JsonWriter::new(FormatId::Json, {
+            let mut __o = WriteOptions::default();
+            __o.compact = true;
+            __o.sort_keys = sort_keys;
+            __o
+        })
         .unwrap();
         w.write_tree(&tape, None, &mut out).unwrap();
         w.finish(&mut out).unwrap();

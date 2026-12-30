@@ -19,9 +19,10 @@ use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
 
 fn serialize_compact(tape: &TreeTape<'_>) -> String {
-    let opts = WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let opts = {
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     };
     let bytes = write_html(tape, None, &opts).expect("write_html");
     String::from_utf8(bytes).expect("utf8")
@@ -582,9 +583,10 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     let (tape, facts) = parse_html(src).expect("parse");
 
     // Compact mode via `HtmlWriter` (`FormatWriter`).
-    let mut writer = HtmlWriter::new(WriteOptions {
-        compact: true,
-        ..Default::default()
+    let mut writer = HtmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .expect("writer");
     assert_eq!(writer.format(), FormatId::Html);
@@ -602,15 +604,12 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     );
 
     // Pretty mode with 2-space indent preserves `<pre>` and `<script>` verbatim while formatting block tags.
-    let pretty_bytes = write_html(
-        &tape,
-        facts.as_ref(),
-        &WriteOptions {
-            compact: false,
-            indent: 2,
-            ..Default::default()
-        },
-    )
+    let pretty_bytes = write_html(&tape, facts.as_ref(), &{
+        let mut __o = WriteOptions::default();
+        __o.compact = false;
+        __o.indent = 2;
+        __o
+    })
     .expect("pretty write");
     let pretty_str = String::from_utf8(pretty_bytes).expect("utf8");
     assert!(pretty_str.contains("\n  <head>"), "{pretty_str}");
@@ -629,9 +628,10 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
 
     // Invalid indent rejected cleanly.
     assert!(matches!(
-        HtmlWriter::new(WriteOptions {
-            indent: 9,
-            ..Default::default()
+        HtmlWriter::new({
+            let mut __o = WriteOptions::default();
+            __o.indent = 9;
+            __o
         }),
         Err(WriteError::BadOption(_))
     ));
@@ -916,15 +916,12 @@ fn html5_tokenizer_serializer_and_roundtrip_edge_cases() {
     let (inl_doc, _) =
         parse_html(b"<!DOCTYPE html><p><span>a</span><span>b</span></p>").expect("inline");
     let pretty = String::from_utf8(
-        write_html(
-            &inl_doc,
-            None,
-            &WriteOptions {
-                compact: false,
-                indent: 2,
-                ..Default::default()
-            },
-        )
+        write_html(&inl_doc, None, &{
+            let mut __o = WriteOptions::default();
+            __o.compact = false;
+            __o.indent = 2;
+            __o
+        })
         .expect("pretty inline"),
     )
     .unwrap();
@@ -1469,9 +1466,10 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
         b"<root xmlns=\"urn:example\" xmlns:x=\"urn:x\"><!-- note --><x:item>ok</x:item></root>";
     let (xtape, xfacts) = parse_xml_to_tape(xml_ns).expect("parse xml");
     let mut out = Vec::new();
-    let rep = HtmlWriter::new(WriteOptions {
-        compact: true,
-        ..Default::default()
+    let rep = HtmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap()
     .write_tree(&xtape, xfacts.as_ref(), &mut out)
@@ -1486,24 +1484,21 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     let xml_cdata = b"<root><![CDATA[raw <tag>]]></root>";
     let (ctape, cfacts) = parse_xml_to_tape(xml_cdata).expect("parse cdata xml");
     let mut cout = Vec::new();
-    let crep = HtmlWriter::new(WriteOptions {
-        compact: true,
-        ..Default::default()
+    let crep = HtmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap()
     .write_tree(&ctape, cfacts.as_ref(), &mut cout)
     .unwrap();
     assert!(crep.dropped_facts.contains(FactMask::XML_CDATA));
     assert!(
-        stury::convert(
-            xml_cdata,
-            FormatId::Xml,
-            FormatId::Html,
-            &WriteOptions {
-                facts_policy: FactsPolicy::Refuse,
-                ..Default::default()
-            }
-        )
+        stury::convert(xml_cdata, FormatId::Xml, FormatId::Html, &{
+            let mut __o = WriteOptions::default();
+            __o.facts_policy = FactsPolicy::Refuse;
+            __o
+        })
         .is_err(),
         "XML CDATA -> HTML under FactsPolicy::Refuse must refuse"
     );
@@ -1517,9 +1512,10 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     .unwrap();
     let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
     let mut tout = Vec::new();
-    let trep = HtmlWriter::new(WriteOptions {
-        compact: true,
-        ..Default::default()
+    let trep = HtmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap()
     .write_tree(&ttape, tfacts.as_ref(), &mut tout)

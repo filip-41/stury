@@ -23,9 +23,10 @@ Security fixes follow [SECURITY.md](SECURITY.md) and may tighten malformed-input
 
 ### 2. Rust public facade (`stury::*`)
 
-- **Stable surface:** Crate-root facade functions (`sniff`, `validate`, `validate_with_options`, `format`, `convert`, `convert_with_read_options`, `edit`, `diff`, `diff_formats`, `patch`, `merge`), `stury::Error` / `ErrorKind`, `FormatId` / `FormatCaps`, `ReadOptions` / `WriteOptions`, `EditSession`, `QueryEngine`, `SchemaDoc` and `ops::schema::*`, `ops::store::DbEngine` and `ops::store::*`, `host::*`, `SturyDecode` / `SturyEncode` (`derive`), and `serde_bridge` (`serde`).
-- **Extensible enums & option structs:** Public enums (`FormatId`, `ErrorKind`, `QueryError`, `SchemaError`, `StyError`, `DbError`, `IsaTier`, etc.) and select option structs are marked `#[non_exhaustive]` so minor releases can add variants or fields safely.
-- **Hidden internals:** Modules marked `#[doc(hidden)]` (`engine`, `io`, `ir`, `kern`, `lang`) are internal implementation details and carry no SemVer guarantee.
+- **Stable surface:** Crate-root facade functions (`sniff`, `validate`, `validate_with_options`, `format`, `convert`, `convert_with_read_options`, `edit`, `diff`, `diff_formats`, `patch`, `merge`), `stury::Error` / `ErrorKind`, `FormatId` / `FormatCaps`, `ReadOptions` / `WriteOptions` / `ProtoReadOptions`, `OutlineReport`, `EditSession`, `QueryEngine`, `SchemaDoc` and `ops::schema::*`, `host::*`, `SturyDecode` / `SturyEncode` (`derive`), and `serde_bridge` (`serde`).
+- **Experimental surfaces (exempt from `1.0.0` freeze):** `formats::sty` (`.sty` `STYF v1.0` columnar container Rust API and on-disk wire format) and `ops::store` (`.dbsty/` `DbEngine` embedded MVCC database Rust API and on-disk wire format) are **experimental**; see [§6](#6-native-on-disk-formats-sty-and-dbsty-experimental).
+- **Extensible enums & option structs:** Public enums (`FormatId`, `ErrorKind`, `CstLimitError`, `EditError`, `QueryError`, `SchemaError`, `SchemaDialect`, `StyError`, `DbError`, `FactsPolicy`, `BinaryFormat`, `PathStyle`, `LogfmtMode`, `YamlSchema`, etc.) and extensible structs (`ReadOptions`, `ProtoReadOptions`, `WriteOptions`, `OutlineReport`) are marked `#[non_exhaustive]` so minor releases can add variants or fields safely. Construct option structs via `Default::default()` plus field mutation rather than exhaustive struct literals.
+- **Hidden internals:** Modules, types, fields, and functions marked `#[doc(hidden)]` (including `engine`, `io`, `ir`, `kern`, `lang`, and internal workspace-glue helpers) are implementation details and carry no SemVer guarantee.
 
 ### 3. C99/C11 ABI (`bindings/c/include/stury.h` / `libstury_c`)
 

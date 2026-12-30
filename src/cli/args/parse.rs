@@ -24,9 +24,8 @@ use super::{
     ColorMode as CM, ConfigSubcmd, DB_INDEX_SUBCMDS, DB_SUBCMDS, DbIndexKindArg, DbIndexSubcmd,
     DbSubcmd, KNOWN_FLAGS, KNOWN_FORMATS, MergeStrategyArg as MS, OutputFormat, QueryLang,
     ReportFormat, RewriteAction, RewriteContentKind, RewriteRule, SCHEMA_SUBCMDS, SchemaSubcmd,
-    Subcommand, WithSpec, uerr,
+    Subcommand, WithSpec, uerr, validate_shell_or_err,
 };
-use crate::cli::completions::validate_shell_or_err;
 use crate::cli::diag::CliError;
 
 fn os_str(os: OsString, ctx: &str) -> Result<String, CliError> {
@@ -914,18 +913,34 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("from-start") => o.from_start = true,
             Long("follow-max-events") => set_pos!(follow_max_events, "--follow-max-events"),
             Long("every") => {
-                let raw = next_val(&mut p, "--every")?;
-                o.every_ns = Some(
-                    crate::cli::follow_window::parse_duration_ns(&raw)
-                        .map_err(|m| uerr(format!("--every: {m}")))?,
-                );
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let raw = next_val(&mut p, "--every")?;
+                    o.every_ns = Some(
+                        crate::cli::follow_window::parse_duration_ns(&raw)
+                            .map_err(|m| uerr(format!("--every: {m}")))?,
+                    );
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let _ = next_val(&mut p, "--every")?;
+                    return Err(crate::cli::wasm_unsupported("--every"));
+                }
             }
             Long("window") => {
-                let raw = next_val(&mut p, "--window")?;
-                o.window_ns = Some(
-                    crate::cli::follow_window::parse_duration_ns(&raw)
-                        .map_err(|m| uerr(format!("--window: {m}")))?,
-                );
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let raw = next_val(&mut p, "--window")?;
+                    o.window_ns = Some(
+                        crate::cli::follow_window::parse_duration_ns(&raw)
+                            .map_err(|m| uerr(format!("--window: {m}")))?,
+                    );
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    let _ = next_val(&mut p, "--window")?;
+                    return Err(crate::cli::wasm_unsupported("--window"));
+                }
             }
             Long("emit-empty") => o.emit_empty = true,
             Long("no-window-meta") => o.no_window_meta = true,
@@ -1060,6 +1075,16 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("out-yaml-schema") => {
                 o.out_yaml_schema =
                     Some(parse_yaml_schema(&next_val(&mut p, "--out-yaml-schema")?)?);
+            }
+            Long("md-view") => {
+                let raw = next_val(&mut p, "--md-view")?;
+                o.md_view = Some(
+                    stury::formats::markdown::MarkdownView::from_name(&raw).ok_or_else(|| {
+                        uerr(format!(
+                            "--md-view: expected sections, tables, code, or links, got '{raw}'"
+                        ))
+                    })?,
+                );
             }
             Long("proto") => set_str!(proto_file, "--proto"),
             Long("proto-message") => set_str!(proto_message, "--proto-message"),

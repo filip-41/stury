@@ -420,7 +420,7 @@ fn flush_sorted_pairs(
     out: &mut dyn ByteWrite,
     buf: &mut Vec<u8>,
 ) -> Result<u64, WriteError> {
-    pairs.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    crate::model::sort_by_cold(&mut pairs, &mut |a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     buf.clear();
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {

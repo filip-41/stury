@@ -548,7 +548,7 @@ impl Lowerer<'_> {
             .filter_map(|p| self.doc.sym(p.name).map(|k| (k, p)))
             .filter(|&(k, _)| skip != Some(k))
             .collect();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        crate::model::sort_by_cold(&mut sorted, &mut |a, b| a.0.cmp(b.0));
         let mut fields = Vec::with_capacity(sorted.len());
         for (k, p) in sorted {
             fields.push(self.mk_field(owner, k.into(), p.schema, req.contains(&p.name))?);
@@ -907,32 +907,54 @@ fn lower_string(mask: ST, spec: &StrSpec) -> CodegenType {
         },
     )
 }
+fn same_decl_shape(a: &CodegenDecl, b: &CodegenDecl) -> bool {
+    match (a, b) {
+        (
+            D::Struct {
+                fields: f1,
+                additional: a1,
+                ..
+            },
+            D::Struct {
+                fields: f2,
+                additional: a2,
+                ..
+            },
+        ) => f1 == f2 && a1 == a2,
+        (D::StringEnum { values: v1, .. }, D::StringEnum { values: v2, .. }) => v1 == v2,
+        (
+            D::TaggedUnion {
+                tag_field: t1,
+                variants: v1,
+                ..
+            },
+            D::TaggedUnion {
+                tag_field: t2,
+                variants: v2,
+                ..
+            },
+        ) => t1 == t2 && v1 == v2,
+        (D::UntaggedUnion { variants: v1, .. }, D::UntaggedUnion { variants: v2, .. }) => v1 == v2,
+        (D::Alias { target: t1, .. }, D::Alias { target: t2, .. }) => t1 == t2,
+        _ => false,
+    }
+}
 fn deduplicate_decls(ir: &mut CodegenIr, explicit: &BTreeSet<String>) {
     loop {
-        let (mut sigs, mut rename, mut kept) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+        let (mut rename, mut kept): (BTreeMap<String, String>, Vec<CodegenDecl>) =
+            (BTreeMap::new(), Vec::new());
         for decl in ir.decls.drain(..) {
             let name = String::from(decl.name());
             if explicit.contains(&name) {
                 kept.push(decl);
                 continue;
             }
-            let sig = match &decl {
-                D::Struct {
-                    fields, additional, ..
-                } => format!("S:{fields:?}:{additional:?}"),
-                D::StringEnum { values, .. } => format!("E:{values:?}"),
-                D::TaggedUnion {
-                    tag_field,
-                    variants,
-                    ..
-                } => format!("T:{tag_field}:{variants:?}"),
-                D::UntaggedUnion { variants, .. } => format!("U:{variants:?}"),
-                D::Alias { target, .. } => format!("A:{target:?}"),
-            };
-            if let Some(c) = sigs.get(&sig) {
-                rename.insert(name, String::clone(c));
+            if let Some(prev) = kept
+                .iter()
+                .find(|d| !explicit.contains(d.name()) && same_decl_shape(d, &decl))
+            {
+                rename.insert(name, String::from(prev.name()));
             } else {
-                sigs.insert(sig, name);
                 kept.push(decl);
             }
         }
@@ -1416,7 +1438,9 @@ fn emit_python(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                 let desc = description.as_deref();
                 if is_dc {
                     let mut ord: Vec<_> = nfs.iter().collect();
-                    ord.sort_by_key(|(_, f)| !f.required);
+                    crate::model::sort_by_cold(&mut ord, &mut |a, b| {
+                        (!a.1.required).cmp(&!b.1.required)
+                    });
                     let ls: Vec<_> = ord
                         .into_iter()
                         .map(|(id, f)| {
@@ -1627,7 +1651,7 @@ fn emit_sql_ddl(doc: &SchemaDoc, ir: &CodegenIr, opts: &CodegenOptions) -> Strin
             .iter()
             .filter_map(|p| doc.sym(p.name).map(|k| (k, p)))
             .collect();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
+        crate::model::sort_by_cold(&mut sorted, &mut |a, b| a.0.cmp(b.0));
         for (i, (k, prop)) in sorted.iter().enumerate() {
             let (col, target) = (
                 unique_sql_col(k, &mut used_cols),

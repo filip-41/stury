@@ -608,8 +608,12 @@ def _run_ddl_strict_diff(
             st_ok, st_err = (rc == 0), err_b.decode("utf-8", "replace").strip()
 
             if sq_ok != st_ok:
-                err_lines = [ln for ln in st_err.splitlines() if " at /" in ln]
-                only_mut_col = bool(mut_ptr) and bool(err_lines) and all(f" at {mut_ptr}" in ln and "expected " in ln for ln in err_lines)
+                err_lines = [ln for ln in st_err.splitlines() if " at /" in ln or ": /" in ln]
+                only_mut_col = bool(mut_ptr) and bool(err_lines) and all(
+                    (f" at {mut_ptr}" in ln and "expected " in ln)
+                    or f": {mut_ptr}: [type]" in ln
+                    for ln in err_lines
+                )
                 val = row[mut_ptr[1:]] if mut_ptr else None
                 col_is_coercible = (
                     (mut_ptr in ("/id", "/qty", "/max_qty") and isinstance(val, str) and re.fullmatch(r"-?\d+", val))
@@ -622,6 +626,8 @@ def _run_ddl_strict_diff(
                     res.note_ledger("python sqlite3 binds bool as 1/0 integer (accepted by STRICT INTEGER/TEXT)")
                 elif sq_ok and not st_ok and only_mut_col and mut_ptr == "/id" and val is None:
                     res.note_ledger("sqlite3 INTEGER PRIMARY KEY allows NULL (auto-assigns rowid)")
+                elif not sq_ok and st_ok and "CHECK constraint failed: qty <= max_qty" in sq_err:
+                    res.note_ledger("cross-column SQL CHECK (qty <= max_qty) is stored as OpaqueCheck")
                 else:
                     rp = repro.save("sql", f"ddl:{tag}", "ddl_mismatch", f"row={row} sqlite_ok={sq_ok} ({sq_err}) stury_ok={st_ok} ({st_err})", artifacts={"t.sql": ddl, "row.json": json.dumps(row)})
                     res.note_failure(f"ddl:{tag}", "ddl_mismatch", f"sqlite={sq_ok} stury={st_ok} ({st_err[:120]})", rp)

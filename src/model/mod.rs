@@ -6,19 +6,26 @@ pub(crate) mod binary_codec;
 pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;
+#[doc(hidden)]
 pub mod datetime;
-pub mod decimal;
+#[allow(dead_code)]
+pub(crate) mod decimal;
+#[doc(hidden)]
 pub mod diag;
 pub(crate) mod dtoa;
 #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
 pub mod facts;
 pub mod format;
+#[doc(hidden)]
 pub mod format_validate;
+#[doc(hidden)]
 pub mod glob;
 #[cfg(any(feature = "fmt-html", feature = "fmt-markdown"))]
 pub(crate) mod html_entities;
+#[doc(hidden)]
 pub mod pointer;
 #[cfg(feature = "__sketches")]
+#[doc(hidden)]
 pub mod sketches;
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
@@ -26,7 +33,7 @@ pub mod stream;
 pub mod typed_model;
 #[cfg(feature = "__columnar")]
 pub(crate) mod value_view;
-pub mod wire;
+pub(crate) mod wire;
 pub mod write;
 
 macro_rules! ref_getters {
@@ -51,6 +58,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 pub use facts::NsScopeTable;
+#[doc(hidden)]
+pub use sink::InternalToken;
 pub use sink::{DemandSink, SinkAction, ValidateSink};
 use sink::{default_close_array_run, default_close_inline_run, default_open_array_run};
 pub(crate) use tape::ChildCount;
@@ -64,6 +73,58 @@ pub(crate) use tape_sink::TapeSink;
 #[allow(unused_imports)]
 pub(crate) use unescape::{decode_hex4_bytes, hex_nibble};
 pub use unescape::{unescape_json_string, unescape_json_string_append};
+
+/// Non-generic stable index sort backing [`sort_by_cold`] so `core::slice::sort` is only
+/// monomorphized once across all cold call sites.
+#[inline(never)]
+fn sort_indices_stable(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> core::cmp::Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&a, &b| cmp(a, b));
+    order
+}
+
+/// Stable cold-path slice sort that avoids monomorphizing `core::slice::sort` per `(T, F)`.
+///
+/// Uses zero-allocation in-place insertion sort for small slices (`<= 16`) and a single
+/// non-generic index sort + in-place cycle permutation for larger slices.
+#[doc(hidden)]
+#[allow(dead_code)]
+#[inline(never)]
+pub fn sort_by_cold<T>(s: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> core::cmp::Ordering) {
+    let n = s.len();
+    if n <= 1 {
+        return;
+    }
+    if n <= 16 {
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && cmp(&s[j], &s[j - 1]) == core::cmp::Ordering::Less {
+                s.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    let mut order = sort_indices_stable(n, &mut |a, b| cmp(&s[a], &s[b]));
+    for i in 0..n {
+        if order[i] == i {
+            continue;
+        }
+        let mut cur = i;
+        loop {
+            let next = order[cur];
+            order[cur] = cur;
+            if next == i {
+                break;
+            }
+            s.swap(cur, next);
+            cur = next;
+        }
+    }
+}
 
 /// Zero-based index of a [`Node`] inside a [`TreeTape`].
 pub type NodeIdx = u32;
@@ -247,6 +308,7 @@ pub mod node_flags {
 }
 
 /// Compact 8-bit namespace identifier constants packed into [`Node`] metadata.
+#[doc(hidden)]
 pub mod node_ns {
     /// No namespace (`""`).
     pub const NONE: u8 = 0;
@@ -663,6 +725,18 @@ mod tests {
                     "mismatch at off={off} for {src:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sort_by_cold_matches_std_and_is_stable() {
+        for len in [0usize, 1, 2, 5, 16, 17, 64] {
+            let mut a: Vec<(u32, usize)> =
+                (0..len).map(|i| (((i * 37 + 11) % 7) as u32, i)).collect();
+            let mut b = a.clone();
+            sort_by_cold(&mut a, &mut |x, y| x.0.cmp(&y.0));
+            b.sort_by_key(|x| x.0);
+            assert_eq!(a, b, "mismatch for len={len}");
         }
     }
 }

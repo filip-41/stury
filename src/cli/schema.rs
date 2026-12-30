@@ -4,27 +4,37 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use stury::engine::EngineError;
 use stury::formats::dispatch::{ReadOptions, for_each_doc_tape, with_doc_tape};
+use stury::formats::json::{
+    ParseOptions as JsonParseOptions, jcs::canonicalize_json,
+    parse_with_options as parse_json_sink_opts,
+};
 use stury::host::ByteWrite;
-use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue as SV};
+use stury::model::columnar::{ColumnVector, OwnedBatch, ScalarValue as SV, VariantRef};
 use stury::model::diag::{SqCheckResult, SqFinding, SqLoc, SqSeverity};
 use stury::model::format::FormatId as F;
-use stury::model::{SourceError, SourceErrorKind};
+use stury::model::pointer::encode_seg;
+use stury::model::{
+    DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, SourceError, SourceErrorKind,
+    node_flags as tape_flags, unescape_json_string_append,
+};
 use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget, PythonStyle};
 use stury::ops::schema::{
-    CompatMode, CompatVerdict, ExecTier, InferOptions, SchemaDialect, SchemaDoc, SchemaError,
-    SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions, SubsumptionVerdict,
-    ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
-    analyze_impact, analyze_json_schema_impact, load_dtd_schema, load_json_schema, load_xsd_schema,
-    parse_ddl_schema_with_options, validate_batch_named, validate_batch_named_with_cancel,
-    validate_json_bytes, validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
-    validate_xml_bytes_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
+    CompatMode, CompatVerdict, Decimal128, ExecTier, InferOptions, SchemaDialect, SchemaDoc,
+    SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
+    SubsumptionVerdict, ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport,
+    ValidationStats, analyze_impact, analyze_json_schema_impact, load_dtd_schema, load_json_schema,
+    load_xsd_schema, parse_ddl_schema_with_options, validate_batch_named,
+    validate_batch_named_with_cancel, validate_json_bytes, validate_json_bytes_with_cancel,
+    validate_tape, validate_tape_with_cancel, validate_xml_bytes_with_cancel,
+    validate_xml_internal_dtd_with_options_and_cancel,
 };
 
 use super::RunExit;
@@ -34,9 +44,9 @@ use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_OK, EXIT_RUNTIME};
 use super::input::{
-    Obj, Res, StrErr, batch_row_struct, finish_qg, for_each_line, handle_empty_walk, input_files,
-    into_br, is_fatal_batch_err, map_write_err, read_opts_from_cli, table_source_from_input_ex,
-    validate_one_file,
+    Obj, Res, StrErr, batch_phys, batch_row_struct, finish_qg, for_each_line, handle_empty_walk,
+    input_files, into_br, is_fatal_batch_err, map_write_err, read_opts_from_cli,
+    table_source_from_input_ex, validate_one_file,
 };
 use super::io::{InputSource, LazyExecutor, has_uri_scheme, open_input_cli, read_file_bounded};
 use super::jail::{JailPolicy, JailedWorkspace};
@@ -47,7 +57,894 @@ use super::transform::{REDACTED, any_pointer_matches, validate_dups_bytes};
 use super::xinclude::maybe_expand_xinclude;
 
 const MAX_RESOLVED_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_DDL_KEY_MEM_BYTES: usize = 64 * 1024 * 1024;
 const FS_BASE_URI: &str = "stury-fs://local/root/";
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum KeyAtom {
+    Bool(bool),
+    Num(Decimal128),
+    BigNum(String),
+    FloatBits(u64),
+    Str(String),
+    Bytes(Vec<u8>),
+    Json(String),
+}
+
+fn canonicalize_json_str(raw: &[u8]) -> String {
+    canonicalize_json(raw)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned())
+}
+
+fn strip_sign(b: &[u8]) -> (bool, &[u8]) {
+    match b.first() {
+        Some(b'-') => (true, &b[1..]),
+        Some(b'+') => (false, &b[1..]),
+        _ => (false, b),
+    }
+}
+
+fn canonicalize_big_num(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let (mant, exp_str) = s
+        .find(['e', 'E'])
+        .map_or((s, None), |p| (&s[..p], Some(&s[p + 1..])));
+    let (neg, body) = strip_sign(mant.as_bytes());
+    let (mut sig, mut dot, mut exp_adj) = (Vec::new(), false, 0i128);
+    for &b in body {
+        match b {
+            b'0'..=b'9' if sig.is_empty() => {
+                if dot {
+                    exp_adj = exp_adj.checked_sub(1)?;
+                }
+                if b != b'0' {
+                    sig.push(b);
+                }
+            }
+            b'0'..=b'9' => {
+                if !dot {
+                    exp_adj = exp_adj.checked_add(1)?;
+                }
+                sig.push(b);
+            }
+            b'.' if !dot => dot = true,
+            _ => return None,
+        }
+    }
+    while sig.last() == Some(&b'0') {
+        sig.pop();
+    }
+    let sig_str = (!sig.is_empty()).then(|| core::str::from_utf8(&sig).ok())??;
+    let sign = if neg { "-" } else { "" };
+    let Some(es) = exp_str else {
+        return Some(format!("{sign}{sig_str}e{exp_adj}"));
+    };
+    let (eneg, edigs) = strip_sign(es.as_bytes());
+    if edigs.is_empty() || !edigs.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if let Some(total) = es.parse::<i128>().ok().and_then(|e| e.checked_add(exp_adj)) {
+        return Some(format!("{sign}{sig_str}e{total}"));
+    }
+    let trimmed = core::str::from_utf8(edigs).ok()?.trim_start_matches('0');
+    let (esign, ebody) = if trimmed.is_empty() {
+        ("", "0")
+    } else {
+        (if eneg { "-" } else { "" }, trimmed)
+    };
+    Some(format!("{sign}{sig_str}E{esign}{ebody}+{exp_adj}"))
+}
+
+impl KeyAtom {
+    #[inline]
+    fn num(n: i128) -> Self {
+        Self::Num(Decimal128::from_i128(n))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Str(s) | Self::Json(s) | Self::BigNum(s) => s.capacity(),
+            Self::Bytes(b) => b.capacity(),
+            Self::Bool(_) | Self::Num(_) | Self::FloatBits(_) => 0,
+        }
+    }
+
+    fn from_f64(f: f64) -> Self {
+        let f = if f == 0.0 { 0.0 } else { f };
+        if f.is_nan() {
+            Self::FloatBits(f64::NAN.to_bits())
+        } else if f.is_finite() {
+            Self::from_json_num(&format!("{f}"))
+        } else {
+            Self::FloatBits(f.to_bits())
+        }
+    }
+
+    fn from_json_num(raw: &str) -> Self {
+        Decimal128::from_str_exact(raw)
+            .map(Self::Num)
+            .or_else(|| canonicalize_big_num(raw).map(Self::BigNum))
+            .unwrap_or_else(|| Self::Str(raw.to_owned()))
+    }
+
+    fn from_decimal(value: i128, scale: i8) -> Self {
+        if let Ok(sc) = u8::try_from(scale)
+            && let Some(d) = Decimal128::new(value, sc)
+        {
+            return Self::Num(d);
+        }
+        if scale < 0
+            && let Ok(exp) = u32::try_from(-i32::from(scale))
+            && let Some(m) = 10i128.checked_pow(exp).and_then(|p| value.checked_mul(p))
+        {
+            return Self::num(m);
+        }
+        Self::from_json_num(&format!("{value}e{}", -i32::from(scale)))
+    }
+
+    fn from_variant(vr: VariantRef<'_>, sv: &SV) -> Option<Self> {
+        Some(match vr {
+            VariantRef::Null => return None,
+            VariantRef::Bool(b) => Self::Bool(b),
+            VariantRef::Int8(n) => Self::num(i128::from(n)),
+            VariantRef::Int16(n) => Self::num(i128::from(n)),
+            VariantRef::Int32(n) => Self::num(i128::from(n)),
+            VariantRef::Int64(n) => Self::num(i128::from(n)),
+            VariantRef::Float64(f) => Self::from_f64(f),
+            VariantRef::Decimal4 { value, scale } => Self::from_decimal(i128::from(value), scale),
+            VariantRef::Decimal8 { value, scale } => Self::from_decimal(i128::from(value), scale),
+            VariantRef::Decimal16 { value, scale } => Self::from_decimal(value, scale),
+            VariantRef::Date32(d) => return Self::from_scalar(SV::Date32(d)),
+            VariantRef::Timestamp64 { ticks, tz_id, unit } => {
+                return Self::from_scalar(SV::Timestamp64 { ticks, tz_id, unit });
+            }
+            VariantRef::Str(s) => Self::Str(String::from_utf8_lossy(s).into_owned()),
+            VariantRef::Binary(b) => Self::Bytes(b.to_vec()),
+            VariantRef::Array(_) | VariantRef::Object(_) => {
+                Self::Json(canonicalize_json_str(compact_json_scalar(sv).as_bytes()))
+            }
+        })
+    }
+
+    fn from_scalar(sv: SV) -> Option<Self> {
+        Some(match sv {
+            SV::Null | SV::Absent => return None,
+            SV::Bool(b) => Self::Bool(b),
+            SV::Int32(n) => Self::num(i128::from(n)),
+            SV::Int64(n) => Self::num(i128::from(n)),
+            SV::UInt64(n) => Self::num(i128::from(n)),
+            SV::Int128(n) => Self::num(n),
+            SV::Decimal128 { value, scale, .. } => Self::from_decimal(value, scale),
+            SV::Float64(f) => Self::from_f64(f),
+            sv @ (SV::Date32(_) | SV::Timestamp64 { .. }) => {
+                Self::Str(compact_json_scalar(&sv).trim_matches('"').to_owned())
+            }
+            SV::Utf8(s) => Self::Str(s),
+            SV::Binary(b) => Self::Bytes(b),
+            SV::Variant(_) => {
+                if let Some((meta, val)) = sv.variant_parts()
+                    && let Some(vr) = VariantRef::decode(meta, val)
+                {
+                    return Self::from_variant(vr, &sv);
+                }
+                let SV::Variant(b) = sv else { unreachable!() };
+                Self::Bytes(b)
+            }
+            other => Self::Json(canonicalize_json_str(
+                compact_json_scalar(&other).as_bytes(),
+            )),
+        })
+    }
+}
+
+struct DdlKeyViolation {
+    rule_id: &'static str,
+    instance_path: String,
+    schema_path: String,
+    message: String,
+}
+
+enum KeySet {
+    Single(HashMap<KeyAtom, u64>),
+    Composite(HashMap<Box<[KeyAtom]>, u64>),
+}
+
+struct TrackedConstraint {
+    is_pk: bool,
+    col_names: Vec<String>,
+    col_indices: Vec<usize>,
+    seen: KeySet,
+}
+
+#[inline]
+fn key_entry_bytes(atoms: &[KeyAtom]) -> usize {
+    64usize
+        .saturating_add(atoms.len().saturating_mul(core::mem::size_of::<KeyAtom>()))
+        .saturating_add(atoms.iter().map(KeyAtom::heap_bytes).sum::<usize>())
+}
+
+fn fill_tuple(col_indices: &[usize], vals: &[Option<KeyAtom>], buf: &mut Vec<KeyAtom>) -> bool {
+    buf.clear();
+    for &ci in col_indices {
+        let Some(v) = vals.get(ci).and_then(Option::as_ref) else {
+            return false;
+        };
+        buf.push(v.clone());
+    }
+    true
+}
+
+impl TrackedConstraint {
+    fn violation(&self, row: u64, first_row: u64, array_idx: Option<usize>) -> DdlKeyViolation {
+        let (kind, rule_id) = if self.is_pk {
+            ("PRIMARY KEY", "primary-key")
+        } else {
+            ("UNIQUE", "unique")
+        };
+        let (instance_path, schema_path, target) = if let [col] = self.col_names.as_slice() {
+            let esc = encode_seg(col);
+            (
+                array_idx.map_or_else(|| format!("/{esc}"), |i| format!("/{i}/{esc}")),
+                format!("#/properties/{esc}"),
+                format!("column '{col}'"),
+            )
+        } else {
+            (
+                array_idx.map_or_else(String::new, |i| format!("/{i}")),
+                String::from(if self.is_pk {
+                    "#/primaryKey"
+                } else {
+                    "#/unique"
+                }),
+                format!("columns ({})", self.col_names.join(", ")),
+            )
+        };
+        DdlKeyViolation {
+            rule_id,
+            instance_path,
+            schema_path,
+            message: format!(
+                "duplicate {kind} value for {target} at row {row} (first seen at row {first_row})"
+            ),
+        }
+    }
+
+    fn lookup(
+        &self,
+        vals: &[Option<KeyAtom>],
+        buf: &mut Vec<KeyAtom>,
+    ) -> Option<Result<usize, u64>> {
+        match &self.seen {
+            KeySet::Single(map) => {
+                let atom = vals.get(self.col_indices[0]).and_then(Option::as_ref)?;
+                Some(
+                    map.get(atom)
+                        .copied()
+                        .map_or_else(|| Ok(key_entry_bytes(core::slice::from_ref(atom))), Err),
+                )
+            }
+            KeySet::Composite(map) => fill_tuple(&self.col_indices, vals, buf).then(|| {
+                map.get(buf.as_slice())
+                    .copied()
+                    .map_or_else(|| Ok(key_entry_bytes(buf)), Err)
+            }),
+        }
+    }
+
+    fn insert_from(&mut self, vals: &[Option<KeyAtom>], buf: &mut Vec<KeyAtom>, row: u64) {
+        match &mut self.seen {
+            KeySet::Single(map) => {
+                if let Some(atom) = vals.get(self.col_indices[0]).and_then(Option::as_ref) {
+                    map.insert(atom.clone(), row);
+                }
+            }
+            KeySet::Composite(map) => {
+                if fill_tuple(&self.col_indices, vals, buf) {
+                    map.insert(buf.drain(..).collect(), row);
+                }
+            }
+        }
+    }
+}
+
+struct DdlKeyTracker {
+    tracked_cols: Vec<String>,
+    constraints: Vec<TrackedConstraint>,
+    used_bytes: usize,
+    max_bytes: usize,
+    max_errors: usize,
+    errors_emitted: usize,
+    max_depth: usize,
+    first_wins: bool,
+    vals_scratch: Vec<Option<KeyAtom>>,
+    seen_col_scratch: Vec<bool>,
+    decode_buf: Vec<u8>,
+    tuple_buf: Vec<KeyAtom>,
+}
+
+impl DdlKeyTracker {
+    fn new(
+        ddl_keys: &[(bool, Vec<String>)],
+        max_memory: Option<usize>,
+        max_errors: usize,
+        max_depth: usize,
+        first_wins: bool,
+    ) -> Option<Self> {
+        let mut tracked_cols: Vec<String> = Vec::new();
+        let mut constraints = Vec::with_capacity(ddl_keys.len());
+        for (is_pk, cols) in ddl_keys.iter().filter(|(_, c)| !c.is_empty()) {
+            let col_indices: Vec<usize> = cols
+                .iter()
+                .map(|c| {
+                    tracked_cols.iter().position(|x| x == c).unwrap_or_else(|| {
+                        tracked_cols.push(c.clone());
+                        tracked_cols.len() - 1
+                    })
+                })
+                .collect();
+            let seen = if col_indices.len() == 1 {
+                KeySet::Single(HashMap::new())
+            } else {
+                KeySet::Composite(HashMap::new())
+            };
+            constraints.push(TrackedConstraint {
+                is_pk: *is_pk,
+                col_names: cols.clone(),
+                col_indices,
+                seen,
+            });
+        }
+        let n_cols = (!constraints.is_empty()).then_some(tracked_cols.len())?;
+        Some(Self {
+            tracked_cols,
+            constraints,
+            used_bytes: 0,
+            max_bytes: max_memory.unwrap_or(DEFAULT_DDL_KEY_MEM_BYTES),
+            max_errors: max_errors.max(1),
+            errors_emitted: 0,
+            max_depth,
+            first_wins,
+            vals_scratch: vec![None; n_cols],
+            seen_col_scratch: vec![false; n_cols],
+            decode_buf: Vec::new(),
+            tuple_buf: Vec::new(),
+        })
+    }
+
+    fn col_map(&self, names: &[String]) -> Vec<Option<usize>> {
+        self.tracked_cols
+            .iter()
+            .map(|tc| names.iter().position(|n| n == tc))
+            .collect()
+    }
+
+    fn mem_err(&self) -> String {
+        format!(
+            "PRIMARY KEY / UNIQUE key tracker exceeds memory limit ({} bytes)",
+            self.max_bytes
+        )
+    }
+
+    /// Transactional per-row key check: commits to `seen` only when zero constraints fail
+    /// and the cumulative memory budget holds.
+    fn check_vals_scratch(
+        &mut self,
+        row: u64,
+        array_idx: Option<usize>,
+        out: &mut Vec<DdlKeyViolation>,
+    ) -> Result<(), String> {
+        // Fast path for a single single-column constraint: `entry()` avoids double hashing & clone.
+        if let [c] = self.constraints.as_mut_slice()
+            && let KeySet::Single(map) = &mut c.seen
+        {
+            let Some(atom) = self
+                .vals_scratch
+                .get_mut(c.col_indices[0])
+                .and_then(Option::take)
+            else {
+                return Ok(());
+            };
+            match map.entry(atom) {
+                Entry::Occupied(occ) => {
+                    let first_row = *occ.get();
+                    if self.errors_emitted < self.max_errors {
+                        self.errors_emitted += 1;
+                        out.push(c.violation(row, first_row, array_idx));
+                    }
+                }
+                Entry::Vacant(vac) => {
+                    let next = self
+                        .used_bytes
+                        .saturating_add(key_entry_bytes(core::slice::from_ref(vac.key())));
+                    if next > self.max_bytes {
+                        return Err(self.mem_err());
+                    }
+                    self.used_bytes = next;
+                    vac.insert(row);
+                }
+            }
+            return Ok(());
+        }
+
+        let (mut had_violation, mut pending_bytes) = (false, 0usize);
+        for c in &self.constraints {
+            match c.lookup(&self.vals_scratch, &mut self.tuple_buf) {
+                None => {}
+                Some(Err(first_row)) => {
+                    had_violation = true;
+                    if self.errors_emitted < self.max_errors {
+                        self.errors_emitted += 1;
+                        out.push(c.violation(row, first_row, array_idx));
+                    }
+                }
+                Some(Ok(bytes)) => pending_bytes = pending_bytes.saturating_add(bytes),
+            }
+        }
+        if had_violation {
+            return Ok(());
+        }
+        let next_used = self.used_bytes.saturating_add(pending_bytes);
+        if next_used > self.max_bytes {
+            return Err(self.mem_err());
+        }
+        self.used_bytes = next_used;
+        for c in &mut self.constraints {
+            c.insert_from(&self.vals_scratch, &mut self.tuple_buf, row);
+        }
+        Ok(())
+    }
+
+    fn check_json_row(
+        &mut self,
+        row: u64,
+        array_idx: Option<usize>,
+        row_bytes: &[u8],
+        out: &mut Vec<DdlKeyViolation>,
+    ) -> Result<(), String> {
+        self.vals_scratch.fill(None);
+        if self.first_wins {
+            self.seen_col_scratch.fill(false);
+        }
+        let mut sink = JsonRowKeySink {
+            src: row_bytes,
+            tracked_cols: &self.tracked_cols,
+            vals: &mut self.vals_scratch,
+            seen_col: &mut self.seen_col_scratch,
+            first_wins: self.first_wins,
+            depth: 0,
+            is_object: false,
+            active_col: None,
+            nested_start: 0,
+            decode_buf: &mut self.decode_buf,
+        };
+        let po = JsonParseOptions {
+            max_depth: self.max_depth,
+            ..JsonParseOptions::default()
+        };
+        if parse_json_sink_opts(row_bytes, &mut sink, po).is_err() || !sink.is_object {
+            return Ok(());
+        }
+        self.check_vals_scratch(row, array_idx, out)
+    }
+
+    fn check_batch_row(
+        &mut self,
+        batch: &OwnedBatch,
+        phys: usize,
+        col_map: &[Option<usize>],
+        row: u64,
+        out: &mut Vec<DdlKeyViolation>,
+    ) -> Result<(), String> {
+        if batch.is_outlier(phys)
+            && let Some(raw) = batch.outlier_raw_bytes(phys as u32)
+        {
+            return self.check_json_row(row, None, raw, out);
+        }
+        self.vals_scratch.clear();
+        self.vals_scratch.extend(col_map.iter().map(|&ci| {
+            let c = batch.columns.get(ci?)?;
+            (!c.is_absent(phys) && c.is_valid(phys))
+                .then(|| KeyAtom::from_scalar(c.slice_row_typed_scalar(phys)))
+                .flatten()
+        }));
+        self.check_vals_scratch(row, None, out)
+    }
+
+    fn check_batch(
+        &mut self,
+        batch: &OwnedBatch,
+        col_map: &[Option<usize>],
+        bad_phys: Option<&HashSet<usize>>,
+        row_offset: &mut u64,
+        out: &mut Vec<(u64, DdlKeyViolation)>,
+        cancel: Option<&dyn stury::host::CancelToken>,
+    ) -> Result<bool, String> {
+        let mut row_viols = Vec::new();
+        for r in 0..batch.len() {
+            if cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
+                return Ok(true);
+            }
+            *row_offset += 1;
+            let phys = batch_phys(batch, r);
+            if bad_phys.is_some_and(|s| s.contains(&phys)) {
+                continue;
+            }
+            row_viols.clear();
+            self.check_batch_row(batch, phys, col_map, *row_offset, &mut row_viols)?;
+            out.extend(row_viols.drain(..).map(|v| (*row_offset, v)));
+        }
+        Ok(false)
+    }
+}
+
+struct JsonArrayElemSink<'a> {
+    depth: usize,
+    elem_start: usize,
+    elems: Vec<(usize, usize)>,
+    nodes: usize,
+    max_nodes: Option<usize>,
+    hit_max_nodes: bool,
+    cancelled: bool,
+    cancel: Option<&'a dyn stury::host::CancelToken>,
+}
+
+impl JsonArrayElemSink<'_> {
+    #[inline]
+    fn tick(&mut self) -> SinkAction {
+        self.nodes += 1;
+        if self.max_nodes.is_some_and(|m| self.nodes > m) {
+            self.hit_max_nodes = true;
+            return SinkAction::Abort;
+        }
+        if (self.nodes & 0x3FF) == 0
+            && self
+                .cancel
+                .is_some_and(stury::host::CancelToken::is_cancelled)
+        {
+            self.cancelled = true;
+            return SinkAction::Abort;
+        }
+        SinkAction::Continue
+    }
+}
+
+impl DemandSink for JsonArrayElemSink<'_> {
+    const CAN_SKIP: bool = false;
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, (): ()) {}
+
+    fn on_scalar(
+        &mut self,
+        (): (),
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        _role: NodeRole,
+        _flags: u16,
+    ) -> ((), SinkAction) {
+        let act = self.tick();
+        if act != SinkAction::Continue {
+            return ((), act);
+        }
+        if self.depth == 1 {
+            let (s, e) = if kind == NodeKind::String {
+                (
+                    (lo as usize).saturating_sub(1),
+                    (lo as usize) + (len as usize) + 1,
+                )
+            } else {
+                (lo as usize, (lo as usize) + (len as usize))
+            };
+            self.elems.push((s, e));
+        }
+        ((), SinkAction::Continue)
+    }
+
+    fn on_open(&mut self, (): (), lo: u64, _kind: NodeKind, _role: NodeRole) -> ((), SinkAction) {
+        let act = self.tick();
+        if act != SinkAction::Continue {
+            return ((), act);
+        }
+        if self.depth == 1 {
+            self.elem_start = lo as usize;
+        }
+        self.depth += 1;
+        ((), SinkAction::Continue)
+    }
+
+    fn on_close(&mut self, (): (), close_offset: u64, _kind: NodeKind) -> ((), SinkAction) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 1 {
+            self.elems
+                .push((self.elem_start, close_offset as usize + 1));
+        }
+        ((), SinkAction::Continue)
+    }
+}
+
+fn decode_json_str<'a>(raw: &'a [u8], flags: u16, buf: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    if (flags & tape_flags::NEEDS_DECODE) != 0 {
+        buf.clear();
+        unescape_json_string_append(raw, buf).ok()?;
+        Some(buf.as_slice())
+    } else {
+        Some(raw)
+    }
+}
+
+struct JsonRowKeySink<'a> {
+    src: &'a [u8],
+    tracked_cols: &'a [String],
+    vals: &'a mut [Option<KeyAtom>],
+    seen_col: &'a mut [bool],
+    first_wins: bool,
+    depth: usize,
+    is_object: bool,
+    active_col: Option<usize>,
+    nested_start: usize,
+    decode_buf: &'a mut Vec<u8>,
+}
+
+impl DemandSink for JsonRowKeySink<'_> {
+    const CAN_SKIP: bool = true;
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, (): ()) {}
+
+    fn on_scalar(
+        &mut self,
+        (): (),
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> ((), SinkAction) {
+        if self.depth != 1 || !self.is_object {
+            return ((), SinkAction::Continue);
+        }
+        let raw = self
+            .src
+            .get(lo as usize..(lo as usize) + (len as usize))
+            .unwrap_or(&[]);
+        if role == NodeRole::Key {
+            self.active_col = decode_json_str(raw, flags, self.decode_buf)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .and_then(|k| self.tracked_cols.iter().position(|c| c == k))
+                .filter(|&ci| {
+                    if self.first_wins {
+                        if self.seen_col[ci] {
+                            return false;
+                        }
+                        self.seen_col[ci] = true;
+                    }
+                    true
+                });
+            let act = if self.active_col.is_some() {
+                SinkAction::Continue
+            } else {
+                SinkAction::SkipSubtree
+            };
+            return ((), act);
+        }
+        if let Some(ci) = self.active_col.take() {
+            self.vals[ci] = match kind {
+                NodeKind::Null => None,
+                NodeKind::True => Some(KeyAtom::Bool(true)),
+                NodeKind::False => Some(KeyAtom::Bool(false)),
+                NodeKind::Number => core::str::from_utf8(raw).ok().map(KeyAtom::from_json_num),
+                NodeKind::String => decode_json_str(raw, flags, self.decode_buf)
+                    .map(|b| KeyAtom::Str(String::from_utf8_lossy(b).into_owned())),
+                _ => None,
+            };
+        }
+        ((), SinkAction::Continue)
+    }
+
+    fn on_open(&mut self, (): (), lo: u64, kind: NodeKind, _role: NodeRole) -> ((), SinkAction) {
+        if self.depth == 0 {
+            self.is_object = kind == NodeKind::Object;
+            if !self.is_object {
+                return ((), SinkAction::Stop);
+            }
+        } else if self.depth == 1 {
+            if self.active_col.is_none() {
+                return ((), SinkAction::SkipSubtree);
+            }
+            self.nested_start = lo as usize;
+        }
+        self.depth += 1;
+        ((), SinkAction::Continue)
+    }
+
+    fn on_close(&mut self, (): (), close_offset: u64, _kind: NodeKind) -> ((), SinkAction) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 1
+            && let Some(ci) = self.active_col.take()
+            && let Some(slice) = self.src.get(self.nested_start..=close_offset as usize)
+        {
+            self.vals[ci] = Some(KeyAtom::Json(canonicalize_json_str(slice)));
+        }
+        ((), SinkAction::Continue)
+    }
+}
+
+fn is_json_array_root(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(bytes)
+        .trim_ascii_start()
+        .starts_with(b"[")
+}
+
+#[inline]
+fn first_ptr_index(ip: &str) -> Option<usize> {
+    ip.strip_prefix('/')?.split('/').next()?.parse().ok()
+}
+
+fn push_report_err(
+    rep: &mut ValidationReport,
+    err_cap: usize,
+    detail: ValidationDetail,
+    message: String,
+) -> bool {
+    if rep.details.len() >= err_cap {
+        rep.truncated = true;
+        return false;
+    }
+    rep.valid = false;
+    rep.result.push(SqFinding {
+        severity: SqSeverity::Error,
+        message,
+        loc: None,
+    });
+    rep.details.push(detail);
+    true
+}
+
+fn validate_sql_json_array_rows(
+    schema: &SchemaDoc,
+    bytes: &[u8],
+    opts: &ValidateOptions,
+    ro: &ReadOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn stury::host::CancelToken>,
+    max_key_mem: Option<usize>,
+) -> Result<ValidationReport, String> {
+    if cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
+        return Ok(cancelled_validation_report());
+    }
+    let (eff_max_depth, eff_max_nodes) = effective_limits(opts, ro);
+    let po = JsonParseOptions {
+        max_depth: eff_max_depth,
+        ..JsonParseOptions::default()
+    };
+    let mut sink = JsonArrayElemSink {
+        depth: 0,
+        elem_start: 0,
+        elems: Vec::new(),
+        nodes: 0,
+        max_nodes: eff_max_nodes,
+        hit_max_nodes: false,
+        cancelled: false,
+        cancel,
+    };
+    if let Err(pe) = parse_json_sink_opts(bytes, &mut sink, po) {
+        if sink.cancelled || cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
+            return Ok(cancelled_validation_report());
+        }
+        let (rule_id, message, truncated) = if sink.hit_max_nodes {
+            (
+                "max-nodes",
+                String::from("node count exceeds max_nodes limit"),
+                true,
+            )
+        } else if pe.kind == ParseErrorKind::DepthExceeded {
+            ("max-depth", String::from("max depth exceeded"), true)
+        } else {
+            ("syntax", format!("json syntax error: {pe}"), opts.fail_fast)
+        };
+        let loc = Some(SqLoc {
+            offset: usize::try_from(pe.offset).unwrap_or(usize::MAX),
+            length: 1,
+            line: None,
+            column: None,
+            format: Some(String::from("json")),
+            file: None,
+        });
+        return Ok(single_error_report(
+            rule_id,
+            message,
+            loc,
+            ExecTier::Tier1Stream,
+            truncated,
+        ));
+    }
+
+    let err_cap = if opts.fail_fast {
+        1
+    } else {
+        opts.max_errors.max(1)
+    };
+    let row_depth = eff_max_depth.saturating_sub(1);
+    let mut tracker = DdlKeyTracker::new(
+        schema.ddl_key_constraints(),
+        max_key_mem,
+        err_cap,
+        row_depth,
+        ro.duplicates == Some(1),
+    );
+    let mut row_vo = opts.clone();
+    row_vo.max_depth = row_depth;
+    row_vo.max_nodes = eff_max_nodes;
+
+    let mut out = ValidationReport {
+        valid: true,
+        result: SqCheckResult::default(),
+        details: Vec::new(),
+        max_tier_used: ExecTier::Tier1Stream,
+        truncated: false,
+        cancelled: false,
+        stats: ValidationStats::default(),
+    };
+    let mut key_viols = Vec::new();
+
+    for (idx, &(lo, hi)) in sink.elems.iter().enumerate() {
+        if cancel.is_some_and(stury::host::CancelToken::is_cancelled) {
+            return Ok(cancelled_validation_report());
+        }
+        if out.details.len() >= err_cap {
+            out.truncated = true;
+            break;
+        }
+        let Some(row_bytes) = bytes.get(lo..hi) else {
+            continue;
+        };
+        row_vo.max_errors = err_cap.saturating_sub(out.details.len()).max(1);
+        let rep = validate_json_bytes_with_cancel(schema, row_bytes, &row_vo, scratch, cancel);
+        if rep.cancelled {
+            return Ok(cancelled_validation_report());
+        }
+        out.stats.rows_validated += 1;
+        out.max_tier_used = out.max_tier_used.max(rep.max_tier_used);
+        out.truncated |= rep.truncated;
+        if rep.valid {
+            if let Some(ref mut tr) = tracker {
+                key_viols.clear();
+                tr.check_json_row((idx + 1) as u64, Some(idx), row_bytes, &mut key_viols)?;
+                for v in key_viols.drain(..) {
+                    let det = ValidationDetail {
+                        rule_id: v.rule_id,
+                        instance_path: v.instance_path,
+                        schema_path: v.schema_path,
+                    };
+                    if !push_report_err(&mut out, err_cap, det, v.message) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (rule_id, ip, sp, message) in report_issues(&rep) {
+                let det = ValidationDetail {
+                    rule_id,
+                    instance_path: if ip.is_empty() {
+                        format!("/{idx}")
+                    } else {
+                        format!("/{idx}{ip}")
+                    },
+                    schema_path: sp.to_owned(),
+                };
+                if !push_report_err(&mut out, err_cap, det, message) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
 struct FailRow {
     file: String,
@@ -226,6 +1123,34 @@ fn cancelled_validation_report() -> ValidationReport {
     }
 }
 
+fn single_error_report(
+    rule_id: &'static str,
+    message: String,
+    loc: Option<SqLoc>,
+    tier: ExecTier,
+    truncated: bool,
+) -> ValidationReport {
+    let mut result = SqCheckResult::default();
+    result.push(SqFinding {
+        severity: SqSeverity::Error,
+        message,
+        loc,
+    });
+    ValidationReport {
+        valid: false,
+        result,
+        details: vec![ValidationDetail {
+            rule_id,
+            instance_path: String::new(),
+            schema_path: String::from("#"),
+        }],
+        max_tier_used: tier,
+        truncated,
+        cancelled: false,
+        stats: ValidationStats::default(),
+    }
+}
+
 fn source_error_report(
     fmt: F,
     e: &SourceError,
@@ -238,43 +1163,24 @@ fn source_error_report(
         return cancelled_validation_report();
     }
     let (rule_id, message, limit_truncated) = classify_source_error(fmt, e, eff_max_nodes);
-    let cap = if opts.fail_fast {
-        1
-    } else {
-        opts.max_errors.max(1)
-    };
-    let mut result = SqCheckResult::default();
-    let mut details = Vec::new();
-    result.push(SqFinding {
-        severity: SqSeverity::Error,
-        message,
-        loc: e
-            .offset
-            .and_then(|o| usize::try_from(o).ok())
-            .map(|offset| SqLoc {
-                offset,
-                length: 1,
-                line: None,
-                column: None,
-                format: Some(fmt.name().to_owned()),
-                file: None,
-            }),
-    });
-    details.push(ValidationDetail {
+    let loc = e
+        .offset
+        .and_then(|o| usize::try_from(o).ok())
+        .map(|offset| SqLoc {
+            offset,
+            length: 1,
+            line: None,
+            column: None,
+            format: Some(fmt.name().to_owned()),
+            file: None,
+        });
+    single_error_report(
         rule_id,
-        instance_path: String::new(),
-        schema_path: "#".into(),
-    });
-    let truncated = limit_truncated || (result.error_count >= cap && opts.fail_fast);
-    ValidationReport {
-        valid: false,
-        result,
-        details,
-        max_tier_used: ExecTier::Tier2TapeVec,
-        truncated,
-        cancelled: false,
-        stats: ValidationStats::default(),
-    }
+        message,
+        loc,
+        ExecTier::Tier2TapeVec,
+        limit_truncated || opts.fail_fast,
+    )
 }
 
 fn effective_limits(vo: &ValidateOptions, ro: &ReadOptions) -> (usize, Option<usize>) {
@@ -306,7 +1212,16 @@ pub(crate) fn validate_doc_bytes(
         opts
     };
     match fmt {
-        F::Json => validate_json_bytes_with_cancel(schema, bytes, vo_use, scratch, cancel),
+        F::Json => {
+            if schema.dialect == SchemaDialect::SqlDdl && is_json_array_root(bytes) {
+                validate_sql_json_array_rows(schema, bytes, vo_use, ro, scratch, cancel, None)
+                    .unwrap_or_else(|msg| {
+                        single_error_report("max-memory", msg, None, ExecTier::Tier1Stream, true)
+                    })
+            } else {
+                validate_json_bytes_with_cancel(schema, bytes, vo_use, scratch, cancel)
+            }
+        }
         #[cfg(feature = "fmt-xml")]
         F::Xml => validate_xml_bytes_with_cancel(schema, bytes, vo_use, scratch, cancel),
         _ => {
@@ -377,6 +1292,32 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
 
 fn load_schema_doc(path: &str, o: &CliOptions) -> Result<SchemaDoc, E> {
     load_schema_raw(path, o).map(|r| r.doc)
+}
+
+fn ddl_tracker_for_cli(
+    doc: &SchemaDoc,
+    eff: &CliOptions,
+    vo: &ValidateOptions,
+    ro: &ReadOptions,
+    quarantine: bool,
+) -> Option<DdlKeyTracker> {
+    if doc.dialect != SchemaDialect::SqlDdl {
+        return None;
+    }
+    let max_errors = if quarantine {
+        usize::MAX
+    } else if vo.fail_fast {
+        1
+    } else {
+        vo.max_errors.max(1)
+    };
+    DdlKeyTracker::new(
+        doc.ddl_key_constraints(),
+        eff.max_memory,
+        max_errors,
+        effective_limits(vo, ro).0,
+        eff.dups == CliDupsPolicy::First,
+    )
 }
 
 pub(crate) fn validate_schema_file(path: &str, o: &CliOptions) -> Result<(), E> {
@@ -528,7 +1469,7 @@ fn push_syntax(file: &str, message: String, out: &mut Vec<FailRow>) {
     });
 }
 
-fn report_issues(rep: &ValidationReport) -> Vec<(&str, &str, &str, String)> {
+fn report_issues(rep: &ValidationReport) -> Vec<(&'static str, &str, &str, String)> {
     if rep.valid {
         return Vec::new();
     }
@@ -567,19 +1508,20 @@ fn push_fails(file: &str, rec: Option<u64>, rep: &ValidationReport, out: &mut Ve
     }
 }
 
-fn quarantine_report(
+fn quarantine_report_with_extra(
     g: &mut QuarantineGuard,
     rec: u64,
     nm: &str,
     raw: &[u8],
     r: &ValidationReport,
+    extra: &[DdlKeyViolation],
 ) -> Result<(), E> {
-    if r.valid {
+    if r.valid && extra.is_empty() {
         g.record_good();
         return Ok(());
     }
     let issues = report_issues(r);
-    let probs: Vec<QuarantineProblem<'_>> = issues
+    let mut probs: Vec<QuarantineProblem<'_>> = issues
         .iter()
         .map(|(code, ptr, _, msg)| QuarantineProblem {
             pointer: ptr,
@@ -587,6 +1529,13 @@ fn quarantine_report(
             message: msg,
         })
         .collect();
+    for v in extra {
+        probs.push(QuarantineProblem {
+            pointer: &v.instance_path,
+            code: v.rule_id,
+            message: &v.message,
+        });
+    }
     g.record_bad(
         rec,
         &format!("{nm}:{rec}:1"),
@@ -595,6 +1544,19 @@ fn quarantine_report(
         422,
         &probs,
     )
+}
+
+fn push_key_viols(file: &str, rec: Option<u64>, viols: &[DdlKeyViolation], out: &mut Vec<FailRow>) {
+    for v in viols {
+        out.push(FailRow {
+            file: file.into(),
+            record: rec,
+            rule: v.rule_id.into(),
+            instance_path: v.instance_path.clone(),
+            schema_path: v.schema_path.clone(),
+            message: v.message.clone(),
+        });
+    }
 }
 
 pub(crate) fn run_check_schema(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
@@ -707,6 +1669,33 @@ fn run_check_schema_with_cancel(
                     && let Err(e) = validate_dups_bytes(&raw, fmt, &nm, &ro, eff.dups)
                 {
                     push_syntax(&nm, e.message, &mut fails);
+                } else if fmt == F::Json
+                    && doc.dialect == SchemaDialect::SqlDdl
+                    && is_json_array_root(&raw)
+                {
+                    let rep = validate_sql_json_array_rows(
+                        doc,
+                        &raw,
+                        &vo,
+                        &ro,
+                        &mut sc,
+                        Some(cancel),
+                        eff.max_memory,
+                    )
+                    .map_err(|m| E::rt_at(&nm, m))?;
+                    if rep.cancelled {
+                        return Err(cancel::cancelled_error());
+                    }
+                    for (rule, ip, sp, message) in report_issues(&rep) {
+                        fails.push(FailRow {
+                            file: nm.clone(),
+                            record: first_ptr_index(ip).map(|i| (i + 1) as u64),
+                            rule: rule.into(),
+                            instance_path: ip.into(),
+                            schema_path: sp.into(),
+                            message,
+                        });
+                    }
                 } else {
                     let r = validate_doc_bytes(doc, fmt, &raw, &vo, &ro, &mut sc, Some(cancel));
                     if r.cancelled {
@@ -716,6 +1705,8 @@ fn run_check_schema_with_cancel(
                 }
             }
             F::Ndjson => {
+                let mut tracker = ddl_tracker_for_cli(doc, &eff, &vo, &ro, qg.is_some());
+                let mut key_viols = Vec::new();
                 for_each_line(&mut *into_br(src), &nm, true, eff.max_memory, |ln, line| {
                     check_cancel()?;
                     if eff.dups == CliDupsPolicy::Refuse
@@ -744,10 +1735,18 @@ fn run_check_schema_with_cancel(
                     if r.cancelled {
                         return Err(cancel::cancelled_error());
                     }
+                    key_viols.clear();
+                    if r.valid
+                        && let Some(ref mut tr) = tracker
+                    {
+                        tr.check_json_row(ln as u64, None, line, &mut key_viols)
+                            .map_err(|m| E::rt_at(&nm, m))?;
+                    }
                     if let Some(ref mut g) = qg {
-                        quarantine_report(g, ln as u64, &nm, line, &r)?;
+                        quarantine_report_with_extra(g, ln as u64, &nm, line, &r, &key_viols)?;
                     } else {
                         push_fails(&nm, Some(ln as u64), &r, &mut fails);
+                        push_key_viols(&nm, Some(ln as u64), &key_viols, &mut fails);
                     }
                     Ok(None)
                 })?;
@@ -767,8 +1766,14 @@ fn run_check_schema_with_cancel(
                     cancel,
                 )? {
                     ScanColOutcome::Rows(names, bs) => {
+                        let mut tracker = ddl_tracker_for_cli(doc, &eff, &vo, &ro, q_on);
+                        let col_map = tracker
+                            .as_ref()
+                            .map(|tr| tr.col_map(&names))
+                            .unwrap_or_default();
                         if let Some(ref mut g) = qg {
                             let mut rec_no = 0u64;
+                            let mut key_viols = Vec::new();
                             for b in &bs {
                                 for r in 0..b.len() {
                                     check_cancel()?;
@@ -784,11 +1789,33 @@ fn run_check_schema_with_cancel(
                                     if rep.cancelled {
                                         return Err(cancel::cancelled_error());
                                     }
-                                    quarantine_report(g, rec_no, &nm, json.as_bytes(), &rep)?;
+                                    key_viols.clear();
+                                    if rep.valid
+                                        && let Some(ref mut tr) = tracker
+                                    {
+                                        tr.check_batch_row(
+                                            b,
+                                            batch_phys(b, r),
+                                            &col_map,
+                                            rec_no,
+                                            &mut key_viols,
+                                        )
+                                        .map_err(|m| E::rt_at(&nm, m))?;
+                                    }
+                                    quarantine_report_with_extra(
+                                        g,
+                                        rec_no,
+                                        &nm,
+                                        json.as_bytes(),
+                                        &rep,
+                                        &key_viols,
+                                    )?;
                                 }
                             }
                         } else {
                             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                            let mut row_offset = 0u64;
+                            let mut batch_key_viols = Vec::new();
                             for (bi, b) in bs.iter().enumerate() {
                                 check_cancel()?;
                                 let rep = validate_batch_named_with_cancel(
@@ -803,6 +1830,39 @@ fn run_check_schema_with_cancel(
                                     return Err(cancel::cancelled_error());
                                 }
                                 push_fails(&nm, Some((bi + 1) as u64), &rep, &mut fails);
+                                if let Some(ref mut tr) = tracker {
+                                    let bad_phys: Option<HashSet<usize>> =
+                                        (!rep.valid).then(|| {
+                                            rep.details
+                                                .iter()
+                                                .filter_map(|d| first_ptr_index(&d.instance_path))
+                                                .collect()
+                                        });
+                                    batch_key_viols.clear();
+                                    let was_cancelled = tr
+                                        .check_batch(
+                                            b,
+                                            &col_map,
+                                            bad_phys.as_ref(),
+                                            &mut row_offset,
+                                            &mut batch_key_viols,
+                                            Some(cancel),
+                                        )
+                                        .map_err(|m| E::rt_at(&nm, m))?;
+                                    if was_cancelled {
+                                        return Err(cancel::cancelled_error());
+                                    }
+                                    for (row_1based, v) in batch_key_viols.drain(..) {
+                                        fails.push(FailRow {
+                                            file: nm.clone(),
+                                            record: Some(row_1based),
+                                            rule: v.rule_id.into(),
+                                            instance_path: v.instance_path,
+                                            schema_path: v.schema_path,
+                                            message: v.message,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1270,10 +2330,8 @@ mod tests {
             &stury::ops::schema::EmptyResolver,
         )
         .unwrap();
-        let ro = ReadOptions {
-            max_nodes: Some(2),
-            ..Default::default()
-        };
+        let mut ro = ReadOptions::default();
+        ro.max_nodes = Some(2);
         let mut sc = ValidateScratch::new();
         let rep = validate_doc_bytes(
             &doc,
@@ -1298,10 +2356,8 @@ mod tests {
             &stury::ops::schema::EmptyResolver,
         )
         .unwrap();
-        let ro = ReadOptions {
-            max_nodes: Some(100_000),
-            ..Default::default()
-        };
+        let mut ro = ReadOptions::default();
+        ro.max_nodes = Some(100_000);
         let mut sc = ValidateScratch::new();
         let rep = validate_doc_bytes(
             &doc,
@@ -1344,10 +2400,8 @@ mod tests {
         assert_eq!(rep.details.first().map(|d| d.rule_id), Some("max-nodes"));
 
         // Tighter ro.max_nodes wins over looser opts.max_nodes.
-        let ro_tight = ReadOptions {
-            max_nodes: Some(2),
-            ..ReadOptions::default()
-        };
+        let mut ro_tight = ReadOptions::default();
+        ro_tight.max_nodes = Some(2);
         let mut vo_loose = ValidateOptions::default();
         vo_loose.max_nodes = Some(100);
         let rep_ro = validate_doc_bytes(
@@ -1364,10 +2418,8 @@ mod tests {
         assert_eq!(rep_ro.details.first().map(|d| d.rule_id), Some("max-nodes"));
 
         // Tighter ro.max_depth wins over looser opts.max_depth on JSON.
-        let ro_depth = ReadOptions {
-            max_depth: Some(2),
-            ..ReadOptions::default()
-        };
+        let mut ro_depth = ReadOptions::default();
+        ro_depth.max_depth = Some(2);
         let rep_depth = validate_doc_bytes(
             &doc,
             F::Json,
@@ -1634,15 +2686,14 @@ mod tests {
         let mut sc_facts = ValidateScratch::new();
         let mut vo_facts = ValidateOptions::default();
         vo_facts.max_depth = 2;
+        let mut ro_facts = ReadOptions::default();
+        ro_facts.preserve_facts = true;
         let rep_vdb_facts = validate_doc_bytes(
             &yaml_doc_schema,
             F::Yaml,
             b"a:\n  b:\n    c:\n      d: 1\n",
             &vo_facts,
-            &ReadOptions {
-                preserve_facts: true,
-                ..ReadOptions::default()
-            },
+            &ro_facts,
             &mut sc_facts,
             None,
         );
@@ -1951,6 +3002,515 @@ mod tests {
         let err_toml = run_check_schema_with_cancel(&o_toml, None, &tok_toml)
             .expect_err("TOML cancellation must return Err");
         assert_eq!(err_toml.exit_code, super::super::diag::EXIT_SIGINT);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_ddl_check_json_array_ndjson_csv_pk_unique_and_null_semantics() {
+        let dir = mk_tmp("sql-ddl-keys");
+        let schema = dir.join("items.sql");
+        let comp_schema = dir.join("composite.sql");
+        let real_schema = dir.join("real_pk.sql");
+        let out_file = dir.join("report.json");
+
+        std::fs::write(
+            &schema,
+            "CREATE TABLE items (\n\
+               id INTEGER PRIMARY KEY,\n\
+               qty INTEGER NOT NULL CHECK (qty >= 0 AND qty <= 100),\n\
+               max_qty INTEGER DEFAULT 100 CHECK (max_qty >= 0),\n\
+               name TEXT NOT NULL UNIQUE,\n\
+               code TEXT UNIQUE\n\
+             ) STRICT;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &comp_schema,
+            "CREATE TABLE memberships (\n\
+               a INTEGER NOT NULL,\n\
+               b INTEGER NOT NULL,\n\
+               u1 INTEGER,\n\
+               u2 TEXT,\n\
+               PRIMARY KEY (a, b),\n\
+               UNIQUE (u1, u2)\n\
+             ) STRICT;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &real_schema,
+            "CREATE TABLE nums (id REAL PRIMARY KEY) STRICT;\n",
+        )
+        .unwrap();
+
+        let schema_s = schema.to_str().unwrap();
+        let comp_s = comp_schema.to_str().unwrap();
+        let real_s = real_schema.to_str().unwrap();
+        let out_s = out_file.to_str().unwrap();
+
+        let run_case = |sp: &str, name: &str, bytes: &[u8]| -> (u8, String) {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            let o = parse_cli(&[
+                "check",
+                "--schema",
+                sp,
+                "--format",
+                "json",
+                "-o",
+                out_s,
+                f.to_str().unwrap(),
+            ]);
+            let ex = run_check_schema(&o, None).expect("check must not error");
+            let code = match ex {
+                RunExit::Code(c) => c,
+                RunExit::BrokenPipe => 255,
+            };
+            (code, std::fs::read_to_string(&out_file).unwrap())
+        };
+
+        // 1. Single-row JSON object (valid + default missing col + NULL PK rejected).
+        let (c, _) = run_case(
+            schema_s,
+            "single_ok.json",
+            br#"{"id":1,"qty":5,"name":"a","code":null}"#,
+        );
+        assert_eq!(c, EXIT_OK);
+        let (c, r) = run_case(
+            schema_s,
+            "single_null_pk.json",
+            br#"{"id":null,"qty":5,"name":"a","code":null}"#,
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(r.contains(r#""instance_path":"/id""#), "report: {r}");
+
+        // 2. Empty JSON array and valid multi-row JSON array (including NULL UNIQUE distinct).
+        let (c, _) = run_case(schema_s, "empty.json", b"[]");
+        assert_eq!(c, EXIT_OK);
+        let (c, _) = run_case(
+            schema_s,
+            "arr_ok.json",
+            br#"[
+              {"id":1,"qty":5,"name":"a","code":null},
+              {"id":2,"qty":10,"name":"b","code":null},
+              {"id":3,"qty":0,"name":"c"}
+            ]"#,
+        );
+        assert_eq!(c, EXIT_OK);
+
+        // 3. JSON array PK dup, UNIQUE dup, and escaped-string UNIQUE dup.
+        let (c, r) = run_case(
+            schema_s,
+            "arr_pk_dup.json",
+            br#"[{"id":1,"qty":5,"name":"a"},{"id":1,"qty":6,"name":"b"}]"#,
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"primary-key""#)
+                && r.contains(r#""instance_path":"/1/id""#)
+                && r.contains(r#""record":2"#),
+            "report: {r}"
+        );
+
+        let (c, r) = run_case(
+            schema_s,
+            "arr_uniq_dup.json",
+            br#"[{"id":1,"qty":5,"name":"a","code":"x"},{"id":2,"qty":6,"name":"\u0061","code":"y"}]"#,
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"unique""#)
+                && r.contains(r#""instance_path":"/1/name""#)
+                && r.contains(r#""record":2"#),
+            "report: {r}"
+        );
+
+        // 4. Numeric equality (1 == 1.0) in PRIMARY KEY.
+        let (c, r) = run_case(real_s, "real_dup.json", br#"[{"id":1},{"id":1.0}]"#);
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(r.contains(r#""rule":"primary-key""#), "report: {r}");
+
+        // 5. Composite PRIMARY KEY (a, b) and composite UNIQUE (u1, u2) with NULL semantics.
+        let (c, _) = run_case(
+            comp_s,
+            "comp_ok.json",
+            br#"[
+              {"a":1,"b":1,"u1":1,"u2":null},
+              {"a":1,"b":2,"u1":1,"u2":null},
+              {"a":2,"b":1,"u1":null,"u2":"z"},
+              {"a":2,"b":2,"u1":null,"u2":"z"}
+            ]"#,
+        );
+        assert_eq!(c, EXIT_OK);
+
+        let (c, r) = run_case(
+            comp_s,
+            "comp_pk_dup.json",
+            br#"[{"a":1,"b":2,"u1":1,"u2":"x"},{"a":1,"b":2,"u1":2,"u2":"y"}]"#,
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"primary-key""#)
+                && r.contains(r#""instance_path":"/1""#)
+                && r.contains("columns (a, b)"),
+            "report: {r}"
+        );
+
+        let (c, r) = run_case(
+            comp_s,
+            "comp_uniq_dup.json",
+            br#"[{"a":1,"b":1,"u1":7,"u2":"k"},{"a":1,"b":2,"u1":7,"u2":"k"}]"#,
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"unique""#) && r.contains("columns (u1, u2)"),
+            "report: {r}"
+        );
+
+        // 6. CSV PK ok, PK dup, UNIQUE dup, and NULL UNIQUE distinct.
+        let (c, _) = run_case(
+            schema_s,
+            "ok.csv",
+            b"id,qty,max_qty,name,code\n1,5,10,a,\n2,6,10,b,\n",
+        );
+        assert_eq!(c, EXIT_OK);
+
+        let (c, r) = run_case(
+            schema_s,
+            "pk_dup.csv",
+            b"id,qty,max_qty,name,code\n1,5,10,a,c1\n1,6,10,b,c2\n",
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"primary-key""#)
+                && r.contains(r#""instance_path":"/id""#)
+                && r.contains(r#""record":2"#),
+            "report: {r}"
+        );
+
+        let (c, r) = run_case(
+            schema_s,
+            "uniq_dup.csv",
+            b"id,qty,max_qty,name,code\n1,5,10,same,c1\n2,6,10,same,c2\n",
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"unique""#)
+                && r.contains(r#""instance_path":"/name""#)
+                && r.contains(r#""record":2"#),
+            "report: {r}"
+        );
+
+        // 7. NDJSON ok (with NULL UNIQUE), PK dup, UNIQUE dup.
+        let (c, _) = run_case(
+            schema_s,
+            "ok.ndjson",
+            b"{\"id\":1,\"qty\":1,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":2,\"name\":\"b\",\"code\":null}\n",
+        );
+        assert_eq!(c, EXIT_OK);
+
+        let (c, r) = run_case(
+            schema_s,
+            "dup.ndjson",
+            b"{\"id\":1,\"qty\":1,\"name\":\"a\",\"code\":\"x\"}\n{\"id\":2,\"qty\":2,\"name\":\"b\",\"code\":\"x\"}\n",
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            r.contains(r#""rule":"unique""#)
+                && r.contains(r#""instance_path":"/code""#)
+                && r.contains(r#""record":2"#),
+            "report: {r}"
+        );
+
+        // 8. Bounded memory cap on key tracker returns a clean runtime error.
+        let big_rows: String = (0..20)
+            .map(|i| format!(r#"{{"id":{i},"qty":1,"name":"n{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mem_file = dir.join("mem.ndjson");
+        std::fs::write(&mem_file, big_rows).unwrap();
+        let o_mem = parse_cli(&[
+            "check",
+            "--schema",
+            schema_s,
+            "--max-memory",
+            "512",
+            mem_file.to_str().unwrap(),
+        ]);
+        let mem_err = run_check_schema(&o_mem, None).expect_err("expected key tracker memory cap");
+        assert!(
+            mem_err.message.contains("key tracker exceeds memory limit"),
+            "unexpected err: {}",
+            mem_err.message
+        );
+
+        // 9. validate_doc_bytes directly handles JSON arrays + limits with non-exhaustive ReadOptions.
+        let doc = load_schema_doc(schema_s, &parse_cli(&["check"])).unwrap();
+        let mut sc = ValidateScratch::new();
+        let ro = {
+            #[allow(clippy::field_reassign_with_default)]
+            {
+                let mut ro = ReadOptions::default();
+                ro.max_nodes = Some(4);
+                ro
+            }
+        };
+        let rep_nodes = validate_doc_bytes(
+            &doc,
+            F::Json,
+            br#"[{"id":1,"qty":1,"name":"a"}]"#,
+            &ValidateOptions::default(),
+            &ro,
+            &mut sc,
+            None,
+        );
+        assert!(
+            !rep_nodes.valid
+                && rep_nodes.truncated
+                && rep_nodes.details.first().map(|d| d.rule_id) == Some("max-nodes"),
+            "expected max-nodes on SQL DDL JSON array: {rep_nodes:?}"
+        );
+
+        let ro_ok = ReadOptions::default();
+        let rep_dup = validate_doc_bytes(
+            &doc,
+            F::Json,
+            br#"[{"id":1,"qty":1,"name":"a"},{"id":1,"qty":2,"name":"b"}]"#,
+            &ValidateOptions::default(),
+            &ro_ok,
+            &mut sc,
+            None,
+        );
+        assert!(
+            !rep_dup.valid
+                && rep_dup.details.first().map(|d| d.rule_id) == Some("primary-key")
+                && rep_dup.details.first().map(|d| d.instance_path.as_str()) == Some("/1/id"),
+            "expected primary-key failure from validate_doc_bytes: {rep_dup:?}"
+        );
+
+        // Composite UNIQUE (u1, u2) is also enforced directly via validate_doc_bytes.
+        let comp_doc = load_schema_doc(comp_s, &parse_cli(&["check"])).unwrap();
+        let rep_comp_uq = validate_doc_bytes(
+            &comp_doc,
+            F::Json,
+            br#"[{"a":1,"b":1,"u1":7,"u2":"k"},{"a":1,"b":2,"u1":7,"u2":"k"}]"#,
+            &ValidateOptions::default(),
+            &ro_ok,
+            &mut sc,
+            None,
+        );
+        assert!(
+            !rep_comp_uq.valid
+                && rep_comp_uq.details.first().map(|d| d.rule_id) == Some("unique")
+                && rep_comp_uq
+                    .details
+                    .first()
+                    .map(|d| d.instance_path.as_str())
+                    == Some("/1"),
+            "expected composite UNIQUE failure from validate_doc_bytes: {rep_comp_uq:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_ddl_quarantine_transactional_bignum_variant_and_dups_regressions() {
+        let dir = mk_tmp("sql-ddl-regressions");
+        let schema = dir.join("users.sql");
+        let nums_schema = dir.join("nums.sql");
+        let out_file = dir.join("report.json");
+        std::fs::write(
+            &schema,
+            "CREATE TABLE users (\n\
+               id INTEGER PRIMARY KEY,\n\
+               qty INTEGER NOT NULL CHECK (qty >= 0),\n\
+               email TEXT NOT NULL UNIQUE\n\
+             ) STRICT;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &nums_schema,
+            "CREATE TABLE nums (id REAL PRIMARY KEY) STRICT;\n",
+        )
+        .unwrap();
+        let (schema_s, nums_s, out_s) = (
+            schema.to_str().unwrap(),
+            nums_schema.to_str().unwrap(),
+            out_file.to_str().unwrap(),
+        );
+        let run_q = |name: &str, bytes: &[u8]| -> usize {
+            let (f, q) = (dir.join(name), dir.join(format!("q_{name}.ndjson")));
+            std::fs::write(&f, bytes).unwrap();
+            let o = parse_cli(&[
+                "check",
+                "--schema",
+                schema_s,
+                "--quarantine",
+                q.to_str().unwrap(),
+                f.to_str().unwrap(),
+            ]);
+            run_check_schema(&o, None).unwrap();
+            std::fs::read_to_string(&q)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count()
+        };
+        let run_rep = |name: &str, bytes: &[u8]| -> (u8, String) {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            let o = parse_cli(&[
+                "check",
+                "--schema",
+                schema_s,
+                "--format",
+                "json",
+                "-o",
+                out_s,
+                f.to_str().unwrap(),
+            ]);
+            let code = match run_check_schema(&o, None).unwrap() {
+                RunExit::Code(c) => c,
+                RunExit::BrokenPipe => 255,
+            };
+            (code, std::fs::read_to_string(&out_file).unwrap())
+        };
+
+        // 1. Quarantine with >64 duplicate rows: row #65..#75 MUST still be quarantined.
+        let nd_75 = (0..75)
+            .map(|i| format!(r#"{{"id":1,"qty":1,"email":"u{i}@x"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_eq!(run_q("dup75.ndjson", nd_75.as_bytes()), 74);
+        let csv_75 = format!(
+            "id,qty,email\n{}\n",
+            (0..75)
+                .map(|i| format!("1,1,u{i}@x"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(run_q("dup75.csv", csv_75.as_bytes()), 74);
+
+        // 2. Invalid row (fails CHECK) does NOT poison `seen` for a later valid row with same PK.
+        let (c, rep_p) = run_rep(
+            "poison_check.json",
+            br#"[{"id":1,"qty":-5,"email":"a@x"},{"id":1,"qty":5,"email":"b@x"}]"#,
+        );
+        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
+        assert!(
+            !rep_p.contains("primary-key") && rep_p.contains(r#""error_count":1"#),
+            "{rep_p}"
+        );
+        assert_eq!(
+            run_q("poison_check.ndjson", b"{\"id\":1,\"qty\":-5,\"email\":\"a@x\"}\n{\"id\":1,\"qty\":5,\"email\":\"b@x\"}\n"),
+            1
+        );
+        let (_, rep_csv) = run_rep("poison_check.csv", b"id,qty,email\n1,-5,a@x\n1,5,b@x\n");
+        assert!(!rep_csv.contains("primary-key"), "{rep_csv}");
+
+        // 3. Multi-constraint transactionality: failing UNIQUE on row 2 must NOT poison PK for row 3.
+        let (_, rep_tx) = run_rep(
+            "tx.json",
+            br#"[{"id":1,"qty":1,"email":"a@x"},{"id":2,"qty":1,"email":"a@x"},{"id":2,"qty":1,"email":"b@x"}]"#,
+        );
+        assert!(
+            rep_tx.contains(r#""rule":"unique""#)
+                && !rep_tx.contains("primary-key")
+                && rep_tx.contains(r#""error_count":1"#),
+            "{rep_tx}"
+        );
+
+        // 4. Huge numbers (`1e309` vs `2e309`, `10^39` vs `10^39+1`, `1e-400` vs `0`) & `--dups first`.
+        let run_nums = |name: &str, args: &[&str], bytes: &[u8]| -> u8 {
+            let f = dir.join(name);
+            std::fs::write(&f, bytes).unwrap();
+            let mut argv = vec!["check", "--schema", nums_s];
+            argv.extend_from_slice(args);
+            argv.push(f.to_str().unwrap());
+            match run_check_schema(&parse_cli(&argv), None).unwrap() {
+                RunExit::Code(c) => c,
+                RunExit::BrokenPipe => 255,
+            }
+        };
+        assert_eq!(
+            run_nums("inf_dist.json", &[], br#"[{"id":1e309},{"id":2e309}]"#),
+            EXIT_OK
+        );
+        assert_eq!(
+            run_nums("inf_eq.json", &[], br#"[{"id":1e309},{"id":10e308}]"#),
+            EXIT_FALSE_OR_DIRTY
+        );
+        assert_eq!(
+            run_nums(
+                "pow39_dist.json",
+                &[],
+                br#"[{"id":1000000000000000000000000000000000000000},{"id":1000000000000000000000000000000000000001}]"#
+            ),
+            EXIT_OK
+        );
+        assert_eq!(
+            run_nums("tiny_zero.json", &[], br#"[{"id":1e-400},{"id":0}]"#),
+            EXIT_OK
+        );
+        assert_eq!(
+            run_nums(
+                "dups_first_ok.json",
+                &["--dups", "first"],
+                br#"[{"id":1,"id":2},{"id":2}]"#
+            ),
+            EXIT_OK
+        );
+        assert_eq!(
+            run_nums(
+                "dups_first_dup.json",
+                &["--dups", "first"],
+                br#"[{"id":1,"id":2},{"id":1}]"#
+            ),
+            EXIT_FALSE_OR_DIRTY
+        );
+        assert_eq!(
+            run_nums(
+                "dups_last_dup.json",
+                &["--dups", "last"],
+                br#"[{"id":1,"id":2},{"id":2}]"#
+            ),
+            EXIT_FALSE_OR_DIRTY
+        );
+
+        // 5. KeyAtom::from_scalar Variant decoding & negative-scale Decimal128 overflow -> BigNum.
+        use stury::model::columnar::{VARIANT_EMPTY_METADATA, variant_enc};
+        let mk_var = |f: fn(&mut Vec<u8>)| {
+            let mut v = Vec::new();
+            f(&mut v);
+            SV::variant(&VARIANT_EMPTY_METADATA, &v)
+        };
+        assert_eq!(KeyAtom::from_scalar(mk_var(variant_enc::encode_null)), None);
+        assert_eq!(
+            KeyAtom::from_scalar(mk_var(|b| variant_enc::encode_i64(b, 42))),
+            KeyAtom::from_scalar(SV::Int64(42))
+        );
+        assert_eq!(
+            KeyAtom::from_scalar(mk_var(|b| variant_enc::encode_decimal(b, 4200, 10, 2))),
+            KeyAtom::from_scalar(SV::Int64(42))
+        );
+        let dec_ovf = KeyAtom::from_scalar(SV::Decimal128 {
+            value: i128::MAX,
+            precision: 38,
+            scale: -5,
+        });
+        assert!(
+            matches!(dec_ovf, Some(KeyAtom::BigNum(_))),
+            "got {dec_ovf:?}"
+        );
+        assert_ne!(
+            dec_ovf,
+            KeyAtom::from_scalar(SV::Decimal128 {
+                value: i128::MAX - 1,
+                precision: 38,
+                scale: -5
+            })
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

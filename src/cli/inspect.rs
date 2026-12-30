@@ -153,8 +153,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
             let orc = OrcSource::new(ra, None, Vec::new(), None).map_err(|e| E::rt_at(&name, e))?;
             let meta = orc.file_meta();
             let ver = meta
-                .postscript
-                .version
+                .version()
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
@@ -169,11 +168,7 @@ fn inspect_one(fp: Option<&str>, o: &CliOptions) -> Result<ScalarValue, E> {
                 .file_schema()
                 .iter()
                 .map(|c| {
-                    let has_null = meta
-                        .footer
-                        .statistics
-                        .get(c.type_id)
-                        .and_then(|s| s.has_null);
+                    let has_null = meta.column_has_null(c.type_id);
                     col_meta_scalar(&c.name, &c.logical_type, has_null)
                 })
                 .collect();

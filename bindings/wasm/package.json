@@ -4,6 +4,10 @@
   "description": "Zero-WASI WebAssembly multi-format data engine, lossless CST editor, and query library (stury)",
   "license": "MIT",
   "type": "module",
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/filip-41/stury.git",

@@ -45,6 +45,7 @@
 
 mod common;
 #[cfg(feature = "cst")]
+#[doc(hidden)]
 pub mod cst;
 pub mod cursor;
 mod gaps;
@@ -59,17 +60,21 @@ mod skip;
 #[cfg(feature = "__columnar")]
 mod source;
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub mod stream;
 mod tier;
 pub(crate) mod validate_ext;
+#[doc(hidden)]
 pub mod write;
 
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
 pub use crate::model::columnar::{ColSpec, Duplicates, ProjectionPlan};
 pub use common::ParseOptions;
+#[doc(hidden)]
+pub use cursor::FlatObject;
 pub use cursor::{
-    FlatObject, JsonCursor, JsonEncoder, JsonKind, SturyDecode, SturyEncode, from_json_slice,
+    JsonCursor, JsonEncoder, JsonKind, SturyDecode, SturyEncode, from_json_slice,
     from_json_slice_with_options, to_json_vec,
 };
 #[allow(unused_imports)]

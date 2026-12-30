@@ -2083,7 +2083,7 @@ impl StyReader {
         }
         let ordered = grp.windows(2).all(|w| (w[0].0, w[0].1) <= (w[1].0, w[1].1));
         if !ordered {
-            grp.sort_unstable_by_key(|&(s, r, p)| (s, r, p));
+            crate::model::sort_by_cold(&mut grp, &mut |a, b| a.cmp(b));
         }
         let mut parts: Vec<Vec<ColumnVector<'static>>> =
             (0..proj.len()).map(|_| Vec::new()).collect();
@@ -3127,7 +3127,7 @@ fn drain_sty_source(
         return Err(StyError::Cancelled);
     }
     let mut batches = collected.into_inner();
-    batches.sort_unstable_by_key(|b| b.batch_seq);
+    crate::model::sort_by_cold(&mut batches, &mut |a, b| a.batch_seq.cmp(&b.batch_seq));
     Ok(batches)
 }
 

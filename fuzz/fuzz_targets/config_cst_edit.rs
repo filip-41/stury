@@ -542,13 +542,11 @@ fuzz_target!(|data: &[u8]| {
     let payload = &data[2..];
 
     let dups = duplicates_for_byte(b0 >> 3);
-    let write_opts = WriteOptions {
-        indent: (b0 >> 5) & 3,
-        compact: (b0 & 0x80) != 0,
-        sort_keys: (b1 & 64) != 0,
-        ascii: (b1 & 128) != 0,
-        ..WriteOptions::default()
-    };
+    let mut write_opts = WriteOptions::default();
+    write_opts.indent = (b0 >> 5) & 3;
+    write_opts.compact = (b0 & 0x80) != 0;
+    write_opts.sort_keys = (b1 & 64) != 0;
+    write_opts.ascii = (b1 & 128) != 0;
 
     // Exercise raw UTF-8 (or lossy UTF-8 fallback so every fuzz input reaches the parser & CST).
     let utf8_bytes = if core::str::from_utf8(payload).is_ok() {

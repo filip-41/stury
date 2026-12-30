@@ -27,6 +27,15 @@ pub(crate) struct CsvQuoteFreeMasks {
     pub nl: u64,
 }
 
+#[cfg_attr(
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn scan_block_quote_free_64_portable(blk: &[u8; 64], delim: u8) -> CsvQuoteFreeMasks {
     let mut m = CsvQuoteFreeMasks::default();
@@ -45,6 +54,15 @@ fn scan_block_quote_free_64_portable(blk: &[u8; 64], delim: u8) -> CsvQuoteFreeM
     m
 }
 
+#[cfg_attr(
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ),
+    allow(dead_code)
+)]
 #[inline(always)]
 fn scan_block_64_portable(blk: &[u8; 64], delim: u8, quote: u8) -> CsvBlockMasks {
     let mut m = CsvBlockMasks::default();
@@ -66,6 +84,15 @@ fn scan_block_64_portable(blk: &[u8; 64], delim: u8, quote: u8) -> CsvBlockMasks
     m
 }
 
+#[cfg_attr(
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ),
+    allow(dead_code)
+)]
 #[inline]
 fn count_quotes_portable(src: &[u8], quote: u8) -> u64 {
     let splat = u64::from_ne_bytes([quote; 8]);
@@ -566,31 +593,50 @@ unsafe fn scan_block_64_dispatched(
     quote: u8,
     tier: IsaTier,
 ) -> CsvBlockMasks {
-    #[cfg(target_arch = "aarch64")]
-    if tier == IsaTier::Arm64Neon {
-        // SAFETY: Caller clamped `tier` to supported and guarantees 64 readable bytes at `ptr`.
-        return unsafe { neon::scan_block_64(ptr, delim, quote) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    match tier {
-        IsaTier::X86V3 | IsaTier::X86V4 => {
-            // SAFETY: Caller clamped `tier` to supported AVX2+ and guarantees 64 readable bytes.
-            return unsafe { x86::scan_block_64_avx2(ptr, delim, quote) };
-        }
-        IsaTier::X86V2 => {
-            // SAFETY: Caller clamped `tier` to supported SSE4.2 and guarantees 64 readable bytes.
-            return unsafe { x86::scan_block_64_sse(ptr, delim, quote) };
-        }
-        _ => {}
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if tier == IsaTier::WasmSimd128 {
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ))]
+    {
+        let _ = tier;
         // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
         return unsafe { wasm::scan_block_64(ptr, delim, quote) };
     }
-    let _ = tier;
-    // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
-    scan_block_64_portable(unsafe { &*ptr.cast::<[u8; 64]>() }, delim, quote)
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        if tier == IsaTier::Arm64Neon {
+            // SAFETY: Caller clamped `tier` to supported and guarantees 64 readable bytes at `ptr`.
+            return unsafe { neon::scan_block_64(ptr, delim, quote) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        match tier {
+            IsaTier::X86V3 | IsaTier::X86V4 => {
+                // SAFETY: Caller clamped `tier` to supported AVX2+ and guarantees 64 readable bytes.
+                return unsafe { x86::scan_block_64_avx2(ptr, delim, quote) };
+            }
+            IsaTier::X86V2 => {
+                // SAFETY: Caller clamped `tier` to supported SSE4.2 and guarantees 64 readable bytes.
+                return unsafe { x86::scan_block_64_sse(ptr, delim, quote) };
+            }
+            _ => {}
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if tier == IsaTier::WasmSimd128 {
+            // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
+            return unsafe { wasm::scan_block_64(ptr, delim, quote) };
+        }
+        let _ = tier;
+        // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
+        scan_block_64_portable(unsafe { &*ptr.cast::<[u8; 64]>() }, delim, quote)
+    }
 }
 
 /// Classifies up to 64 bytes of `src` starting at `offset` into CSV structural bitmasks using
@@ -634,31 +680,50 @@ unsafe fn scan_block_quote_free_64_dispatched(
     delim: u8,
     tier: IsaTier,
 ) -> CsvQuoteFreeMasks {
-    #[cfg(target_arch = "aarch64")]
-    if tier == IsaTier::Arm64Neon {
-        // SAFETY: Caller clamped `tier` to supported and guarantees 64 readable bytes at `ptr`.
-        return unsafe { neon::scan_block_quote_free_64(ptr, delim) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    match tier {
-        IsaTier::X86V3 | IsaTier::X86V4 => {
-            // SAFETY: Caller clamped `tier` to supported AVX2+ and guarantees 64 readable bytes.
-            return unsafe { x86::scan_block_quote_free_64_avx2(ptr, delim) };
-        }
-        IsaTier::X86V2 => {
-            // SAFETY: Caller clamped `tier` to supported SSE4.2 and guarantees 64 readable bytes.
-            return unsafe { x86::scan_block_quote_free_64_sse(ptr, delim) };
-        }
-        _ => {}
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if tier == IsaTier::WasmSimd128 {
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ))]
+    {
+        let _ = tier;
         // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
         return unsafe { wasm::scan_block_quote_free_64(ptr, delim) };
     }
-    let _ = tier;
-    // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
-    scan_block_quote_free_64_portable(unsafe { &*ptr.cast::<[u8; 64]>() }, delim)
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        if tier == IsaTier::Arm64Neon {
+            // SAFETY: Caller clamped `tier` to supported and guarantees 64 readable bytes at `ptr`.
+            return unsafe { neon::scan_block_quote_free_64(ptr, delim) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        match tier {
+            IsaTier::X86V3 | IsaTier::X86V4 => {
+                // SAFETY: Caller clamped `tier` to supported AVX2+ and guarantees 64 readable bytes.
+                return unsafe { x86::scan_block_quote_free_64_avx2(ptr, delim) };
+            }
+            IsaTier::X86V2 => {
+                // SAFETY: Caller clamped `tier` to supported SSE4.2 and guarantees 64 readable bytes.
+                return unsafe { x86::scan_block_quote_free_64_sse(ptr, delim) };
+            }
+            _ => {}
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if tier == IsaTier::WasmSimd128 {
+            // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
+            return unsafe { wasm::scan_block_quote_free_64(ptr, delim) };
+        }
+        let _ = tier;
+        // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
+        scan_block_quote_free_64_portable(unsafe { &*ptr.cast::<[u8; 64]>() }, delim)
+    }
 }
 
 /// Classifies up to 64 quote-free bytes of `src` starting at `offset` into delimiter and newline
@@ -711,30 +776,48 @@ pub(crate) fn scan_csv_block_with_tier(
 #[inline]
 #[must_use]
 pub(crate) fn scan_csv_quote_parity_clamped(src: &[u8], quote: u8, tier: ClampedTier) -> u64 {
-    let tier = tier.get();
-    #[cfg(target_arch = "aarch64")]
-    if tier == IsaTier::Arm64Neon {
-        // SAFETY: `tier` was clamped to supported NEON.
-        return unsafe { neon::count_quotes(src, quote) };
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    ))]
+    {
+        let _ = tier;
+        wasm::count_quotes(src, quote)
     }
-    #[cfg(target_arch = "x86_64")]
-    match tier {
-        IsaTier::X86V3 | IsaTier::X86V4 => {
-            // SAFETY: `tier` was clamped to supported AVX2+.
-            return unsafe { x86::count_quotes_avx2(src, quote) };
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(test),
+        not(miri)
+    )))]
+    {
+        let tier = tier.get();
+        #[cfg(target_arch = "aarch64")]
+        if tier == IsaTier::Arm64Neon {
+            // SAFETY: `tier` was clamped to supported NEON.
+            return unsafe { neon::count_quotes(src, quote) };
         }
-        IsaTier::X86V2 => {
-            // SAFETY: `tier` was clamped to supported SSE4.2.
-            return unsafe { x86::count_quotes_sse(src, quote) };
+        #[cfg(target_arch = "x86_64")]
+        match tier {
+            IsaTier::X86V3 | IsaTier::X86V4 => {
+                // SAFETY: `tier` was clamped to supported AVX2+.
+                return unsafe { x86::count_quotes_avx2(src, quote) };
+            }
+            IsaTier::X86V2 => {
+                // SAFETY: `tier` was clamped to supported SSE4.2.
+                return unsafe { x86::count_quotes_sse(src, quote) };
+            }
+            _ => {}
         }
-        _ => {}
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if tier == IsaTier::WasmSimd128 {
+            return wasm::count_quotes(src, quote);
+        }
+        let _ = tier;
+        count_quotes_portable(src, quote)
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if tier == IsaTier::WasmSimd128 {
-        return wasm::count_quotes(src, quote);
-    }
-    let _ = tier;
-    count_quotes_portable(src, quote)
 }
 
 /// Counts total occurrences of `quote` in `src` using a tight SIMD accumulation loop on `tier`.

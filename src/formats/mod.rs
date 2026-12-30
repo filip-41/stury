@@ -83,5 +83,7 @@ pub mod xml;
 pub mod yaml;
 
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub use dispatch::make_batch_writer;
+#[doc(hidden)]
 pub use dispatch::make_tree_writer;

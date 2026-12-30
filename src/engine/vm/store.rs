@@ -782,7 +782,9 @@ impl<'src> VmStore<'src> {
         match parse_fn(self.chunk_src, rec_lo, rec_hi, &mut sink) {
             Ok(root_close) => {
                 if self.line_counts.len() > 1 {
-                    self.line_counts.sort_unstable_by_key(|c| c.node);
+                    crate::model::sort_by_cold(&mut self.line_counts, &mut |a, b| {
+                        a.node.cmp(&b.node)
+                    });
                 }
                 self.line_src = &self.chunk_src[rec_lo..rec_hi];
                 self.line_root_close = root_close;

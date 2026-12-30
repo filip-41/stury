@@ -5,11 +5,13 @@
 
 /// Lossless XML 1.0 + Namespaces CST parser, tape/facts projector, namespace fixup pass, and
 /// edit driver.
+#[doc(hidden)]
 pub mod cst;
 #[cfg(feature = "fmt-sheet")]
 pub(crate) mod scan;
 mod tape;
 /// Streaming XML 1.0 + Namespaces document and columnar batch writers.
+#[doc(hidden)]
 pub mod write;
 
 use crate::model::diag::EditError;

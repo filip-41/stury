@@ -99,6 +99,7 @@ pub struct WriteReport {
 
 /// Policy governing non-native semantic facts encountered when serializing a [`TreeTape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum FactsPolicy {
     /// Drop facts the target format cannot represent and report them in [`WriteReport::dropped_facts`].
     #[default]
@@ -110,6 +111,7 @@ pub enum FactsPolicy {
 /// Encoding used when rendering binary byte payloads (`NodeKind::Bytes` / `ScalarValue::Binary`)
 /// into text formats such as JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum BinaryFormat {
     /// Standard RFC 4648 Base64 encoding (default).
     #[default]
@@ -120,6 +122,7 @@ pub enum BinaryFormat {
 
 /// Format-agnostic serialization options shared across tree and columnar streaming writers.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WriteOptions {
     /// Spaces per indentation level for pretty-printed formats (`0..=7`; `0` = newlines without
     /// indentation; default `2`). Ignored when `compact` is `true` or `tab` is `true`.
@@ -624,6 +627,7 @@ pub(crate) fn write_decimal128_bytes<S: AsciiSink>(value: i128, scale: i8, out: 
 }
 
 /// Formats a scaled `i128` decimal value without floating-point precision loss.
+#[doc(hidden)]
 pub fn format_decimal128(value: i128, scale: i8, out: &mut String) {
     write_decimal128_bytes(value, scale, out);
 }
@@ -846,6 +850,7 @@ fn write_escaped_non_ascii_tail<S: AsciiSink>(tail: &[u8], quote: u8, ascii: boo
 }
 
 /// Writes UTF-8 bytes `s` as a double-quoted RFC 8259 JSON string into `out`.
+#[doc(hidden)]
 #[inline]
 pub fn write_json_escaped_str(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
     write_quoted_escaped_str_sink(s, b'"', ascii, out);
@@ -1483,7 +1488,7 @@ pub(crate) fn collect_kv_entries<V>(
         Ok(())
     })?;
     if sort_keys {
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        crate::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
     }
     Ok(entries)
 }
@@ -2337,6 +2342,7 @@ fn push_act_list<'a>(stack: &mut Vec<TapeAct<'a>>, items: Vec<TapeAct<'a>>, dept
 /// to `out` honoring `opts` (indentation, key sorting, color, ASCII, raw/join/NUL framing)
 /// without cloning into an intermediate `ScalarValue`.
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[doc(hidden)]
 pub fn write_tape_json_at(
     tape: &TreeTape<'_>,
     root_idx: usize,
@@ -3272,6 +3278,7 @@ pub(crate) fn write_scalar_json(
 
 /// Formats a [`ScalarValue`] as compact RFC 8259 JSON into `out`.
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub fn format_scalar_json(val: &ScalarValue, out: &mut String) {
     let mut bytes = Vec::new();
     let mut sink = JsonSink::compact_to(&mut bytes, false);
@@ -3382,6 +3389,7 @@ impl FormatWriter for Box<dyn FormatWriter> {
 
 /// Opaque worker-encoded payload committed in order by [`FormatBatchWriter::commit_chunk`].
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub struct EncodedChunk {
     /// Logical rows encoded in this chunk.
     pub rows: usize,
@@ -3391,6 +3399,7 @@ pub struct EncodedChunk {
 
 /// Worker-local builder accumulating borrowed [`VectorBatch`]es into [`EncodedChunk`]s in parallel.
 #[cfg(feature = "__columnar")]
+#[doc(hidden)]
 pub trait BatchChunkBuilder: Send {
     /// Appends active rows of `batch`, pushing any completed chunks into `done`.
     fn push_batch(
@@ -3427,11 +3436,13 @@ pub trait FormatBatchWriter: Send {
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError>;
 
     /// Creates a worker-local [`BatchChunkBuilder`] for parallel chunk encoding + ordered commits.
+    #[doc(hidden)]
     fn new_chunk_builder(&self) -> Option<Box<dyn BatchChunkBuilder>> {
         None
     }
 
     /// Commits a worker-encoded [`EncodedChunk`] sequentially to `out` in deterministic order.
+    #[doc(hidden)]
     fn commit_chunk(&mut self, _: EncodedChunk, _: &mut dyn ByteWrite) -> Result<(), WriteError> {
         Err(WriteError::BadOption(
             "writer does not support parallel chunk commits",
@@ -3522,8 +3533,10 @@ impl BatchColLayout {
             rebuilt = true;
         }
         if rebuilt && sort_keys {
-            self.order
-                .sort_by(|&a, &b| self.names[a].as_bytes().cmp(self.names[b].as_bytes()));
+            let names = &self.names;
+            crate::model::sort_by_cold(&mut self.order, &mut |&a, &b| {
+                names[a].as_bytes().cmp(names[b].as_bytes())
+            });
         }
         Ok(rebuilt)
     }

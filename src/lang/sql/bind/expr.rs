@@ -879,10 +879,10 @@ fn normalize_expr_for_key(expr: &mut SqlExpr) {
     });
 }
 
-pub(super) fn canonical_expr_key(expr: &SqlExpr) -> String {
+pub(super) fn canonical_expr(expr: &SqlExpr) -> SqlExpr {
     let mut norm = expr.clone();
     normalize_expr_for_key(&mut norm);
-    format!("{norm:?}")
+    norm
 }
 
 pub(super) fn infer_expr_name(expr: &SqlExpr) -> String {
@@ -907,5 +907,87 @@ pub(super) fn format_scalar_label(v: &ScalarValue) -> String {
         ScalarValue::Float64(x) => format!("{x}"),
         ScalarValue::Bool(b) => String::from(if *b { "true" } else { "false" }),
         _ => String::from("val"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::sql::{SqlCatalog, TableSchema, compile_sql};
+
+    fn make_table_select(table: &str) -> Box<Stmt> {
+        Box::new(Stmt::Select(Box::new(SelectStmt {
+            items: vec![SelectItem::Expr(
+                SqlExpr {
+                    kind: ExprKind::Lit(ScalarValue::Int64(1)),
+                    offset: 0,
+                },
+                None,
+            )],
+            from: Some(TableRef::Factor {
+                kind: TableFactor::Table(String::from(table), Vec::new(), false),
+                alias: None,
+                col_aliases: Vec::new(),
+                offset: 0,
+            }),
+            ..SelectStmt::default()
+        })))
+    }
+
+    #[test]
+    fn distinct_exists_and_in_subqueries_do_not_collide() {
+        // Even with identical offsets (e.g. offset == 0), distinct EXISTS / IN subqueries
+        // must remain unequal after canonical_expr normalization.
+        let ex1 = SqlExpr {
+            kind: ExprKind::Exists(false, make_table_select("t1")),
+            offset: 0,
+        };
+        let ex2 = SqlExpr {
+            kind: ExprKind::Exists(false, make_table_select("t2")),
+            offset: 0,
+        };
+        assert_ne!(canonical_expr(&ex1), canonical_expr(&ex2));
+        assert_eq!(canonical_expr(&ex1), canonical_expr(&ex1));
+
+        let x = SqlExpr {
+            kind: ExprKind::Ident(String::from("x"), false),
+            offset: 0,
+        };
+        let in1 = SqlExpr {
+            kind: ExprKind::InSubquery(Box::new(x.clone()), make_table_select("t1"), false),
+            offset: 0,
+        };
+        let in2 = SqlExpr {
+            kind: ExprKind::InSubquery(Box::new(x), make_table_select("t2"), false),
+            offset: 0,
+        };
+        assert_ne!(canonical_expr(&in1), canonical_expr(&in2));
+        assert_eq!(canonical_expr(&in1), canonical_expr(&in1));
+
+        // End-to-end SQL compilation: two distinct EXISTS / IN subqueries inside filtered
+        // aggregates in the same SELECT must lower to two distinct aggregates, never colliding.
+        let cat = SqlCatalog::new()
+            .with_primary(TableSchema::from_pairs([("x", LogicalType::Int64)]))
+            .with_table("t1", TableSchema::from_pairs([("a", LogicalType::Int64)]))
+            .with_table("t2", TableSchema::from_pairs([("b", LogicalType::Int64)]));
+
+        for sql in [
+            "SELECT COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM t1 WHERE t1.a = _.x)) AS c1, \
+                    COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b = _.x)) AS c2 \
+             FROM _",
+            "SELECT COUNT(*) FILTER (WHERE x IN (SELECT a FROM t1)) AS c1, \
+                    COUNT(*) FILTER (WHERE x IN (SELECT b FROM t2)) AS c2 \
+             FROM _",
+        ] {
+            let compiled = compile_sql(sql, &cat).expect("SQL should compile");
+            let agg_count = (0..compiled.plan.len())
+                .filter_map(|i| compiled.plan.node(PlanId(i as u32)))
+                .find_map(|n| match &n.op {
+                    PlanOp::HashAggregate { spec, .. } => Some(spec.aggs.len()),
+                    _ => None,
+                })
+                .expect("plan must contain HashAggregate");
+            assert_eq!(agg_count, 2, "distinct subqueries collided in: {sql}");
+        }
     }
 }

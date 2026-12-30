@@ -2,10 +2,105 @@
 
 #![forbid(unsafe_code)]
 
-use crate::cli::completions::{
-    HELP_COMPLETIONS, HELP_EXIT_CODES, HELP_FOLLOW, HELP_FORMATS, HELP_LANGUAGES, HELP_MCP,
-    HELP_REPL, HELP_SERVE,
-};
+#[cfg(not(target_family = "wasm"))]
+use crate::cli::completions::{HELP_COMPLETIONS, HELP_FOLLOW, HELP_MCP, HELP_REPL, HELP_SERVE};
+
+#[cfg(target_family = "wasm")]
+const HELP_REPL: &str =
+    "stury repl - interactive query REPL (not available in WebAssembly/WASI builds)\n";
+#[cfg(target_family = "wasm")]
+const HELP_FOLLOW: &str =
+    "stury --follow - incremental file tailing (not available in WebAssembly/WASI builds)\n";
+#[cfg(target_family = "wasm")]
+const HELP_SERVE: &str =
+    "stury serve - persistent daemon (not available in WebAssembly/WASI builds)\n";
+#[cfg(target_family = "wasm")]
+const HELP_MCP: &str = "stury mcp - MCP server (not available in WebAssembly/WASI builds)\n";
+#[cfg(target_family = "wasm")]
+const HELP_COMPLETIONS: &str =
+    "stury completions - shell completion scripts (not available in WebAssembly/WASI builds)\n";
+
+pub(crate) const HELP_FORMATS: &str = "\
+stury help formats - supported structured data formats (--from / --to)
+
+TEXT & DOCUMENT FORMATS:
+  json          Strict RFC 8259 JSON
+  jsonc         JSON with comments and trailing commas
+  json5         JSON5 (unquoted keys, single quotes, trailing commas)
+  ndjson        Newline-delimited JSON (alias: jsonl)
+  logfmt        Structured logfmt & CLF/Combined access logs (aliases: clf, combined-log, access-log)
+  json-seq      RFC 7464 RS-delimited JSON text sequences (--seq)
+  yaml          YAML 1.2 (multi-doc, anchors/aliases, comments, --yaml-schema)
+  toml          TOML 1.1 (use --from toml:1.0 for strict TOML 1.0)
+  hcl           HCL2 / Terraform (.hcl, .tf, .tfvars)
+  xml           XML 1.0 (--xinclude, --xml-arrays, --xml-mixed, --with-attrs, --dtd)
+  html          HTML5 (also streaming 'stury rewrite --html')
+  markdown      CommonMark / GitHub-Flavored Markdown (alias: md)
+  ini           INI sections & key-values
+  dotenv        .env key-values (--expand-env)
+  properties    Java .properties
+  lua           Data-only Lua 5.4 tables
+
+TABULAR, COLUMNAR & BINARY FORMATS:
+  csv / tsv     Delimited tables (--header/--no-header, --delimiter, --quote, --ragged)
+  parquet       Apache Parquet columnar files
+  orc           Apache ORC v0.12 columnar files
+  arrow         Apache Arrow IPC file (--to arrow:stream for IPC stream)
+  avro          Apache Avro 1.11.1 Object Container File (.avro)
+  sty           Native stury columnar container (.sty)
+  sqlite        SQLite 3 database (read-only; --sheet selects table)
+  xlsx / ods    Excel & OpenDocument spreadsheets (--sheet, --all-sheets, --eval-formulas)
+  cbor          RFC 8949 CBOR binary
+  msgpack       MessagePack binary
+  protobuf      Protocol Buffers wire binary (.pb, .binpb; --proto, --proto-message)
+  textproto     Protocol Buffers TextFormat (.textproto, .txtpb, .pbtxt)
+
+OUTPUT-ONLY RENDERERS (--to):
+  table         Aligned terminal table (--table)
+  raw           Unquoted raw scalar strings (-r)
+  (Note: --to markdown / md renders GFM tables for tabular data or full Markdown for markup.)
+
+COMPRESSION & ENCODING:
+  Input:  auto-decompresses .gz/.zst/.lz4/.bz2/.xz (or --decompress) and UTF-16/32,
+          Latin-1, or Windows-1252 (--encoding)
+  Output: --compress none|gzip|zstd|lz4 with optional --compress-level N
+";
+
+pub(crate) const HELP_LANGUAGES: &str = "\
+stury help languages - query languages (mutually exclusive; default: --jq)
+  Override the project default via defaults.query_lang in stury.toml.
+
+  --jq        jq 1.8.2 compatible filters (default), exact 64-bit ints, --stream, -L modules
+              Example: stury '.items[] | select(.n > 0) | .name' data.json
+              Note: NDJSON/CSV/Parquet emit one object per row; pass -s/--slurp for an array.
+  --sq        Stury Query: readable pipelines, joins (--with -> sources.<name>), update {}, check {}
+              Example: stury --sq 'for x in input.items where x.n > 0 { yield x.name }' data.json
+  --sql       Stateless SQL over any format (table name: _ or input; --with NAME=[FORMAT:]PATH)
+              Example: stury --sql 'SELECT team, COUNT(*) FROM _ GROUP BY team' data.csv
+  --jsonpath  RFC 9535 JSONPath navigation
+              Example: stury --jsonpath '$.items[?@.n > 0].name' data.json
+  --xpath     W3C XPath 1.0 over XML/HTML (--xpath-ns PREFIX=URI)
+              Example: stury --xpath '//item[@active=\"true\"]/text()' feed.xml
+  --css       CSS selectors with display suffixes: text{}, attr{name}, html{}, json{}, table{}
+              Example: stury --css 'a[href] attr{href}' page.html
+  --peg       PEG grammar extraction over raw text (-R) or documents
+
+Run 'stury help <jq|sq|sql|jsonpath|xpath|css|peg>' for syntax & examples of a specific language.
+";
+
+pub(crate) const HELP_EXIT_CODES: &str = "\
+stury help exit-codes - CLI exit status codes
+
+  0    Success (or valid / documents equal / clean under --check)
+  1    Falsy result under -e, differences found (diff/merge conflict),
+       schema/check findings, or dirty files under --check / --diff
+  2    CLI usage error, invalid flag/option, config error, or I/O open error
+  3    Query, edit, or grammar compile error
+  4    No output produced under -e
+  5    Runtime, parse, validation, or resource-budget limit error
+  130  Interrupted by SIGINT / Ctrl-C
+  143  Terminated by SIGTERM
+";
 
 pub(crate) const HELP_TEXT: &str = "\
 stury - multi-format structured data query, validation, and lossless edit CLI
@@ -164,6 +259,8 @@ FORMAT OPTIONS:
     --xinclude, --xinclude-base DIR
                                Safe sandboxed XML XInclude 1.0 expansion
     --dtd                      Validate XML against external/internal DTD
+  Markdown:
+    --md-view VIEW             Markdown tabular view: sections, tables, code, links
   CSV / TSV:
     --header / --no-header     Force CSV/TSV header row on or off
     --delimiter CHAR           CSV/TSV field delimiter (e.g. ',', ';', '\\t', tab)
@@ -748,6 +845,7 @@ OPTIONS:
   --with-attrs         Materialize XML attributes as @name keys
   --xinclude, --xinclude-base DIR  Safe sandboxed XML XInclude 1.0 expansion
   --yaml-schema / --out-yaml-schema MODE  YAML schema dialect: core, json, failsafe, 1.1
+  --md-view VIEW       Markdown tabular view: sections, tables, code, links
   --dups POLICY        Duplicate key handling: default, last, first, all, refuse
   --redact /PTR        Redact RFC 6901 JSON Pointer fields as \"[REDACTED]\" (repeatable)
   --out-delimiter CHAR CSV/TSV output field delimiter override

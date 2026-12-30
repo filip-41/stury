@@ -1339,8 +1339,9 @@ impl HtmlEditor {
     }
 
     /// Returns source byte spans for a live parsed element (`None` for document or synthetic nodes).
+    #[cfg_attr(not(feature = "cst"), allow(dead_code))]
     #[must_use]
-    pub fn element_span(&self, id: HtmlNodeId) -> Option<HtmlElementSpan> {
+    pub(crate) fn element_span(&self, id: HtmlNodeId) -> Option<HtmlElementSpan> {
         let node = self.get_live(id)?;
         let EditNodeKind::Source(s) = &node.kind else {
             return None;
@@ -1401,15 +1402,6 @@ impl HtmlEditor {
             .copied()
             .filter(|&cid| self.get_live(cid).is_some_and(EditorNode::is_element))
             .collect()
-    }
-
-    /// Returns the parsed source attribute spans for a live parsed element.
-    #[must_use]
-    pub fn attrs(&self, id: HtmlNodeId) -> Option<&[HtmlAttrSpan]> {
-        match &self.get_live(id)?.kind {
-            EditNodeKind::Source(s) => Some(&s.attrs),
-            _ => None,
-        }
     }
 
     /// Returns the current logical attribute value on `id` (reflecting pending edits).
@@ -2388,7 +2380,7 @@ fn normalize_and_apply_splices(
     if raw.is_empty() {
         return Ok((src.to_vec(), Vec::new()));
     }
-    raw.sort_by_key(|&(start, end, _)| (start, end));
+    crate::model::sort_by_cold(&mut raw, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
     let mut merged: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(raw.len());
     for (start, end, repl) in raw {

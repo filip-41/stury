@@ -143,6 +143,7 @@ impl ProblemReport {
 }
 
 /// Appends an RFC 6901 JSON Pointer token (`~` -> `~0`, `/` -> `~1`) onto `prefix`.
+#[doc(hidden)]
 #[must_use]
 pub fn join_pointer(prefix: &str, seg: &str) -> String {
     crate::model::pointer::join(prefix, seg)
@@ -157,16 +158,19 @@ pub fn prefix_pointer(prefix: &str, child: &str) -> String {
 }
 
 /// Extracts a string slice for string-level model validators (skips `Option::None`).
+#[doc(hidden)]
 pub trait AsModelStr {
     /// Returns the underlying `&str`, or `None` for an unset `Option`.
     fn as_model_str(&self) -> Option<&str>;
 }
 /// Extracts a numeric `f64` for numeric model validators (skips `Option::None`).
+#[doc(hidden)]
 pub trait AsModelNum {
     /// Returns the numeric value as `f64`, or `None` for an unset `Option`.
     fn as_model_f64(&self) -> Option<f64>;
 }
 /// Extracts an item count for collection model validators (skips `Option::None`).
+#[doc(hidden)]
 pub trait AsModelItems {
     /// Returns the item count, or `None` for an unset `Option`.
     fn model_item_len(&self) -> Option<usize>;
@@ -231,7 +235,7 @@ impl_model_support! {
 /// Returns `true` when `val` conforms to `format` (`email`, `uri`, `uuid`, `ipv4`, `ipv6`,
 /// `date`, `date-time`, `hostname`, and standard RFC format names).
 #[must_use]
-pub fn is_valid_format(val: &str, format: &str) -> bool {
+pub(crate) fn is_valid_format(val: &str, format: &str) -> bool {
     if format == "email" {
         return val.rsplit_once('@').is_some_and(|(_, d)| d.contains('.'))
             && crate::model::format_validate::valid_email(val, false);
@@ -321,6 +325,7 @@ fn matches_pattern(val: &str, pat: &str) -> bool {
 }
 
 /// Safe, `no_std` builder producing an owned [`TreeTape<'static>`] for any [`FormatWriter`].
+#[doc(hidden)]
 pub struct TapeBuilder {
     sink: TapeSink<'static>,
     regs: TapeRegs,
@@ -785,6 +790,7 @@ pub fn copy_tape_into(tape: &TreeTape<'_>, builder: &mut TapeBuilder) {
 }
 
 /// Applies [`DumpOptions`] filtering and redaction to `tape`, producing a new [`TreeTape<'static>`].
+#[doc(hidden)]
 pub fn filter_and_redact_tape(
     tape: &TreeTape<'_>,
     opts: &DumpOptions<'_>,
@@ -796,6 +802,7 @@ pub fn filter_and_redact_tape(
     b.finish()
 }
 /// Serializes node `idx` of any [`TreeTape`] to compact RFC 8259 JSON without requiring `fmt-json`.
+#[doc(hidden)]
 #[must_use]
 pub fn tape_node_to_compact_json(tape: &TreeTape<'_>, idx: usize) -> String {
     let mut o = Vec::with_capacity(64);
@@ -803,20 +810,15 @@ pub fn tape_node_to_compact_json(tape: &TreeTape<'_>, idx: usize) -> String {
     String::from_utf8(o).unwrap_or_default()
 }
 /// Serializes any [`TreeTape`] to compact RFC 8259 JSON without requiring `fmt-json`.
+#[doc(hidden)]
 #[must_use]
 pub fn tape_to_compact_json(tape: &TreeTape<'_>) -> String {
     tape_node_to_compact_json(tape, 0)
 }
-/// Dumps any [`TapeEncode`] value as compact JSON honoring `exclude_none`, `exclude_defaults`, and `redact_paths`.
-#[must_use]
-pub fn dump_json_with_options<T: TapeEncode + ?Sized>(val: &T, opts: &DumpOptions<'_>) -> String {
-    val.to_tape()
-        .ok()
-        .map_or_else(|| String::from("null"), |r| redact_json_value(&r, opts))
-}
 /// Filters and redacts any parsed [`TreeTape`] according to `opts`, returning compact JSON.
+#[allow(dead_code)]
 #[must_use]
-pub fn redact_json_value(tape: &TreeTape<'_>, opts: &DumpOptions<'_>) -> String {
+pub(crate) fn redact_json_value(tape: &TreeTape<'_>, opts: &DumpOptions<'_>) -> String {
     filter_and_redact_tape(tape, opts, &[], &[])
         .ok()
         .map_or_else(|| String::from("null"), |t| tape_to_compact_json(&t))

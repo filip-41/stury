@@ -9,6 +9,7 @@ mod reader;
 mod scan;
 mod sniffer;
 /// Streaming RFC 4180 CSV/TSV batch writer.
+#[doc(hidden)]
 pub mod write;
 
 use alloc::string::String;
@@ -18,6 +19,7 @@ use core::fmt;
 use crate::host::IoError;
 use crate::model::columnar::LogicalType;
 
+#[doc(hidden)]
 pub use decode::CsvRawPrefilter;
 #[doc(hidden)]
 pub use reader::{CsvMorsel, CsvReadAtMorsel, CsvReadAtWorkerState, CsvWorkerState};

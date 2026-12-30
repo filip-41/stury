@@ -275,15 +275,10 @@ fuzz_target!(|data: &[u8]| {
         _ => b'|',
     };
     {
-        let mut csv_w = CsvBatchWriter::new(
-            FormatId::Csv,
-            WriteOptions {
-                delimiter: Some(csv_delim),
-                write_header: false,
-                ..WriteOptions::default()
-            },
-        )
-        .unwrap();
+        let mut csv_opts = WriteOptions::default();
+        csv_opts.delimiter = Some(csv_delim);
+        csv_opts.write_header = false;
+        let mut csv_w = CsvBatchWriter::new(FormatId::Csv, csv_opts).unwrap();
         let sv = StringView::try_new_inline(payload)
             .unwrap_or_else(|| StringView::new_outline(payload, 0, 0));
         let bufs = if payload.len() <= 12 {
@@ -327,19 +322,17 @@ fuzz_target!(|data: &[u8]| {
         1 => FormatId::Ndjson,
         _ => FormatId::Rfc7464,
     };
-    let opts = WriteOptions {
-        indent: (b0 >> 4) & 7,
-        tab: json_fmt == FormatId::Json && (b0 & 0x80) != 0,
-        compact: (b1 & 1) != 0,
-        sort_keys: (b1 & 2) != 0,
-        ascii: (b1 & 4) != 0,
-        raw_output: (b1 & 8) != 0,
-        join_output: false,
-        nul_terminated: false,
-        color: (b1 & 16) != 0,
-        allow_non_finite: (b1 & 32) != 0,
-        ..WriteOptions::default()
-    };
+    let mut opts = WriteOptions::default();
+    opts.indent = (b0 >> 4) & 7;
+    opts.tab = json_fmt == FormatId::Json && (b0 & 0x80) != 0;
+    opts.compact = (b1 & 1) != 0;
+    opts.sort_keys = (b1 & 2) != 0;
+    opts.ascii = (b1 & 4) != 0;
+    opts.raw_output = (b1 & 8) != 0;
+    opts.join_output = false;
+    opts.nul_terminated = false;
+    opts.color = (b1 & 16) != 0;
+    opts.allow_non_finite = (b1 & 32) != 0;
 
     if let Ok(tape) = json::build_with_options(
         payload,
@@ -590,17 +583,16 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
+    let mut csv_opts2 = WriteOptions::default();
+    csv_opts2.delimiter = Some(csv_delim);
+    csv_opts2.write_header = (b1 & 2) != 0;
     if let Ok(mut cbw) = CsvBatchWriter::new(
         if (b0 & 1) == 0 {
             FormatId::Csv
         } else {
             FormatId::Tsv
         },
-        WriteOptions {
-            delimiter: Some(csv_delim),
-            write_header: (b1 & 2) != 0,
-            ..WriteOptions::default()
-        },
+        csv_opts2,
     ) {
         let mut out = Vec::new();
         let _ = cbw.begin(&col_names, &schema, &mut out);

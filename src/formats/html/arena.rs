@@ -933,7 +933,7 @@ impl StagingArena {
         }
 
         if !pending_scopes.is_empty() {
-            pending_scopes.sort_by_key(|(node, _, _)| *node);
+            crate::model::sort_by_cold(&mut pending_scopes, &mut |a, b| a.0.cmp(&b.0));
             for (node, end, bindings) in pending_scopes {
                 facts.push_namespace_scope(node, end, NsScope::NO_PARENT, &bindings);
             }

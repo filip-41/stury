@@ -511,6 +511,7 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool,
                             let _ = rtx.search(&t.name, &idx.name, &q_str, &sopts);
                             let _ = rtx.search_source(&t.name, &idx.name, &q_str, &sopts);
                         }
+                        _ => {}
                     }
                 }
                 if let Ok(src) = DbTableSource::from_read_tx(Arc::clone(&rtx), &t.name) {

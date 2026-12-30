@@ -2,6 +2,12 @@
 
 Zero-WASI WebAssembly bindings for `stury` (`no_std + alloc`, `wasm32-unknown-unknown`, no `SharedArrayBuffer` / COOP / COEP).
 
+## Install
+
+```sh
+npm install @stury/wasm
+```
+
 ## Entrypoints
 
 - `@stury/wasm`: core text/config/markup/binary formats (`json`, `csv`, `yaml`, `xml`, `html`, `markdown`, `logfmt`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `cbor`, `msgpack`, `protobuf`, `textproto`), `query-core` (`jq`, `sq`, `sql`), lossless CST `diff`/`merge`, `outline`, and `schema`.
@@ -24,7 +30,7 @@ const inferred = schema.infer('{"id":1,"name":"ada"}');
 ```sh
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" npm run build:core
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" npm run build:all
-wasm-opt -O2 --skip-pass=memory-packing pkg/stury_wasm_bg.wasm -o pkg/stury_wasm_bg.wasm
+wasm-opt -Oz --skip-pass=memory-packing pkg/stury_wasm_bg.wasm -o pkg/stury_wasm_bg.wasm
 ```
 
 Always pass `--skip-pass=memory-packing` to `wasm-opt`.

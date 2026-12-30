@@ -118,7 +118,7 @@ pub struct OrcColumnMeta {
     /// Schema `type_id` index into `Footer.types`.
     pub type_id: usize,
     /// ORC physical/logical type kind.
-    pub kind: OrcTypeKind,
+    pub(crate) kind: OrcTypeKind,
     /// Mapped stury columnar [`LogicalType`].
     pub logical_type: LogicalType,
 }
@@ -127,13 +127,14 @@ pub struct OrcColumnMeta {
 #[derive(Debug, Clone)]
 pub struct OrcFileMeta {
     /// Parsed `PostScript`.
-    pub postscript: OrcPostScript,
+    pub(crate) postscript: OrcPostScript,
     /// Validated `compression_block_size` in bytes.
     pub block_size: usize,
     /// Parsed `Footer`.
+    #[doc(hidden)]
     pub footer: OrcFooter,
     /// Per-stripe column statistics decoded from the optional `Metadata` section.
-    pub stripe_stats: Vec<Vec<OrcColumnStats>>,
+    pub(crate) stripe_stats: Vec<Vec<OrcColumnStats>>,
     /// Top-level columns exposed by this table.
     pub columns: Vec<OrcColumnMeta>,
     /// Backing file byte length at open time.
@@ -141,6 +142,20 @@ pub struct OrcFileMeta {
 }
 
 impl OrcFileMeta {
+    /// ORC format version components from the file `PostScript` (e.g. `[0, 12]`).
+    #[inline]
+    #[must_use]
+    pub fn version(&self) -> &[u32] {
+        &self.postscript.version
+    }
+
+    /// Returns whether file-level statistics report any nulls for column `type_id`.
+    #[inline]
+    #[must_use]
+    pub fn column_has_null(&self, type_id: usize) -> Option<bool> {
+        self.footer.statistics.get(type_id)?.has_null
+    }
+
     /// Total rows recorded in `Footer.number_of_rows`.
     #[inline]
     #[must_use]
@@ -165,7 +180,11 @@ impl OrcFileMeta {
     /// Returns the `ColumnStatistics` for `(stripe_idx, type_id)` if present.
     #[inline]
     #[must_use]
-    pub fn stripe_col_stats(&self, stripe_idx: usize, type_id: usize) -> Option<&OrcColumnStats> {
+    pub(crate) fn stripe_col_stats(
+        &self,
+        stripe_idx: usize,
+        type_id: usize,
+    ) -> Option<&OrcColumnStats> {
         self.stripe_stats.get(stripe_idx)?.get(type_id)
     }
 

@@ -1331,6 +1331,7 @@ fn dict_match_mask(values: &ColumnVector<'_>, op: &PredicateOp) -> Vec<bool> {
 }
 
 /// Applies a slice of conjunctive [`ScanPredicate`]s to `batch` using `sel` as scratch space.
+#[allow(dead_code)]
 pub fn apply_scan_predicates(
     preds: &[ScanPredicate],
     batch: &mut VectorBatch<'_>,

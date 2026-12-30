@@ -11,9 +11,10 @@ fn write_xml_compact(
     tape: &stury::model::TreeTape<'_>,
     facts: Option<&stury::model::facts::TreeFacts>,
 ) -> Vec<u8> {
-    let mut w = XmlWriter::new(WriteOptions {
-        compact: true,
-        ..WriteOptions::default()
+    let mut w = XmlWriter::new({
+        let mut __o = WriteOptions::default();
+        __o.compact = true;
+        __o
     })
     .unwrap();
     let mut out = Vec::new();

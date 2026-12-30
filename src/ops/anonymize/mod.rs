@@ -9,8 +9,8 @@
 
 #![forbid(unsafe_code)]
 
-pub mod detect;
-pub mod transform;
+pub(crate) mod detect;
+pub(crate) mod transform;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -31,14 +31,18 @@ use crate::ops::edit::{EditOptions, EditSession, EditTarget};
 use crate::ops::schema::{Constraint, SchemaDoc, SchemaNodeId, StringFormat};
 
 pub use detect::{DetectionFinding, Detector};
-pub use transform::{
+#[doc(hidden)]
+pub use transform::derive_tag;
+pub use transform::key_fingerprint;
+use transform::{
     anon_date_shift, anon_email, anon_ipv4, anon_ipv6, anon_numeric_bucket, anon_numeric_jitter,
     anon_phone, anon_string_shape, anon_token, anon_uuid, canonicalize_number,
-    derive_date_shift_days, derive_tag, key_fingerprint,
+    derive_date_shift_days,
 };
 
 /// Operating mode recorded in the structured audit report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnonMode {
     /// Keyed pseudonymization using a caller-supplied secret key.
     Pseudonymize,
@@ -59,6 +63,7 @@ impl AnonMode {
 
 /// Format-preserving anonymization / sanitization class.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum AnonClass {
     /// RFC 2606 safe `<local>@<domain>.invalid` pseudonym.
     Email,
@@ -244,6 +249,7 @@ pub struct AnonRule {
 
 impl AnonRule {
     /// Parses a CLI `--rule` specification formatted as `PATH=CLASS[:PARAM]`.
+    #[doc(hidden)]
     pub fn parse_cli(spec: &str) -> Result<Self, AnonymizeError> {
         let (path, cls_str) = spec.split_once('=').ok_or_else(|| {
             AnonymizeError::InvalidRule(format!("rule must be PATH=CLASS, got '{spec}'"))
@@ -1679,6 +1685,7 @@ fn check_tape_dups(
 /// Formats a field path as dot notation, or as an RFC 6901 JSON Pointer when any segment
 /// is empty or contains `.`, `/`, or `~`.
 #[must_use]
+#[doc(hidden)]
 pub fn format_rule_path(path: &[String]) -> String {
     if path
         .iter()

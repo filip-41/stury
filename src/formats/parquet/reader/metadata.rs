@@ -324,7 +324,7 @@ pub(super) fn fetch_coalesced_ranges(
     }
     let max_span = max_page_bytes.max(16 * 1024 * 1024) as u64;
 
-    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    crate::model::sort_by_cold(ranges, &mut |a, b| a.cmp(b));
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for &(s, e) in ranges.iter() {
         if s >= e {
