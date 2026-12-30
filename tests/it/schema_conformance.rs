@@ -2169,3 +2169,577 @@ fn schema_impact_numeric_rule_labels_and_codegen_hygiene() {
         "expected TS2411-safe index signature:\n{ts}"
     );
 }
+
+#[test]
+fn proto_and_avro_schema_doc_impact_and_convert_roundtrips() {
+    use stury::ops::schema::{load_avro_schema, load_proto_schema, load_schema};
+
+    // 1. Protobuf schema impact: narrowing int64 -> int32 and removing enum symbol produce counterexamples.
+    let old_proto = br#"
+        syntax = "proto2";
+        enum Status {
+            OK = 0;
+            PENDING = 1;
+            CANCELLED = 2;
+        }
+        message Order {
+            required int64 id = 1;
+            optional int64 count = 2;
+            optional Status status = 3;
+        }
+    "#;
+    let new_proto_breaking = br#"
+        syntax = "proto2";
+        enum Status {
+            OK = 0;
+            PENDING = 1;
+        }
+        message Order {
+            required int64 id = 1;
+            optional int32 count = 2;
+            optional Status status = 3;
+            required string currency = 4;
+        }
+    "#;
+    let old_pdoc = load_schema(
+        old_proto,
+        SchemaDialect::Proto,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .expect("load old proto");
+    let new_pdoc = load_proto_schema(
+        new_proto_breaking,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .expect("load new proto");
+    assert_eq!(old_pdoc.dialect, SchemaDialect::Proto);
+    let rep_p = analyze_impact(
+        &old_pdoc,
+        &new_pdoc,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    );
+    assert_eq!(rep_p.verdict, CompatVerdict::Breaking, "{rep_p:?}");
+    assert!(
+        rep_p
+            .findings
+            .iter()
+            .any(|f| matches!(f.verdict, SubsumptionVerdict::No(_))),
+        "expected counterexample witness for breaking proto change: {rep_p:?}"
+    );
+
+    // Compatible proto evolution: adding optional field & widening int32 -> int64.
+    let p_v1 = load_proto_schema(
+        br#"syntax = "proto3"; message M { int32 n = 1; }"#,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .unwrap();
+    let p_v2 = load_proto_schema(
+        br#"syntax = "proto3"; message M { int64 n = 1; string extra = 2; }"#,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .unwrap();
+    let rep_p_ok = analyze_impact(
+        &p_v1,
+        &p_v2,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    );
+    assert_eq!(rep_p_ok.verdict, CompatVerdict::Compatible, "{rep_p_ok:?}");
+
+    // 2. Avro schema impact: adding field without default is breaking; with default is compatible.
+    let avro_v1 = br#"{
+        "type": "record",
+        "name": "User",
+        "fields": [
+            {"name": "id", "type": "long"},
+            {"name": "name", "type": "string"}
+        ]
+    }"#;
+    let avro_v2_compat = br#"{
+        "type": "record",
+        "name": "User",
+        "fields": [
+            {"name": "id", "type": "long"},
+            {"name": "name", "type": "string"},
+            {"name": "bio", "type": ["null", "string"], "default": null}
+        ]
+    }"#;
+    let avro_v2_break = br#"{
+        "type": "record",
+        "name": "User",
+        "fields": [
+            {"name": "id", "type": "int"},
+            {"name": "name", "type": "string"},
+            {"name": "email", "type": "string"}
+        ]
+    }"#;
+    let a1 = load_schema(
+        avro_v1,
+        SchemaDialect::Avro,
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .expect("load avro v1");
+    let a2_ok = load_avro_schema(avro_v2_compat, &SchemaLoadOptions::default()).unwrap();
+    let a2_bad = load_avro_schema(avro_v2_break, &SchemaLoadOptions::default()).unwrap();
+    assert_eq!(a1.dialect, SchemaDialect::Avro);
+    assert_eq!(
+        analyze_impact(
+            &a1,
+            &a2_ok,
+            CompatMode::Backward,
+            &SubsumptionOptions::default()
+        )
+        .verdict,
+        CompatVerdict::Compatible
+    );
+    let rep_a_bad = analyze_impact(
+        &a1,
+        &a2_bad,
+        CompatMode::Backward,
+        &SubsumptionOptions::default(),
+    );
+    assert_eq!(rep_a_bad.verdict, CompatVerdict::Breaking, "{rep_a_bad:?}");
+    assert!(
+        rep_a_bad
+            .findings
+            .iter()
+            .any(|f| matches!(f.verdict, SubsumptionVerdict::No(_))),
+        "expected counterexample witness for breaking avro change: {rep_a_bad:?}"
+    );
+
+    // 3. Cross-dialect conversion round-trips: JSON Schema <-> SQL DDL <-> Protobuf <-> Avro.
+    let seed_json = load_js(
+        br#"{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Account",
+            "type": "object",
+            "required": ["id", "email", "active"],
+            "properties": {
+                "id": {"type": "integer"},
+                "email": {"type": "string"},
+                "active": {"type": "boolean"},
+                "balance": {"type": "number"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }
+        }"#,
+    );
+    let mut cg_opts = CodegenOptions::default();
+    cg_opts.root_name = String::from("Account");
+    let as_proto = codegen::emit(&seed_json, CodegenTarget::Proto, &cg_opts).unwrap();
+    let from_proto = load_proto_schema(
+        as_proto.as_bytes(),
+        &SchemaLoadOptions::default(),
+        &EmptyResolver,
+    )
+    .expect("reload proto");
+    let as_avro = codegen::emit(&from_proto, CodegenTarget::Avro, &cg_opts).unwrap();
+    let from_avro =
+        load_avro_schema(as_avro.as_bytes(), &SchemaLoadOptions::default()).expect("reload avro");
+    let as_sql = codegen::emit(&from_avro, CodegenTarget::SqlDdl, &cg_opts).unwrap();
+    let from_sql = load_ddl_schema(&as_sql).expect("reload sql ddl");
+    let back_to_json = codegen::emit(&from_sql, CodegenTarget::JsonSchema202012, &cg_opts).unwrap();
+    let reloaded_json = load_js(back_to_json.as_bytes());
+
+    let sample =
+        br#"{"id":7,"email":"ada@example.com","active":true,"balance":42.5,"tags":["vip"]}"#;
+    let mut sc = ValidateScratch::new();
+    for (label, doc) in [
+        ("proto", &from_proto),
+        ("avro", &from_avro),
+        ("sql", &from_sql),
+        ("json", &reloaded_json),
+    ] {
+        let r = validate_json_bytes(doc, sample, &ValidateOptions::default(), &mut sc);
+        assert!(r.valid, "sample should validate against {label}: {r:?}");
+    }
+}
+
+#[test]
+fn cli_proto_avro_check_impact_synth_and_convert() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_stury");
+    let dir = std::env::temp_dir().join(format!("stury-proto-avro-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let proto_v1 = dir.join("user_v1.proto");
+    let proto_v2 = dir.join("user_v2.proto");
+    let avsc_v1 = dir.join("event_v1.avsc");
+    let avsc_v2 = dir.join("event_v2.avsc");
+    let valid_user = dir.join("user_ok.json");
+    let bad_user = dir.join("user_bad.json");
+    let valid_event = dir.join("event_ok.json");
+    let bad_event = dir.join("event_bad.json");
+
+    std::fs::write(
+        &proto_v1,
+        r#"
+syntax = "proto2";
+enum Role {
+  MEMBER = 0;
+  ADMIN = 1;
+}
+message User {
+  required int64 id = 1;
+  required string name = 2;
+  optional Role role = 3;
+  repeated string tags = 4;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &proto_v2,
+        r#"
+syntax = "proto2";
+enum Role {
+  MEMBER = 0;
+}
+message User {
+  required int32 id = 1;
+  required string name = 2;
+  optional Role role = 3;
+  repeated string tags = 4;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &avsc_v1,
+        r#"{
+  "type": "record",
+  "name": "Event",
+  "fields": [
+    {"name": "id", "type": "long"},
+    {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["CLICK", "VIEW"]}},
+    {"name": "note", "type": ["null", "string"], "default": null}
+  ]
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &avsc_v2,
+        r#"{
+  "type": "record",
+  "name": "Event",
+  "fields": [
+    {"name": "id", "type": "int"},
+    {"name": "kind", "type": {"type": "enum", "name": "Kind", "symbols": ["CLICK"]}},
+    {"name": "source", "type": "string"}
+  ]
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &valid_user,
+        r#"{"id":1,"name":"Ada","role":"ADMIN","tags":["eng"]}"#,
+    )
+    .unwrap();
+    std::fs::write(&bad_user, r#"{"id":"oops","name":"Ada","role":"BOGUS"}"#).unwrap();
+    std::fs::write(&valid_event, r#"{"id":10,"kind":"CLICK","note":null}"#).unwrap();
+    std::fs::write(&bad_event, r#"{"id":10,"kind":"NOPE"}"#).unwrap();
+
+    // 1. `stury check --schema foo.proto` and `foo.avsc`
+    assert!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&proto_v1)
+            .arg(&valid_user)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&proto_v1)
+            .arg(&bad_user)
+            .status()
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+    assert!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&avsc_v1)
+            .arg(&valid_event)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&avsc_v1)
+            .arg(&bad_event)
+            .status()
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+
+    // 2. `stury schema impact` for `.proto` and `.avsc` with JSON counterexamples
+    let imp_proto = Command::new(bin)
+        .args(["schema", "impact", "--format", "json"])
+        .arg(&proto_v1)
+        .arg(&proto_v2)
+        .output()
+        .unwrap();
+    assert_eq!(imp_proto.status.code(), Some(1));
+    let imp_proto_out = String::from_utf8(imp_proto.stdout).unwrap();
+    assert!(
+        imp_proto_out.contains("\"verdict\":\"breaking\"")
+            && imp_proto_out.contains("\"witness\":"),
+        "proto impact output: {imp_proto_out}"
+    );
+
+    let imp_avro = Command::new(bin)
+        .args(["schema", "impact", "--format", "json"])
+        .arg(&avsc_v1)
+        .arg(&avsc_v2)
+        .output()
+        .unwrap();
+    assert_eq!(imp_avro.status.code(), Some(1));
+    let imp_avro_out = String::from_utf8(imp_avro.stdout).unwrap();
+    assert!(
+        imp_avro_out.contains("\"verdict\":\"breaking\"") && imp_avro_out.contains("\"witness\":"),
+        "avro impact output: {imp_avro_out}"
+    );
+
+    // 3. `stury synth --schema` for `.proto` and `.avsc`, verified by `stury check --schema`
+    let synth_proto_out = dir.join("synth_users.ndjson");
+    assert!(
+        Command::new(bin)
+            .args(["synth", "--rows", "5", "--seed", "42", "--schema"])
+            .arg(&proto_v1)
+            .arg("-o")
+            .arg(&synth_proto_out)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&proto_v1)
+            .arg(&synth_proto_out)
+            .status()
+            .unwrap()
+            .success(),
+        "synth rows from .proto must validate against .proto"
+    );
+
+    let synth_avro_out = dir.join("synth_events.ndjson");
+    assert!(
+        Command::new(bin)
+            .args(["synth", "--rows", "5", "--seed", "42", "--schema"])
+            .arg(&avsc_v1)
+            .arg("-o")
+            .arg(&synth_avro_out)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&avsc_v1)
+            .arg(&synth_avro_out)
+            .status()
+            .unwrap()
+            .success(),
+        "synth rows from .avsc must validate against .avsc"
+    );
+
+    // 4. `stury schema convert` round-trips:
+    //    (a) Rich Proto (with enum + repeated) -> Avro -> JSON Schema -> Proto
+    let rich_avro = dir.join("rich.avsc");
+    let rich_json = dir.join("rich.schema.json");
+    let rich_proto = dir.join("rich.proto");
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&proto_v1)
+            .args(["--to", "avro", "--name", "UserAccount", "--out"])
+            .arg(&rich_avro)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(&rich_avro)
+            .unwrap()
+            .contains("\"name\": \"UserAccount\"")
+    );
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&rich_avro)
+            .args(["--to", "json-schema", "--out"])
+            .arg(&rich_json)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(&rich_json)
+            .unwrap()
+            .contains("https://json-schema.org/draft/2020-12/schema")
+    );
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&rich_json)
+            .args(["--to", "proto", "--name", "UserAccount", "--out"])
+            .arg(&rich_proto)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let final_rich_proto = std::fs::read_to_string(&rich_proto).unwrap();
+    assert!(
+        final_rich_proto.contains("syntax = \"proto3\";")
+            && final_rich_proto.contains("message UserAccount {")
+            && final_rich_proto.contains("repeated string tags ="),
+        "converted proto: {final_rich_proto}"
+    );
+    assert!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&rich_proto)
+            .arg(&valid_user)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    //    (b) 4-way relational round-trip: Avro -> SQL DDL -> JSON Schema -> Proto -> Avro
+    let cvt_sql = dir.join("cvt.sql");
+    let cvt_json = dir.join("cvt.schema.json");
+    let cvt_proto = dir.join("cvt.proto");
+    let cvt_avro2 = dir.join("cvt2.avsc");
+
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&avsc_v1)
+            .args(["--to", "sql-ddl", "--table", "events", "--out"])
+            .arg(&cvt_sql)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(&cvt_sql)
+            .unwrap()
+            .contains("CREATE TABLE events")
+    );
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&cvt_sql)
+            .args(["--to", "json-schema", "--out"])
+            .arg(&cvt_json)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&cvt_json)
+            .args(["--to", "proto", "--name", "Event", "--out"])
+            .arg(&cvt_proto)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["schema", "convert"])
+            .arg(&cvt_proto)
+            .args(["--to", "avro", "--name", "Event", "--out"])
+            .arg(&cvt_avro2)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(bin)
+            .args(["check", "--schema"])
+            .arg(&cvt_avro2)
+            .arg(&valid_event)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    //    (c) Order-independent `--to` placed before `schema convert`
+    let pre_avro = Command::new(bin)
+        .args(["--to", "avro", "schema", "convert"])
+        .arg(&proto_v1)
+        .output()
+        .unwrap();
+    assert!(
+        pre_avro.status.success(),
+        "pre-subcommand --to avro failed: {}",
+        stderr_s(&pre_avro)
+    );
+    assert!(stdout_s(&pre_avro).contains("\"type\": \"record\""));
+
+    let pre_json = Command::new(bin)
+        .args(["--to", "json", "schema", "convert"])
+        .arg(&proto_v1)
+        .output()
+        .unwrap();
+    assert!(
+        pre_json.status.success(),
+        "pre-subcommand --to json failed: {}",
+        stderr_s(&pre_json)
+    );
+    assert!(stdout_s(&pre_json).contains("https://json-schema.org/draft/2020-12/schema"));
+
+    let pre_proto = Command::new(bin)
+        .args(["--to", "protobuf", "schema", "convert"])
+        .arg(&avsc_v1)
+        .output()
+        .unwrap();
+    assert!(
+        pre_proto.status.success(),
+        "pre-subcommand --to protobuf failed: {}",
+        stderr_s(&pre_proto)
+    );
+    assert!(stdout_s(&pre_proto).contains("syntax = \"proto3\";"));
+
+    let pre_bad = Command::new(bin)
+        .args(["--to", "yaml", "schema", "convert"])
+        .arg(&proto_v1)
+        .output()
+        .unwrap();
+    assert!(!pre_bad.status.success());
+    assert!(stderr_s(&pre_bad).contains("unsupported schema convert target"));
+
+    assert_eq!(
+        SchemaDialect::from_name("json"),
+        Some(SchemaDialect::JsonDraft202012)
+    );
+    assert_eq!(SchemaDialect::from_name("ddl"), Some(SchemaDialect::SqlDdl));
+    assert_eq!(SchemaDialect::from_name("xsd"), Some(SchemaDialect::Xsd10));
+    assert_eq!(SchemaDialect::from_name("dtd"), Some(SchemaDialect::XmlDtd));
+    assert_eq!(
+        SchemaDialect::from_name("PROTO"),
+        Some(SchemaDialect::Proto)
+    );
+    assert_eq!(SchemaDialect::from_name("avsc"), Some(SchemaDialect::Avro));
+    assert_eq!(SchemaDialect::from_name("unknown"), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

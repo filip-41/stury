@@ -164,6 +164,11 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 o.synth_emit_sketch.is_some() && o.synth_sketch.is_some() => ("--emit-sketch", "--sketch");
             }
         }
+        Subcommand::Pipeline => ban!("'pipeline'":
+            o.in_place => "--in-place";
+            o.check => "--check";
+            o.diff_preview => "--diff";
+        ),
         Subcommand::Db(None) => {
             return Err(uerr(
                 "db requires a subcommand (init, import, export, search, get, delete, drop, compact, verify, status, index)",
@@ -178,22 +183,26 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.diff_preview => "--diff";
         ),
         Subcommand::Schema(None) => {
-            return Err(uerr("schema requires: infer, impact, migrate, or codegen"));
+            return Err(uerr(
+                "schema requires: infer, impact, migrate, codegen, or convert",
+            ));
         }
         Subcommand::Schema(Some(sub)) => {
             deny! {
                 o.in_place || o.check || o.diff_preview => "--in-place/--check/--diff not supported with 'schema'";
             }
-            let (name, is_inf, is_imp, is_cg) = (
+            let (name, is_inf, is_imp, is_cg, is_cvt) = (
                 match sub {
                     SchemaSubcmd::Infer => "infer",
                     SchemaSubcmd::Impact => "impact",
                     SchemaSubcmd::Migrate => "migrate",
                     SchemaSubcmd::Codegen => "codegen",
+                    SchemaSubcmd::Convert => "convert",
                 },
                 sub == SchemaSubcmd::Infer,
                 sub == SchemaSubcmd::Impact,
                 sub == SchemaSubcmd::Codegen,
+                sub == SchemaSubcmd::Convert,
             );
             let rules = [
                 (o.schema_dialect.is_some(), "--dialect", is_inf),
@@ -201,10 +210,14 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 (o.schema_mode.is_some(), "--mode", is_imp),
                 (o.schema_table.is_some(), "--table", !is_imp),
                 (o.schema_target.is_some(), "--target", is_cg),
-                (o.schema_name.is_some(), "--name", is_inf || is_cg),
+                (o.schema_name.is_some(), "--name", is_inf || is_cg || is_cvt),
                 (o.schema_serde.is_some(), "--serde/--no-serde", is_cg),
                 (o.schema_python_style.is_some(), "--python-style", is_cg),
-                (o.schema_json.is_some(), "--format", !is_inf && !is_cg),
+                (
+                    o.schema_json.is_some(),
+                    "--format",
+                    !is_inf && !is_cg && !is_cvt,
+                ),
             ];
             if let Some(&(_, flag, _)) = rules.iter().find(|&&(set, _, ok)| set && !ok) {
                 return Err(uerr(format!(
@@ -273,7 +286,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             || o.merge_ours_label.is_some() || o.merge_theirs_label.is_some()
             || o.merge_marker_size.is_some() || o.merge_favor.is_some() || o.merge_git
             || o.merge_install_git || o.merge_uninstall_git || o.merge_global
-            || o.merge_repo_attributes || o.merge_dry_run || o.merge_enable_xml
+            || o.merge_repo_attributes || (o.merge_dry_run && o.subcommand != Subcommand::Pipeline) || o.merge_enable_xml
             || o.merge_enable_lua || o.merge_formats.is_some() || o.merge_driver_name.is_some()
             || o.merge_stury_bin.is_some())
             => "--diff3/--base-label/--ours-label/--theirs-label/--marker-size/--ours/--theirs/--git/--install-git/--uninstall-git/--global/--repo-attributes/--dry-run/--enable-xml/--enable-lua/--formats/--driver-name/--stury-bin are only supported with 'merge'";
@@ -308,8 +321,11 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--dtd is only supported with 'check'/'validate'";
         o.schema_draft.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Schema(Some(_)))
             => "--schema-draft requires 'check --schema' or 'schema'";
-        o.proto_message.is_some() && o.proto_file.is_none()
-            => "--proto-message requires --proto <FILE>";
+        o.proto_message.is_some()
+            && o.proto_file.is_none()
+            && o.schema_path.is_none()
+            && !matches!(o.subcommand, Subcommand::Schema(Some(_)))
+            => "--proto-message requires --proto <FILE>, --schema <FILE>, or 'schema'";
         o.md_view.is_some() && !matches!(o.subcommand, Subcommand::Query | Subcommand::Fmt)
             => "--md-view is only supported with query or 'fmt'";
         o.md_view.is_some() && matches!(o.lang, QueryLang::XPath | QueryLang::Css)

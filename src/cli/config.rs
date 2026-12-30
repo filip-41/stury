@@ -303,6 +303,35 @@ pub(crate) fn resolve_opt_for_file(
     eff
 }
 
+fn find_stury_toml_upward() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    for dir in std::iter::successors(Some(cwd.as_path()), |d| d.parent()) {
+        let cand = dir.join("stury.toml");
+        if cand.is_file() {
+            return Some(cand);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+pub(crate) fn find_stury_toml(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Option<PathBuf> {
+    if let Some(c) = cfg {
+        return Some(c.path.clone());
+    }
+    if let Some(ref p) = o.config_file {
+        return Some(PathBuf::from(p));
+    }
+    if let Ok(p) = env::var("STURY_CONFIG")
+        && !p.is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    find_stury_toml_upward()
+}
+
 pub(crate) fn discover_and_load(o: &CliOptions) -> Result<Option<ProjectConfig>, E> {
     if o.no_config {
         return Ok(None);
@@ -315,19 +344,10 @@ pub(crate) fn discover_and_load(o: &CliOptions) -> Result<Option<ProjectConfig>,
     {
         return load_config_file(Path::new(&p), true).map(Some);
     }
-    let Ok(cwd) = env::current_dir() else {
-        return Ok(None);
-    };
-    for dir in std::iter::successors(Some(cwd.as_path()), |d| d.parent()) {
-        let cand = dir.join("stury.toml");
-        if cand.is_file() {
-            return load_config_file(&cand, false).map(Some);
-        }
-        if dir.join(".git").exists() {
-            break;
-        }
+    match find_stury_toml_upward() {
+        Some(cand) => load_config_file(&cand, false).map(Some),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 pub(crate) fn apply_config_to_options(o: &mut CliOptions, cfg: &ProjectConfig) {
@@ -417,7 +437,7 @@ pub(crate) fn explain_file_policy(path: &str, eff: &CliOptions, matched: &[usize
 // ============================================================================
 
 #[rustfmt::skip]
-const TOP_KEYS: &[&str] = &["version", "defaults", "files", "check", "fmt", "rules"];
+const TOP_KEYS: &[&str] = &["version", "defaults", "files", "check", "fmt", "rules", "pipeline"];
 #[rustfmt::skip]
 const DEFAULTS_KEYS: &[&str] = &["query_lang", "color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps", "max_nodes", "delimiter", "comment", "quote", "no_header", "ragged", "all_strings", "facts_policy", "sq_shadowing_keywords"];
 #[rustfmt::skip]
@@ -820,6 +840,9 @@ pub(crate) fn load_config_file(path: &Path, explicit: bool) -> Result<ProjectCon
             "check" => cx.parse_check(v, &mut cfg.check)?,
             "fmt" => cx.parse_fmt(v, &mut cfg.fmt)?,
             "rules" => cx.parse_rules(v, &mut cfg.rules)?,
+            "pipeline" => {
+                let _ = cx.table("pipeline", v)?;
+            }
             _ => {}
         }
     }

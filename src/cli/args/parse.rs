@@ -338,6 +338,7 @@ fn handle_positional(
             "outline" => Some(Subcommand::Outline),
             "anonymize" => Some(Subcommand::Anonymize),
             "synth" => Some(Subcommand::Synth),
+            "pipeline" => Some(Subcommand::Pipeline),
             "config" => Some(Subcommand::Config(ConfigSubcmd::Show)),
             "db" => Some(Subcommand::Db(None)),
             "schema" => Some(Subcommand::Schema(None)),
@@ -406,6 +407,7 @@ fn handle_positional(
                 "impact" => SchemaSubcmd::Impact,
                 "migrate" => SchemaSubcmd::Migrate,
                 "codegen" => SchemaSubcmd::Codegen,
+                "convert" => SchemaSubcmd::Convert,
                 _ => {
                     return Err(unknown_err(
                         "unknown schema subcommand",
@@ -450,7 +452,8 @@ fn handle_positional(
         | Subcommand::Inspect
         | Subcommand::Outline
         | Subcommand::Anonymize
-        | Subcommand::Synth => o.files.push(s),
+        | Subcommand::Synth
+        | Subcommand::Pipeline => o.files.push(s),
         Subcommand::Query | Subcommand::Edit | Subcommand::Patch => {
             if o.subcommand == Subcommand::Query && o.repl {
                 o.files.push(s);
@@ -675,6 +678,13 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 o.cli_set.from = true;
             }
             Long("to") => {
+                if matches!(
+                    o.subcommand,
+                    Subcommand::Schema(Some(SchemaSubcmd::Convert))
+                ) {
+                    set_str!(schema_convert_to, "--to");
+                    continue;
+                }
                 let raw = next_val(&mut p, "--to")?;
                 let next_to = match raw.to_ascii_lowercase().as_str() {
                     "raw" => OutputFormat::Raw,

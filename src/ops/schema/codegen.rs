@@ -1,6 +1,6 @@
 //! Multi-target code generator (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`).
 //! Lowers `SchemaDoc` to `CodegenIr` (hoisting, dedup, tagged unions, Tarjan SCC `boxed`
-//! cycles) and emits Rust, TypeScript, Python, SQL DDL, and canonical JSON Schema 2020-12.
+//! cycles) and emits Rust, TypeScript, Python, SQL DDL, JSON Schema 2020-12, Protobuf v3, and Avro.
 #![forbid(unsafe_code)]
 use super::SchemaError;
 use super::ir::{
@@ -31,6 +31,10 @@ pub enum CodegenTarget {
     SqlDdl,
     /// Canonical sorted-key JSON Schema Draft 2020-12 document.
     JsonSchema202012,
+    /// Protocol Buffers v3 (`.proto`) schema definition.
+    Proto,
+    /// Apache Avro 1.11.1 (`.avsc`) JSON schema definition.
+    Avro,
 }
 /// Container style emitted for Python object declarations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -265,7 +269,7 @@ pub fn lower(doc: &SchemaDoc, opts: &CodegenOptions) -> Res<CodegenIr> {
     mark_recursive_cycles_tarjan(&mut ir);
     Ok(ir)
 }
-/// Emits source code or canonical JSON Schema 2020-12 for `doc` targeting `target`.
+/// Emits source code or cross-dialect schema output for `doc` targeting `target`.
 pub fn emit(doc: &SchemaDoc, target: CodegenTarget, opts: &CodegenOptions) -> Res<String> {
     match target {
         CodegenTarget::JsonSchema202012 => emit_json_schema_202012(doc, opts),
@@ -273,6 +277,8 @@ pub fn emit(doc: &SchemaDoc, target: CodegenTarget, opts: &CodegenOptions) -> Re
         CodegenTarget::Rust => Ok(emit_rust(&lower(doc, opts)?, opts)),
         CodegenTarget::TypeScript => Ok(emit_typescript(&lower(doc, opts)?, opts)),
         CodegenTarget::Python => Ok(emit_python(&lower(doc, opts)?, opts)),
+        CodegenTarget::Proto => Ok(emit_proto(&lower(doc, opts)?, opts)),
+        CodegenTarget::Avro => Ok(emit_avro(&lower(doc, opts)?, opts)),
     }
 }
 // Lowering, structural deduplication, and iterative Tarjan SCC cycle breaking.
@@ -2461,6 +2467,637 @@ fn sql_ident(w: &str) -> String {
     }
 }
 
+fn sanitize_ascii_ident(raw: &str, fallback: &str, digit_prefix: &str, uppercase: bool) -> String {
+    if is_bare_ident(raw, false) {
+        return String::from(raw);
+    }
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(if uppercase {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            });
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        String::from(fallback)
+    } else if out.as_bytes()[0].is_ascii_digit() {
+        format!("{digit_prefix}{out}")
+    } else {
+        out
+    }
+}
+
+// Target 6: Protocol Buffers v3 (`.proto`) emitter.
+
+fn next_proto_tag(tag: &mut u32) -> u32 {
+    if *tag == 19_000 {
+        *tag = 20_000;
+    }
+    let cur = *tag;
+    *tag = tag.saturating_add(1);
+    cur
+}
+
+fn proto_singular_type(ty: &CodegenType) -> String {
+    match ty {
+        T::Nullable(i) => proto_singular_type(i),
+        T::Bool | T::Literal(SchemaLiteral::Bool(_)) => String::from("bool"),
+        T::Int => String::from("int64"),
+        T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => String::from("int64"),
+        T::Float | T::Decimal { .. } | T::Literal(SchemaLiteral::Number(_)) => {
+            String::from("double")
+        }
+        T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => String::from("bytes"),
+        T::Named { name, .. } => name.clone(),
+        T::Union(ps) => {
+            let non_null: Vec<_> = ps.iter().filter(|p| !matches!(p, T::Null)).collect();
+            if non_null.len() == 1 {
+                proto_singular_type(non_null[0])
+            } else {
+                String::from("string")
+            }
+        }
+        _ => String::from("string"),
+    }
+}
+
+fn emit_proto_field_line(
+    out: &mut String,
+    ind: &str,
+    fname: &str,
+    ty: &CodegenType,
+    required: bool,
+    tag: &mut u32,
+) {
+    let inner = match ty {
+        T::Nullable(i) => i.as_ref(),
+        other => other,
+    };
+    let is_opt = !required || matches!(ty, T::Nullable(_));
+    let num = next_proto_tag(tag);
+    match inner {
+        T::Array(elem) => {
+            let et = proto_singular_type(elem);
+            let _ = writeln!(out, "{ind}repeated {et} {fname} = {num};");
+        }
+        T::Tuple(elems) => {
+            let et = if let Some(first) = elems.first() {
+                let ft = proto_singular_type(first);
+                if elems.iter().skip(1).all(|e| proto_singular_type(e) == ft) {
+                    ft
+                } else {
+                    String::from("string")
+                }
+            } else {
+                String::from("string")
+            };
+            let _ = writeln!(out, "{ind}repeated {et} {fname} = {num};");
+        }
+        T::Map(val) => {
+            let vt = proto_singular_type(val);
+            let _ = writeln!(out, "{ind}map<string, {vt}> {fname} = {num};");
+        }
+        _ => {
+            let st = proto_singular_type(inner);
+            let pfx = if is_opt { "optional " } else { "" };
+            let _ = writeln!(out, "{ind}{pfx}{st} {fname} = {num};");
+        }
+    }
+}
+
+fn collect_named_refs(ty: &CodegenType, out: &mut Vec<String>) {
+    match ty {
+        T::Named { name, .. } => out.push(name.clone()),
+        T::Nullable(i) | T::Array(i) | T::Map(i) => collect_named_refs(i, out),
+        T::Tuple(es) | T::Union(es) => es.iter().for_each(|e| collect_named_refs(e, out)),
+        _ => {}
+    }
+}
+
+fn order_proto_decls<'a>(ir: &'a CodegenIr) -> Vec<&'a CodegenDecl> {
+    let by_name: BTreeMap<&str, &'a CodegenDecl> = ir.decls.iter().map(|d| (d.name(), d)).collect();
+    let root_name = match &ir.root {
+        T::Named { name, .. } => Some(name.as_str()),
+        T::Nullable(inner) => match inner.as_ref() {
+            T::Named { name, .. } => Some(name.as_str()),
+            _ => None,
+        },
+        _ => ir.decls.last().map(CodegenDecl::name),
+    };
+    let mut ordered = Vec::with_capacity(ir.decls.len());
+    let mut seen = BTreeSet::new();
+    let mut queue = Vec::new();
+    if let Some(rn) = root_name
+        && by_name.contains_key(rn)
+    {
+        queue.push(String::from(rn));
+    }
+    let mut qi = 0;
+    while qi < queue.len() {
+        let cur = queue[qi].clone();
+        qi += 1;
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(&decl) = by_name.get(cur.as_str()) {
+            ordered.push(decl);
+            let mut refs = Vec::new();
+            match decl {
+                D::Struct {
+                    fields, additional, ..
+                } => {
+                    for f in fields {
+                        collect_named_refs(&f.ty, &mut refs);
+                    }
+                    if let Some(a) = additional {
+                        collect_named_refs(a, &mut refs);
+                    }
+                }
+                D::TaggedUnion { variants, .. } | D::UntaggedUnion { variants, .. } => {
+                    for v in variants {
+                        collect_named_refs(&v.payload, &mut refs);
+                    }
+                }
+                D::Alias { target, .. } => collect_named_refs(target, &mut refs),
+                D::StringEnum { .. } => {}
+            }
+            for r in refs {
+                if !seen.contains(&r) {
+                    queue.push(r);
+                }
+            }
+        }
+    }
+    ordered
+}
+
+fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
+    let ind = &opts.indent;
+    let mut out = String::from("syntax = \"proto3\";\n");
+    let ordered = order_proto_decls(ir);
+    if ordered.is_empty() {
+        let rname = sanitize_type_name(&opts.root_name);
+        let rname = if rname.is_empty() {
+            String::from("Root")
+        } else {
+            rname
+        };
+        let _ = writeln!(out, "\nmessage {rname} {{");
+        let mut tag = 1u32;
+        emit_proto_field_line(&mut out, ind, "value", &ir.root, true, &mut tag);
+        out.push_str("}\n");
+        return out;
+    }
+    let mut used_enum_vals = BTreeSet::new();
+    for decl in ordered {
+        out.push('\n');
+        emit_doc(&mut out, "//", decl.name_desc().1, "");
+        match decl {
+            D::Struct {
+                name,
+                fields,
+                additional,
+                ..
+            } => {
+                let _ = writeln!(out, "message {name} {{");
+                let mut used = BTreeSet::new();
+                let mut tag = 1u32;
+                for f in fields {
+                    emit_doc(&mut out, "//", f.description.as_deref(), ind);
+                    let fname = unique_name(
+                        &sanitize_ascii_ident(&f.wire_name, "field", "f_", false),
+                        &mut used,
+                    );
+                    emit_proto_field_line(&mut out, ind, &fname, &f.ty, f.required, &mut tag);
+                }
+                if let Some(add) = additional {
+                    let fname = unique_name("extra", &mut used);
+                    let vt = proto_singular_type(add);
+                    let num = next_proto_tag(&mut tag);
+                    let _ = writeln!(out, "{ind}map<string, {vt}> {fname} = {num};");
+                }
+                out.push_str("}\n");
+            }
+            D::StringEnum { name, values, .. } => {
+                let _ = writeln!(out, "enum {name} {{");
+                if values.is_empty() {
+                    let vn = unique_name("UNSPECIFIED", &mut used_enum_vals);
+                    let _ = writeln!(out, "{ind}{vn} = 0;");
+                } else {
+                    for (i, v) in values.iter().enumerate() {
+                        let base = sanitize_ascii_ident(v, &format!("VALUE_{i}"), "V_", true);
+                        let vn = unique_name(&base, &mut used_enum_vals);
+                        let _ = writeln!(out, "{ind}{vn} = {i};");
+                    }
+                }
+                out.push_str("}\n");
+            }
+            D::TaggedUnion { name, variants, .. } | D::UntaggedUnion { name, variants, .. } => {
+                let _ = writeln!(out, "message {name} {{");
+                if !variants.is_empty() {
+                    let _ = writeln!(out, "{ind}oneof value {{");
+                    let mut used = BTreeSet::new();
+                    let mut tag = 1u32;
+                    let ind2 = format!("{ind}{ind}");
+                    for v in variants {
+                        let vn = unique_name(
+                            &sanitize_ascii_ident(&to_snake_case(&v.name), "variant", "f_", false),
+                            &mut used,
+                        );
+                        let vt = proto_singular_type(&v.payload);
+                        let num = next_proto_tag(&mut tag);
+                        let _ = writeln!(out, "{ind2}{vt} {vn} = {num};");
+                    }
+                    let _ = writeln!(out, "{ind}}}");
+                }
+                out.push_str("}\n");
+            }
+            D::Alias { name, target, .. } => {
+                let _ = writeln!(out, "message {name} {{");
+                let mut tag = 1u32;
+                emit_proto_field_line(&mut out, ind, "value", target, true, &mut tag);
+                out.push_str("}\n");
+            }
+        }
+    }
+    out
+}
+
+// Target 7: Apache Avro 1.11.1 (`.avsc`) JSON schema emitter.
+fn is_avro_primitive_kw(s: &str) -> bool {
+    matches!(
+        s,
+        "null" | "boolean" | "int" | "long" | "float" | "double" | "bytes" | "string"
+    )
+}
+
+fn avro_ident(raw: &str, fallback: &str, avoid_primitive: bool) -> String {
+    let mut out = sanitize_ascii_ident(raw, fallback, "_", false);
+    if avoid_primitive && is_avro_primitive_kw(&out) {
+        out.push_str("_type");
+    }
+    out
+}
+
+struct AvroEmitter<'a> {
+    decls: BTreeMap<&'a str, &'a CodegenDecl>,
+    ind: &'a str,
+    defined: BTreeSet<String>,
+}
+
+impl<'a> AvroEmitter<'a> {
+    fn new(ir: &'a CodegenIr, ind: &'a str) -> Self {
+        Self {
+            decls: ir.decls.iter().map(|d| (d.name(), d)).collect(),
+            ind,
+            defined: BTreeSet::new(),
+        }
+    }
+
+    fn fmt_pairs(&self, pairs: &[(&str, String)], lvl: usize) -> String {
+        let items: Vec<String> = pairs
+            .iter()
+            .map(|(k, v)| format!("{}: {v}", qstr(k)))
+            .collect();
+        fmt_jseq('{', '}', &items, self.ind, lvl)
+    }
+
+    fn union_key(&self, ty: &CodegenType) -> String {
+        match ty {
+            T::Null | T::Never | T::Literal(SchemaLiteral::Null) => String::from("null"),
+            T::Bool | T::Literal(SchemaLiteral::Bool(_)) => String::from("boolean"),
+            T::Int
+            | T::String {
+                format: Some(StringFormat::DateTime),
+                ..
+            } => String::from("long"),
+            T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => String::from("long"),
+            T::Float | T::Literal(SchemaLiteral::Number(_)) => String::from("double"),
+            T::Decimal { .. } | T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => {
+                String::from("bytes")
+            }
+            T::String {
+                format: Some(StringFormat::Date | StringFormat::Time),
+                ..
+            } => String::from("int"),
+            T::Array(_) | T::Tuple(_) => String::from("array"),
+            T::Map(_) => String::from("map"),
+            T::Named { name, .. } => {
+                let aname = avro_ident(name, "Record", true);
+                match self.decls.get(name.as_str()).copied() {
+                    None | Some(D::Struct { .. }) => format!("record:{aname}"),
+                    Some(D::StringEnum { values, .. }) if !values.is_empty() => {
+                        format!("enum:{aname}")
+                    }
+                    _ => String::from("string"),
+                }
+            }
+            _ => String::from("string"),
+        }
+    }
+
+    fn collect_union_branches(
+        &mut self,
+        ty: &CodegenType,
+        lvl: usize,
+        out: &mut Vec<String>,
+        seen_keys: &mut BTreeSet<String>,
+        depth: usize,
+    ) {
+        if depth > MAX_LOWER_DEPTH {
+            return;
+        }
+        match ty {
+            T::Nullable(inner) => {
+                if seen_keys.insert(String::from("null")) {
+                    out.push(String::from("\"null\""));
+                }
+                self.collect_union_branches(inner, lvl, out, seen_keys, depth + 1);
+            }
+            T::Union(ps) => {
+                for p in ps {
+                    self.collect_union_branches(p, lvl, out, seen_keys, depth + 1);
+                }
+            }
+            T::Named { name, .. } => {
+                if let Some(&decl) = self.decls.get(name.as_str()) {
+                    match decl {
+                        D::TaggedUnion { variants, .. } | D::UntaggedUnion { variants, .. } => {
+                            for v in variants {
+                                self.collect_union_branches(
+                                    &v.payload,
+                                    lvl,
+                                    out,
+                                    seen_keys,
+                                    depth + 1,
+                                );
+                            }
+                            return;
+                        }
+                        D::Alias { target, .. } => {
+                            self.collect_union_branches(target, lvl, out, seen_keys, depth + 1);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if seen_keys.insert(self.union_key(ty)) {
+                    out.push(self.emit_non_union(ty, lvl, depth + 1));
+                }
+            }
+            T::Any => {
+                for (k, j) in [
+                    ("null", "\"null\""),
+                    ("boolean", "\"boolean\""),
+                    ("long", "\"long\""),
+                    ("double", "\"double\""),
+                    ("string", "\"string\""),
+                ] {
+                    if seen_keys.insert(String::from(k)) {
+                        out.push(String::from(j));
+                    }
+                }
+            }
+            _ => {
+                if seen_keys.insert(self.union_key(ty)) {
+                    out.push(self.emit_non_union(ty, lvl, depth + 1));
+                }
+            }
+        }
+    }
+
+    fn emit_union_with_opt_null(
+        &mut self,
+        ty: &CodegenType,
+        force_null_first: bool,
+        lvl: usize,
+        depth: usize,
+    ) -> String {
+        let mut branches = Vec::new();
+        let mut seen = BTreeSet::new();
+        if force_null_first {
+            seen.insert(String::from("null"));
+            branches.push(String::from("\"null\""));
+        }
+        self.collect_union_branches(ty, lvl + 1, &mut branches, &mut seen, depth);
+        if branches.is_empty() {
+            return String::from("\"null\"");
+        }
+        if branches.len() == 1 {
+            return branches.remove(0);
+        }
+        fmt_jseq('[', ']', &branches, self.ind, lvl)
+    }
+
+    fn emit_type(&mut self, ty: &CodegenType, lvl: usize, depth: usize) -> String {
+        if depth > MAX_LOWER_DEPTH {
+            return String::from("\"null\"");
+        }
+        match ty {
+            T::Nullable(_) | T::Union(_) | T::Any => {
+                self.emit_union_with_opt_null(ty, false, lvl, depth + 1)
+            }
+            T::Named { name, .. } => {
+                if let Some(&decl) = self.decls.get(name.as_str()) {
+                    match decl {
+                        D::TaggedUnion { .. } | D::UntaggedUnion { .. } => {
+                            return self.emit_union_with_opt_null(ty, false, lvl, depth + 1);
+                        }
+                        D::Alias { target, .. } => {
+                            return self.emit_type(target, lvl, depth + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                self.emit_non_union(ty, lvl, depth + 1)
+            }
+            _ => self.emit_non_union(ty, lvl, depth + 1),
+        }
+    }
+
+    fn emit_non_union(&mut self, ty: &CodegenType, lvl: usize, depth: usize) -> String {
+        match ty {
+            T::Null | T::Never | T::Literal(SchemaLiteral::Null) => String::from("\"null\""),
+            T::Bool | T::Literal(SchemaLiteral::Bool(_)) => String::from("\"boolean\""),
+            T::Int => String::from("\"long\""),
+            T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => String::from("\"long\""),
+            T::Float | T::Literal(SchemaLiteral::Number(_)) => String::from("\"double\""),
+            T::Decimal { precision, scale } => {
+                let p = precision.unwrap_or(38).clamp(1, 38);
+                let s = scale.unwrap_or(0).min(p);
+                self.fmt_pairs(
+                    &[
+                        ("type", qstr("bytes")),
+                        ("logicalType", qstr("decimal")),
+                        ("precision", format!("{p}")),
+                        ("scale", format!("{s}")),
+                    ],
+                    lvl,
+                )
+            }
+            T::String {
+                format: Some(StringFormat::Date),
+                ..
+            } => self.fmt_pairs(&[("type", qstr("int")), ("logicalType", qstr("date"))], lvl),
+            T::String {
+                format: Some(StringFormat::Time),
+                ..
+            } => self.fmt_pairs(
+                &[("type", qstr("int")), ("logicalType", qstr("time-millis"))],
+                lvl,
+            ),
+            T::String {
+                format: Some(StringFormat::DateTime),
+                ..
+            } => self.fmt_pairs(
+                &[
+                    ("type", qstr("long")),
+                    ("logicalType", qstr("timestamp-millis")),
+                ],
+                lvl,
+            ),
+            T::String {
+                format: Some(StringFormat::Uuid),
+                ..
+            } => self.fmt_pairs(
+                &[("type", qstr("string")), ("logicalType", qstr("uuid"))],
+                lvl,
+            ),
+            T::String { .. } | T::Literal(SchemaLiteral::String(_)) => String::from("\"string\""),
+            T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => String::from("\"bytes\""),
+            T::Array(elem) => {
+                let items = self.emit_type(elem, lvl + 1, depth + 1);
+                self.fmt_pairs(&[("type", qstr("array")), ("items", items)], lvl)
+            }
+            T::Tuple(elems) => {
+                let items = if elems.is_empty() {
+                    String::from("\"null\"")
+                } else if elems.len() == 1 {
+                    self.emit_type(&elems[0], lvl + 1, depth + 1)
+                } else {
+                    self.emit_union_with_opt_null(
+                        &T::Union(elems.clone()),
+                        false,
+                        lvl + 1,
+                        depth + 1,
+                    )
+                };
+                self.fmt_pairs(&[("type", qstr("array")), ("items", items)], lvl)
+            }
+            T::Map(val) => {
+                let values = self.emit_type(val, lvl + 1, depth + 1);
+                self.fmt_pairs(&[("type", qstr("map")), ("values", values)], lvl)
+            }
+            T::Named { name, .. } => {
+                let aname = avro_ident(name, "Record", true);
+                let Some(&decl) = self.decls.get(name.as_str()) else {
+                    return qstr(&aname);
+                };
+                match decl {
+                    D::Struct {
+                        fields,
+                        additional,
+                        description,
+                        ..
+                    } => {
+                        if !self.defined.insert(aname.clone()) {
+                            return qstr(&aname);
+                        }
+                        let mut fitems =
+                            Vec::with_capacity(fields.len() + usize::from(additional.is_some()));
+                        let mut used_fields = BTreeSet::new();
+                        for f in fields {
+                            let fname = unique_name(
+                                &avro_ident(&f.wire_name, "field", false),
+                                &mut used_fields,
+                            );
+                            let mut fpairs = Vec::new();
+                            fpairs.push(("name", qstr(&fname)));
+                            let ftype = if !f.required {
+                                self.emit_union_with_opt_null(&f.ty, true, lvl + 3, depth + 1)
+                            } else {
+                                self.emit_type(&f.ty, lvl + 3, depth + 1)
+                            };
+                            fpairs.push(("type", ftype));
+                            if let Some(ref d) = f.description {
+                                fpairs.push(("doc", qstr(d)));
+                            }
+                            if !f.required {
+                                fpairs.push(("default", String::from("null")));
+                            }
+                            fitems.push(self.fmt_pairs(&fpairs, lvl + 2));
+                        }
+                        if let Some(add) = additional {
+                            let fname = unique_name("extra", &mut used_fields);
+                            let map_ty = T::Map(Box::new(add.clone()));
+                            let ftype =
+                                self.emit_union_with_opt_null(&map_ty, true, lvl + 3, depth + 1);
+                            fitems.push(self.fmt_pairs(
+                                &[
+                                    ("name", qstr(&fname)),
+                                    ("type", ftype),
+                                    ("default", String::from("null")),
+                                ],
+                                lvl + 2,
+                            ));
+                        }
+                        let mut rpairs = vec![("type", qstr("record")), ("name", qstr(&aname))];
+                        if let Some(d) = description {
+                            rpairs.push(("doc", qstr(d)));
+                        }
+                        rpairs.push(("fields", fmt_jseq('[', ']', &fitems, self.ind, lvl + 1)));
+                        self.fmt_pairs(&rpairs, lvl)
+                    }
+                    D::StringEnum {
+                        values,
+                        description,
+                        ..
+                    } => {
+                        if values.is_empty() {
+                            return String::from("\"string\"");
+                        }
+                        if !self.defined.insert(aname.clone()) {
+                            return qstr(&aname);
+                        }
+                        let mut used_syms = BTreeSet::new();
+                        let syms: Vec<String> = values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let base = avro_ident(v, &format!("S_{i}"), false);
+                                qstr(&unique_name(&base, &mut used_syms))
+                            })
+                            .collect();
+                        let mut epairs = vec![("type", qstr("enum")), ("name", qstr(&aname))];
+                        if let Some(d) = description {
+                            epairs.push(("doc", qstr(d)));
+                        }
+                        epairs.push(("symbols", fmt_jseq('[', ']', &syms, self.ind, lvl + 1)));
+                        self.fmt_pairs(&epairs, lvl)
+                    }
+                    _ => String::from("\"string\""),
+                }
+            }
+            _ => String::from("\"string\""),
+        }
+    }
+}
+
+fn emit_avro(ir: &CodegenIr, opts: &CodegenOptions) -> String {
+    let mut em = AvroEmitter::new(ir, &opts.indent);
+    let mut out = em.emit_type(&ir.root, 0, 0);
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3129,5 +3766,219 @@ mod tests {
             lower(&closed_obj, &CodegenOptions::default()).unwrap().root,
             T::Named { .. }
         ));
+    }
+
+    #[test]
+    fn proto_and_avro_targets_roundtrip_and_handle_recursion() {
+        let doc = load(
+            r##"{
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "Order",
+                "type": "object",
+                "required": ["id", "status", "created_at"],
+                "properties": {
+                    "id": {"type": "string", "format": "uuid"},
+                    "status": {"type": "string", "enum": ["PENDING", "PAID", "FAILED"]},
+                    "created_at": {"type": "string", "format": "date-time"},
+                    "total": {"type": "number"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "parent": {"$ref": "#"}
+                }
+            }"##,
+        );
+        let opts = CodegenOptions {
+            root_name: String::from("Order"),
+            ..CodegenOptions::default()
+        };
+        let proto_src = emit(&doc, CodegenTarget::Proto, &opts).unwrap();
+        assert!(proto_src.starts_with("syntax = \"proto3\";"), "{proto_src}");
+        assert!(proto_src.contains("message Order {"), "{proto_src}");
+        assert!(proto_src.contains("enum OrderStatus {"), "{proto_src}");
+        assert!(proto_src.contains("PENDING = 0;"), "{proto_src}");
+        assert!(proto_src.contains("repeated string tags ="), "{proto_src}");
+        assert!(
+            proto_src.contains("map<string, string> labels ="),
+            "{proto_src}"
+        );
+        assert!(proto_src.contains("optional Order parent ="), "{proto_src}");
+        #[cfg(feature = "fmt-protobuf")]
+        {
+            let reloaded = crate::ops::schema::load_proto_schema(
+                proto_src.as_bytes(),
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .expect("emitted .proto must parse back cleanly");
+            assert!(reloaded.compiled);
+        }
+
+        let avro_src = emit(&doc, CodegenTarget::Avro, &opts).unwrap();
+        assert!(avro_src.contains("\"type\": \"record\""), "{avro_src}");
+        assert!(avro_src.contains("\"name\": \"Order\""), "{avro_src}");
+        assert!(avro_src.contains("\"logicalType\": \"uuid\""), "{avro_src}");
+        assert!(
+            avro_src.contains("\"logicalType\": \"timestamp-millis\""),
+            "{avro_src}"
+        );
+        assert!(avro_src.contains("\"type\": \"enum\""), "{avro_src}");
+        assert!(avro_src.contains("\"Order\""), "{avro_src}");
+        #[cfg(feature = "fmt-avro")]
+        {
+            let reloaded = crate::ops::schema::load_avro_schema(
+                avro_src.as_bytes(),
+                &SchemaLoadOptions::default(),
+            )
+            .expect("emitted .avsc must parse back cleanly");
+            assert!(reloaded.compiled);
+        }
+    }
+
+    #[test]
+    fn avro_union_duplicate_key_drop_does_not_suppress_later_named_definition() {
+        let doc = load(
+            r##"{
+                "$defs": {
+                    "Item": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": { "id": { "type": "integer" } }
+                    }
+                },
+                "type": "object",
+                "required": ["mixed", "item"],
+                "properties": {
+                    "mixed": {
+                        "anyOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "array", "items": { "$ref": "#/$defs/Item" } }
+                        ]
+                    },
+                    "item": { "$ref": "#/$defs/Item" }
+                }
+            }"##,
+        );
+        let avro_src = emit(
+            &doc,
+            CodegenTarget::Avro,
+            &CodegenOptions {
+                root_name: String::from("Container"),
+                ..CodegenOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(avro_src.contains("\"name\": \"Item\""), "{avro_src}");
+        #[cfg(feature = "fmt-avro")]
+        {
+            let reloaded = crate::ops::schema::load_avro_schema(
+                avro_src.as_bytes(),
+                &SchemaLoadOptions::default(),
+            )
+            .expect("emitted .avsc with dropped duplicate union branch must parse cleanly");
+            assert!(reloaded.compiled);
+        }
+    }
+
+    #[test]
+    fn proto_sibling_enums_and_empty_enums_have_file_unique_value_names() {
+        let doc = load(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "account_status": { "type": "string", "enum": ["active", "suspended"] },
+                    "billing_status": { "type": "string", "enum": ["active", "past_due"] }
+                }
+            }"#,
+        );
+        let proto_src = emit(
+            &doc,
+            CodegenTarget::Proto,
+            &CodegenOptions {
+                root_name: String::from("Account"),
+                ..CodegenOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            proto_src.contains("active = 0;") && proto_src.contains("active2 = 0;"),
+            "{proto_src}"
+        );
+        #[cfg(feature = "fmt-protobuf")]
+        {
+            let reloaded = crate::ops::schema::load_proto_schema(
+                proto_src.as_bytes(),
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .expect("sibling enums sharing value must parse cleanly");
+            assert!(reloaded.compiled);
+        }
+
+        // Also test two empty enums + two sibling enums directly via CodegenIr.
+        let ir = CodegenIr {
+            root: T::Named {
+                name: String::from("Holder"),
+                boxed: false,
+            },
+            decls: vec![
+                D::Struct {
+                    name: String::from("Holder"),
+                    description: None,
+                    fields: ["EmptyOne", "EmptyTwo", "StatusOne", "StatusTwo"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, n)| CodegenField {
+                            wire_name: format!("f{i}"),
+                            ty: T::Named {
+                                name: String::from(n),
+                                boxed: false,
+                            },
+                            required: true,
+                            description: None,
+                        })
+                        .collect(),
+                    additional: None,
+                },
+                D::StringEnum {
+                    name: String::from("EmptyOne"),
+                    description: None,
+                    values: Vec::new(),
+                },
+                D::StringEnum {
+                    name: String::from("EmptyTwo"),
+                    description: None,
+                    values: Vec::new(),
+                },
+                D::StringEnum {
+                    name: String::from("StatusOne"),
+                    description: None,
+                    values: vec![String::from("active")],
+                },
+                D::StringEnum {
+                    name: String::from("StatusTwo"),
+                    description: None,
+                    values: vec![String::from("active")],
+                },
+            ],
+        };
+        let ir_proto = emit_proto(&ir, &CodegenOptions::default());
+        assert!(
+            ir_proto.contains("UNSPECIFIED = 0;") && ir_proto.contains("UNSPECIFIED2 = 0;"),
+            "{ir_proto}"
+        );
+        assert!(
+            ir_proto.contains("active = 0;") && ir_proto.contains("active2 = 0;"),
+            "{ir_proto}"
+        );
+        #[cfg(feature = "fmt-protobuf")]
+        {
+            let reloaded = crate::ops::schema::load_proto_schema(
+                ir_proto.as_bytes(),
+                &SchemaLoadOptions::default(),
+                &EmptyResolver,
+            )
+            .expect("empty and colliding sibling enums must parse cleanly");
+            assert!(reloaded.compiled);
+        }
     }
 }

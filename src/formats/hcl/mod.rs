@@ -22,11 +22,14 @@ pub use project::project_hcl_tape;
 pub use write::{HclWriter, write_hcl};
 
 /// HCL2 CST syntax node kind for a body attribute (`name = expr`).
-pub(crate) const SK_ATTR: SyntaxKind = SyntaxKind(201);
+#[doc(hidden)]
+pub const SK_ATTR: SyntaxKind = SyntaxKind(201);
 /// HCL2 CST syntax node kind for a block (`type "lbl1" lbl2 { ... }`).
-pub(crate) const SK_BLOCK: SyntaxKind = SyntaxKind(202);
+#[doc(hidden)]
+pub const SK_BLOCK: SyntaxKind = SyntaxKind(202);
 /// HCL2 CST syntax node kind for a heredoc literal (`<<EOF ... EOF` or `<<-EOF ... EOF`).
-pub(crate) const SK_HEREDOC: SyntaxKind = SyntaxKind(204);
+#[doc(hidden)]
+pub const SK_HEREDOC: SyntaxKind = SyntaxKind(204);
 /// HCL2 CST syntax node kind for a general HCL2 expression (traversal, call, operator, `for`).
 #[doc(hidden)]
 pub const SK_EXPR: SyntaxKind = SyntaxKind(205);

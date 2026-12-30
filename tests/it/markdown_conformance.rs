@@ -548,7 +548,6 @@ fn cli_markdown_e2e_fmt_inspect_strict_and_from() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     use stury::model::NodeKind;
@@ -2325,4 +2324,561 @@ SELECT 1;
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lossless_markdown_cst_edit_session_preserves_untouched_prose_byte_for_byte() {
+    use stury::{EditOptions, EditStep, EditTarget, InsertSpec, Position, ValueSpec};
+
+    let md = concat!(
+        "---\n",
+        "# Keep this YAML comment\n",
+        "title: Release Notes\n",
+        "draft: true\n",
+        "---\n\n",
+        "# Summary\n\n",
+        "Read [the guide](https://old.example/guide) before upgrading.\n",
+        "Untouched prose with   irregular spacing & *em*.\n\n",
+        "- [ ] Run tests\n",
+        "- [x] Tag release\n\n",
+        "| Component | Owner | Status |\n",
+        "| :--- | :---: | ---: |\n",
+        "| Parser | Ada | Pending |\n",
+        "| Writer | Lin | Ready |\n\n",
+        "## Deprecated\n\n",
+        "Old notes to remove.\n\n",
+        "## Appendix\n\n",
+        "Preserve every byte here: `a | b` and [keep](https://keep.example).\n",
+    );
+
+    // 1. Zero-edit round-trip is byte-for-byte identical with zero TextEdits.
+    let mut s0 = stury::edit(md.as_bytes(), FormatId::Markdown).expect("open edit");
+    let c0 = s0
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .expect("zero-edit commit");
+    assert_eq!(c0.bytes, md.as_bytes());
+    assert!(c0.edits.is_empty());
+
+    // 2. Targeted lossless edits across all 5 Markdown domains.
+    let mut s = stury::edit(md.as_bytes(), FormatId::Markdown).expect("open edit");
+
+    // Frontmatter YAML update, insert, delete.
+    s.set(
+        EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
+        ValueSpec::String(String::from("v1.0 Release Notes")),
+    )
+    .expect("set fm title");
+    s.insert(
+        EditTarget::Path(&[EditStep::Key("frontmatter")]),
+        Position::Last,
+        InsertSpec::Member {
+            key: String::from("author"),
+            value: ValueSpec::String(String::from("Grace")),
+        },
+    )
+    .expect("insert fm author");
+    s.delete(EditTarget::Path(&[
+        EditStep::Key("frontmatter"),
+        EditStep::Key("draft"),
+    ]))
+    .expect("delete fm draft");
+
+    // Link URL + text rewrite.
+    s.set(
+        EditTarget::Path(&[
+            EditStep::Key("links"),
+            EditStep::Index(0),
+            EditStep::Key("href"),
+        ]),
+        ValueSpec::String(String::from("https://new.example/v1")),
+    )
+    .expect("set link href");
+    s.set(
+        EditTarget::Path(&[
+            EditStep::Key("links"),
+            EditStep::Index(0),
+            EditStep::Key("text"),
+        ]),
+        ValueSpec::String(String::from("the v1 guide")),
+    )
+    .expect("set link text");
+
+    // Task checkboxes toggle (true/false).
+    s.set(
+        EditTarget::Path(&[EditStep::Key("tasks"), EditStep::Index(0)]),
+        ValueSpec::Bool(true),
+    )
+    .expect("check task 0");
+    s.set(
+        EditTarget::Path(&[EditStep::Key("tasks"), EditStep::Index(1)]),
+        ValueSpec::Bool(false),
+    )
+    .expect("uncheck task 1");
+
+    // GFM table cell edit by column name.
+    s.set(
+        EditTarget::Path(&[
+            EditStep::Key("tables"),
+            EditStep::Index(0),
+            EditStep::Key("rows"),
+            EditStep::Index(0),
+            EditStep::Key("Status"),
+        ]),
+        ValueSpec::String(String::from("Shipped")),
+    )
+    .expect("set table cell");
+
+    // Delete section by slug, edit heading text, and insert a new subsection.
+    s.delete(EditTarget::Path(&[
+        EditStep::Key("sections"),
+        EditStep::Key("deprecated"),
+    ]))
+    .expect("delete deprecated section");
+    s.set(
+        EditTarget::Path(&[
+            EditStep::Key("sections"),
+            EditStep::Key("appendix"),
+            EditStep::Key("heading"),
+        ]),
+        ValueSpec::String(String::from("Reference Appendix")),
+    )
+    .expect("rename appendix heading");
+    s.insert(
+        EditTarget::Path(&[EditStep::Key("sections"), EditStep::Key("summary")]),
+        Position::Last,
+        InsertSpec::Member {
+            key: String::from("Migration"),
+            value: ValueSpec::String(String::from("No breaking changes.")),
+        },
+    )
+    .expect("insert migration section");
+
+    let res = s
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .expect("commit verified");
+    let out = String::from_utf8(res.bytes).unwrap();
+    assert!(out.contains("# Keep this YAML comment\n"), "{out}");
+    assert!(out.contains("title: v1.0 Release Notes\n"), "{out}");
+    assert!(out.contains("author: Grace\n"), "{out}");
+    assert!(!out.contains("draft:"), "{out}");
+    assert!(
+        out.contains("Read [the v1 guide](https://new.example/v1) before upgrading.\nUntouched prose with   irregular spacing & *em*.\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("- [x] Run tests\n- [ ] Tag release\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "| :--- | :---: | ---: |\n| Parser | Ada | Shipped |\n| Writer | Lin | Ready |\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("## Deprecated"), "{out}");
+    assert!(
+        out.contains("## Reference Appendix\n\nPreserve every byte here: `a | b` and [keep](https://keep.example).\n\n## Migration\n\nNo breaking changes.\n"),
+        "{out}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_stury");
+    let dir = std::env::temp_dir().join(format!("stury_md_cst_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let toml_md = dir.join("toml_doc.md");
+    let initial_toml_md = concat!(
+        "+++\n",
+        "# Keep comment\n",
+        "title = \"Alpha\"\n",
+        "draft = true\n",
+        "+++\n\n",
+        "# Intro\n\n",
+        "Visit [Docs](https://old.example) today.\n\n",
+        "- [ ] Ship feature\n\n",
+        "| K | V |\n",
+        "| --- | --- |\n",
+        "| a | 1 |\n\n",
+        "## Extra\n\n",
+        "Keep this prose untouched.\n",
+    );
+    std::fs::write(&toml_md, initial_toml_md).unwrap();
+
+    // 1. `stury edit` with dot-paths (`set`, `add()`, `del()`) and `--verify`
+    let out = Command::new(bin)
+        .args([
+            "edit",
+            "--verify",
+            ".frontmatter.title = \"Beta\" | add(.frontmatter.tag; \"v2\") | del(.frontmatter.draft) | .tasks[0] = true | .links[0].href = \"https://new.example\" | .tables[0].rows[0].V = \"2\"",
+            toml_md.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stury edit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let edited = String::from_utf8(out.stdout).unwrap();
+    assert!(edited.contains("# Keep comment\n"), "{edited}");
+    assert!(edited.contains("title = \"Beta\""), "{edited}");
+    assert!(edited.contains("tag = \"v2\""), "{edited}");
+    assert!(!edited.contains("draft"), "{edited}");
+    assert!(edited.contains("- [x] Ship feature\n"), "{edited}");
+    assert!(edited.contains("[Docs](https://new.example)"), "{edited}");
+    assert!(edited.contains("| a | 2 |\n"), "{edited}");
+    assert!(
+        edited.ends_with("## Extra\n\nKeep this prose untouched.\n"),
+        "{edited}"
+    );
+
+    // 2. `stury edit --atomic --verify-query` failing invariant rolls back (file untouched)!
+    let fail_atomic = Command::new(bin)
+        .args([
+            "edit",
+            "--atomic",
+            "--verify-query",
+            ".section.ul.li.\"@data-task\" == \"unchecked\"",
+            ".tasks[0] = true",
+            toml_md.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_atomic.status.success(),
+        "failing --verify-query must reject atomic commit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&toml_md).unwrap(),
+        initial_toml_md,
+        "failed --atomic must leave file untouched"
+    );
+
+    // 3. `stury edit --atomic --verify-query` passing invariant commits atomically!
+    let ok_atomic = Command::new(bin)
+        .args([
+            "edit",
+            "--atomic",
+            "--verify-query",
+            ".section.ul.li.\"@data-task\" == \"checked\"",
+            ".tasks[0] = true | .sections.extra.body = \"Updated extra prose.\"",
+            toml_md.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_atomic.status.success(),
+        "atomic edit failed: {}",
+        String::from_utf8_lossy(&ok_atomic.stderr)
+    );
+    let after_atomic = std::fs::read_to_string(&toml_md).unwrap();
+    assert!(
+        after_atomic.contains("- [x] Ship feature\n"),
+        "{after_atomic}"
+    );
+    assert!(
+        after_atomic.contains("## Extra\n\nUpdated extra prose.\n"),
+        "{after_atomic}"
+    );
+    assert!(after_atomic.contains("# Keep comment\n"), "{after_atomic}");
+
+    // 4. `stury patch` (RFC 6902 JSON Patch) on Markdown.
+    let patch_out = Command::new(bin)
+        .args([
+            "patch",
+            "--verify",
+            r#"[{"op":"replace","path":"/frontmatter/title","value":"Gamma"},{"op":"replace","path":"/tables/0/tbody/tr/0/td/1","value":"99"}]"#,
+            toml_md.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        patch_out.status.success(),
+        "stury patch failed: {}",
+        String::from_utf8_lossy(&patch_out.stderr)
+    );
+    let patched = String::from_utf8(patch_out.stdout).unwrap();
+    assert!(patched.contains("title = \"Gamma\""), "{patched}");
+    assert!(patched.contains("| a | 99 |\n"), "{patched}");
+
+    // 5. `stury merge` (3-way lossless merge) on Markdown.
+    let base_f = dir.join("base.md");
+    let ours_f = dir.join("ours.md");
+    let theirs_f = dir.join("theirs.md");
+    let base_md = "# Doc\n\nSee [home](https://old.example).\n\n- [ ] One\n- [ ] Two\n\n| K | V |\n| --- | --- |\n| x | 1 |\n";
+    let ours_md = base_md.replace("| x | 1 |", "| x | 2 |");
+    let theirs_md = base_md
+        .replace("https://old.example", "https://new.example")
+        .replace("- [ ] Two", "- [x] Two");
+    std::fs::write(&base_f, base_md).unwrap();
+    std::fs::write(&ours_f, &ours_md).unwrap();
+    std::fs::write(&theirs_f, &theirs_md).unwrap();
+    let merge_out = Command::new(bin)
+        .args([
+            "merge",
+            base_f.to_str().unwrap(),
+            ours_f.to_str().unwrap(),
+            theirs_f.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        merge_out.status.success(),
+        "stury merge failed: {}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merged = String::from_utf8(merge_out.stdout).unwrap();
+    assert!(merged.contains("| x | 2 |"), "{merged}");
+    assert!(merged.contains("https://new.example"), "{merged}");
+    assert!(merged.contains("- [ ] One\n- [x] Two\n"), "{merged}");
+
+    // 6. `stury mcp` (`stury_edit`, `stury_patch`, `stury_edit_batch`) on Markdown workspace files.
+    let mcp_md = dir.join("mcp.md");
+    std::fs::write(
+        &mcp_md,
+        "---\ntitle: MCP\n---\n\n# Guide\n\nSee [ref](https://old.mcp).\n\n- [ ] Step 1\n",
+    )
+    .unwrap();
+    let mut child = Command::new(bin)
+        .args(["mcp", "--baseline-root", dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"mcp.md","filter":".frontmatter.title = \"MCP Updated\" | .tasks[0] = true","verify":true,"in_place":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"mcp.md","patch":[{"op":"replace","path":"/links/0/href","value":"https://new.mcp"}],"verify":true,"in_place":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["mcp.md"],"filter":".sections.guide.heading = \"MCP Guide\"","verify":true,"in_place":true}}}"#,
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(
+        mcp_out.status.success(),
+        "stury mcp failed: {}",
+        String::from_utf8_lossy(&mcp_out.stderr)
+    );
+    let mcp_stdout = String::from_utf8(mcp_out.stdout).unwrap();
+    assert!(
+        !mcp_stdout.contains("\"isError\":true"),
+        "MCP tool call returned error:\n{mcp_stdout}"
+    );
+    let mcp_final = std::fs::read_to_string(&mcp_md).unwrap();
+    assert_eq!(
+        mcp_final,
+        "---\ntitle: MCP Updated\n---\n\n# MCP Guide\n\nSee [ref](https://new.mcp).\n\n- [x] Step 1\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn markdown_cst_edge_case_regressions() {
+    use stury::{EditError, EditOptions, EditStep, EditTarget, InsertSpec, Position, ValueSpec};
+
+    // 1. Links inside fenced/indented code blocks inside list items are never misparsed as SK_LINK,
+    //    and tables inside list items / blockquotes remain editable!
+    let nested_md = concat!(
+        "- item [real](https://real.example)\n",
+        "  ```txt\n",
+        "  [fake1](https://fake1.example)\n",
+        "  <https://fake-auto.example>\n",
+        "  ```\n",
+        "  | K | V |\n",
+        "  | --- | --- |\n",
+        "  | a | 1 |\n",
+        "- item2\n\n",
+        "      [fake2](https://fake2.example)\n",
+    );
+    let mut s = stury::edit(nested_md.as_bytes(), FormatId::Markdown).unwrap();
+    assert!(
+        s.resolve(EditTarget::Path(&[
+            EditStep::Key("links"),
+            EditStep::Index(1)
+        ]))
+        .is_err()
+    );
+    s.set(
+        EditTarget::Path(&[
+            EditStep::Key("links"),
+            EditStep::Index(0),
+            EditStep::Key("href"),
+        ]),
+        ValueSpec::String(String::from("https://ok.example")),
+    )
+    .unwrap();
+    s.set(
+        EditTarget::Path(&[
+            EditStep::Key("tables"),
+            EditStep::Index(0),
+            EditStep::Key("rows"),
+            EditStep::Index(0),
+            EditStep::Key("V"),
+        ]),
+        ValueSpec::String(String::from("2")),
+    )
+    .unwrap();
+    let res = s
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out = String::from_utf8(res.bytes).unwrap();
+    assert!(out.contains("[real](https://ok.example)"), "{out}");
+    assert!(out.contains("[fake1](https://fake1.example)"), "{out}");
+    assert!(out.contains("[fake2](https://fake2.example)"), "{out}");
+    assert!(out.contains("  | a | 2 |\n"), "{out}");
+
+    // 2. Same-line nested task list (`- - [ ] Task`), empty ATX heading (`#\n`),
+    //    nested sub-list preservation in `set_list_item_text`, and link href validation.
+    let md2 = concat!(
+        "#\n\n",
+        "- - [ ] Same-line nested task\n",
+        "- [ ] Parent task\n",
+        "  - Keep child A\n",
+        "  - Keep child B\n\n",
+        "Link [x](https://x.example) and <https://auto.example>.\n",
+    );
+    let mut s2 = stury::edit(md2.as_bytes(), FormatId::Markdown).unwrap();
+    s2.set(
+        EditTarget::Path(&[
+            EditStep::Key("sections"),
+            EditStep::Index(0),
+            EditStep::Key("heading"),
+        ]),
+        ValueSpec::String(String::from("Hello")),
+    )
+    .unwrap();
+    s2.set(
+        EditTarget::Path(&[EditStep::Key("tasks"), EditStep::Index(0)]),
+        ValueSpec::Bool(true),
+    )
+    .unwrap();
+    s2.set(
+        EditTarget::Path(&[
+            EditStep::Key("tasks"),
+            EditStep::Index(1),
+            EditStep::Key("text"),
+        ]),
+        ValueSpec::String(String::from("Renamed parent")),
+    )
+    .unwrap();
+    assert_eq!(
+        s2.set(
+            EditTarget::Path(&[
+                EditStep::Key("links"),
+                EditStep::Index(0),
+                EditStep::Key("href"),
+            ]),
+            ValueSpec::String(String::from("https://bad\nline")),
+        ),
+        Err(EditError::UnspellableValue)
+    );
+    assert_eq!(
+        s2.set(
+            EditTarget::Path(&[
+                EditStep::Key("links"),
+                EditStep::Index(1),
+                EditStep::Key("href"),
+            ]),
+            ValueSpec::String(String::from("https://bad space")),
+        ),
+        Err(EditError::UnspellableValue)
+    );
+    let res2 = s2
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out2 = String::from_utf8(res2.bytes).unwrap();
+    assert!(out2.starts_with("# Hello\n\n"), "{out2:?}");
+    assert!(out2.contains("- - [x] Same-line nested task\n"), "{out2}");
+    assert!(
+        out2.contains("- [ ] Renamed parent\n  - Keep child A\n  - Keep child B\n"),
+        "{out2}"
+    );
+
+    // 3. Comment-only YAML frontmatter (created via raw comment body or deleting last key)
+    //    preserves comments cleanly when inserting the first key + CRLF new frontmatter.
+    let mut s3 = stury::edit(b"# Doc\n", FormatId::Markdown).unwrap();
+    s3.insert(
+        EditTarget::Path(&[]),
+        Position::First,
+        InsertSpec::Member {
+            key: String::from("frontmatter"),
+            value: ValueSpec::String(String::from("# comment\n")),
+        },
+    )
+    .unwrap();
+    s3.insert(
+        EditTarget::Path(&[EditStep::Key("frontmatter")]),
+        Position::Last,
+        InsertSpec::Member {
+            key: String::from("title"),
+            value: ValueSpec::String(String::from("Added")),
+        },
+    )
+    .unwrap();
+    let res3 = s3
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out3 = String::from_utf8(res3.bytes).unwrap();
+    assert!(out3.contains("# comment\n"), "{out3}");
+    assert!(out3.contains("title: Added\n"), "{out3}");
+
+    let crlf = "# Title\r\n\r\nBody.\r\n";
+    let mut s4 = stury::edit(crlf.as_bytes(), FormatId::Markdown).unwrap();
+    s4.insert(
+        EditTarget::Path(&[]),
+        Position::First,
+        InsertSpec::Member {
+            key: String::from("frontmatter"),
+            value: ValueSpec::Object(vec![(
+                String::from("author"),
+                ValueSpec::String(String::from("Ada")),
+            )]),
+        },
+    )
+    .unwrap();
+    let res4 = s4
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out4 = String::from_utf8(res4.bytes).unwrap();
+    assert_eq!(
+        out4,
+        "---\r\nauthor: Ada\r\n---\r\n\r\n# Title\r\n\r\nBody.\r\n"
+    );
+
+    // 4. 100 KiB adversarial `[[[[...` parses and round-trips in linear time.
+    let adv = "[".repeat(100 * 1024);
+    let mut s5 = stury::edit(adv.as_bytes(), FormatId::Markdown).unwrap();
+    let res5 = s5.commit(EditOptions::default()).unwrap();
+    assert_eq!(res5.bytes, adv.as_bytes());
 }

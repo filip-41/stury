@@ -37,6 +37,7 @@ pub(crate) mod nav_peg;
 pub(crate) mod out;
 pub(crate) mod outline;
 pub(crate) mod partition_write;
+pub(crate) mod pipeline;
 pub(crate) mod quarantine;
 pub(crate) mod render;
 #[cfg(not(target_family = "wasm"))]
@@ -239,6 +240,7 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Outline => outline::run_outline(&opts, cfg.as_ref()),
         Subcommand::Anonymize => anonymize::run_anonymize(&opts),
         Subcommand::Synth => synth::run_synth(&opts),
+        Subcommand::Pipeline => pipeline::run_pipeline(&opts, cfg.as_ref()),
         Subcommand::Db(Some(db_sub)) => db::run_db(&opts, db_sub),
         Subcommand::Db(None) => unreachable!("validated in args::validate_option_matrix"),
         Subcommand::Schema(Some(schema_sub)) => schema::run_schema(&opts, schema_sub),

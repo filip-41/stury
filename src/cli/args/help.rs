@@ -48,7 +48,7 @@ TABULAR, COLUMNAR & BINARY FORMATS:
   arrow         Apache Arrow IPC file (--to arrow:stream for IPC stream)
   avro          Apache Avro 1.11.1 Object Container File (.avro)
   sty           Native stury columnar container (.sty)
-  sqlite        SQLite 3 database (read-only; --sheet selects table)
+  sqlite        SQLite 3 database (read/write; --sheet / --out-sheet selects table)
   xlsx / ods    Excel & OpenDocument spreadsheets (--sheet, --all-sheets, --eval-formulas)
   cbor          RFC 8949 CBOR binary
   msgpack       MessagePack binary
@@ -483,6 +483,7 @@ pub(crate) enum HelpTopic {
     Outline,
     Anonymize,
     Synth,
+    Pipeline,
     Config,
     Db,
     DbInit,
@@ -501,6 +502,7 @@ pub(crate) enum HelpTopic {
     SchemaImpact,
     SchemaMigrate,
     SchemaCodegen,
+    SchemaConvert,
     Repl,
     Follow,
     Serve,
@@ -536,6 +538,7 @@ pub(crate) fn parse_help_topic(s: &str) -> Option<HelpTopic> {
         "outline" => Some(HelpTopic::Outline),
         "anonymize" => Some(HelpTopic::Anonymize),
         "synth" => Some(HelpTopic::Synth),
+        "pipeline" => Some(HelpTopic::Pipeline),
         "config" => Some(HelpTopic::Config),
         "db" => Some(HelpTopic::Db),
         "schema" => Some(HelpTopic::Schema),
@@ -586,6 +589,7 @@ pub(super) fn parse_schema_help_topic(s: &str) -> Option<HelpTopic> {
         "impact" => Some(HelpTopic::SchemaImpact),
         "migrate" => Some(HelpTopic::SchemaMigrate),
         "codegen" => Some(HelpTopic::SchemaCodegen),
+        "convert" => Some(HelpTopic::SchemaConvert),
         _ => None,
     }
 }
@@ -604,7 +608,7 @@ USAGE:
   stury check --sq [OPTIONS] FILTER [FILE...]
 
 OPTIONS:
-  --schema PATH       Validate input(s) against JSON Schema, SQL DDL, XSD 1.0, or XML DTD
+  --schema PATH       Validate input(s) against JSON Schema, SQL DDL, XSD 1.0, XML DTD, Protobuf (.proto), or Avro (.avsc)
   --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
   --dtd               Validate XML against internal <!DOCTYPE [...]> or --schema DTD
   --canonical-jcs     Validate RFC 8785 Canonical JSON byte form
@@ -1422,30 +1426,34 @@ SEE ALSO:
         }
         Some(HelpTopic::Schema) => {
             "\
-stury schema - schema inference, impact analysis, migration planning, and codegen
+stury schema - schema inference, impact analysis, migration planning, codegen, and conversion
 
 USAGE:
-  stury schema infer [INPUT...] [--dialect json-schema|sql-ddl] [--two-pass]
+  stury schema infer [INPUT...] [--dialect json-schema|sql-ddl|proto|avro] [--two-pass]
          [--table NAME] [--name NAME] [--out PATH]
   stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json] [--out PATH]
   stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json] [--out PATH]
-  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema
+  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema|proto|avro
          [--name NAME] [--table NAME] [--serde|--no-serde]
          [--python-style dataclass|typeddict] [--out PATH]
+  stury schema convert <SCHEMA> --to json-schema|sql-ddl|proto|avro
+         [--name NAME] [--table NAME] [--proto-message NAME] [--out PATH]
 
 OPTIONS:
-  --dialect NAME      Output schema dialect for 'infer': json-schema (default), sql-ddl
+  --dialect NAME      Output schema dialect for 'infer': json-schema (default), sql-ddl, proto, avro
   --two-pass          Re-validate inputs and widen constraints in 'infer'
   --mode MODE         Compatibility direction for 'impact': backward (default), forward, full
   --format text|json  Output format for 'impact' and 'migrate' (default: text; overrides --to json)
-  --target TARGET     Codegen target: rust, ts|typescript, python, sql, json-schema
+  --target TARGET     Codegen target: rust, ts|typescript, python, sql, json-schema, proto, avro
+  --to TARGET         Target schema dialect for 'convert': json-schema, sql-ddl, proto, avro
+  --proto-message N   Target root message name when loading a .proto schema
   --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
   --allow-files / --no-file-refs
                       Enable or forbid external local $ref file resolution
   --format-assert / --no-format
                       Force JSON Schema format assertions on or off
-  --name NAME         Root type/schema name ('infer', 'codegen')
-  --table NAME        SQL table name ('infer', 'migrate', 'codegen')
+  --name NAME         Root type/schema name ('infer', 'codegen', 'convert')
+  --table NAME        SQL table name ('infer', 'migrate', 'codegen', 'convert')
   --serde/--no-serde  Enable/disable Rust serde derives in 'codegen' (default: off)
   --python-style MODE dataclass (default) or typeddict ('codegen --target python')
   -o/--output/--out   Write output to PATH instead of stdout
@@ -1453,9 +1461,10 @@ OPTIONS:
 
 EXAMPLES:
   stury schema infer --two-pass events.ndjson --out events.schema.json
-  stury schema impact --mode backward v1.schema.json v2.schema.json
+  stury schema impact --mode backward v1.proto v2.proto
   stury schema migrate v1.sql v2.sql --table users --format json
   stury schema codegen user.schema.json --target rust --name User --serde --out user.rs
+  stury schema convert user.proto --to avro --out user.avsc
 
 EXIT CODES:
   0  Success / compatible ('migrate' always exits 0 on valid schemas)
@@ -1464,7 +1473,7 @@ EXIT CODES:
   5  Runtime, input parse, or resource-limit error
 
 SEE ALSO:
-  stury help schema <infer|impact|migrate|codegen>, stury help validate, stury help ci
+  stury help schema <infer|impact|migrate|codegen|convert>, stury help validate, stury help ci
 "
         }
         Some(HelpTopic::SchemaInfer) => {
@@ -1555,15 +1564,16 @@ SEE ALSO:
         }
         Some(HelpTopic::SchemaCodegen) => {
             "\
-stury schema codegen - generate typed source code from a schema
+stury schema codegen - generate typed source code or schemas from a schema
 
 USAGE:
-  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema [OPTIONS]
+  stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema|proto|avro [OPTIONS]
 
 OPTIONS:
-  --target TARGET     rust, ts|typescript, python, sql, json-schema (required)
+  --target TARGET     rust, ts|typescript, python, sql, json-schema, proto, avro (required)
   --name NAME         Root generated type or schema name
   --table NAME        SQL table name (with --target sql)
+  --proto-message N   Target root message name when loading a .proto schema
   --serde/--no-serde  Enable/disable Rust serde derives (default: off)
   --python-style MODE dataclass (default) or typeddict (with --target python)
   --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
@@ -1572,8 +1582,8 @@ OPTIONS:
 
 EXAMPLES:
   stury schema codegen user.schema.json --target rust --name User --serde -o user.rs
-  stury schema codegen user.schema.json --target ts --name User -o user.ts
-  stury schema codegen user.schema.json --target python --python-style typeddict
+  stury schema codegen user.proto --target ts --name User -o user.ts
+  stury schema codegen event.avsc --target python --python-style typeddict
 
 EXIT CODES:
   0  Code generated
@@ -1581,7 +1591,40 @@ EXIT CODES:
   5  Runtime or resource-limit error
 
 SEE ALSO:
-  stury help schema, stury help schema infer, stury help validate
+  stury help schema, stury help schema convert, stury help schema infer, stury help validate
+"
+        }
+        Some(HelpTopic::SchemaConvert) => {
+            "\
+stury schema convert - translate schemas across JSON Schema, SQL DDL, Protobuf, and Avro
+
+USAGE:
+  stury schema convert <SCHEMA> --to json-schema|sql-ddl|proto|avro [OPTIONS]
+
+OPTIONS:
+  --to TARGET         Target schema dialect: json-schema, sql-ddl, proto, avro (required)
+  --name NAME         Root message, record, or schema name override
+  --table NAME        SQL table name override (with --to sql-ddl)
+  --proto-message N   Target root message name when reading a .proto schema
+  --schema-draft VER  JSON Schema draft override: 4, 6, 7, 2019-09, 2020-12
+  --allow-files / --no-file-refs
+                      Enable or forbid external local $ref / import resolution
+  -o/--output/--out   Write converted schema to PATH instead of stdout
+  --max-depth N, --max-nodes N, --max-memory BYTES
+
+EXAMPLES:
+  stury schema convert user.schema.json --to proto --name User --out user.proto
+  stury schema convert user.proto --to avro --out user.avsc
+  stury schema convert event.avsc --to sql-ddl --table events --out events.sql
+  stury schema convert users.sql --to json-schema --out users.schema.json
+
+EXIT CODES:
+  0  Schema converted
+  2  CLI usage, invalid option, schema parse, or I/O open error
+  5  Runtime or resource-limit error
+
+SEE ALSO:
+  stury help schema, stury help schema codegen, stury help schema impact, stury help validate
 "
         }
         Some(HelpTopic::Repl) => HELP_REPL,
@@ -1995,6 +2038,37 @@ EXIT CODES:
   2    CLI usage error, invalid schema/profile, or --rows exceeding --max-rows
   5    Output byte cap, $ref expansion cap, or unsupported regex pattern error
   130  Interrupted by SIGINT / Ctrl-C
+"
+        }
+        Some(HelpTopic::Pipeline) => {
+            "\
+stury pipeline - zero-serialization in-process declarative data pipelines
+
+USAGE:
+  stury pipeline <SPEC_FILE_OR_NAME> [OPTIONS]
+
+ARGUMENTS:
+  <SPEC_FILE_OR_NAME>    Path to a TOML/YAML/JSON pipeline spec file, or the name of a
+                         [pipeline.<name>] section in stury.toml
+
+OPTIONS:
+  --config PATH          Explicit stury.toml configuration file
+  --dry-run              Print the parsed pipeline plan without executing or writing
+  --explain              Print the pipeline plan to stderr and exit
+  --explain-analyze      Execute and print per-stage row/memory metrics to stderr
+  --max-memory SIZE      Override shared pipeline BudgetPool memory ceiling
+  -o/--output PATH       Override sink.path output destination
+  --to FORMAT            Override sink.format output format
+
+STAGES (in-process over shared VectorBatch streams):
+  query                  lang = \"sql\" | \"sq\" | \"jq\", expr = \"...\", optional with tables
+  anonymize              Column pseudonymization/redaction/masking via ops::anonymize
+  check                  In-process SchemaDoc validation (on_error = \"fail\" | \"quarantine\")
+
+EXAMPLES:
+  stury pipeline etl.toml
+  stury pipeline daily_orders --config stury.toml --dry-run
+  stury pipeline etl.yaml --explain
 "
         }
         Some(HelpTopic::ExitCodes) => HELP_EXIT_CODES,

@@ -222,6 +222,8 @@ pub fn make_batch_writer(
         F::Sty => bx!(fmts::sty::StyWriter::from_write_options(opts)),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => bx!(fmts::sheet::SheetBatchWriter::new(fmt, opts)),
+        #[cfg(feature = "fmt-sqlite")]
+        F::Sqlite => bx!(fmts::sqlite::SqliteBatchWriter::new(opts)),
         _ => Err(WriteError::BadOption("feature not enabled: batch writer")),
     }
 }

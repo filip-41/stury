@@ -1141,7 +1141,7 @@ pub fn scan_markdown_read_at(
     Ok(finished_sink.index)
 }
 
-fn probe_frontmatter_read_at(
+pub(super) fn probe_frontmatter_read_at(
     ra: &dyn ReadAt,
     opts: &MarkdownOptions,
     total_len: u64,

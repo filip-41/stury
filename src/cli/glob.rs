@@ -450,8 +450,7 @@ fn expand_local_glob_with_canon(
     Ok((matched, canon_jail))
 }
 
-#[cfg(all(test, unix))]
-fn expand_local_glob(pattern: &str, jail_root: Option<&Path>) -> Result<Vec<String>, E> {
+pub(crate) fn expand_local_glob(pattern: &str, jail_root: Option<&Path>) -> Result<Vec<String>, E> {
     expand_local_glob_with_canon(pattern, jail_root).map(|(matched, _)| matched)
 }
 

@@ -39,7 +39,10 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
         "synth",
         "Deterministic synthetic data generation from schemas or sketches",
     ),
-    ("schema", "Infer, impact, migrate, or codegen schemas"),
+    (
+        "schema",
+        "Infer, impact, migrate, codegen, or convert schemas",
+    ),
     (
         "config",
         "Inspect, validate, or emit JSON Schema for stury.toml",
@@ -153,6 +156,10 @@ fn value_completions() -> Vec<(String, String)> {
     let mut m = vec![
         ("--from".into(), formats_for(false).join(" ")),
         ("--to".into(), formats_for(true).join(" ")),
+        (
+            "--target".into(),
+            "rust ts typescript python sql-ddl json-schema proto avro".into(),
+        ),
         ("completions".into(), SHELL_NAMES.join(" ")),
         ("help".into(), HELP_TOPICS.join(" ")),
         ("schema".into(), SCHEMA_SUBCMDS.join(" ")),
@@ -255,6 +262,11 @@ _stury_completions() {{
       *) subcmd="$w"; break ;;
     esac
   done
+
+  case "$subcmd:$prev" in
+    schema:--to) COMPREPLY=( $(compgen -W "json-schema sql-ddl proto avro" -- "$cur") ); return 0 ;;
+    schema:--target) COMPREPLY=( $(compgen -W "rust ts typescript python sql-ddl json-schema proto avro" -- "$cur") ); return 0 ;;
+  esac
 
   case "$prev" in
 {cases}  esac
@@ -373,6 +385,14 @@ fn gen_fish() -> String {
             verbs.join(" ")
         );
     }
+    let _ = writeln!(
+        s,
+        "complete -c stury -n '__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from convert' -l to -x -a 'json-schema sql-ddl proto avro' -d 'Target schema dialect'"
+    );
+    let _ = writeln!(
+        s,
+        "complete -c stury -n '__fish_seen_subcommand_from schema; and __fish_seen_subcommand_from codegen' -l target -x -a 'rust ts typescript python sql-ddl json-schema proto avro' -d 'Codegen target'"
+    );
     let (from_f, to_f) = (formats_for(false).join(" "), formats_for(true).join(" "));
     for &(l, sh, val, desc) in FLAGS {
         let _ = write!(s, "complete -c stury");

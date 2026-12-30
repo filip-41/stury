@@ -1422,6 +1422,21 @@ impl SchemaDoc {
         self.push_node(SchemaNode::new(NodeKind::TypeGuard, types, 0, 0))
     }
     push_side!(push_num, num_specs, NumSpec, NodeKind::Numeric);
+    pub(crate) fn push_int_range(
+        &mut self,
+        types: SchemaType,
+        lo: i128,
+        hi: i128,
+    ) -> Result<SchemaNodeId, SchemaError> {
+        self.push_num(
+            types,
+            NumSpec {
+                min: Some(Decimal128::from_i128(lo)),
+                max: Some(Decimal128::from_i128(hi)),
+                ..NumSpec::default()
+            },
+        )
+    }
     push_side!(push_bin, bin_specs, BinSpec, NodeKind::Binary);
     push_side!(push_obj, obj_specs, ObjectSpec, NodeKind::Object);
     push_side!(push_arr, arr_specs, ArraySpec, NodeKind::Array, flags);
@@ -1494,6 +1509,52 @@ impl SchemaDoc {
         let id = to_u32(self.regex_specs.len(), "regex_specs overflow")?;
         self.regex_specs.push(pat);
         Ok(id)
+    }
+    #[cfg(any(feature = "fmt-protobuf", feature = "fmt-avro"))]
+    pub(crate) fn push_literal_raw(&mut self, lit: SchemaLiteral) -> Result<u32, SchemaError> {
+        let id = to_u32(self.literals.len(), "literals overflow")?;
+        self.literals.push(lit);
+        Ok(id)
+    }
+    #[cfg(any(feature = "fmt-protobuf", feature = "fmt-avro"))]
+    pub(crate) fn push_static_ref(
+        &mut self,
+        target: SchemaNodeId,
+    ) -> Result<SchemaNodeId, SchemaError> {
+        self.push_node(SchemaNode::new(
+            NodeKind::StaticRef,
+            SchemaType::ANY_JSON,
+            target.0,
+            u32::MAX,
+        ))
+    }
+    #[cfg(any(feature = "fmt-protobuf", feature = "fmt-avro"))]
+    pub(crate) fn overwrite_obj(
+        &mut self,
+        slot: SchemaNodeId,
+        types: SchemaType,
+        spec: ObjectSpec,
+    ) -> Result<(), SchemaError> {
+        let idx = to_u32(self.obj_specs.len(), "obj_specs overflow")?;
+        self.obj_specs.push(spec);
+        if let Some(n) = self.nodes.get_mut(slot.0 as usize) {
+            *n = SchemaNode::new(NodeKind::Object, types, idx, 0);
+        }
+        Ok(())
+    }
+    #[cfg(feature = "fmt-protobuf")]
+    pub(crate) fn overwrite_list_node(
+        &mut self,
+        slot: SchemaNodeId,
+        kind: NodeKind,
+        types: SchemaType,
+        items: &[SchemaNodeId],
+    ) -> Result<(), SchemaError> {
+        let (s, l) = self.push_node_list(items)?;
+        if let Some(n) = self.nodes.get_mut(slot.0 as usize) {
+            *n = SchemaNode::new(kind, types, s, l);
+        }
+        Ok(())
     }
     /// Returns a reference to node `id`, or `None` if out of bounds.
     #[doc(hidden)]

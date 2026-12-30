@@ -1099,40 +1099,44 @@ impl Anonymizer {
     }
 
     fn scope_for(&self, rule: &AnonRule, path: &[String]) -> String {
-        let mut scope = String::new();
-        if let Some(ref salt) = self.opts.salt_tag {
-            push_lp_str(&mut scope, 'S', salt);
-        }
-        if rule.per_field || self.opts.per_field {
-            scope.push('P');
-            scope.push_str(&format!("{}:", path.len()));
-            for seg in path {
-                scope.push_str(&format!("{}:", seg.len()));
-                scope.push_str(seg);
-            }
-        }
-        scope
+        build_scope(
+            self.opts.salt_tag.as_deref(),
+            rule.per_field || self.opts.per_field,
+            path,
+        )
     }
 
-    fn date_shift_for(&mut self, max_days: i32, entity_val: Option<&str>) -> i32 {
-        if let Some(ent) = entity_val {
-            let mut scope = String::new();
-            if let Some(ref salt) = self.opts.salt_tag {
-                push_lp_str(&mut scope, 'S', salt);
+    fn date_shift_for(
+        &mut self,
+        rule: &AnonRule,
+        path: &[String],
+        max_days: i32,
+        entity_val: Option<&str>,
+    ) -> i32 {
+        let per_field = rule.per_field || self.opts.per_field;
+        if !per_field && entity_val.is_none() {
+            if let Some(&cached) = self.global_shift_days.get(&max_days) {
+                return cached;
             }
-            push_lp_str(&mut scope, 'E', ent);
-            return derive_date_shift_days(&self.key, &scope, max_days);
+            let days = compute_date_shift(
+                &self.key,
+                self.opts.salt_tag.as_deref(),
+                false,
+                path,
+                max_days,
+                None,
+            );
+            self.global_shift_days.insert(max_days, days);
+            return days;
         }
-        if let Some(&cached) = self.global_shift_days.get(&max_days) {
-            return cached;
-        }
-        let mut scope = String::new();
-        if let Some(ref salt) = self.opts.salt_tag {
-            push_lp_str(&mut scope, 'S', salt);
-        }
-        let days = derive_date_shift_days(&self.key, &scope, max_days);
-        self.global_shift_days.insert(max_days, days);
-        days
+        compute_date_shift(
+            &self.key,
+            self.opts.salt_tag.as_deref(),
+            per_field,
+            path,
+            max_days,
+            entity_val,
+        )
     }
 
     /// Transforms a single string value, additionally returning whether a transform was actually
@@ -1218,7 +1222,7 @@ impl Anonymizer {
                 }
             }
             AnonClass::DateShift { max_days } => {
-                let shift = self.date_shift_for(*max_days, entity_val);
+                let shift = self.date_shift_for(rule, path, *max_days, entity_val);
                 match anon_date_shift(value, shift) {
                     Some((shifted, clamped)) => (Some(shifted), false, clamped, true),
                     None => (Some(String::from(value)), false, false, false),
@@ -1708,10 +1712,41 @@ pub fn format_rule_path(path: &[String]) -> String {
     }
 }
 
-fn push_lp_str(out: &mut String, tag: char, s: &str) {
+pub(crate) fn push_lp_str(out: &mut String, tag: char, s: &str) {
     out.push(tag);
     out.push_str(&format!("{}:", s.len()));
     out.push_str(s);
+}
+
+pub(crate) fn build_scope(salt_tag: Option<&str>, per_field: bool, path: &[String]) -> String {
+    let mut scope = String::new();
+    if let Some(salt) = salt_tag {
+        push_lp_str(&mut scope, 'S', salt);
+    }
+    if per_field {
+        scope.push('P');
+        scope.push_str(&format!("{}:", path.len()));
+        for seg in path {
+            scope.push_str(&format!("{}:", seg.len()));
+            scope.push_str(seg);
+        }
+    }
+    scope
+}
+
+pub(crate) fn compute_date_shift(
+    key: &[u8],
+    salt_tag: Option<&str>,
+    per_field: bool,
+    path: &[String],
+    max_days: i32,
+    entity_val: Option<&str>,
+) -> i32 {
+    let mut scope = build_scope(salt_tag, per_field, path);
+    if let Some(ent) = entity_val {
+        push_lp_str(&mut scope, 'E', ent);
+    }
+    derive_date_shift_days(key, &scope, max_days)
 }
 
 fn unescape_json_pointer_seg(seg: &str) -> String {
@@ -1990,7 +2025,7 @@ fn walk_tape_collect_cst(
                 let cid = require_direct_prov(prov, idx, &pstr)?;
                 match rule.class {
                     AnonClass::DateShift { max_days } => {
-                        let shift = anon.date_shift_for(max_days, entity_val);
+                        let shift = anon.date_shift_for(&rule, path, max_days, entity_val);
                         if let Some((shifted, clamped)) = anon_date_shift(&raw_dt, shift) {
                             acc.record_transform(&pstr, rule.class.name(), clamped);
                             let spec = if fmt == FormatId::Toml {

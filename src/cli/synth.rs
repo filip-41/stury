@@ -146,13 +146,15 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
     let profile;
     let source = if let Some(ref sp) = o.schema_path {
         let bytes = read_file_bounded(sp, o.max_memory)?;
-        schema_doc = super::schema::load_schema_bytes(
-            &bytes,
-            stury::ops::schema::SchemaDialect::JsonDraft202012,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-        )
-        .map_err(|e| CliError::usage(format!("stury: --schema '{sp}' failed to parse: {e}")))?;
+        let load_opts = SchemaLoadOptions {
+            dialect: o.schema_draft,
+            root_name: o.proto_message.clone(),
+            ..SchemaLoadOptions::default()
+        };
+        let dialect =
+            super::schema::detect_schema_dialect(sp, &bytes, o.schema_draft, o.schema_dtd);
+        schema_doc = super::schema::load_schema_bytes(&bytes, dialect, &load_opts, &EmptyResolver)
+            .map_err(|e| CliError::usage(format!("stury: --schema '{sp}' failed to parse: {e}")))?;
         SynthSource::Schema(&schema_doc)
     } else if let Some(ref skp) = o.synth_sketch {
         let bytes = read_file_bounded(skp, o.max_memory)?;

@@ -30,11 +30,11 @@ use stury::ops::schema::{
     CompatMode, CompatVerdict, Decimal128, ExecTier, InferOptions, SchemaDialect, SchemaDoc,
     SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
     SubsumptionVerdict, ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport,
-    ValidationStats, analyze_impact, analyze_json_schema_impact, load_dtd_schema, load_json_schema,
-    load_xsd_schema, parse_ddl_schema_with_options, validate_batch_named,
-    validate_batch_named_with_cancel, validate_json_bytes, validate_json_bytes_with_cancel,
-    validate_tape, validate_tape_with_cancel, validate_xml_bytes_with_cancel,
-    validate_xml_internal_dtd_with_options_and_cancel,
+    ValidationStats, analyze_impact, analyze_json_schema_impact, load_avro_schema, load_dtd_schema,
+    load_json_schema, load_proto_schema, load_xsd_schema, parse_ddl_schema_with_options,
+    validate_batch_named, validate_batch_named_with_cancel, validate_json_bytes,
+    validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
+    validate_xml_bytes_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
 };
 
 use super::RunExit;
@@ -989,20 +989,62 @@ impl SchemaResolver for FsResolver {
 }
 
 pub(crate) fn parse_schema_dialect_name(s: &str) -> Option<SchemaDialect> {
-    if s.eq_ignore_ascii_case("json-schema") || s.eq_ignore_ascii_case("json") {
-        Some(SchemaDialect::JsonDraft202012)
-    } else if s.eq_ignore_ascii_case("sql-ddl")
-        || s.eq_ignore_ascii_case("sql")
-        || s.eq_ignore_ascii_case("ddl")
-    {
-        Some(SchemaDialect::SqlDdl)
-    } else if s.eq_ignore_ascii_case("xsd") {
-        Some(SchemaDialect::Xsd10)
-    } else if s.eq_ignore_ascii_case("dtd") || s.eq_ignore_ascii_case("xml-dtd") {
-        Some(SchemaDialect::XmlDtd)
-    } else {
-        None
+    SchemaDialect::from_name(s)
+}
+
+fn looks_like_proto(bytes: &[u8]) -> bool {
+    let mut s = bytes;
+    loop {
+        s = s.trim_ascii_start();
+        if let Some(rest) = s.strip_prefix(b"//") {
+            s = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(&[], |i| &rest[i + 1..]);
+        } else if let Some(rest) = s.strip_prefix(b"/*") {
+            let Some(end) = rest.windows(2).position(|w| w == b"*/") else {
+                return false;
+            };
+            s = &rest[end + 2..];
+        } else {
+            break;
+        }
     }
+    [
+        b"syntax".as_slice(),
+        b"edition",
+        b"package",
+        b"message",
+        b"enum",
+        b"service",
+        b"import",
+    ]
+    .into_iter()
+    .any(|kw| {
+        s.len() > kw.len()
+            && &s[..kw.len()] == kw
+            && (s[kw.len()].is_ascii_whitespace() || s[kw.len()] == b'=')
+    })
+}
+
+fn looks_like_avro_json(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"{") {
+        return false;
+    }
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return false;
+    };
+    if text.contains("\"$schema\"") {
+        return false;
+    }
+    let has_record = text.contains("\"type\"")
+        && text.contains("\"fields\"")
+        && (text.contains("\"record\"") || text.contains("\"error\""));
+    let has_enum =
+        text.contains("\"type\"") && text.contains("\"enum\"") && text.contains("\"symbols\"");
+    let has_fixed =
+        text.contains("\"type\"") && text.contains("\"fixed\"") && text.contains("\"size\"");
+    has_record || has_enum || has_fixed
 }
 
 pub(crate) fn detect_schema_dialect(
@@ -1019,6 +1061,8 @@ pub(crate) fn detect_schema_dialect(
             "dtd" => return SchemaDialect::XmlDtd,
             "xsd" => return SchemaDialect::Xsd10,
             "sql" | "ddl" => return SchemaDialect::SqlDdl,
+            "proto" => return SchemaDialect::Proto,
+            "avsc" => return SchemaDialect::Avro,
             "json" | "schema" => {
                 return draft_hint.unwrap_or(SchemaDialect::JsonDraft202012);
             }
@@ -1042,6 +1086,12 @@ pub(crate) fn detect_schema_dialect(
     }
     if t.starts_with(b"<") {
         return SchemaDialect::Xsd10;
+    }
+    if looks_like_proto(t) {
+        return SchemaDialect::Proto;
+    }
+    if draft_hint.is_none() && looks_like_avro_json(t) {
+        return SchemaDialect::Avro;
     }
     let is_ddl = t.starts_with(b"--")
         || t.starts_with(b"/*")
@@ -1068,6 +1118,8 @@ pub(crate) fn load_schema_bytes(
     match dialect {
         SchemaDialect::XmlDtd => load_dtd_schema(bytes, opts),
         SchemaDialect::Xsd10 => load_xsd_schema(bytes, opts, resolver),
+        SchemaDialect::Proto => load_proto_schema(bytes, opts, resolver),
+        SchemaDialect::Avro => load_avro_schema(bytes, opts),
         SchemaDialect::SqlDdl => {
             let text = core::str::from_utf8(bytes).map_err(|_| SchemaError::Syntax {
                 dialect: SchemaDialect::SqlDdl,
@@ -1271,6 +1323,7 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
         dialect: o.schema_draft,
         base_uri: Some(String::from(FS_BASE_URI)),
         assert_format: o.schema_format_assert,
+        root_name: o.proto_message.clone(),
         ..SchemaLoadOptions::default()
     };
     if let Some(d) = o.max_depth {
@@ -1997,6 +2050,7 @@ pub(crate) fn run_schema(o: &CliOptions, sub: SchemaSubcmd) -> Res {
         SchemaSubcmd::Impact => run_impact(o),
         SchemaSubcmd::Migrate => run_migrate(o),
         SchemaSubcmd::Codegen => run_codegen(o),
+        SchemaSubcmd::Convert => run_convert(o),
     }
 }
 
@@ -2022,6 +2076,8 @@ fn run_infer(o: &CliOptions) -> Res {
             CodegenTarget::JsonSchema202012
         }
         Some("sql-ddl" | "sql" | "ddl") => CodegenTarget::SqlDdl,
+        Some("proto" | "protobuf") => CodegenTarget::Proto,
+        Some("avro" | "avsc") => CodegenTarget::Avro,
         Some(x) => return Err(E::usage(format!("stury: --dialect: invalid '{x}'"))),
     };
     let mut io_opts = InferOptions::default();
@@ -2312,9 +2368,59 @@ fn run_codegen(o: &CliOptions) -> Res {
         "python" | "py" => CodegenTarget::Python,
         "sql" | "sql-ddl" | "ddl" => CodegenTarget::SqlDdl,
         "json-schema" | "json" | "jsonschema" => CodegenTarget::JsonSchema202012,
+        "proto" | "protobuf" => CodegenTarget::Proto,
+        "avro" | "avsc" => CodegenTarget::Avro,
         x => return Err(E::usage(format!("stury: --target: unknown '{x}'"))),
     };
     emit_cg(o, &load_schema_doc(schema_path, o)?, target)
+}
+
+fn run_convert(o: &CliOptions) -> Res {
+    let [schema_path] = o.files.as_slice() else {
+        return Err(E::usage(
+            "stury: usage: stury schema convert <SCHEMA> --to <json-schema|sql-ddl|proto|avro>",
+        ));
+    };
+    let target = if let Some(raw) = o.schema_convert_to.as_deref() {
+        match SchemaDialect::from_name(raw) {
+            Some(SchemaDialect::JsonDraft202012) => CodegenTarget::JsonSchema202012,
+            Some(SchemaDialect::SqlDdl) => CodegenTarget::SqlDdl,
+            Some(SchemaDialect::Proto) => CodegenTarget::Proto,
+            Some(SchemaDialect::Avro) => CodegenTarget::Avro,
+            _ => {
+                return Err(E::usage(format!(
+                    "stury: --to: unsupported schema convert target '{raw}' (expected: json-schema, sql-ddl, proto, avro)"
+                )));
+            }
+        }
+    } else if let Some(to_fmt) = o.to {
+        match to_fmt {
+            OutputFormat::Format(F::Json) => CodegenTarget::JsonSchema202012,
+            OutputFormat::Format(F::Protobuf) => CodegenTarget::Proto,
+            OutputFormat::Format(F::Avro) => CodegenTarget::Avro,
+            other => {
+                let name = match other {
+                    OutputFormat::Format(f) => f.name(),
+                    OutputFormat::Raw => "raw",
+                    OutputFormat::Table => "table",
+                    OutputFormat::Markdown => "markdown",
+                };
+                return Err(E::usage(format!(
+                    "stury: --to: unsupported schema convert target '{name}' (expected: json-schema, sql-ddl, proto, avro)"
+                )));
+            }
+        }
+    } else {
+        return Err(E::usage(
+            "stury: schema convert requires --to <json-schema|sql-ddl|proto|avro>",
+        ));
+    };
+    let mut doc = load_schema_doc(schema_path, o)?;
+    if let Some(ref name) = o.schema_name {
+        let sym = doc.symbols.intern(name);
+        doc.meta.entry(doc.root).or_default().name_hint = Some(sym);
+    }
+    emit_cg(o, &doc, target)
 }
 
 #[cfg(test)]

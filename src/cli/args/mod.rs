@@ -75,6 +75,7 @@ pub(crate) enum SchemaSubcmd {
     Impact,
     Migrate,
     Codegen,
+    Convert,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +228,7 @@ pub(crate) enum Subcommand {
     Outline,
     Anonymize,
     Synth,
+    Pipeline,
     Config(ConfigSubcmd),
     Db(Option<DbSubcmd>),
     Schema(Option<SchemaSubcmd>),
@@ -252,6 +254,7 @@ impl Subcommand {
             Self::Outline => Some(HelpTopic::Outline),
             Self::Anonymize => Some(HelpTopic::Anonymize),
             Self::Synth => Some(HelpTopic::Synth),
+            Self::Pipeline => Some(HelpTopic::Pipeline),
             Self::Config(_) => Some(HelpTopic::Config),
             Self::Db(None) => Some(HelpTopic::Db),
             Self::Db(Some(DbSubcmd::Search)) => Some(HelpTopic::DbSearch),
@@ -270,6 +273,7 @@ impl Subcommand {
             Self::Schema(Some(SchemaSubcmd::Impact)) => Some(HelpTopic::SchemaImpact),
             Self::Schema(Some(SchemaSubcmd::Migrate)) => Some(HelpTopic::SchemaMigrate),
             Self::Schema(Some(SchemaSubcmd::Codegen)) => Some(HelpTopic::SchemaCodegen),
+            Self::Schema(Some(SchemaSubcmd::Convert)) => Some(HelpTopic::SchemaConvert),
             Self::Repl => Some(HelpTopic::Repl),
             Self::Serve => Some(HelpTopic::Serve),
             Self::Mcp => Some(HelpTopic::Mcp),
@@ -487,6 +491,7 @@ pub(crate) struct CliOptions {
     pub(crate) schema_json: Option<bool>,
     pub(crate) schema_table: Option<String>,
     pub(crate) schema_target: Option<String>,
+    pub(crate) schema_convert_to: Option<String>,
     pub(crate) schema_name: Option<String>,
     pub(crate) schema_serde: Option<bool>,
     pub(crate) schema_python_style: Option<stury::ops::schema::PythonStyle>,
@@ -676,7 +681,7 @@ pub(crate) const KNOWN_FORMATS: &[&str] = &[
 ];
 
 pub(crate) const CONFIG_SUBCMDS: &[&str] = &["show", "validate", "schema"];
-pub(crate) const SCHEMA_SUBCMDS: &[&str] = &["infer", "impact", "migrate", "codegen"];
+pub(crate) const SCHEMA_SUBCMDS: &[&str] = &["infer", "impact", "migrate", "codegen", "convert"];
 pub(crate) const DB_SUBCMDS: &[&str] = &[
     "init", "import", "export", "search", "get", "delete", "drop", "compact", "verify", "status",
     "index",
@@ -935,6 +940,28 @@ mod tests {
             "u.rs",
         ])
         .unwrap();
+        let cvt = parse(&[
+            "schema",
+            "convert",
+            "user.proto",
+            "--to",
+            "avro",
+            "--name",
+            "User",
+            "--table",
+            "users",
+            "--proto-message",
+            "User",
+            "--out",
+            "user.avsc",
+        ])
+        .unwrap();
+        assert_eq!(
+            cvt.subcommand,
+            Subcommand::Schema(Some(SchemaSubcmd::Convert))
+        );
+        assert_eq!(cvt.schema_convert_to.as_deref(), Some("avro"));
+        assert_eq!(cvt.proto_message.as_deref(), Some("User"));
     }
 
     #[test]
@@ -959,6 +986,16 @@ mod tests {
             (
                 &["schema", "infer", "a.json", "--serde"][..],
                 "--serde/--no-serde is not supported with 'schema infer'",
+            ),
+            (
+                &["schema", "convert", "a.json", "--target", "proto"][..],
+                "--target is not supported with 'schema convert'",
+            ),
+            (
+                &[
+                    "schema", "convert", "a.json", "--to", "avro", "--mode", "full",
+                ][..],
+                "--mode is not supported with 'schema convert'",
             ),
             (
                 &["schema", "infer", "a.json", "--format", "json"][..],

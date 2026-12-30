@@ -1918,10 +1918,10 @@ enum RefStep {
     FailFlush,
 }
 
-/// Unified allocation-bounded CommonMark 0.31.2 + GFM block state machine driving all consumers.
-pub(super) struct BlockMachine<S: BlockSink> {
-    pub sink: S,
-    pub max_depth: usize,
+/// Non-generic core of [`BlockMachine`] driving any [`BlockSink`] through dynamic dispatch so
+/// the entire CommonMark / GFM state machine is compiled once instead of monomorphized per sink.
+struct BlockMachineCore {
+    max_depth: usize,
     containers: Vec<ContainerFrame>,
     /// Active nesting depth counting `BlockQuote` + `List` + `FootnoteDef` frames.
     container_depth: usize,
@@ -1939,10 +1939,51 @@ pub(super) struct BlockMachine<S: BlockSink> {
     fresh_bq_id: Option<u32>,
 }
 
+/// Unified allocation-bounded CommonMark 0.31.2 + GFM block state machine driving all consumers.
+pub(super) struct BlockMachine<S: BlockSink> {
+    pub sink: S,
+    core: BlockMachineCore,
+}
+
 impl<S: BlockSink> BlockMachine<S> {
+    #[inline]
     pub(super) fn new(sink: S, max_depth: usize) -> Self {
         Self {
             sink,
+            core: BlockMachineCore::new(max_depth),
+        }
+    }
+
+    /// Directly closes a top-level fenced code block after a vectorized `find_closing_fence`
+    /// leap without re-running container matching or block-starter dispatch.
+    #[inline]
+    pub(super) fn close_top_fence_direct(
+        &mut self,
+        end_byte: u64,
+        end_line: u32,
+    ) -> Result<(), MarkdownError> {
+        self.core
+            .close_top_fence_direct(&mut self.sink, end_byte, end_line)
+    }
+
+    /// Feeds one logical line (with trailing `\r\n`/`\n`/`\r` already stripped) through Phase 1
+    /// container matching and Phase 2 leaf/block transitions.
+    #[inline]
+    pub(super) fn feed_line(&mut self, line: &str, meta: LineMeta) -> Result<(), MarkdownError> {
+        self.core.feed_line(&mut self.sink, line, meta)
+    }
+
+    /// Flushes any open leaf and container frames at EOF.
+    #[inline]
+    pub(super) fn finish(mut self, eof_byte: u64) -> Result<S, MarkdownError> {
+        self.core.finish(&mut self.sink, eof_byte)?;
+        Ok(self.sink)
+    }
+}
+
+impl BlockMachineCore {
+    fn new(max_depth: usize) -> Self {
+        Self {
             max_depth,
             containers: Vec::with_capacity(16),
             container_depth: 0,
@@ -1964,11 +2005,9 @@ impl<S: BlockSink> BlockMachine<S> {
         }
     }
 
-    /// Directly closes a top-level fenced code block after a vectorized `find_closing_fence`
-    /// leap without re-running container matching or block-starter dispatch.
-    #[inline]
-    pub(super) fn close_top_fence_direct(
+    fn close_top_fence_direct(
         &mut self,
+        sink: &mut dyn BlockSink,
         end_byte: u64,
         end_line: u32,
     ) -> Result<(), MarkdownError> {
@@ -1977,11 +2016,12 @@ impl<S: BlockSink> BlockMachine<S> {
         self.leaf = ActiveLeaf::None;
         self.last_end_byte = end_byte;
         self.last_end_line = end_line;
-        self.sink.on_fence_close(end_byte, end_line)
+        sink.on_fence_close(end_byte, end_line)
     }
 
     fn push_container(
         &mut self,
+        sink: &mut dyn BlockSink,
         kind: ContainerKind,
         label: &str,
         meta: LineMeta,
@@ -1993,7 +2033,7 @@ impl<S: BlockSink> BlockMachine<S> {
             }
             self.container_depth += 1;
         }
-        let id = self.sink.on_container_open(kind, label, meta)?;
+        let id = sink.on_container_open(kind, label, meta)?;
         self.containers.push(ContainerFrame { kind, id });
         Ok(id)
     }
@@ -2001,6 +2041,7 @@ impl<S: BlockSink> BlockMachine<S> {
     #[inline]
     fn close_html_block_if_open(
         &mut self,
+        sink: &mut dyn BlockSink,
         end_byte: u64,
         end_line: u32,
     ) -> Result<(), MarkdownError> {
@@ -2008,12 +2049,17 @@ impl<S: BlockSink> BlockMachine<S> {
             self.leaf = ActiveLeaf::None;
             self.last_end_byte = end_byte;
             self.last_end_line = end_line;
-            self.sink.on_html_block_close(end_byte, end_line)?;
+            sink.on_html_block_close(end_byte, end_line)?;
         }
         Ok(())
     }
 
-    fn pop_containers_to(&mut self, keep: usize, end_byte: u64) -> Result<(), MarkdownError> {
+    fn pop_containers_to(
+        &mut self,
+        sink: &mut dyn BlockSink,
+        keep: usize,
+        end_byte: u64,
+    ) -> Result<(), MarkdownError> {
         let mut popped_blank = false;
         while self.containers.len() > keep {
             let frame = self.containers.pop().unwrap();
@@ -2037,8 +2083,7 @@ impl<S: BlockSink> BlockMachine<S> {
                     popped_blank = false;
                 }
             }
-            self.sink
-                .on_container_close(frame.id, frame.kind, end_byte)?;
+            sink.on_container_close(frame.id, frame.kind, end_byte)?;
         }
         if popped_blank && let Some(top) = self.containers.last_mut() {
             match &mut top.kind {
@@ -2058,12 +2103,17 @@ impl<S: BlockSink> BlockMachine<S> {
         Ok(())
     }
 
-    fn close_leaf(&mut self, end_byte: u64, end_line: u32) -> Result<(), MarkdownError> {
+    fn close_leaf(
+        &mut self,
+        sink: &mut dyn BlockSink,
+        end_byte: u64,
+        end_line: u32,
+    ) -> Result<(), MarkdownError> {
         match core::mem::replace(&mut self.leaf, ActiveLeaf::None) {
             ActiveLeaf::None => {}
-            ActiveLeaf::FencedCode { .. } => self.sink.on_fence_close(end_byte, end_line)?,
+            ActiveLeaf::FencedCode { .. } => sink.on_fence_close(end_byte, end_line)?,
             ActiveLeaf::IndentedCode { trailing_blank } => {
-                self.sink.on_indented_code_close(end_byte, end_line)?;
+                sink.on_indented_code_close(end_byte, end_line)?;
                 if trailing_blank {
                     let n = self.containers.len();
                     if n >= 1
@@ -2084,25 +2134,25 @@ impl<S: BlockSink> BlockMachine<S> {
                     }
                 }
             }
-            ActiveLeaf::HtmlBlock { .. } => self.sink.on_html_block_close(end_byte, end_line)?,
-            ActiveLeaf::Table => self.sink.on_table_close(end_byte, end_line)?,
+            ActiveLeaf::HtmlBlock { .. } => sink.on_html_block_close(end_byte, end_line)?,
+            ActiveLeaf::Table => sink.on_table_close(end_byte, end_line)?,
             ActiveLeaf::Paragraph { has_visible, .. } => {
-                if self.sink.wants_ref_defs() {
+                if sink.wants_ref_defs() {
                     if let Some((k, d, t)) = self.ref_buf.flush_at_end() {
-                        self.sink.on_ref_def(k, d, t);
+                        sink.on_ref_def(k, d, t);
                     } else if !self.ref_buf.lines.is_empty() {
                         let buffered = core::mem::take(&mut self.ref_buf.lines);
                         self.ref_buf.clear();
                         for (bl, bm) in &buffered {
-                            self.sink.on_paragraph_line(self.container_depth, bl, *bm)?;
+                            sink.on_paragraph_line(self.container_depth, bl, *bm)?;
                         }
-                        self.sink.on_paragraph_close(end_byte, end_line)?;
+                        sink.on_paragraph_close(end_byte, end_line)?;
                         self.has_prev_para = false;
                         return Ok(());
                     }
                 }
                 if has_visible || self.has_prev_para {
-                    self.sink.on_paragraph_close(end_byte, end_line)?;
+                    sink.on_paragraph_close(end_byte, end_line)?;
                 }
                 self.has_prev_para = false;
             }
@@ -2110,21 +2160,24 @@ impl<S: BlockSink> BlockMachine<S> {
         Ok(())
     }
 
-    fn mark_enclosing_list_loose(&mut self) {
+    fn mark_enclosing_list_loose(&mut self, sink: &mut dyn BlockSink) {
         for frame in self.containers.iter_mut().rev() {
             if let ContainerKind::List { is_tight, .. } = &mut frame.kind {
                 if *is_tight {
                     *is_tight = false;
-                    self.sink.on_list_loose(frame.id);
+                    sink.on_list_loose(frame.id);
                 }
                 break;
             }
         }
     }
 
-    /// Feeds one logical line (with trailing `\r\n`/`\n`/`\r` already stripped) through Phase 1
-    /// container matching and Phase 2 leaf/block transitions.
-    pub(super) fn feed_line(&mut self, line: &str, meta: LineMeta) -> Result<(), MarkdownError> {
+    fn feed_line(
+        &mut self,
+        sink: &mut dyn BlockSink,
+        line: &str,
+        meta: LineMeta,
+    ) -> Result<(), MarkdownError> {
         let mut cur: Cow<'_, str> = Cow::Borrowed(line);
         let mut matched = 0usize;
         let mut all_matched = true;
@@ -2137,7 +2190,7 @@ impl<S: BlockSink> BlockMachine<S> {
             match &mut self.leaf {
                 ActiveLeaf::FencedCode { strip_indent, .. } => {
                     let stripped = strip_indent_cols(line, 0, *strip_indent as usize);
-                    self.sink.on_fence_line(&stripped, meta)?;
+                    sink.on_fence_line(&stripped, meta)?;
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
                     return Ok(());
@@ -2145,7 +2198,7 @@ impl<S: BlockSink> BlockMachine<S> {
                 ActiveLeaf::HtmlBlock { kind }
                     if !matches!(kind, HtmlBlockType::Type6 | HtmlBlockType::Type7) =>
                 {
-                    self.sink.on_html_block_line(line, meta)?;
+                    sink.on_html_block_line(line, meta)?;
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
                     return Ok(());
@@ -2153,7 +2206,7 @@ impl<S: BlockSink> BlockMachine<S> {
                 ActiveLeaf::IndentedCode { trailing_blank } => {
                     *trailing_blank = true;
                     let stripped = strip_indent_cols(line, 0, 4);
-                    self.sink.on_indented_code_line(&stripped, meta)?;
+                    sink.on_indented_code_line(&stripped, meta)?;
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
                     return Ok(());
@@ -2161,7 +2214,7 @@ impl<S: BlockSink> BlockMachine<S> {
                 _ => {
                     let end_b = self.last_end_byte;
                     let end_l = self.last_end_line;
-                    self.close_leaf(end_b, end_l)?;
+                    self.close_leaf(sink, end_b, end_l)?;
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
                     return Ok(());
@@ -2333,10 +2386,10 @@ impl<S: BlockSink> BlockMachine<S> {
                 } => {
                     if is_fence_close_at(&cur, col, fence_char, fence_len as usize) {
                         self.leaf = ActiveLeaf::None;
-                        self.sink.on_fence_close(meta.byte_end, meta.line_num)?;
+                        sink.on_fence_close(meta.byte_end, meta.line_num)?;
                     } else {
                         let stripped = strip_indent_cols(&cur, col, strip_indent as usize);
-                        self.sink.on_fence_line(&stripped, meta)?;
+                        sink.on_fence_line(&stripped, meta)?;
                     }
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
@@ -2346,13 +2399,12 @@ impl<S: BlockSink> BlockMachine<S> {
                     if matches!(kind, HtmlBlockType::Type6 | HtmlBlockType::Type7) && rem_blank {
                         let end_b = self.last_end_byte;
                         let end_l = self.last_end_line;
-                        self.close_leaf(end_b, end_l)?;
+                        self.close_leaf(sink, end_b, end_l)?;
                     } else {
-                        self.sink.on_html_block_line(&cur, meta)?;
+                        sink.on_html_block_line(&cur, meta)?;
                         if kind.is_end(&cur) {
                             self.leaf = ActiveLeaf::None;
-                            self.sink
-                                .on_html_block_close(meta.byte_end, meta.line_num)?;
+                            sink.on_html_block_close(meta.byte_end, meta.line_num)?;
                         }
                         self.last_end_byte = meta.byte_end;
                         self.last_end_line = meta.line_num;
@@ -2362,7 +2414,7 @@ impl<S: BlockSink> BlockMachine<S> {
                 ActiveLeaf::IndentedCode { .. } => {
                     if rem_blank {
                         let stripped = strip_indent_cols(&cur, col, 4);
-                        self.sink.on_indented_code_line(&stripped, meta)?;
+                        sink.on_indented_code_line(&stripped, meta)?;
                         self.leaf = ActiveLeaf::IndentedCode {
                             trailing_blank: true,
                         };
@@ -2372,7 +2424,7 @@ impl<S: BlockSink> BlockMachine<S> {
                     }
                     if leading_spaces_at(&cur, col).0 >= 4 {
                         let stripped = strip_indent_cols(&cur, col, 4);
-                        self.sink.on_indented_code_line(&stripped, meta)?;
+                        sink.on_indented_code_line(&stripped, meta)?;
                         self.leaf = ActiveLeaf::IndentedCode {
                             trailing_blank: false,
                         };
@@ -2382,18 +2434,18 @@ impl<S: BlockSink> BlockMachine<S> {
                     }
                     let end_b = self.last_end_byte;
                     let end_l = self.last_end_line;
-                    self.close_leaf(end_b, end_l)?;
+                    self.close_leaf(sink, end_b, end_l)?;
                 }
                 ActiveLeaf::Table => {
                     if !rem_blank && !is_non_para_block_interrupt_at(&cur, col) {
-                        self.sink.on_table_row(&cur, meta)?;
+                        sink.on_table_row(&cur, meta)?;
                         self.last_end_byte = meta.byte_end;
                         self.last_end_line = meta.line_num;
                         return Ok(());
                     }
                     let end_b = self.last_end_byte;
                     let end_l = self.last_end_line;
-                    self.close_leaf(end_b, end_l)?;
+                    self.close_leaf(sink, end_b, end_l)?;
                 }
                 ActiveLeaf::None | ActiveLeaf::Paragraph { .. } => {}
             }
@@ -2405,7 +2457,7 @@ impl<S: BlockSink> BlockMachine<S> {
             self.fresh_list_item_id = None;
             let end_b = self.last_end_byte;
             let end_l = self.last_end_line;
-            self.close_leaf(end_b, end_l)?;
+            self.close_leaf(sink, end_b, end_l)?;
             let n = self.containers.len();
             if n >= 2
                 && matches!(self.containers[n - 1].kind, ContainerKind::ListItem { .. })
@@ -2442,7 +2494,7 @@ impl<S: BlockSink> BlockMachine<S> {
             && !is_table_delim
             && !starts_pipe_table
         {
-            self.feed_paragraph_line(&cur, col, meta)?;
+            self.feed_paragraph_line(sink, &cur, col, meta)?;
             self.last_end_byte = meta.byte_end;
             self.last_end_line = meta.line_num;
             return Ok(());
@@ -2452,7 +2504,7 @@ impl<S: BlockSink> BlockMachine<S> {
         if !all_matched {
             let end_b = self.last_end_byte;
             let end_l = self.last_end_line;
-            self.close_leaf(end_b, end_l)?;
+            self.close_leaf(sink, end_b, end_l)?;
             // If next line starts a matching list item directly under the deepest matched List,
             // keep that List open; otherwise pop it.
             let mut keep = matched;
@@ -2470,7 +2522,7 @@ impl<S: BlockSink> BlockMachine<S> {
             {
                 keep -= 1;
             }
-            self.pop_containers_to(keep, end_b)?;
+            self.pop_containers_to(sink, keep, end_b)?;
             if matched_same_list
                 && keep > 0
                 && matches!(
@@ -2481,7 +2533,7 @@ impl<S: BlockSink> BlockMachine<S> {
                     }
                 )
             {
-                self.mark_enclosing_list_loose();
+                self.mark_enclosing_list_loose(sink);
             }
         }
 
@@ -2495,7 +2547,7 @@ impl<S: BlockSink> BlockMachine<S> {
             // table delimiter row!
             let b0 = cur.as_bytes()[0];
             if b0.is_ascii_alphabetic() {
-                if self.feed_paragraph_line(&cur, col, meta)? {
+                if self.feed_paragraph_line(sink, &cur, col, meta)? {
                     continue;
                 }
                 break;
@@ -2517,23 +2569,21 @@ impl<S: BlockSink> BlockMachine<S> {
                     self.leaf = ActiveLeaf::None;
                     self.has_prev_para = false;
                     self.ref_buf.clear();
-                    self.sink
-                        .on_setext_heading(self.container_depth, lvl, meta)?;
+                    sink.on_setext_heading(self.container_depth, lvl, meta)?;
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
                     return Ok(());
                 }
-                if self.sink.wants_ref_defs() && self.ref_buf.awaiting_dest {
+                if sink.wants_ref_defs() && self.ref_buf.awaiting_dest {
                     let buffered = core::mem::take(&mut self.ref_buf.lines);
                     self.ref_buf.clear();
-                    self.mark_item_saw_content();
+                    self.mark_item_saw_content(sink);
                     for (bl, bm) in &buffered {
-                        self.sink.on_paragraph_line(self.container_depth, bl, *bm)?;
+                        sink.on_paragraph_line(self.container_depth, bl, *bm)?;
                     }
                     self.leaf = ActiveLeaf::None;
                     self.has_prev_para = false;
-                    self.sink
-                        .on_setext_heading(self.container_depth, lvl, meta)?;
+                    sink.on_setext_heading(self.container_depth, lvl, meta)?;
                     self.last_end_byte = meta.byte_end;
                     self.last_end_line = meta.line_num;
                     return Ok(());
@@ -2557,9 +2607,8 @@ impl<S: BlockSink> BlockMachine<S> {
                 self.leaf = ActiveLeaf::Table;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.sink
-                    .on_table_open(self.container_depth, &cur, prev_meta)?;
-                self.sink.on_table_row(&self.prev_para_buf, prev_meta)?;
+                sink.on_table_open(self.container_depth, &cur, prev_meta)?;
+                sink.on_table_row(&self.prev_para_buf, prev_meta)?;
                 self.last_end_byte = meta.byte_end;
                 self.last_end_line = meta.line_num;
                 return Ok(());
@@ -2569,11 +2618,11 @@ impl<S: BlockSink> BlockMachine<S> {
             if lead <= 3 && is_thematic_break_at(&cur, col) {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
-                self.sink.on_thematic_break(self.container_depth, meta)?;
+                self.mark_item_saw_content(sink);
+                sink.on_thematic_break(self.container_depth, meta)?;
                 self.last_end_byte = meta.byte_end;
                 self.last_end_line = meta.line_num;
                 return Ok(());
@@ -2585,12 +2634,11 @@ impl<S: BlockSink> BlockMachine<S> {
             {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
-                self.sink
-                    .on_atx_heading(self.container_depth, lvl, content, title_off, meta)?;
+                self.mark_item_saw_content(sink);
+                sink.on_atx_heading(self.container_depth, lvl, content, title_off, meta)?;
                 self.last_end_byte = meta.byte_end;
                 self.last_end_line = meta.line_num;
                 return Ok(());
@@ -2602,11 +2650,11 @@ impl<S: BlockSink> BlockMachine<S> {
             {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
-                self.sink.on_fence_open(
+                self.mark_item_saw_content(sink);
+                sink.on_fence_open(
                     self.container_depth,
                     &self.containers,
                     findent,
@@ -2631,15 +2679,13 @@ impl<S: BlockSink> BlockMachine<S> {
             {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
-                self.sink
-                    .on_html_block_open(self.container_depth, hkind, &cur, meta)?;
+                self.mark_item_saw_content(sink);
+                sink.on_html_block_open(self.container_depth, hkind, &cur, meta)?;
                 if closes {
-                    self.sink
-                        .on_html_block_close(meta.byte_end, meta.line_num)?;
+                    sink.on_html_block_close(meta.byte_end, meta.line_num)?;
                 } else {
                     self.leaf = ActiveLeaf::HtmlBlock { kind: hkind };
                 }
@@ -2655,11 +2701,11 @@ impl<S: BlockSink> BlockMachine<S> {
             {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
-                self.push_container(ContainerKind::FootnoteDef, lbl, meta)?;
+                self.mark_item_saw_content(sink);
+                self.push_container(sink, ContainerKind::FootnoteDef, lbl, meta)?;
                 let (ws_cols, ws_idx) = leading_spaces_at(after_colon, after_colon_col);
                 cur = Cow::Owned(String::from(&after_colon[ws_idx..]));
                 col = after_colon_col + ws_cols;
@@ -2670,11 +2716,11 @@ impl<S: BlockSink> BlockMachine<S> {
             if lead <= 3 && strip_blockquote_prefix_at(&cur, col).is_some() {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
-                let bq_id = self.push_container(ContainerKind::BlockQuote, "", meta)?;
+                self.mark_item_saw_content(sink);
+                let bq_id = self.push_container(sink, ContainerKind::BlockQuote, "", meta)?;
                 if self.container_depth == 1 {
                     self.fresh_bq_id = Some(bq_id);
                 }
@@ -2699,8 +2745,8 @@ impl<S: BlockSink> BlockMachine<S> {
                 if can_interrupt {
                     let end_b = self.last_end_byte;
                     let end_l = self.last_end_line;
-                    self.close_leaf(end_b, end_l)?;
-                    self.mark_item_saw_content();
+                    self.close_leaf(sink, end_b, end_l)?;
+                    self.mark_item_saw_content(sink);
                     // Reuse matching open List at top of stack if present.
                     let reuse_list = self.containers.last().is_some_and(|f| {
                         matches!(
@@ -2711,6 +2757,7 @@ impl<S: BlockSink> BlockMachine<S> {
                     });
                     if !reuse_list {
                         self.push_container(
+                            sink,
                             ContainerKind::List {
                                 ordered: m.ordered,
                                 delim: m.delim,
@@ -2730,6 +2777,7 @@ impl<S: BlockSink> BlockMachine<S> {
                         *pending_blank_between_items = false;
                     }
                     let item_id = self.push_container(
+                        sink,
                         ContainerKind::ListItem {
                             required_indent: m.content_cols as u16,
                             empty_first_line: item_empty,
@@ -2778,10 +2826,10 @@ impl<S: BlockSink> BlockMachine<S> {
             if !in_para && lead >= 4 {
                 let end_b = self.last_end_byte;
                 let end_l = self.last_end_line;
-                self.close_leaf(end_b, end_l)?;
+                self.close_leaf(sink, end_b, end_l)?;
                 self.fresh_bq_id = None;
                 self.fresh_list_item_id = None;
-                self.mark_item_saw_content();
+                self.mark_item_saw_content(sink);
                 let (rem_spaces, tail, _) = strip_indent_cols_parts(&cur, col, 4);
                 let stripped: Cow<'_, str> = if rem_spaces == 0 {
                     Cow::Borrowed(tail)
@@ -2799,14 +2847,14 @@ impl<S: BlockSink> BlockMachine<S> {
                     debug_assert!(line.ends_with(tail));
                     (line.len().saturating_sub(tail.len()), rem_spaces)
                 };
-                self.sink.on_indented_code_open(
+                sink.on_indented_code_open(
                     self.container_depth,
                     &self.containers,
                     first_line_body_off,
                     first_line_lead_spaces,
                     meta,
                 )?;
-                self.sink.on_indented_code_line(&stripped, meta)?;
+                sink.on_indented_code_line(&stripped, meta)?;
                 self.leaf = ActiveLeaf::IndentedCode {
                     trailing_blank: false,
                 };
@@ -2816,7 +2864,7 @@ impl<S: BlockSink> BlockMachine<S> {
             }
 
             // 11. Paragraph content line.
-            if self.feed_paragraph_line(&cur, col, meta)? {
+            if self.feed_paragraph_line(sink, &cur, col, meta)? {
                 continue;
             }
             break;
@@ -2827,7 +2875,7 @@ impl<S: BlockSink> BlockMachine<S> {
         Ok(())
     }
 
-    fn mark_item_saw_content(&mut self) {
+    fn mark_item_saw_content(&mut self, sink: &mut dyn BlockSink) {
         let mut need_loose = false;
         if let Some(frame) = self
             .containers
@@ -2849,7 +2897,7 @@ impl<S: BlockSink> BlockMachine<S> {
             *pending_internal_blank = false;
         }
         if need_loose {
-            self.mark_enclosing_list_loose();
+            self.mark_enclosing_list_loose(sink);
         }
     }
 
@@ -2857,6 +2905,7 @@ impl<S: BlockSink> BlockMachine<S> {
     /// title-less §4.7 ref-def commits and resets `self.leaf = ActiveLeaf::None`).
     fn feed_paragraph_line(
         &mut self,
+        sink: &mut dyn BlockSink,
         line: &str,
         start_col: usize,
         meta: LineMeta,
@@ -2865,7 +2914,7 @@ impl<S: BlockSink> BlockMachine<S> {
         if let Some(bq_id) = self.fresh_bq_id.take()
             && let Some(ck) = parse_callout_marker(line)
         {
-            self.sink.on_callout(bq_id, ck);
+            sink.on_callout(bq_id, ck);
             return Ok(false);
         }
 
@@ -2875,13 +2924,13 @@ impl<S: BlockSink> BlockMachine<S> {
         if let Some(item_id) = self.fresh_list_item_id.take()
             && let Some((checked, rest)) = is_task_marker(line)
         {
-            self.sink.on_task_item(item_id, checked, meta);
+            sink.on_task_item(item_id, checked, meta);
             emit_line = rest;
             stripped_task = true;
         }
 
         // Run embedded CommonMark §4.7 ParagraphRefBuf when sink requests ref-defs.
-        if !stripped_task && self.sink.wants_ref_defs() {
+        if !stripped_task && sink.wants_ref_defs() {
             let ref_cand = match self.leaf {
                 ActiveLeaf::None => true,
                 ActiveLeaf::Paragraph {
@@ -2900,21 +2949,21 @@ impl<S: BlockSink> BlockMachine<S> {
                         return Ok(false);
                     }
                     RefStep::Committed { key, dest, title } => {
-                        self.sink.on_ref_def(key, dest, title);
+                        sink.on_ref_def(key, dest, title);
                         self.leaf = ActiveLeaf::None;
                         return Ok(false);
                     }
                     RefStep::CommittedNoTitleReprocess { key, dest } => {
-                        self.sink.on_ref_def(key, dest, None);
+                        sink.on_ref_def(key, dest, None);
                         self.leaf = ActiveLeaf::None;
                         return Ok(true);
                     }
                     RefStep::FailFlush => {
                         let buffered = core::mem::take(&mut self.ref_buf.lines);
                         self.ref_buf.clear();
-                        self.mark_item_saw_content();
+                        self.mark_item_saw_content(sink);
                         for (bl, bm) in &buffered {
-                            self.sink.on_paragraph_line(self.container_depth, bl, *bm)?;
+                            sink.on_paragraph_line(self.container_depth, bl, *bm)?;
                         }
                     }
                 }
@@ -2922,7 +2971,7 @@ impl<S: BlockSink> BlockMachine<S> {
         }
 
         if !matches!(self.leaf, ActiveLeaf::Paragraph { .. }) {
-            self.mark_item_saw_content();
+            self.mark_item_saw_content(sink);
             self.leaf = ActiveLeaf::Paragraph {
                 has_visible: true,
                 refdef_candidate: false,
@@ -2945,18 +2994,15 @@ impl<S: BlockSink> BlockMachine<S> {
             self.prev_para_meta = meta;
             self.has_prev_para = true;
         }
-        self.sink
-            .on_paragraph_line(self.container_depth, emit_line, meta)
+        sink.on_paragraph_line(self.container_depth, emit_line, meta)
             .map(|()| false)
     }
 
-    /// Flushes any open leaf and container frames at EOF.
-    pub(super) fn finish(mut self, eof_byte: u64) -> Result<S, MarkdownError> {
+    fn finish(&mut self, sink: &mut dyn BlockSink, eof_byte: u64) -> Result<(), MarkdownError> {
         let end_b = self.last_end_byte.max(eof_byte);
         let end_l = self.last_end_line;
-        self.close_leaf(end_b, end_l)?;
-        self.pop_containers_to(0, end_b)?;
-        Ok(self.sink)
+        self.close_leaf(sink, end_b, end_l)?;
+        self.pop_containers_to(sink, 0, end_b)
     }
 }
 
@@ -2989,6 +3035,7 @@ fn is_non_para_block_interrupt_at(line: &str, start_col: usize) -> bool {
 
 /// Runs `machine` over any `ReadAt` in bounded 64 KiB streaming windows with cross-chunk UTF-8
 /// validation, offset-0 BOM handling, and deferred `\r\n` normalization.
+#[inline]
 pub(super) fn run_block_machine_read_at<S: BlockSink>(
     ra: &dyn ReadAt,
     opts: &MarkdownOptions,
@@ -2996,6 +3043,25 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
     mut machine: BlockMachine<S>,
     strip_bom: bool,
 ) -> Result<S, MarkdownError> {
+    run_block_machine_read_at_dyn(
+        ra,
+        opts,
+        cancel,
+        &mut machine.core,
+        &mut machine.sink,
+        strip_bom,
+    )?;
+    Ok(machine.sink)
+}
+
+fn run_block_machine_read_at_dyn(
+    ra: &dyn ReadAt,
+    opts: &MarkdownOptions,
+    cancel: &dyn CancelToken,
+    core: &mut BlockMachineCore,
+    sink: &mut dyn BlockSink,
+    strip_bom: bool,
+) -> Result<(), MarkdownError> {
     if cancel.is_cancelled() {
         return Err(MarkdownError::Cancelled);
     }
@@ -3025,12 +3091,12 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
                 line_num,
                 has_nul: ls.has_nul,
             };
-            machine.feed_line(line, meta)?;
+            core.feed_line(sink, line, meta)?;
             pos += ls.total_len;
             line_num = line_num.saturating_add(1);
         }
-        machine.sink.on_line_count(line_num.saturating_sub(1));
-        return machine.finish(total_len);
+        sink.on_line_count(line_num.saturating_sub(1));
+        return core.finish(sink, total_len);
     }
 
     const WIN: usize = 64 * 1024;
@@ -3073,7 +3139,8 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
                 (cr_pos + 1, 0)
             };
             let s = utf8_valid_prefix(&line_buf);
-            machine.feed_line(
+            core.feed_line(
+                sink,
                 s,
                 LineMeta {
                     byte_start: line_start,
@@ -3084,7 +3151,7 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
                 },
             )?;
             if html_trunc_end {
-                machine.close_html_block_if_open(cr_pos, line_num)?;
+                core.close_html_block_if_open(sink, cr_pos, line_num)?;
             }
             line_buf.clear();
             line_truncated = false;
@@ -3121,10 +3188,10 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
                     line_truncated = true;
                     let (probed, probed_col, matched_all) = strip_container_prefixes_for_html_probe(
                         utf8_valid_prefix(&line_buf),
-                        &machine.containers,
-                        machine.max_depth,
+                        &core.containers,
+                        core.max_depth,
                     );
-                    html_trunc_kind = match machine.leaf {
+                    html_trunc_kind = match core.leaf {
                         ActiveLeaf::HtmlBlock { kind } if matched_all => {
                             (!matches!(kind, HtmlBlockType::Type6 | HtmlBlockType::Type7))
                                 .then_some(kind)
@@ -3172,7 +3239,8 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
                     let abs_end = offset + (i + ls.content_len) as u64;
                     let abs_next = offset + (i + ls.total_len) as u64;
                     let s = utf8_valid_prefix(&line_buf);
-                    machine.feed_line(
+                    core.feed_line(
+                        sink,
                         s,
                         LineMeta {
                             byte_start: line_start,
@@ -3183,7 +3251,7 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
                         },
                     )?;
                     if html_trunc_end {
-                        machine.close_html_block_if_open(abs_end, line_num)?;
+                        core.close_html_block_if_open(sink, abs_end, line_num)?;
                     }
                     line_buf.clear();
                     line_truncated = false;
@@ -3206,7 +3274,8 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
     utf8.finish()?;
     let total_lines = if let Some(cr_pos) = deferred_cr.take() {
         let s = utf8_valid_prefix(&line_buf);
-        machine.feed_line(
+        core.feed_line(
+            sink,
             s,
             LineMeta {
                 byte_start: line_start,
@@ -3217,12 +3286,13 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
             },
         )?;
         if html_trunc_end {
-            machine.close_html_block_if_open(cr_pos, line_num)?;
+            core.close_html_block_if_open(sink, cr_pos, line_num)?;
         }
         line_num
     } else if !line_buf.is_empty() || line_truncated {
         let s = utf8_valid_prefix(&line_buf);
-        machine.feed_line(
+        core.feed_line(
+            sink,
             s,
             LineMeta {
                 byte_start: line_start,
@@ -3233,14 +3303,14 @@ pub(super) fn run_block_machine_read_at<S: BlockSink>(
             },
         )?;
         if html_trunc_end {
-            machine.close_html_block_if_open(total_len, line_num)?;
+            core.close_html_block_if_open(sink, total_len, line_num)?;
         }
         line_num
     } else {
         line_num.saturating_sub(1)
     };
-    machine.sink.on_line_count(total_lines);
-    machine.finish(total_len)
+    sink.on_line_count(total_lines);
+    core.finish(sink, total_len)
 }
 
 #[inline]

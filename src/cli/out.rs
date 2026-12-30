@@ -630,6 +630,17 @@ pub(crate) fn make_cli_batch_writer(
             shared_strings: o.xlsx_shared_strings,
         };
         Box::new(SheetBatchWriter::with_sheet_options(fmt, wo, sopts)?)
+    } else if fmt == FormatId::Sqlite
+        && let Some(ref tbl) = o.out_sheet
+    {
+        let sopts = stury::formats::sqlite::SqliteWriteOptions {
+            table_name: tbl.clone(),
+            base: wo,
+            ..Default::default()
+        };
+        Box::new(stury::formats::sqlite::SqliteBatchWriter::with_options(
+            sopts,
+        )?)
     } else {
         make_batch_writer(fmt, wo)?
     };

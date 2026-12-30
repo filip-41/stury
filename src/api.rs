@@ -71,6 +71,10 @@ pub use crate::ops::outline::{
 };
 #[cfg(feature = "query-core")]
 pub use crate::ops::query::{QueryEngine, TableSource};
+#[cfg(all(feature = "schema-validate", feature = "fmt-avro"))]
+pub use crate::ops::schema::load_avro_schema;
+#[cfg(all(feature = "schema-validate", feature = "fmt-protobuf"))]
+pub use crate::ops::schema::load_proto_schema;
 #[cfg(feature = "schema-validate")]
 pub use crate::ops::schema::{
     EmptyResolver, MapResolver, SchemaDialect, SchemaDoc, SchemaError, SchemaLoadOptions,

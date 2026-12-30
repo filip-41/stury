@@ -326,6 +326,16 @@ struct HtmlSessionState {
     cst_index: alloc::sync::Arc<[(u32, NodeId)]>,
 }
 
+#[cfg(feature = "fmt-markdown")]
+#[derive(Debug, Clone)]
+struct InnerFmState {
+    session: alloc::boxed::Box<EditSession>,
+    info: crate::formats::markdown::cst::FrontmatterInfo,
+    /// Leading comment-only bytes preserved verbatim when seeding a comment-only YAML block.
+    preserved_prefix: Vec<u8>,
+    dirty: bool,
+}
+
 /// Stateful, format-aware, byte-preserving document editor built directly over [`CstTree`]
 /// (and byte-span [`crate::formats::html::edit::HtmlEditor`] for [`FormatId::Html`]).
 #[derive(Debug, Clone)]
@@ -335,6 +345,8 @@ pub struct EditSession {
     tree: CstTree,
     #[cfg(feature = "fmt-html")]
     html: Option<HtmlSessionState>,
+    #[cfg(feature = "fmt-markdown")]
+    inner_fm: Option<InnerFmState>,
     comment_policy: CommentPolicy,
     edit_anchors: bool,
     pending_unshared: Vec<UnshareEvent>,
@@ -485,6 +497,8 @@ impl EditSession {
                 encoding,
                 cst_index,
             }),
+            #[cfg(feature = "fmt-markdown")]
+            inner_fm: None,
             comment_policy: CommentPolicy::PreserveDetached,
             edit_anchors: false,
             pending_unshared: Vec::new(),
@@ -504,6 +518,8 @@ impl EditSession {
             tree: driver.parse(buf)?,
             #[cfg(feature = "fmt-html")]
             html: None,
+            #[cfg(feature = "fmt-markdown")]
+            inner_fm: None,
             comment_policy: CommentPolicy::PreserveDetached,
             edit_anchors: false,
             pending_unshared: Vec::new(),
@@ -545,6 +561,12 @@ impl EditSession {
         if let Some(ref hs) = self.html {
             return html_resolve_child_id(&hs.editor, &self.tree, &hs.cst_index, target);
         }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_resolve_path(self, steps);
+        }
         let driver = self.driver.ok_or(EditError::InvalidTarget)?;
         path::resolve_target_with_driver(&mut self.tree, driver, target, path::ResolveMode::Read)
     }
@@ -558,6 +580,12 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if let Some(ref hs) = self.html {
             return html_resolve_child_id(&hs.editor, &self.tree, &hs.cst_index, target);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_resolve_path(self, steps);
         }
         self.with_unshare_rollback(|s| {
             let driver = s.driver.ok_or(EditError::InvalidTarget)?;
@@ -573,6 +601,26 @@ impl EditSession {
         })
     }
 
+    #[cfg(feature = "fmt-markdown")]
+    fn project_dirty_markdown_tape(
+        &self,
+        fm: &InnerFmState,
+    ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+        let mut tmp = self.tree.clone();
+        let mut fm_clone = fm.session.clone();
+        let committed = fm_clone.commit(EditOptions {
+            comment_policy: self.comment_policy,
+            edit_anchors: self.edit_anchors,
+            ..Default::default()
+        })?;
+        let mut merged = fm.preserved_prefix.clone();
+        merged.extend_from_slice(&committed.bytes);
+        crate::formats::markdown::cst::set_frontmatter_body(&mut tmp, fm.info, merged)?;
+        let (tape, facts) = crate::formats::markdown::cst::project_markdown_tape_owned(&tmp)?;
+        let prov = crate::formats::markdown::cst::build_markdown_tape_provenance(&tape, &self.tree);
+        Ok((tape, facts, prov))
+    }
+
     /// Projects a [`TreeTape`], optional [`TreeFacts`], and [`TapeProvenance`] map from the live CST.
     pub fn project_tape(
         &self,
@@ -583,6 +631,12 @@ impl EditSession {
                 .map_err(|_| EditError::SyntaxError)?;
             let prov = crate::formats::html::cst::build_html_tape_provenance(&tape, &self.tree);
             return Ok((tape, facts, prov));
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if let Some(ref fm) = self.inner_fm
+            && fm.dirty
+        {
+            return self.project_dirty_markdown_tape(fm);
         }
         let driver = self.driver.ok_or(EditError::InvalidTarget)?;
         driver.project_tape(&self.tree)
@@ -599,6 +653,12 @@ impl EditSession {
                 .map_err(|_| EditError::SyntaxError)?;
             let prov = crate::formats::html::cst::build_html_tape_provenance(&tape, &self.tree);
             return Ok((tape, facts, prov));
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if let Some(ref fm) = self.inner_fm
+            && fm.dirty
+        {
+            return self.project_dirty_markdown_tape(fm);
         }
         let driver = self.driver.ok_or(EditError::InvalidTarget)?;
         driver.project_tape_all_keys(&self.tree)
@@ -686,6 +746,8 @@ impl EditSession {
         );
         #[cfg(feature = "fmt-html")]
         let saved_html = self.html.clone();
+        #[cfg(feature = "fmt-markdown")]
+        let saved_inner_fm = self.inner_fm.clone();
         let res = f(self);
         if res.is_err() {
             (self.tree, self.hoisted_detached) = (saved.0, saved.2);
@@ -693,6 +755,10 @@ impl EditSession {
             #[cfg(feature = "fmt-html")]
             {
                 self.html = saved_html;
+            }
+            #[cfg(feature = "fmt-markdown")]
+            {
+                self.inner_fm = saved_inner_fm;
             }
         }
         res
@@ -703,6 +769,12 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
             return html_set_target(&mut hs.editor, &self.tree, &hs.cst_index, target, value);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_set_path(self, steps, value);
         }
         self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
             d.set(t, c, value)
@@ -727,6 +799,12 @@ impl EditSession {
                 spec,
             );
         }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = container
+        {
+            return md_insert_path(self, steps, pos, spec);
+        }
         self.mutate_target(container, MutationKind::ContainerMutate, |d, t, c| {
             d.insert(t, c, pos, spec)
         })
@@ -737,6 +815,12 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
             return html_rename_target(&mut hs.editor, &self.tree, target, new_key);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_rename_path(self, steps, new_key);
         }
         self.mutate_target(target, MutationKind::RenameKey, |d, t, c| {
             d.rename(t, c, new_key)
@@ -749,6 +833,12 @@ impl EditSession {
         if let Some(ref mut hs) = self.html {
             return html_replace_raw_target(&mut hs.editor, &self.tree, target, raw);
         }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_replace_raw_path(self, steps, raw);
+        }
         self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
             d.replace_raw(t, c, raw)
         })
@@ -759,6 +849,12 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
             return html_set_fact_target(&mut hs.editor, &self.tree, target, fact);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_set_fact_path(self, steps, fact);
         }
         let kind = MutationKind::FactMutate {
             is_yaml_anchor: matches!(fact, FactEdit::YamlAnchor(_)),
@@ -775,6 +871,12 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
             return html_delete_fact_target(&mut hs.editor, &self.tree, target, selector);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_delete_fact_path(self, steps, selector);
         }
         let kind = MutationKind::FactMutate {
             is_yaml_anchor: matches!(selector, FactSelector::YamlAnchor),
@@ -841,6 +943,12 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if let Some(ref mut hs) = self.html {
             return html_delete_target(&mut hs.editor, &self.tree, target);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown
+            && let EditTarget::Path(steps) = target
+        {
+            return md_delete_path(self, steps, policy);
         }
         let outcome = self.mutate_target(target, MutationKind::DeleteEntry, |d, t, c| {
             d.delete(t, c, policy)
@@ -973,7 +1081,8 @@ impl EditSession {
             let has_html = self.html.is_some();
             #[cfg(not(feature = "fmt-html"))]
             let has_html = false;
-            if !has_html
+            let skip_coalesce = has_html || self.format == FormatId::Markdown;
+            if !skip_coalesce
                 && let Some(driver) = self.driver
                 && let Some(p0) = batch_value_path(&ops[i])
             {
@@ -1097,15 +1206,36 @@ impl EditSession {
         if !opts.edit_anchors && !self.pending_unshared.is_empty() {
             return Err(EditError::AliasUnshare);
         }
-        let will_mutate = (opts.comment_policy == CommentPolicy::DeleteAttached
-            && !self.hoisted_detached.is_empty())
+        #[cfg(feature = "fmt-markdown")]
+        let has_dirty_fm = self.inner_fm.as_ref().is_some_and(|fm| fm.dirty);
+        #[cfg(not(feature = "fmt-markdown"))]
+        let has_dirty_fm = false;
+        let will_mutate = has_dirty_fm
+            || (opts.comment_policy == CommentPolicy::DeleteAttached
+                && !self.hoisted_detached.is_empty())
             || (opts.reflow && (opts.indent.is_some() || opts.tab));
         let saved_tree = will_mutate.then(|| self.tree.clone());
+        #[cfg(feature = "fmt-markdown")]
+        let saved_inner_fm = has_dirty_fm.then(|| self.inner_fm.clone());
+        let saved_unshared_len = self.pending_unshared.len();
+        #[cfg(feature = "fmt-markdown")]
+        let res = if has_dirty_fm {
+            md_flush_inner_fm(self, opts.comment_policy, opts.edit_anchors)
+                .and_then(|()| self.commit_cst_inner(driver, opts))
+        } else {
+            self.commit_cst_inner(driver, opts)
+        };
+        #[cfg(not(feature = "fmt-markdown"))]
         let res = self.commit_cst_inner(driver, opts);
-        if res.is_err()
-            && let Some(tree) = saved_tree
-        {
-            self.tree = tree;
+        if res.is_err() {
+            if let Some(tree) = saved_tree {
+                self.tree = tree;
+            }
+            #[cfg(feature = "fmt-markdown")]
+            if let Some(fm) = saved_inner_fm {
+                self.inner_fm = fm;
+            }
+            self.pending_unshared.truncate(saved_unshared_len);
         }
         res
     }
@@ -2307,6 +2437,889 @@ use html_bridge::{
     html_rename_target, html_reorder_target, html_replace_raw_target, html_resolve_child_id,
     html_set_fact_target, html_set_target, map_html_edit_err,
 };
+
+#[cfg(feature = "fmt-markdown")]
+mod markdown_bridge {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+
+    use crate::formats::markdown::cst::{
+        FrontmatterInfo, MdTarget, apply_md_delete, apply_md_delete_fact, apply_md_insert,
+        apply_md_set, apply_md_set_fact, frontmatter_body_bytes, frontmatter_info,
+        insert_new_frontmatter, markdown_driver, md_target_node, resolve_md_path,
+        set_frontmatter_body, set_frontmatter_lang,
+    };
+    #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
+    use crate::formats::markdown::cst::{
+        surgical_fm_delete, surgical_fm_has_key, surgical_fm_insert, surgical_fm_set,
+    };
+    use crate::model::cst::SyntaxKind as SK;
+    use crate::model::cst::driver::{
+        EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec, parse_canonical_index,
+    };
+    use crate::model::cst::layout::EditError;
+    use crate::model::cst::tree::{ChildId, CstTree, NodeId};
+    use crate::model::cst::trivia::CommentPolicy;
+    use crate::model::format::FormatId;
+
+    use super::{EditOptions, EditSession, EditTarget, InnerFmState};
+
+    #[inline]
+    fn fm_subpath<'a>(steps: &'a [EditStep<'a>]) -> Option<&'a [EditStep<'a>]> {
+        if steps.first() == Some(&EditStep::Key("frontmatter")) {
+            let rest = &steps[1..];
+            if !rest.is_empty()
+                && !matches!(
+                    rest[0],
+                    EditStep::Key("#text" | "@lang") | EditStep::Attr("lang")
+                )
+            {
+                return Some(rest);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn inner_fm_format(lang: &str) -> Option<FormatId> {
+        match lang {
+            #[cfg(feature = "fmt-yaml")]
+            "yaml" => Some(FormatId::Yaml),
+            #[cfg(feature = "fmt-config")]
+            "toml" => Some(FormatId::Toml),
+            #[cfg(feature = "fmt-json")]
+            "json" => Some(FormatId::Json),
+            _ => None,
+        }
+    }
+
+    fn is_yaml_blank_or_comment_only(body: &[u8]) -> bool {
+        let Ok(s) = core::str::from_utf8(body) else {
+            return false;
+        };
+        s.lines().all(|l| {
+            let t = l.trim_start_matches([' ', '\t']);
+            t.is_empty() || t.starts_with('#')
+        })
+    }
+
+    /// Opens or reuses the lazily cached inner frontmatter [`EditSession`] for `session`.
+    /// Returns `Ok(None)` when no inner CST driver is enabled for the frontmatter language.
+    fn run_inner_fm<R>(
+        session: &mut EditSession,
+        allow_empty_seed: bool,
+        mutates: bool,
+        op: impl FnOnce(&mut EditSession) -> Result<R, EditError>,
+    ) -> Result<Option<(FrontmatterInfo, R)>, EditError> {
+        let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
+        let Some(inner_fmt) = inner_fm_format(info.lang) else {
+            return Ok(None);
+        };
+        let policy = session.comment_policy;
+        let edit_anchors = session.edit_anchors;
+
+        let reuse = session.inner_fm.as_ref().is_some_and(|st| st.info == info);
+        let mut seeded_yaml = false;
+        if !reuse {
+            let body = frontmatter_body_bytes(&session.tree, info);
+            let is_blank = body.iter().all(|b| b.is_ascii_whitespace());
+            let is_comment_only_yaml =
+                inner_fmt == FormatId::Yaml && is_yaml_blank_or_comment_only(&body);
+            let mut preserved_prefix = Vec::new();
+            let inner = if (is_blank || is_comment_only_yaml) && allow_empty_seed {
+                match inner_fmt {
+                    FormatId::Yaml => {
+                        seeded_yaml = true;
+                        if !is_blank {
+                            preserved_prefix = body;
+                            if !preserved_prefix.ends_with(b"\n")
+                                && !preserved_prefix.ends_with(b"\r")
+                            {
+                                preserved_prefix.extend_from_slice(info.eol);
+                            }
+                        }
+                        let mut seeded = Vec::with_capacity(23 + info.eol.len());
+                        seeded.extend_from_slice(b"__stury_fm_seed__: null");
+                        seeded.extend_from_slice(info.eol);
+                        EditSession::parse(&seeded, inner_fmt)?
+                    }
+                    FormatId::Json => {
+                        let mut seeded = Vec::with_capacity(2 + info.eol.len());
+                        seeded.extend_from_slice(b"{}");
+                        seeded.extend_from_slice(info.eol);
+                        EditSession::parse(&seeded, inner_fmt)?
+                    }
+                    _ => EditSession::parse(&body, inner_fmt)?,
+                }
+            } else {
+                if (is_blank || is_comment_only_yaml) && inner_fmt != FormatId::Toml {
+                    return Err(EditError::NotFound);
+                }
+                EditSession::parse(&body, inner_fmt)?
+            };
+            session.inner_fm = Some(InnerFmState {
+                session: Box::new(inner),
+                info,
+                preserved_prefix,
+                dirty: false,
+            });
+        }
+
+        let st = session.inner_fm.as_mut().unwrap();
+        st.session.set_comment_policy(policy);
+        st.session.set_edit_anchors(edit_anchors);
+        let res = op(&mut st.session);
+        match res {
+            Ok(val) => {
+                if seeded_yaml {
+                    st.session.delete_with_policy(
+                        EditTarget::Path(&[EditStep::Key("__stury_fm_seed__")]),
+                        CommentPolicy::PreserveDetached,
+                    )?;
+                }
+                if mutates {
+                    st.dirty = true;
+                }
+                Ok(Some((info, val)))
+            }
+            Err(e) => {
+                if seeded_yaml {
+                    session.inner_fm = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Flushes any dirty cached `inner_fm` session back into `session.tree` once.
+    pub(super) fn md_flush_inner_fm(
+        session: &mut EditSession,
+        policy: CommentPolicy,
+        edit_anchors: bool,
+    ) -> Result<(), EditError> {
+        let Some(mut st) = session.inner_fm.take() else {
+            return Ok(());
+        };
+        if !st.dirty {
+            return Ok(());
+        }
+        let committed = st.session.commit(EditOptions {
+            comment_policy: policy,
+            edit_anchors,
+            ..Default::default()
+        })?;
+        session.pending_unshared.extend(committed.unshared);
+        let mut final_body = st.preserved_prefix;
+        final_body.extend_from_slice(&committed.bytes);
+        set_frontmatter_body(&mut session.tree, st.info, final_body)
+    }
+
+    fn dispatch_md_path<T>(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        arg: T,
+        flush_outer_fm: bool,
+        fm_op: impl FnOnce(&mut EditSession, &[EditStep<'_>], T) -> Result<(), EditError>,
+        fallback_op: impl FnOnce(&mut CstTree, FrontmatterInfo, &str, T) -> Result<(), EditError>,
+        cst_op: impl FnOnce(&mut CstTree, MdTarget, T) -> Result<(), EditError>,
+    ) -> Result<(), EditError> {
+        if let Some(rest) = fm_subpath(steps) {
+            let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
+            if inner_fm_format(info.lang).is_some() {
+                let _ = run_inner_fm(session, false, true, |s| fm_op(s, rest, arg))?;
+                return Ok(());
+            }
+            if let [EditStep::Key(k)] = rest {
+                return fallback_op(&mut session.tree, info, k, arg);
+            }
+            return Err(EditError::InvalidTarget);
+        }
+        if steps.first() == Some(&EditStep::Key("frontmatter")) {
+            let is_lang = flush_outer_fm
+                || matches!(
+                    steps.get(1),
+                    Some(EditStep::Key("@lang") | EditStep::Attr("lang"))
+                );
+            if is_lang {
+                md_flush_inner_fm(session, session.comment_policy, session.edit_anchors)?;
+            } else {
+                session.inner_fm = None;
+            }
+        }
+        let target = resolve_md_path(&session.tree, steps)?;
+        cst_op(&mut session.tree, target, arg)
+    }
+
+    #[inline]
+    fn no_fm_fallback<T>(
+        _: &mut CstTree,
+        _: FrontmatterInfo,
+        _: &str,
+        _: T,
+    ) -> Result<(), EditError> {
+        Err(EditError::InvalidTarget)
+    }
+
+    pub(super) fn md_resolve_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+    ) -> Result<ChildId, EditError> {
+        if let Some(rest) = fm_subpath(steps) {
+            if let Some((info, _)) =
+                run_inner_fm(session, false, false, |s| s.resolve(EditTarget::Path(rest)))?
+            {
+                return Ok(ChildId::node(info.fm_node)?);
+            }
+            #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
+            if let [EditStep::Key(k)] = rest {
+                let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
+                if surgical_fm_has_key(&session.tree, info, k) {
+                    return Ok(ChildId::node(info.fm_node)?);
+                }
+            }
+            return Err(EditError::NotFound);
+        }
+        let target = resolve_md_path(&session.tree, steps)?;
+        let nid = md_target_node(&session.tree, target)?;
+        Ok(ChildId::node(nid)?)
+    }
+
+    pub(super) fn md_set_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        value: ValueSpec,
+    ) -> Result<(), EditError> {
+        // Route structured `ValueSpec::Object` updates on `.frontmatter` through `inner_fm`
+        // so YAML 1.1 quoting / TOML / JSON formatting are never bypassed.
+        if steps == [EditStep::Key("frontmatter")]
+            && let ValueSpec::Object(members) = value
+        {
+            let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
+            if inner_fm_format(info.lang).is_some() {
+                let mut rest_members = Vec::new();
+                for (k, v) in members {
+                    if k == "#text" {
+                        session.inner_fm = None;
+                        let target = resolve_md_path(
+                            &session.tree,
+                            &[EditStep::Key("frontmatter"), EditStep::Key("#text")],
+                        )?;
+                        apply_md_set(&mut session.tree, target, v)?;
+                    } else if k == "@lang" {
+                        md_flush_inner_fm(session, session.comment_policy, session.edit_anchors)?;
+                        let ValueSpec::String(s) = v else {
+                            return Err(EditError::UnspellableValue);
+                        };
+                        set_frontmatter_lang(&mut session.tree, info.fm_node, &s)?;
+                    } else if !k.starts_with('@') {
+                        rest_members.push((k, v));
+                    }
+                }
+                if !rest_members.is_empty() {
+                    run_inner_fm(session, true, true, |s| {
+                        for (k, v) in rest_members {
+                            s.set_path(&[EditStep::Key(&k)], v, false)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                return Ok(());
+            }
+            let target = resolve_md_path(&session.tree, steps)?;
+            return apply_md_set(&mut session.tree, target, ValueSpec::Object(members));
+        }
+
+        dispatch_md_path(
+            session,
+            steps,
+            value,
+            false,
+            |s, rest, v| s.set(EditTarget::Path(rest), v),
+            |tree, info, k, v| {
+                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
+                {
+                    surgical_fm_set(tree, info, k, &v)
+                }
+                #[cfg(all(feature = "fmt-yaml", feature = "fmt-config"))]
+                {
+                    no_fm_fallback(tree, info, k, v)
+                }
+            },
+            apply_md_set,
+        )
+    }
+
+    pub(super) fn md_insert_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        pos: Position,
+        spec: InsertSpec,
+    ) -> Result<NodeId, EditError> {
+        // Creating a brand-new YAML frontmatter block from `ValueSpec::Object` uses document EOL
+        // and routes keys through YAML CST (when `fmt-yaml` is enabled) so YAML 1.1 quoting applies.
+        if steps.is_empty()
+            && matches!(
+                &spec,
+                InsertSpec::Member {
+                    key,
+                    value: ValueSpec::Object(_),
+                } if key == "frontmatter"
+            )
+            && inner_fm_format("yaml").is_some()
+        {
+            let InsertSpec::Member {
+                value: ValueSpec::Object(members),
+                ..
+            } = spec
+            else {
+                unreachable!()
+            };
+            let fm_nid = insert_new_frontmatter(&mut session.tree, "yaml", Vec::new())?;
+            if !members.is_empty() {
+                run_inner_fm(session, true, true, |s| {
+                    for (mk, mv) in members {
+                        let _ = s.insert(
+                            EditTarget::Path(&[]),
+                            Position::Last,
+                            InsertSpec::Member { key: mk, value: mv },
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(fm_nid);
+        }
+
+        if steps.first() == Some(&EditStep::Key("frontmatter")) {
+            let rest = &steps[1..];
+            if rest.is_empty()
+                || !matches!(
+                    rest[0],
+                    EditStep::Key("#text" | "@lang") | EditStep::Attr("lang")
+                )
+            {
+                let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
+                if inner_fm_format(info.lang).is_some() {
+                    let _ = run_inner_fm(session, rest.is_empty(), true, |s| {
+                        let is_seq = s
+                            .resolve(EditTarget::Path(rest))
+                            .ok()
+                            .and_then(|c| c.as_node())
+                            .and_then(|n| s.tree().kind_of(n))
+                            .is_some_and(|k| matches!(k, SK::ARRAY | SK::SEQUENCE));
+                        if is_seq && let InsertSpec::Member { key, value } = spec {
+                            let seq_pos = if key == "-" {
+                                Position::Last
+                            } else if let Some(idx) = parse_canonical_index(&key) {
+                                Position::At(idx)
+                            } else {
+                                return Err(EditError::InvalidTarget);
+                            };
+                            let _ =
+                                s.insert(EditTarget::Path(rest), seq_pos, InsertSpec::Item(value))?;
+                            return Ok(());
+                        }
+                        let _ = s.insert(EditTarget::Path(rest), pos, spec)?;
+                        Ok(())
+                    })?;
+                    return Ok(info.fm_node);
+                }
+                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
+                if rest.is_empty()
+                    && let InsertSpec::Member { key, value } = spec
+                {
+                    surgical_fm_insert(&mut session.tree, info, &key, &value)?;
+                    return Ok(info.fm_node);
+                }
+                return Err(EditError::InvalidTarget);
+            }
+        }
+        let target = resolve_md_path(&session.tree, steps)?;
+        apply_md_insert(&mut session.tree, target, pos, spec)
+    }
+
+    pub(super) fn md_delete_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        policy: CommentPolicy,
+    ) -> Result<(), EditError> {
+        dispatch_md_path(
+            session,
+            steps,
+            policy,
+            false,
+            |s, rest, pol| s.delete_with_policy(EditTarget::Path(rest), pol),
+            |tree, info, k, pol| {
+                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
+                {
+                    let _ = pol;
+                    surgical_fm_delete(tree, info, k)
+                }
+                #[cfg(all(feature = "fmt-yaml", feature = "fmt-config"))]
+                {
+                    no_fm_fallback(tree, info, k, pol)
+                }
+            },
+            |tree, target, _| apply_md_delete(tree, target),
+        )
+    }
+
+    pub(super) fn md_rename_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        new_key: &str,
+    ) -> Result<(), EditError> {
+        dispatch_md_path(
+            session,
+            steps,
+            new_key,
+            false,
+            |s, rest, nk| s.rename(EditTarget::Path(rest), nk),
+            no_fm_fallback,
+            |tree, target, nk| {
+                let nid = md_target_node(tree, target)?;
+                markdown_driver().rename(tree, ChildId::node(nid)?, nk)
+            },
+        )
+    }
+
+    pub(super) fn md_replace_raw_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        raw: &str,
+    ) -> Result<(), EditError> {
+        dispatch_md_path(
+            session,
+            steps,
+            raw,
+            false,
+            |s, rest, r| s.replace_raw(EditTarget::Path(rest), r),
+            no_fm_fallback,
+            |tree, target, r| {
+                let nid = md_target_node(tree, target)?;
+                markdown_driver().replace_raw(tree, ChildId::node(nid)?, r)
+            },
+        )
+    }
+
+    pub(super) fn md_set_fact_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        fact: FactEdit,
+    ) -> Result<(), EditError> {
+        dispatch_md_path(
+            session,
+            steps,
+            fact,
+            true,
+            |s, rest, f| s.set_fact(EditTarget::Path(rest), f),
+            no_fm_fallback,
+            apply_md_set_fact,
+        )
+    }
+
+    pub(super) fn md_delete_fact_path(
+        session: &mut EditSession,
+        steps: &[EditStep<'_>],
+        selector: FactSelector,
+    ) -> Result<(), EditError> {
+        dispatch_md_path(
+            session,
+            steps,
+            selector,
+            true,
+            |s, rest, sel| s.delete_fact(EditTarget::Path(rest), sel),
+            no_fm_fallback,
+            apply_md_delete_fact,
+        )
+    }
+}
+
+#[cfg(feature = "fmt-markdown")]
+use markdown_bridge::{
+    md_delete_fact_path, md_delete_path, md_flush_inner_fm, md_insert_path, md_rename_path,
+    md_replace_raw_path, md_resolve_path, md_set_fact_path, md_set_path,
+};
+
+#[cfg(all(test, feature = "fmt-markdown"))]
+mod markdown_tests {
+    use super::*;
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn edit_session_markdown_yaml_frontmatter_preserves_comments_and_prose() {
+        let md = concat!(
+            "---\n",
+            "# Header comment\n",
+            "title: Original Title\n",
+            "draft: true\n",
+            "meta:\n",
+            "  author: Ada\n",
+            "  version: 1\n",
+            "tags:\n",
+            "  - rust\n",
+            "  - markdown\n",
+            "---\n\n",
+            "# Untouched Heading\n\n",
+            "Every byte of *this* prose   stays  verbatim!\n",
+        );
+        let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).expect("parse");
+        s.set(
+            EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
+            ValueSpec::String(String::from("Updated Title")),
+        )
+        .expect("set title");
+        s.set(
+            EditTarget::Path(&[
+                EditStep::Key("frontmatter"),
+                EditStep::Key("meta"),
+                EditStep::Key("version"),
+            ]),
+            ValueSpec::Int(2),
+        )
+        .expect("set nested version");
+        s.set(
+            EditTarget::Path(&[
+                EditStep::Key("frontmatter"),
+                EditStep::Key("tags"),
+                EditStep::Index(1),
+            ]),
+            ValueSpec::String(String::from("cst")),
+        )
+        .expect("set tag");
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from("published"),
+                value: ValueSpec::Bool(true),
+            },
+        )
+        .expect("insert published");
+        s.delete(EditTarget::Path(&[
+            EditStep::Key("frontmatter"),
+            EditStep::Key("draft"),
+        ]))
+        .expect("delete draft");
+
+        let res = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .expect("commit verified");
+        let out = core::str::from_utf8(&res.bytes).unwrap();
+        assert!(
+            out.contains("# Header comment\n"),
+            "lost YAML comment:\n{out}"
+        );
+        assert!(out.contains("title: Updated Title\n"), "{out}");
+        assert!(out.contains("version: 2\n"), "{out}");
+        assert!(out.contains("- cst\n"), "{out}");
+        assert!(out.contains("published: true\n"), "{out}");
+        assert!(!out.contains("draft:"), "{out}");
+        let body_marker =
+            "\n# Untouched Heading\n\nEvery byte of *this* prose   stays  verbatim!\n";
+        assert!(out.ends_with(body_marker), "prose modified:\n{out}");
+    }
+
+    #[cfg(feature = "fmt-config")]
+    #[test]
+    fn edit_session_markdown_toml_frontmatter_edit_insert_delete() {
+        let md = concat!(
+            "+++\n",
+            "# TOML comment\n",
+            "title = \"Old\"\n",
+            "draft = true\n",
+            "+++\n\n",
+            "# Body\n\n",
+            "Keep this prose byte-for-byte.\n",
+        );
+        let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).expect("parse");
+        s.set(
+            EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
+            ValueSpec::String(String::from("New")),
+        )
+        .expect("set toml title");
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from("weight"),
+                value: ValueSpec::Int(10),
+            },
+        )
+        .expect("insert weight");
+        s.delete(EditTarget::Path(&[
+            EditStep::Key("frontmatter"),
+            EditStep::Key("draft"),
+        ]))
+        .expect("delete draft");
+        let res = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .expect("commit verified");
+        let out = core::str::from_utf8(&res.bytes).unwrap();
+        assert!(out.contains("# TOML comment\n"), "{out}");
+        assert!(out.contains("title = \"New\""), "{out}");
+        assert!(out.contains("weight = 10"), "{out}");
+        assert!(!out.contains("draft"), "{out}");
+        assert!(
+            out.ends_with("\n+++\n\n# Body\n\nKeep this prose byte-for-byte.\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn edit_session_markdown_batch_rollback_patch_and_merge() {
+        let base = concat!(
+            "---\n",
+            "title: Guide\n",
+            "---\n\n",
+            "# Overview\n\n",
+            "See [Docs](https://old.example) for info.\n\n",
+            "- [ ] Task A\n",
+            "- [ ] Task B\n\n",
+            "| Item | State |\n",
+            "| --- | --- |\n",
+            "| Core | Todo |\n\n",
+            "## Notes\n\n",
+            "Untouched prose with  extra  spaces.\n",
+        );
+
+        // 1. Transaction / apply_batch rollback leaves zero edits.
+        let mut s = EditSession::parse(base.as_bytes(), FormatId::Markdown).unwrap();
+        assert!(
+            s.apply_batch(&[
+                BatchEditOp::Set {
+                    path: &[EditStep::Key("tasks"), EditStep::Index(0)],
+                    value: ValueSpec::Bool(true),
+                },
+                BatchEditOp::Set {
+                    path: &[EditStep::Key("sections"), EditStep::Key("nonexistent")],
+                    value: ValueSpec::String(String::from("nope")),
+                },
+            ])
+            .is_err()
+        );
+        let clean = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(clean.bytes, base.as_bytes());
+        assert!(clean.edits.is_empty());
+
+        // 2. RFC 6902 patch across frontmatter, table, task, link, and section.
+        let ops = vec![
+            crate::ops::diff::DiffOp::Replace {
+                path: String::from("/frontmatter/title"),
+                old_value: None,
+                value: crate::ops::diff::DiffValue::String(String::from("Guide v2")),
+            },
+            crate::ops::diff::DiffOp::Replace {
+                path: String::from("/links/0/href"),
+                old_value: None,
+                value: crate::ops::diff::DiffValue::String(String::from("https://new.example")),
+            },
+            crate::ops::diff::DiffOp::Replace {
+                path: String::from("/tasks/1"),
+                old_value: None,
+                value: crate::ops::diff::DiffValue::Bool(true),
+            },
+            crate::ops::diff::DiffOp::Replace {
+                path: String::from("/tables/0/rows/0/State"),
+                old_value: None,
+                value: crate::ops::diff::DiffValue::String(String::from("Done")),
+            },
+        ];
+        let patched = crate::ops::diff::apply_patch_cst(
+            base.as_bytes(),
+            FormatId::Markdown,
+            &ops,
+            EditOptions {
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .expect("patch markdown");
+        let patched_s = core::str::from_utf8(&patched.bytes).unwrap();
+        assert!(patched_s.contains("title: Guide v2\n"), "{patched_s}");
+        assert!(
+            patched_s.contains("See [Docs](https://new.example) for info."),
+            "{patched_s}"
+        );
+        assert!(
+            patched_s.contains("- [ ] Task A\n- [x] Task B\n"),
+            "{patched_s}"
+        );
+        assert!(patched_s.contains("| Core | Done |\n"), "{patched_s}");
+        assert!(
+            patched_s.ends_with("## Notes\n\nUntouched prose with  extra  spaces.\n"),
+            "{patched_s}"
+        );
+
+        // 3. 3-way guarded lossless CST merge combining non-conflicting ours + theirs edits!
+        let ours = base.replace("| Core | Todo |", "| Core | Shipped |");
+        let theirs = base
+            .replace("https://old.example", "https://merged.example")
+            .replace("- [ ] Task B", "- [x] Task B");
+        let merged = crate::ops::diff::merge_cst(
+            base.as_bytes(),
+            ours.as_bytes(),
+            theirs.as_bytes(),
+            FormatId::Markdown,
+            &crate::ops::diff::MergeOptions {
+                edit_options: EditOptions {
+                    verify: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("merge markdown");
+        let crate::ops::diff::MergeResult::Clean(merged_bytes) = merged else {
+            panic!("expected Clean merge, got {merged:?}");
+        };
+        let merged_s = core::str::from_utf8(&merged_bytes).unwrap();
+        assert!(merged_s.contains("| Core | Shipped |"), "{merged_s}");
+        assert!(merged_s.contains("https://merged.example"), "{merged_s}");
+        assert!(
+            merged_s.contains("- [ ] Task A\n- [x] Task B\n"),
+            "{merged_s}"
+        );
+        assert!(
+            merged_s.ends_with("## Notes\n\nUntouched prose with  extra  spaces.\n"),
+            "{merged_s}"
+        );
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn edit_session_markdown_comment_only_fm_crlf_creation_yaml11_and_cached_batch() {
+        // 1. Comment-only YAML frontmatter (via `#text` or after deleting last key) preserves
+        //    comments cleanly when inserting the first key through `run_inner_fm`.
+        let doc = "---\n# Keep this header comment\ndraft: true\n---\n\n# Body\n\nProse.\n";
+        let mut s = EditSession::parse(doc.as_bytes(), FormatId::Markdown).unwrap();
+        // Reset body to comment-only (`# Keep this header comment\n`), clearing `inner_fm`.
+        s.set(
+            EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("#text")]),
+            ValueSpec::String(String::from("# Keep this header comment\n")),
+        )
+        .expect("set comment-only fm body");
+        assert!(
+            s.resolve(EditTarget::Path(&[
+                EditStep::Key("frontmatter"),
+                EditStep::Key("title"),
+            ]))
+            .is_err()
+        );
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from("title"),
+                value: ValueSpec::String(String::from("Hello")),
+            },
+        )
+        .expect("insert first key into comment-only yaml fm");
+        // Cached `inner_fm` sees the newly inserted key immediately via `resolve` and `project_tape`!
+        assert!(
+            s.resolve(EditTarget::Path(&[
+                EditStep::Key("frontmatter"),
+                EditStep::Key("title"),
+            ]))
+            .is_ok()
+        );
+        let (tape, _, _) = s.project_tape().expect("project dirty inner_fm");
+        assert!(!tape.nodes().is_empty());
+        // Second frontmatter edit reuses the same cached `inner_fm` and quotes YAML 1.1 `"yes"`.
+        s.insert(
+            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from("confirm"),
+                value: ValueSpec::String(String::from("yes")),
+            },
+        )
+        .expect("insert yaml 1.1 scalar");
+        // Transaction rollback on dirty cached `inner_fm` restores prior state cleanly.
+        assert!(
+            s.transaction::<EditError>(|tx| {
+                tx.set(
+                    EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
+                    ValueSpec::String(String::from("Rolled Back")),
+                )?;
+                Err(EditError::NotFound)
+            })
+            .is_err()
+        );
+        let committed = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .expect("commit verified");
+        let out = core::str::from_utf8(&committed.bytes).unwrap();
+        assert!(out.contains("# Keep this header comment\n"), "{out}");
+        assert!(out.contains("title: Hello\n"), "{out}");
+        assert!(!out.contains("Rolled Back"), "{out}");
+        assert!(
+            out.contains("confirm: \"yes\"\n") || out.contains("confirm: 'yes'\n"),
+            "YAML 1.1 string 'yes' must be quoted:\n{out}"
+        );
+        assert!(out.ends_with("\n---\n\n# Body\n\nProse.\n"), "{out}");
+
+        // 2. Creating new frontmatter on a CRLF document uses `\r\n` throughout + YAML 1.1 quoting.
+        let crlf_doc = "# Title\r\n\r\nBody prose.\r\n";
+        let mut s_crlf = EditSession::parse(crlf_doc.as_bytes(), FormatId::Markdown).unwrap();
+        s_crlf
+            .insert(
+                EditTarget::Path(&[]),
+                Position::First,
+                InsertSpec::Member {
+                    key: String::from("frontmatter"),
+                    value: ValueSpec::Object(vec![
+                        (
+                            String::from("title"),
+                            ValueSpec::String(String::from("Doc")),
+                        ),
+                        (String::from("flag"), ValueSpec::String(String::from("yes"))),
+                    ]),
+                },
+            )
+            .expect("insert new crlf frontmatter");
+        let res_crlf = s_crlf
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .expect("commit crlf fm");
+        let out_crlf = core::str::from_utf8(&res_crlf.bytes).unwrap();
+        assert!(out_crlf.starts_with("---\r\n"), "{out_crlf:?}");
+        assert!(out_crlf.contains("title: Doc\r\n"), "{out_crlf:?}");
+        assert!(
+            out_crlf.contains("flag: \"yes\"\r\n") || out_crlf.contains("flag: 'yes'\r\n"),
+            "{out_crlf:?}"
+        );
+        assert!(
+            out_crlf.ends_with("---\r\n\r\n# Title\r\n\r\nBody prose.\r\n"),
+            "{out_crlf:?}"
+        );
+        // Ensure zero bare `\n` (every `\n` is preceded by `\r`).
+        assert!(
+            !out_crlf
+                .as_bytes()
+                .iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'\n' && (i == 0 || out_crlf.as_bytes()[i - 1] != b'\r')),
+            "found bare LF in CRLF document:\n{out_crlf:?}"
+        );
+    }
+}
 
 #[cfg(all(test, feature = "fmt-html"))]
 mod html_tests {

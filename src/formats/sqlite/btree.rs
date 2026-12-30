@@ -368,7 +368,11 @@ fn cell_ptr(
 
 /// Computes the number of payload bytes stored locally on the B-tree page (per SQLite §1.6).
 #[inline]
-fn local_payload_len(payload_len: usize, usable_size: usize, is_table_leaf: bool) -> usize {
+pub(crate) const fn local_payload_len(
+    payload_len: usize,
+    usable_size: usize,
+    is_table_leaf: bool,
+) -> usize {
     let u = usable_size;
     let x = if is_table_leaf {
         u - 35

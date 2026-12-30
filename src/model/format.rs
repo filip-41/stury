@@ -370,7 +370,7 @@ impl FormatId {
             ),
             Self::Html => mk_caps(MK | CST | COM | RT | WT | WP | WS, XML_FACTS, D::All, None),
             Self::Markdown => mk_caps(
-                SR | MK | COM | RT | RTB | WT | WB | WP | WS,
+                SR | MK | CST | COM | RT | RTB | WT | WB | WP | WS,
                 MARKDOWN_FACTS,
                 D::All,
                 None,
@@ -412,7 +412,7 @@ impl FormatId {
                 D::All,
                 None,
             ),
-            Self::Sqlite => mk_caps(RT | RTB | TAB | NB, F::NONE, D::Last, None),
+            Self::Sqlite => mk_caps(RT | RTB | TAB | NB | WB, F::NONE, D::Last, None),
             Self::Avro => mk_caps(SR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
         }
     }

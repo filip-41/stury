@@ -7,6 +7,8 @@
 
 mod block;
 pub(crate) mod chunk;
+#[cfg(feature = "cst")]
+pub(crate) mod cst;
 pub(crate) mod frontmatter;
 mod inline;
 mod inline_fast;

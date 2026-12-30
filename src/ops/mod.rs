@@ -12,6 +12,8 @@ pub mod edit;
 pub mod html_rewrite;
 pub mod outline;
 #[cfg(feature = "query-core")]
+pub mod pipeline;
+#[cfg(feature = "query-core")]
 pub mod query;
 #[cfg(feature = "schema-validate")]
 pub mod schema;

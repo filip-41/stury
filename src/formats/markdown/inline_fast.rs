@@ -2167,7 +2167,7 @@ fn scan_gfm_path_and_trim(bytes: &[u8], start: usize, dom_end: usize) -> usize {
     end
 }
 
-fn try_angle_autolink(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
+pub(super) fn try_angle_autolink(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     let full_rest = &bytes[start + 1..];
     let rest = &full_rest[..full_rest.len().min(2050)];
     let close_rel = kern_md::memchr2_byte(b'>', b'<', rest)?;

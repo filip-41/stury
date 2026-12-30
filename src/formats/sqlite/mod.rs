@@ -1,9 +1,10 @@
-//! Pure-Rust read-only SQLite 3 database reader (`#![no_std]`, `alloc`, `#![forbid(unsafe_code)]`).
+//! Pure-Rust SQLite 3 database reader and writer (`#![no_std]`, `alloc`, `#![forbid(unsafe_code)]`).
 //!
 //! Reads SQLite 3 databases directly over [`crate::host::ReadAt`] without loading entire files
 //! into memory, supporting table B-trees, `WITHOUT ROWID` index B-trees, overflow page chains
 //! with strict cycle detection, UTF-8 / UTF-16LE / UTF-16BE text decoding, and `CREATE TABLE` DDL
-//! schema parsing.
+//! schema parsing, and writes spec-compliant single-file SQLite 3 databases via
+//! `SqliteBatchWriter`.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +17,7 @@ pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
 pub(crate) mod varint;
+pub mod write;
 
 use alloc::format;
 use alloc::string::String;
@@ -45,6 +47,7 @@ pub use header::{SqliteEncoding, SqliteHeader};
 pub use schema::{
     SqliteAffinity, SqliteCatalog, SqliteColumnInfo, SqliteIndexInfo, SqliteTableInfo,
 };
+pub use write::{SqliteBatchWriter, SqliteWriteOptions, write_sqlite_batches};
 
 /// Error returned while opening, validating, or scanning a SQLite 3 database.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,14 +1,25 @@
-//! Lightweight synchronous stdio Language Server Protocol (`stury lsp`) server.
+//! Universal offline config Language Server Protocol (`stury lsp`) server across all
+//! text/config/markup formats (JSON, JSONC, JSON5, YAML, TOML, HCL, INI, Dotenv, Properties,
+//! Lua, XML, HTML, Textproto, Markdown).
 //!
 //! Zero async runtime, zero new dependencies, strict `Content-Length` framing via
-//! [`crate::cli::jsonrpc`], offline-only schema validation with cooperative [`CancelToken`],
-//! and lossless Layer-5 formatting via `formats::dispatch::format_cst_bytes`.
+//! [`crate::cli::jsonrpc`], jailed offline-only schema validation with cooperative [`CancelToken`],
+//! schema-backed completions & hover, lossless `EditSession` code actions & formatting, and
+//! CST-aware go-to-definition & rename.
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+mod code_actions;
+mod completion_hover;
+mod nav_rename;
+mod position;
+mod schema_ctx;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,18 +29,24 @@ use stury::formats::json as fjson;
 use stury::host::InlineExecutor;
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::FormatId as F;
-use stury::model::write::{WriteOptions, write_json_escaped_str, write_tape_json_at};
-use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape, node_flags};
+use stury::model::{SourceError, SourceErrorKind};
+use stury::ops::edit::EditSession;
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
 use stury::ops::schema::{
     EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
 };
 
+use self::schema_ctx::{
+    LoadedSchema, extract_schema_ref_string, head_slice_4k, resolve_jailed_schema_path,
+    uri_to_local_path,
+};
 use super::RunExit;
 use super::args::CliOptions;
+use super::config::{ProjectConfig, discover_and_load, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK};
 use super::input::{Res, s_obj, sb, sf, ss};
 use super::io::{detect_format_from_path, read_file_bounded};
+use super::jail::{JailPolicy, JailedWorkspace};
 use super::jsonrpc::{
     RPC_INVALID_PARAMS, RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR,
     RPC_REQUEST_CANCELLED, RpcRead, read_rpc_message, rpc_err, rpc_notify, rpc_ok, s_bool, s_get,
@@ -40,14 +57,17 @@ const DEFAULT_MAX_DOC_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_DOCS: usize = 64;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_SCHEMA_BYTES: u64 = 16 * 1024 * 1024;
 const DEBOUNCE_THRESHOLD_BYTES: usize = 256 * 1024;
 const DEBOUNCE_DELAY: Duration = Duration::from_millis(120);
 const MAX_DIAGS: usize = 200;
 const MAX_SYMBOLS: usize = 2_000;
 const MAX_CANCELLED_IDS: usize = 1024;
+const MAX_CACHED_SCHEMAS: usize = 32;
+const MAX_PARSED_CACHE: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum PosEncoding {
+pub(super) enum PosEncoding {
     #[default]
     Utf16,
     Utf8,
@@ -63,12 +83,12 @@ impl PosEncoding {
 }
 
 /// Line index handling `\r\n` (single break), `\n`, and standalone `\r` (single break).
-struct LineIndex {
+pub(super) struct LineIndex {
     line_starts: Vec<usize>,
 }
 
 impl LineIndex {
-    fn new(text: &str) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         let bytes = text.as_bytes();
         let mut line_starts = vec![0usize];
         let mut i = 0;
@@ -92,6 +112,27 @@ impl LineIndex {
         Self { line_starts }
     }
 
+    /// Shifts line offsets after a single-line replacement `start..old_end` -> `new_len` bytes
+    /// where neither the removed slice nor replacement touches `\r` / `\n`.
+    fn apply_same_line_edit(&mut self, start: usize, old_end: usize, new_len: usize) {
+        let old_len = old_end - start;
+        if old_len == new_len {
+            return;
+        }
+        let first = self.line_starts.partition_point(|&o| o <= start);
+        if new_len > old_len {
+            let delta = new_len - old_len;
+            for o in &mut self.line_starts[first..] {
+                *o += delta;
+            }
+        } else {
+            let delta = old_len - new_len;
+            for o in &mut self.line_starts[first..] {
+                *o = o.saturating_sub(delta);
+            }
+        }
+    }
+
     fn line_content_end(&self, text: &str, line: usize) -> Option<usize> {
         let start = *self.line_starts.get(line)?;
         let raw_end = self
@@ -111,7 +152,7 @@ impl LineIndex {
     }
 
     /// Converts `(line, character)` to a UTF-8 byte offset, rejecting out-of-bounds or mid-surrogate positions.
-    fn to_byte_offset(
+    pub(super) fn to_byte_offset(
         &self,
         text: &str,
         line: usize,
@@ -149,7 +190,12 @@ impl LineIndex {
         }
     }
 
-    fn to_position(&self, text: &str, byte_offset: usize, enc: PosEncoding) -> (u32, u32) {
+    pub(super) fn to_position(
+        &self,
+        text: &str,
+        byte_offset: usize,
+        enc: PosEncoding,
+    ) -> (u32, u32) {
         let clamped = byte_offset.min(text.len());
         let line = match self.line_starts.binary_search(&clamped) {
             Ok(i) => i,
@@ -171,11 +217,38 @@ impl LineIndex {
     }
 }
 
-struct DocEntry {
-    format: F,
+pub(super) struct DocEntry {
+    pub(super) format: F,
+    pub(super) version: i64,
+    pub(super) text: String,
+    pub(super) line_index: LineIndex,
+    pub(super) too_large: bool,
+    pub(super) schema_key: Option<PathBuf>,
+    pub(super) last_schema_ref: Option<String>,
+    pub(super) schema_ref_checked: bool,
+}
+
+impl DocEntry {
+    pub(super) fn new(format: F, version: i64, text: String, too_large: bool) -> Self {
+        let line_index = LineIndex::new(&text);
+        Self {
+            format,
+            version,
+            text,
+            line_index,
+            too_large,
+            schema_key: None,
+            last_schema_ref: None,
+            schema_ref_checked: false,
+        }
+    }
+}
+
+struct ParsedCacheEntry {
+    uri: String,
     version: i64,
-    text: String,
-    too_large: bool,
+    format: F,
+    session: Option<EditSession>,
 }
 
 enum ReaderEvent {
@@ -186,7 +259,11 @@ enum ReaderEvent {
 }
 
 struct LspState {
+    cli_opts: CliOptions,
+    project_cfg: Option<ProjectConfig>,
+    workspace_roots: Vec<PathBuf>,
     docs: HashMap<String, DocEntry>,
+    parsed_cache: VecDeque<ParsedCacheEntry>,
     total_bytes: usize,
     max_doc_bytes: usize,
     max_total_bytes: usize,
@@ -194,7 +271,9 @@ struct LspState {
     default_format: Option<F>,
     formatting_enabled: bool,
     pos_encoding: PosEncoding,
-    schema: Option<SchemaDoc>,
+    schema: Option<LoadedSchema>,
+    doc_schemas: HashMap<PathBuf, LoadedSchema>,
+    doc_schema_order: VecDeque<PathBuf>,
     schema_scratch: ValidateScratch,
     pending_diag: HashMap<String, (Instant, i64)>,
     cancelled_ids: VecDeque<String>,
@@ -203,9 +282,13 @@ struct LspState {
 }
 
 impl LspState {
-    fn new(o: &CliOptions, schema: Option<SchemaDoc>) -> Self {
+    fn new(o: &CliOptions, schema: Option<SchemaDoc>, project_cfg: Option<ProjectConfig>) -> Self {
         Self {
+            cli_opts: o.clone(),
+            project_cfg,
+            workspace_roots: Vec::new(),
             docs: HashMap::new(),
+            parsed_cache: VecDeque::with_capacity(MAX_PARSED_CACHE),
             total_bytes: 0,
             max_doc_bytes: o.lsp_max_doc_bytes.unwrap_or(DEFAULT_MAX_DOC_BYTES),
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
@@ -213,13 +296,63 @@ impl LspState {
             default_format: o.from,
             formatting_enabled: !o.lsp_no_formatting,
             pos_encoding: PosEncoding::Utf16,
-            schema,
+            schema: schema.map(LoadedSchema::from_doc),
+            doc_schemas: HashMap::new(),
+            doc_schema_order: VecDeque::new(),
             schema_scratch: ValidateScratch::new(),
             pending_diag: HashMap::new(),
             cancelled_ids: VecDeque::new(),
             shutdown_received: false,
             exit_code: None,
         }
+    }
+
+    fn evict_parsed_cache(&mut self, uri: &str) {
+        if let Some(pos) = self.parsed_cache.iter().position(|e| e.uri == uri) {
+            self.parsed_cache.remove(pos);
+        }
+    }
+
+    fn ensure_parsed_cache(&mut self, uri: &str) {
+        let Some(doc) = self.docs.get(uri) else {
+            return;
+        };
+        if doc.too_large {
+            return;
+        }
+        if let Some(pos) = self
+            .parsed_cache
+            .iter()
+            .position(|e| e.uri == uri && e.version == doc.version && e.format == doc.format)
+        {
+            if pos + 1 < self.parsed_cache.len()
+                && let Some(entry) = self.parsed_cache.remove(pos)
+            {
+                self.parsed_cache.push_back(entry);
+            }
+            return;
+        }
+        if let Some(pos) = self.parsed_cache.iter().position(|e| e.uri == uri) {
+            self.parsed_cache.remove(pos);
+        }
+        if self.parsed_cache.len() >= MAX_PARSED_CACHE {
+            self.parsed_cache.pop_front();
+        }
+        let session = EditSession::parse(doc.text.as_bytes(), doc.format).ok();
+        self.parsed_cache.push_back(ParsedCacheEntry {
+            uri: uri.to_owned(),
+            version: doc.version,
+            format: doc.format,
+            session,
+        });
+    }
+
+    fn cached_session(&self, uri: &str, doc: &DocEntry) -> Option<&EditSession> {
+        self.parsed_cache
+            .iter()
+            .rev()
+            .find(|e| e.uri == uri && e.version == doc.version && e.format == doc.format)
+            .and_then(|e| e.session.as_ref())
     }
 
     fn insert_cancelled_id(&mut self, id: String) {
@@ -258,11 +391,13 @@ impl LspState {
                 "toml" => return F::Toml,
                 "xml" => return F::Xml,
                 "html" => return F::Html,
-                "hcl" | "terraform" => return F::Hcl,
+                "markdown" | "md" => return F::Markdown,
+                "hcl" | "terraform" | "tf" => return F::Hcl,
                 "ini" => return F::Ini,
                 "dotenv" => return F::Dotenv,
                 "properties" => return F::Properties,
                 "lua" => return F::Lua,
+                "textproto" | "txtpb" | "pbtxt" => return F::Textproto,
                 "csv" => return F::Csv,
                 "tsv" => return F::Tsv,
                 "ndjson" | "jsonl" => return F::Ndjson,
@@ -273,8 +408,81 @@ impl LspState {
         detect_format_from_path(Some(path_part)).unwrap_or(F::Json)
     }
 
+    /// Refreshes per-document jailed offline schema association (`$schema` or `stury.toml`) when
+    /// no explicit CLI `--schema` override is active.
+    fn refresh_doc_schema(&mut self, uri: &str, force: bool) {
+        if self.schema.is_some() {
+            return;
+        }
+        let (raw_ref, unchanged) = match self.docs.get(uri) {
+            Some(d) if !d.too_large => {
+                let raw_ref = extract_schema_ref_string(head_slice_4k(&d.text), d.format);
+                let unchanged = !force && d.schema_ref_checked && d.last_schema_ref == raw_ref;
+                (raw_ref, unchanged)
+            }
+            _ => return,
+        };
+        if unchanged {
+            return;
+        }
+
+        let fallback_root = self.project_cfg.as_ref().map(|c| c.root_dir.as_path());
+        let mut jailed_target: Option<(JailedWorkspace, PathBuf)> = raw_ref
+            .as_deref()
+            .and_then(|r| resolve_jailed_schema_path(uri, r, &self.workspace_roots, fallback_root));
+
+        if jailed_target.is_none()
+            && let Some(ref cfg) = self.project_cfg
+            && let Some(local_path) = uri_to_local_path(uri)
+            && let Some(p_str) = local_path.to_str()
+        {
+            let eff = resolve_opt_for_file(&self.cli_opts, Some(cfg), Some(p_str));
+            if let Some(sp) = eff.schema_path {
+                let jail = JailedWorkspace::from_root(&cfg.root_dir);
+                if let Ok(canon) = jail.resolve_existing(&sp, JailPolicy::STRICT)
+                    && canon.is_file()
+                {
+                    jailed_target = Some((jail, canon));
+                }
+            }
+        }
+
+        let resolved_key = if let Some((jail, sp)) = jailed_target {
+            if !self.doc_schemas.contains_key(&sp)
+                && let Some(p_str) = sp.to_str()
+                && let Ok(doc) = load_offline_schema_jailed(&self.cli_opts, &jail, &sp, p_str)
+            {
+                if self.doc_schemas.len() >= MAX_CACHED_SCHEMAS
+                    && let Some(evict) = self.doc_schema_order.pop_front()
+                {
+                    self.doc_schemas.remove(&evict);
+                }
+                self.doc_schema_order.push_back(sp.clone());
+                self.doc_schemas
+                    .insert(sp.clone(), LoadedSchema::from_doc(doc));
+            }
+            self.doc_schemas.contains_key(&sp).then_some(sp)
+        } else {
+            None
+        };
+
+        if let Some(doc) = self.docs.get_mut(uri) {
+            doc.last_schema_ref = raw_ref;
+            doc.schema_ref_checked = true;
+            doc.schema_key = resolved_key;
+        }
+    }
+
+    fn schema_for_doc(&self, doc: &DocEntry) -> Option<&LoadedSchema> {
+        self.schema.as_ref().or_else(|| {
+            doc.schema_key
+                .as_ref()
+                .and_then(|p| self.doc_schemas.get(p))
+        })
+    }
+
     fn should_debounce(&self, doc: &DocEntry) -> bool {
-        self.schema.is_some() || doc.text.len() > DEBOUNCE_THRESHOLD_BYTES
+        self.schema_for_doc(doc).is_some() || doc.text.len() > DEBOUNCE_THRESHOLD_BYTES
     }
 
     fn schedule_diagnostics(&mut self, uri: &str, immediate: bool, out: &mut impl io::Write) {
@@ -288,8 +496,7 @@ impl LspState {
             );
         } else {
             self.pending_diag.remove(uri);
-            let notif = self.build_diagnostics_notification(uri);
-            if let Some(n) = notif {
+            if let Some(n) = self.build_diagnostics_notification(uri) {
                 let _ = write_content_length(out, &n);
             }
         }
@@ -345,9 +552,9 @@ impl LspState {
             );
             return Some(publish_diags(uri, version, vec![d]));
         }
-        let text = doc.text.clone();
+        let text = doc.text.as_str();
         let fmt = doc.format;
-        let idx = LineIndex::new(&text);
+        let idx = &doc.line_index;
         let mut diags = Vec::new();
         let ro = ReadOptions::default();
 
@@ -357,39 +564,59 @@ impl LspState {
             if e.kind == SourceErrorKind::Cancelled {
                 return None;
             }
-            let off = e.offset.and_then(|o| usize::try_from(o).ok()).unwrap_or(0);
-            let (sl, sc) = idx.to_position(&text, off, enc);
-            let (_, ec) = idx.to_position(&text, off.saturating_add(1).min(text.len()), enc);
-            diags.push(lsp_diag(sl, sc, sl, ec.max(sc), 1, "stury", &e.message));
-        } else if let Some(ref schema) = self.schema {
-            let mut opts = ValidateOptions::default();
-            opts.max_errors = MAX_DIAGS;
-            let rep = super::schema::validate_doc_bytes(
-                schema,
-                fmt,
-                text.as_bytes(),
-                &opts,
-                &ReadOptions::default(),
-                &mut self.schema_scratch,
-                Some(cancel_tok),
-            );
-            if rep.cancelled {
-                return None;
+            let mut off = e
+                .offset
+                .and_then(|o| usize::try_from(o).ok())
+                .unwrap_or(0)
+                .min(text.len());
+            while off > 0 && !text.is_char_boundary(off) {
+                off -= 1;
             }
-            for (f, detail) in rep.result.findings.iter().zip(&rep.details).take(MAX_DIAGS) {
-                let off = f.loc.as_ref().map_or(0, |l| l.offset);
-                let len = f.loc.as_ref().map_or(1, |l| l.length.max(1));
-                let (sl, sc) = idx.to_position(&text, off, enc);
-                let (el, ec) = idx.to_position(&text, off.saturating_add(len).min(text.len()), enc);
-                let msg = if detail.instance_path.is_empty() {
-                    format!("[{}] {}", detail.rule_id, f.message)
-                } else {
-                    format!(
-                        "[{}] {} ({})",
-                        detail.rule_id, f.message, detail.instance_path
-                    )
-                };
-                diags.push(lsp_diag(sl, sc, el, ec, 1, "stury-schema", &msg));
+            let end_off = text[off..]
+                .chars()
+                .next()
+                .filter(|&c| c != '\r' && c != '\n')
+                .map_or(off, |c| off + c.len_utf8());
+            let (sl, sc) = idx.to_position(text, off, enc);
+            let (el, ec) = idx.to_position(text, end_off, enc);
+            diags.push(lsp_diag(sl, sc, el, ec.max(sc), 1, "stury", &e.message));
+        } else {
+            let active_schema = self.schema.as_ref().or_else(|| {
+                doc.schema_key
+                    .as_ref()
+                    .and_then(|p| self.doc_schemas.get(p))
+            });
+            if let Some(loaded) = active_schema {
+                let mut opts = ValidateOptions::default();
+                opts.max_errors = MAX_DIAGS;
+                let rep = super::schema::validate_doc_bytes(
+                    &loaded.doc,
+                    fmt,
+                    text.as_bytes(),
+                    &opts,
+                    &ReadOptions::default(),
+                    &mut self.schema_scratch,
+                    Some(cancel_tok),
+                );
+                if rep.cancelled {
+                    return None;
+                }
+                for (f, detail) in rep.result.findings.iter().zip(&rep.details).take(MAX_DIAGS) {
+                    let off = f.loc.as_ref().map_or(0, |l| l.offset);
+                    let len = f.loc.as_ref().map_or(1, |l| l.length.max(1));
+                    let (sl, sc) = idx.to_position(text, off, enc);
+                    let (el, ec) =
+                        idx.to_position(text, off.saturating_add(len).min(text.len()), enc);
+                    let msg = if detail.instance_path.is_empty() {
+                        format!("[{}] {}", detail.rule_id, f.message)
+                    } else {
+                        format!(
+                            "[{}] {} ({})",
+                            detail.rule_id, f.message, detail.instance_path
+                        )
+                    };
+                    diags.push(lsp_diag(sl, sc, el, ec, 1, "stury-schema", &msg));
+                }
             }
         }
         Some(publish_diags(uri, version, diags))
@@ -457,6 +684,9 @@ impl LspState {
             "textDocument/formatting" => self.handle_formatting(req_id, params),
             "textDocument/completion" => self.handle_completion(req_id, params),
             "textDocument/codeAction" => self.handle_code_action(req_id, params),
+            "textDocument/definition" => self.handle_definition(req_id, params),
+            "textDocument/prepareRename" => self.handle_prepare_rename(req_id, params),
+            "textDocument/rename" => self.handle_rename(req_id, params),
             other => rpc_err(
                 req_id,
                 RPC_METHOD_NOT_FOUND,
@@ -493,6 +723,7 @@ impl LspState {
                 if self.docs.len() >= self.max_docs && !self.docs.contains_key(uri) {
                     return;
                 }
+                self.evict_parsed_cache(uri);
                 if let Some(old) = self.docs.remove(uri) {
                     self.total_bytes = self.total_bytes.saturating_sub(old.text.len());
                 }
@@ -506,13 +737,9 @@ impl LspState {
                 };
                 self.docs.insert(
                     uri.to_owned(),
-                    DocEntry {
-                        format: fmt,
-                        version,
-                        text: stored,
-                        too_large,
-                    },
+                    DocEntry::new(fmt, version, stored, too_large),
                 );
+                self.refresh_doc_schema(uri, true);
                 self.schedule_diagnostics(uri, true, out);
             }
             "textDocument/didChange" => {
@@ -525,6 +752,7 @@ impl LspState {
                 let Some(SV::List(changes)) = s_get(p, "contentChanges") else {
                     return;
                 };
+                self.evict_parsed_cache(uri);
                 let enc = self.pos_encoding;
                 let max_doc = self.max_doc_bytes;
                 let max_tot = self.max_total_bytes;
@@ -533,6 +761,7 @@ impl LspState {
                 };
                 doc.version = version;
                 let mut total = self.total_bytes;
+                let mut line_index_dirty = false;
                 for ch in changes {
                     let Some(new_text) = s_str(ch, "text") else {
                         continue;
@@ -541,7 +770,10 @@ impl LspState {
                         if doc.too_large {
                             continue;
                         }
-                        let idx = LineIndex::new(&doc.text);
+                        if line_index_dirty {
+                            doc.line_index = LineIndex::new(&doc.text);
+                            line_index_dirty = false;
+                        }
                         let (Some(start_pos), Some(end_pos)) =
                             (s_get(range, "start"), s_get(range, "end"))
                         else {
@@ -556,8 +788,8 @@ impl LspState {
                             continue;
                         };
                         let (Ok(s_off), Ok(e_off)) = (
-                            idx.to_byte_offset(&doc.text, sl, sc, enc),
-                            idx.to_byte_offset(&doc.text, el, ec, enc),
+                            doc.line_index.to_byte_offset(&doc.text, sl, sc, enc),
+                            doc.line_index.to_byte_offset(&doc.text, el, ec, enc),
                         ) else {
                             continue;
                         };
@@ -574,7 +806,27 @@ impl LspState {
                         });
                         match (new_len, new_total) {
                             (Some(nl), Some(nt)) if nl <= max_doc && nt <= max_tot => {
+                                let has_nl =
+                                    |bytes: &[u8]| bytes.iter().any(|&b| b == b'\n' || b == b'\r');
+                                let old_bytes = doc.text.as_bytes();
+                                let touches_nl = has_nl(&old_bytes[s_off..e_off])
+                                    || has_nl(new_text.as_bytes())
+                                    || (s_off > 0
+                                        && old_bytes[s_off - 1] == b'\r'
+                                        && new_text.starts_with('\n'))
+                                    || (e_off < old_bytes.len()
+                                        && new_text.ends_with('\r')
+                                        && old_bytes[e_off] == b'\n');
                                 doc.text.replace_range(s_off..e_off, new_text);
+                                if touches_nl {
+                                    line_index_dirty = true;
+                                } else {
+                                    doc.line_index.apply_same_line_edit(
+                                        s_off,
+                                        e_off,
+                                        new_text.len(),
+                                    );
+                                }
                                 total = nt;
                             }
                             _ => {
@@ -582,6 +834,7 @@ impl LspState {
                                 doc.text.clear();
                                 doc.text.shrink_to_fit();
                                 doc.too_large = true;
+                                line_index_dirty = true;
                             }
                         }
                     } else {
@@ -604,9 +857,14 @@ impl LspState {
                                 doc.too_large = true;
                             }
                         }
+                        line_index_dirty = true;
                     }
                 }
+                if line_index_dirty {
+                    doc.line_index = LineIndex::new(&doc.text);
+                }
                 self.total_bytes = total;
+                self.refresh_doc_schema(uri, false);
                 self.schedule_diagnostics(uri, false, out);
             }
             "textDocument/didClose" => {
@@ -614,6 +872,7 @@ impl LspState {
                     .and_then(|p| s_get(p, "textDocument"))
                     .and_then(|td| s_str(td, "uri"))
                 {
+                    self.evict_parsed_cache(uri);
                     if let Some(old) = self.docs.remove(uri) {
                         self.total_bytes = self.total_bytes.saturating_sub(old.text.len());
                     }
@@ -626,6 +885,7 @@ impl LspState {
                     .and_then(|p| s_get(p, "textDocument"))
                     .and_then(|td| s_str(td, "uri"))
                 {
+                    self.refresh_doc_schema(uri, true);
                     self.schedule_diagnostics(uri, true, out);
                 }
             }
@@ -634,21 +894,56 @@ impl LspState {
     }
 
     fn handle_initialize(&mut self, id: SV, params: Option<&SV>) -> String {
-        if let Some(SV::List(encs)) = params
-            .and_then(|p| s_get(p, "capabilities"))
-            .and_then(|c| s_get(c, "general"))
-            .and_then(|g| s_get(g, "positionEncodings"))
-            && encs
-                .iter()
-                .any(|v| matches!(v, SV::Utf8(s) if s == "utf-8"))
-        {
-            self.pos_encoding = PosEncoding::Utf8;
+        if let Some(p) = params {
+            if let Some(SV::List(encs)) = s_get(p, "capabilities")
+                .and_then(|c| s_get(c, "general"))
+                .and_then(|g| s_get(g, "positionEncodings"))
+                && encs
+                    .iter()
+                    .any(|v| matches!(v, SV::Utf8(s) if s == "utf-8"))
+            {
+                self.pos_encoding = PosEncoding::Utf8;
+            }
+            // Record workspace root(s) for jailed `$schema` resolution.
+            let mut push_root = |path: PathBuf| {
+                if !path.as_os_str().is_empty() && !self.workspace_roots.contains(&path) {
+                    self.workspace_roots.push(path);
+                }
+            };
+            if let Some(SV::List(folders)) = s_get(p, "workspaceFolders") {
+                for f in folders {
+                    if let Some(uri) = s_str(f, "uri")
+                        && let Some(path) = uri_to_local_path(uri)
+                    {
+                        push_root(path);
+                    }
+                }
+            }
+            if let Some(root_uri) = s_str(p, "rootUri")
+                && let Some(path) = uri_to_local_path(root_uri)
+            {
+                push_root(path);
+            } else if let Some(root_path) = s_str(p, "rootPath")
+                && !root_path.is_empty()
+            {
+                push_root(PathBuf::from(root_path));
+            }
         }
         let sync = s_obj(vec![
             sb("openClose", true),
             sf("change", SV::Int64(2)),
             sf("save", s_obj(vec![sb("includeText", false)])),
         ]);
+        let triggers = vec![
+            SV::Utf8("\"".into()),
+            SV::Utf8(":".into()),
+            SV::Utf8(".".into()),
+            SV::Utf8("=".into()),
+            SV::Utf8(" ".into()),
+            SV::Utf8("<".into()),
+            SV::Utf8("#".into()),
+            SV::Utf8("*".into()),
+        ];
         let caps = s_obj(vec![
             ss("positionEncoding", self.pos_encoding.as_str()),
             sf("textDocumentSync", sync),
@@ -657,12 +952,11 @@ impl LspState {
             sb("documentFormattingProvider", self.formatting_enabled),
             sf(
                 "completionProvider",
-                s_obj(vec![sf(
-                    "triggerCharacters",
-                    SV::List(vec![SV::Utf8("\"".into()), SV::Utf8(":".into())]),
-                )]),
+                s_obj(vec![sf("triggerCharacters", SV::List(triggers))]),
             ),
             sb("codeActionProvider", true),
+            sb("definitionProvider", true),
+            sf("renameProvider", s_obj(vec![sb("prepareProvider", true)])),
         ]);
         let info = s_obj(vec![ss("name", "stury"), ss("version", stury::VERSION)]);
         rpc_ok(
@@ -671,44 +965,54 @@ impl LspState {
         )
     }
 
-    fn handle_hover(&self, id: SV, params: Option<&SV>) -> String {
-        let Some((doc, line, ch)) = self.doc_and_pos(params) else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Invalid hover params");
+    /// Shared preamble for position-based requests (`hover`, `completion`, `definition`,
+    /// `prepareRename`, `rename`): validates URI/position, converts to byte offset via cached
+    /// `LineIndex`, and warms the bounded `EditSession` cache.
+    fn resolve_doc_pos(
+        &mut self,
+        id: &SV,
+        params: Option<&SV>,
+        invalid_msg: &str,
+    ) -> Result<Option<(String, usize)>, String> {
+        let Some((uri, line, ch)) = params.and_then(|p| {
+            let uri = s_get(p, "textDocument").and_then(|td| s_str(td, "uri"))?;
+            let pos = s_get(p, "position")?;
+            let line = s_usize(pos, "line")?;
+            let ch = s_usize(pos, "character")?;
+            Some((uri.to_owned(), line, ch))
+        }) else {
+            return Err(rpc_err(id.clone(), RPC_INVALID_PARAMS, invalid_msg));
+        };
+        let Some(doc) = self.docs.get(&uri) else {
+            return Err(rpc_err(id.clone(), RPC_INVALID_PARAMS, invalid_msg));
         };
         if doc.too_large {
-            return rpc_ok(id, SV::Null);
+            return Ok(None);
         }
-        let idx = LineIndex::new(&doc.text);
-        let Ok(byte_off) = idx.to_byte_offset(&doc.text, line, ch, self.pos_encoding) else {
-            return rpc_err(
-                id,
+        let Ok(byte_off) = doc
+            .line_index
+            .to_byte_offset(&doc.text, line, ch, self.pos_encoding)
+        else {
+            return Err(rpc_err(
+                id.clone(),
                 RPC_INVALID_PARAMS,
                 "Position out of bounds or mid-surrogate",
-            );
+            ));
         };
-        let ro = ReadOptions::default();
-        let hover = with_doc_tape::<_, SourceError>(
-            doc.text.as_bytes(),
-            doc.format,
-            &ro,
-            |tape, _facts| {
-                Ok(
-                    find_node_at_offset(tape, byte_off).map(|(nid, path, kind, val_len)| {
-                        let mut md = format!("**{kind}** at `{path}`");
-                        if let Some(len) = val_len {
-                            md.push_str(&format!(" ({len} bytes)"));
-                        }
-                        if let Some(clen) = tape.container_len(nid as u32) {
-                            md.push_str(&format!(" — {clen} children"));
-                        }
-                        md
-                    }),
-                )
-            },
-        )
-        .ok()
-        .flatten();
-        match hover {
+        self.ensure_parsed_cache(&uri);
+        Ok(Some((uri, byte_off)))
+    }
+
+    fn handle_hover(&mut self, id: SV, params: Option<&SV>) -> String {
+        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid hover params") {
+            Ok(Some(v)) => v,
+            Ok(None) => return rpc_ok(id, SV::Null),
+            Err(e) => return e,
+        };
+        let doc = &self.docs[&uri];
+        let session = self.cached_session(&uri, doc);
+        let schema = self.schema_for_doc(doc);
+        match completion_hover::build_hover(doc, byte_off, schema, session) {
             Some(md) => rpc_ok(
                 id,
                 s_obj(vec![sf(
@@ -800,8 +1104,9 @@ impl LspState {
         match format_cst_bytes(doc.text.as_bytes(), doc.format, tab_size, !insert_spaces) {
             Ok(Some(formatted)) if formatted != doc.text.as_bytes() => {
                 if let Ok(new_text) = String::from_utf8(formatted) {
-                    let idx = LineIndex::new(&doc.text);
-                    let (el, ec) = idx.to_position(&doc.text, doc.text.len(), self.pos_encoding);
+                    let (el, ec) =
+                        doc.line_index
+                            .to_position(&doc.text, doc.text.len(), self.pos_encoding);
                     let edit = s_obj(vec![
                         sf("range", lsp_range(0, 0, el, ec)),
                         ss("newText", new_text),
@@ -815,144 +1120,131 @@ impl LspState {
         }
     }
 
-    fn handle_completion(&self, id: SV, params: Option<&SV>) -> String {
-        let Some((doc, line, ch)) = self.doc_and_pos(params) else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Invalid completion params");
+    fn handle_completion(&mut self, id: SV, params: Option<&SV>) -> String {
+        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid completion params") {
+            Ok(Some(v)) => v,
+            Ok(None) => return rpc_ok(id, SV::List(Vec::new())),
+            Err(e) => return e,
         };
-        if doc.too_large {
-            return rpc_ok(id, SV::List(Vec::new()));
-        }
-        let idx = LineIndex::new(&doc.text);
-        let Ok(_byte_off) = idx.to_byte_offset(&doc.text, line, ch, self.pos_encoding) else {
-            return rpc_err(
-                id,
-                RPC_INVALID_PARAMS,
-                "Position out of bounds or mid-surrogate",
-            );
-        };
-        let mut items = Vec::new();
-        let mut seen = BTreeSet::new();
-        // Sibling array-element keys from existing parsed document.
-        let ro = ReadOptions::default();
-        let _ = with_doc_tape::<_, SourceError>(doc.text.as_bytes(), doc.format, &ro, |tape, _| {
-            collect_sibling_keys(tape, &mut seen);
-            Ok(())
-        });
-        let is_json_dialect = matches!(
-            doc.format,
-            F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464
-        );
-        for key in seen.into_iter().take(100) {
-            let insert_text = if is_json_dialect {
-                let mut escaped = Vec::with_capacity(key.len() + 2);
-                write_json_escaped_str(key.as_bytes(), false, &mut escaped);
-                String::from_utf8(escaped).unwrap_or_else(|_| format!("\"{key}\""))
-            } else {
-                key.clone()
-            };
-            items.push(s_obj(vec![
-                ss("label", key),
-                sf("kind", SV::Int64(10)), // Property
-                ss("insertText", insert_text),
-            ]));
-        }
+        let doc = &self.docs[&uri];
+        let session = self.cached_session(&uri, doc);
+        let schema = self.schema_for_doc(doc);
+        let items = completion_hover::build_completions(doc, byte_off, schema, session);
         rpc_ok(id, SV::List(items))
     }
 
-    fn handle_code_action(&self, id: SV, params: Option<&SV>) -> String {
+    fn handle_code_action(&mut self, id: SV, params: Option<&SV>) -> String {
         let Some(p) = params else {
             return rpc_err(id, RPC_INVALID_PARAMS, "Missing codeAction params");
         };
         let Some(uri) = s_get(p, "textDocument").and_then(|td| s_str(td, "uri")) else {
             return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
         };
-        let Some(doc) = self.docs.get(uri) else {
-            return rpc_ok(id, SV::List(Vec::new()));
-        };
-        if doc.too_large {
+        let uri_owned = uri.to_owned();
+        if self.docs.get(&uri_owned).is_none_or(|d| d.too_large) {
             return rpc_ok(id, SV::List(Vec::new()));
         }
-        let mut actions = Vec::new();
-        let idx = LineIndex::new(&doc.text);
+        self.ensure_parsed_cache(&uri_owned);
+        let doc = &self.docs[&uri_owned];
         let enc = self.pos_encoding;
-
-        if doc.format == F::Json {
-            // 1. Minimal single-span trailing comma removal (verified valid strict JSON).
-            if let Some(comma_off) = find_trailing_comma(&doc.text) {
-                let mut patched = doc.text.clone();
-                patched.remove(comma_off);
-                if fjson::build_with_options(patched.as_bytes(), fjson::ParseOptions::default())
-                    .is_ok()
-                {
-                    let (sl, sc) = idx.to_position(&doc.text, comma_off, enc);
-                    let (el, ec) = idx.to_position(&doc.text, comma_off + 1, enc);
-                    let edit = s_obj(vec![
-                        sf("range", lsp_range(sl, sc, el, ec)),
-                        ss("newText", ""),
-                    ]);
-                    actions.push(code_action(
-                        "Remove trailing comma",
-                        "quickfix",
-                        uri,
-                        vec![edit],
-                    ));
-                }
-            }
-            // 2. Minimal single-span quote unquoted / single-quoted key (verified strict JSON).
-            if let Some((start, end, replacement)) = find_unquoted_or_single_quoted_key(&doc.text) {
-                let mut patched = doc.text.clone();
-                patched.replace_range(start..end, &replacement);
-                if fjson::build_with_options(patched.as_bytes(), fjson::ParseOptions::default())
-                    .is_ok()
-                {
-                    let (sl, sc) = idx.to_position(&doc.text, start, enc);
-                    let (el, ec) = idx.to_position(&doc.text, end, enc);
-                    let edit = s_obj(vec![
-                        sf("range", lsp_range(sl, sc, el, ec)),
-                        ss("newText", replacement),
-                    ]);
-                    actions.push(code_action(
-                        "Quote JSON object key",
-                        "quickfix",
-                        uri,
-                        vec![edit],
-                    ));
-                }
-            }
-            // 3. source.sortKeys on valid strict JSON.
-            if let Ok(tape) =
-                fjson::build_with_options(doc.text.as_bytes(), fjson::ParseOptions::default())
-                && let Some(new_text) = sort_json_tape_if_unsorted(&tape)
-            {
-                let (el, ec) = idx.to_position(&doc.text, doc.text.len(), enc);
-                let edit = s_obj(vec![
-                    sf("range", lsp_range(0, 0, el, ec)),
-                    ss("newText", new_text),
-                ]);
-                actions.push(code_action(
-                    "Sort object keys",
-                    "source.sortKeys",
-                    uri,
-                    vec![edit],
-                ));
-            }
-        }
+        let req_range = s_get(p, "range").and_then(|r| {
+            let sp = s_get(r, "start")?;
+            let ep = s_get(r, "end")?;
+            let sl = s_usize(sp, "line")?;
+            let sc = s_usize(sp, "character")?;
+            let el = s_usize(ep, "line")?;
+            let ec = s_usize(ep, "character")?;
+            let s_off = doc.line_index.to_byte_offset(&doc.text, sl, sc, enc).ok()?;
+            let e_off = doc.line_index.to_byte_offset(&doc.text, el, ec, enc).ok()?;
+            Some((s_off.min(e_off), s_off.max(e_off)))
+        });
+        let only_kinds: Option<Vec<String>> = s_get(p, "context")
+            .and_then(|c| s_get(c, "only"))
+            .and_then(|o| match o {
+                SV::List(xs) => Some(
+                    xs.iter()
+                        .filter_map(|v| match v {
+                            SV::Utf8(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            });
+        let schema = self.schema.as_ref().or_else(|| {
+            doc.schema_key
+                .as_ref()
+                .and_then(|k| self.doc_schemas.get(k))
+        });
+        let session = self
+            .parsed_cache
+            .iter()
+            .rev()
+            .find(|e| e.uri == uri_owned && e.version == doc.version && e.format == doc.format)
+            .and_then(|e| e.session.as_ref());
+        let actions = code_actions::build_code_actions(
+            &uri_owned,
+            doc,
+            req_range,
+            only_kinds.as_deref(),
+            enc,
+            schema,
+            session,
+            &mut self.schema_scratch,
+        );
         rpc_ok(id, SV::List(actions))
     }
 
-    fn doc_and_pos<'a>(&'a self, params: Option<&SV>) -> Option<(&'a DocEntry, usize, usize)> {
-        let p = params?;
-        let uri = s_get(p, "textDocument").and_then(|td| s_str(td, "uri"))?;
-        let pos = s_get(p, "position")?;
-        let line = s_usize(pos, "line")?;
-        let ch = s_usize(pos, "character")?;
-        let doc = self.docs.get(uri)?;
-        Some((doc, line, ch))
+    fn handle_definition(&mut self, id: SV, params: Option<&SV>) -> String {
+        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid definition params") {
+            Ok(Some(v)) => v,
+            Ok(None) => return rpc_ok(id, SV::Null),
+            Err(e) => return e,
+        };
+        let doc = &self.docs[&uri];
+        let session = self.cached_session(&uri, doc);
+        match nav_rename::find_definition(&uri, doc, byte_off, self.pos_encoding, session) {
+            Some(loc) => rpc_ok(id, loc),
+            None => rpc_ok(id, SV::Null),
+        }
+    }
+
+    fn handle_prepare_rename(&mut self, id: SV, params: Option<&SV>) -> String {
+        let (uri, byte_off) =
+            match self.resolve_doc_pos(&id, params, "Invalid prepareRename params") {
+                Ok(Some(v)) => v,
+                Ok(None) => return rpc_ok(id, SV::Null),
+                Err(e) => return e,
+            };
+        let doc = &self.docs[&uri];
+        let session = self.cached_session(&uri, doc);
+        match nav_rename::prepare_rename(doc, byte_off, self.pos_encoding, session) {
+            Some(res) => rpc_ok(id, res),
+            None => rpc_ok(id, SV::Null),
+        }
+    }
+
+    fn handle_rename(&mut self, id: SV, params: Option<&SV>) -> String {
+        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid rename params") {
+            Ok(Some(v)) => v,
+            Ok(None) => return rpc_ok(id, SV::Null),
+            Err(e) => return e,
+        };
+        let Some(new_name) = params.and_then(|p| s_str(p, "newName")) else {
+            return rpc_err(id, RPC_INVALID_PARAMS, "Missing rename newName");
+        };
+        let doc = &self.docs[&uri];
+        let session = self.cached_session(&uri, doc);
+        match nav_rename::compute_rename(&uri, doc, byte_off, new_name, self.pos_encoding, session)
+        {
+            Ok(Some(edit)) => rpc_ok(id, edit),
+            Ok(None) => rpc_ok(id, SV::Null),
+            Err(msg) => rpc_err(id, RPC_INVALID_PARAMS, msg),
+        }
     }
 }
 
-fn load_offline_schema(o: &CliOptions, path: &str) -> Result<SchemaDoc, E> {
-    let raw = read_file_bounded(path, o.max_memory)?;
+fn load_schema_from_raw(o: &CliOptions, path: &str, raw: &[u8]) -> Result<SchemaDoc, E> {
     let mut opts = SchemaLoadOptions {
         assert_format: o.schema_format_assert,
         ..SchemaLoadOptions::default()
@@ -963,9 +1255,29 @@ fn load_offline_schema(o: &CliOptions, path: &str) -> Result<SchemaDoc, E> {
     if let Some(n) = o.max_nodes {
         opts.max_nodes = n;
     }
-    let dialect = super::schema::detect_schema_dialect(path, &raw, o.schema_draft, o.schema_dtd);
-    super::schema::load_schema_bytes(&raw, dialect, &opts, &EmptyResolver)
+    let dialect = super::schema::detect_schema_dialect(path, raw, o.schema_draft, o.schema_dtd);
+    super::schema::load_schema_bytes(raw, dialect, &opts, &EmptyResolver)
         .map_err(|e| E::usage(format!("stury: {path}: {e}")))
+}
+
+fn load_offline_schema(o: &CliOptions, path: &str) -> Result<SchemaDoc, E> {
+    let raw = read_file_bounded(path, o.max_memory)?;
+    load_schema_from_raw(o, path, &raw)
+}
+
+fn load_offline_schema_jailed(
+    o: &CliOptions,
+    jail: &JailedWorkspace,
+    canon: &std::path::Path,
+    label: &str,
+) -> Result<SchemaDoc, E> {
+    let cap = o.max_memory.map_or(DEFAULT_MAX_SCHEMA_BYTES, |m| {
+        (m as u64).min(DEFAULT_MAX_SCHEMA_BYTES)
+    });
+    let raw = jail
+        .read_resolved_capped(canon, label, cap)
+        .map_err(|e| E::usage(format!("stury: {label}: {e}")))?;
+    load_schema_from_raw(o, label, &raw)
 }
 
 pub(crate) fn run_lsp(o: &CliOptions) -> Res {
@@ -973,7 +1285,8 @@ pub(crate) fn run_lsp(o: &CliOptions) -> Res {
         Some(ref p) => Some(load_offline_schema(o, p)?),
         None => None,
     };
-    let mut state = LspState::new(o, schema);
+    let project_cfg = discover_and_load(o).ok().flatten();
+    let mut state = LspState::new(o, schema, project_cfg);
     let max_req = o
         .serve_max_request_bytes
         .unwrap_or(DEFAULT_MAX_REQUEST_BYTES);
@@ -1046,7 +1359,7 @@ fn id_to_key(v: &SV) -> String {
     }
 }
 
-fn lsp_range(sl: u32, sc: u32, el: u32, ec: u32) -> SV {
+pub(super) fn lsp_range(sl: u32, sc: u32, el: u32, ec: u32) -> SV {
     s_obj(vec![
         sf(
             "start",
@@ -1089,550 +1402,11 @@ fn publish_diags(uri: &str, version: i64, diags: Vec<SV>) -> String {
     )
 }
 
-fn code_action(title: &str, kind: &str, uri: &str, edits: Vec<SV>) -> SV {
+pub(super) fn code_action(title: &str, kind: &str, uri: &str, edits: Vec<SV>) -> SV {
     let changes = s_obj(vec![sf(uri, SV::List(edits))]);
     s_obj(vec![
         ss("title", title),
         ss("kind", kind),
         sf("edit", s_obj(vec![sf("changes", changes)])),
     ])
-}
-
-fn find_node_at_offset(
-    tape: &TreeTape<'_>,
-    byte_off: usize,
-) -> Option<(usize, String, &'static str, Option<usize>)> {
-    let nodes = tape.nodes();
-    if nodes.is_empty() {
-        return None;
-    }
-    let mut best: Option<(usize, &'static str, Option<usize>)> = None;
-    for (idx, n) in nodes.iter().enumerate() {
-        let kind_enum = n.kind();
-        let kind = match kind_enum {
-            Some(NodeKind::Object) => "object",
-            Some(NodeKind::Array) => "array",
-            Some(NodeKind::String) => "string",
-            Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => "number",
-            Some(NodeKind::True | NodeKind::False) => "boolean",
-            Some(NodeKind::Null) => "null",
-            Some(NodeKind::Element) => "element",
-            Some(NodeKind::Document) => "document",
-            _ => "value",
-        };
-        let is_inline_typed = kind_enum.is_some_and(NodeKind::is_inline_typed);
-        if !n.is_container() && (n.flags() & node_flags::IN_ARENA) == 0 && !is_inline_typed {
-            let start = (n.lo() & ((1u64 << 40) - 1)) as usize;
-            let len = n.n() as usize;
-            let skip_zero_len = len == 0
-                && matches!(
-                    kind_enum,
-                    Some(NodeKind::True | NodeKind::False | NodeKind::Null | NodeKind::Number)
-                );
-            if !skip_zero_len && byte_off >= start && byte_off <= start.saturating_add(len) {
-                best = Some((idx, kind, Some(len)));
-            }
-        }
-        if best.is_none() && idx == 0 {
-            best = Some((idx, kind, None));
-        }
-    }
-    let (idx, kind, len) = best?;
-    let path = if idx == 0 {
-        ".".into()
-    } else {
-        format!("node#{idx}")
-    };
-    Some((idx, path, kind, len))
-}
-
-fn collect_sibling_keys(tape: &TreeTape<'_>, out: &mut BTreeSet<String>) {
-    let nodes = tape.nodes();
-    let mut buf = Vec::new();
-    for (idx, n) in nodes.iter().enumerate() {
-        if n.kind() == Some(NodeKind::Object) {
-            let mut cur = idx + 1;
-            let end = tape.next_sibling(idx).min(nodes.len());
-            while cur < end {
-                let kn = nodes[cur];
-                if !kn.is_container() {
-                    let key_bytes = tape.decode_key_bytes(kn, &mut buf);
-                    if let Ok(ks) = core::str::from_utf8(key_bytes) {
-                        out.insert(ks.to_owned());
-                    }
-                }
-                let val_idx = tape.next_sibling(cur);
-                if val_idx >= end {
-                    break;
-                }
-                cur = tape.next_sibling(val_idx);
-            }
-        }
-    }
-}
-
-fn find_trailing_comma(text: &str) -> Option<usize> {
-    let b = text.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if c == b',' {
-            let mut j = i + 1;
-            while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
-                j += 1;
-            }
-            if j < b.len() && matches!(b[j], b'}' | b']') {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn rewrite_single_quoted_key(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len() + 2);
-    out.push('"');
-    let mut chars = inner.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next() {
-                Some('\'') => out.push('\''),
-                Some('"') => out.push_str("\\\""),
-                Some('\\') => out.push_str("\\\\"),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            },
-            '"' => out.push_str("\\\""),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn find_unquoted_or_single_quoted_key(text: &str) -> Option<(usize, usize, String)> {
-    let b = text.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if matches!(c, b'{' | b',') {
-            let mut j = i + 1;
-            while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
-                j += 1;
-            }
-            if j >= b.len() {
-                break;
-            }
-            if b[j] == b'\'' {
-                let mut k = j + 1;
-                while k < b.len() && b[k] != b'\'' && b[k] != b'\n' && b[k] != b'\r' {
-                    if b[k] == b'\\' {
-                        k += 1;
-                        if k >= b.len() {
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                if k < b.len() && b[k] == b'\'' {
-                    let mut m = k + 1;
-                    while m < b.len() && matches!(b[m], b' ' | b'\t' | b'\r' | b'\n') {
-                        m += 1;
-                    }
-                    if m < b.len() && b[m] == b':' {
-                        let inner = &text[j + 1..k];
-                        return Some((j, k + 1, rewrite_single_quoted_key(inner)));
-                    }
-                }
-            } else if b[j].is_ascii_alphabetic() || b[j] == b'_' {
-                let mut k = j + 1;
-                while k < b.len() && (b[k].is_ascii_alphanumeric() || matches!(b[k], b'_' | b'-')) {
-                    k += 1;
-                }
-                let mut m = k;
-                while m < b.len() && matches!(b[m], b' ' | b'\t' | b'\r' | b'\n') {
-                    m += 1;
-                }
-                if m < b.len() && b[m] == b':' {
-                    let key = &text[j..k];
-                    return Some((j, k, format!("\"{key}\"")));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn inspect_tape_for_sort(tape: &TreeTape<'_>) -> Option<bool> {
-    let nodes = tape.nodes();
-    let mut any_unsorted = false;
-    let mut key_buf = Vec::new();
-    let mut arena = Vec::new();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-
-    for (idx, n) in nodes.iter().enumerate() {
-        if n.kind() != Some(NodeKind::Object) {
-            continue;
-        }
-        arena.clear();
-        ranges.clear();
-        let mut obj_unsorted = false;
-        let mut cur = idx + 1;
-        let end = tape.next_sibling(idx).min(nodes.len());
-        while cur < end {
-            let kb = tape.decode_key_bytes(nodes[cur], &mut key_buf);
-            let start = arena.len();
-            arena.extend_from_slice(kb);
-            let finish = arena.len();
-            if let Some(&(ps, pe)) = ranges.last() {
-                match arena[ps..pe].cmp(&arena[start..finish]) {
-                    Ordering::Greater => obj_unsorted = true,
-                    Ordering::Equal => return None,
-                    Ordering::Less => {}
-                }
-            }
-            ranges.push((start, finish));
-            let val_idx = tape.next_sibling(cur);
-            if val_idx >= end {
-                break;
-            }
-            cur = tape.next_sibling(val_idx);
-        }
-        if obj_unsorted {
-            any_unsorted = true;
-            ranges.sort_by(|&(as_, ae), &(bs, be)| arena[as_..ae].cmp(&arena[bs..be]));
-            if ranges
-                .windows(2)
-                .any(|w| arena[w[0].0..w[0].1] == arena[w[1].0..w[1].1])
-            {
-                return None;
-            }
-        }
-    }
-    Some(any_unsorted)
-}
-
-/// Checks duplicate keys and sortedness directly on `tape`, returning compact sorted JSON only
-/// if no object has duplicate keys and at least one object is unsorted.
-fn sort_json_tape_if_unsorted(tape: &TreeTape<'_>) -> Option<String> {
-    if !inspect_tape_for_sort(tape)? {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut opts = WriteOptions::default();
-    opts.compact = true;
-    opts.sort_keys = true;
-    write_tape_json_at(tape, 0, &opts, &mut out).ok()?;
-    if out.ends_with(b"\n") {
-        out.pop();
-    }
-    String::from_utf8(out).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn line_index_handles_crlf_lf_standalone_cr_and_surrogates() {
-        let text = "a😀b\rc\r\nd\n";
-        let idx = LineIndex::new(text);
-        // Line 0: "a😀b" (UTF-16: a=0, 😀=1..3, b=3, end=4)
-        assert_eq!(idx.to_byte_offset(text, 0, 0, PosEncoding::Utf16), Ok(0));
-        assert_eq!(idx.to_byte_offset(text, 0, 1, PosEncoding::Utf16), Ok(1));
-        assert_eq!(idx.to_byte_offset(text, 0, 2, PosEncoding::Utf16), Err(())); // mid-surrogate
-        assert_eq!(idx.to_byte_offset(text, 0, 3, PosEncoding::Utf16), Ok(5));
-        assert_eq!(idx.to_byte_offset(text, 0, 4, PosEncoding::Utf16), Ok(6));
-        // Standalone \r moves to line 1 ("c").
-        assert_eq!(idx.to_byte_offset(text, 1, 0, PosEncoding::Utf16), Ok(7));
-        // \r\n moves to line 2 ("d").
-        assert_eq!(idx.to_byte_offset(text, 2, 0, PosEncoding::Utf16), Ok(10));
-        // \n moves to line 3 ("").
-        assert_eq!(idx.to_byte_offset(text, 3, 0, PosEncoding::Utf16), Ok(12));
-        // Reverse mapping.
-        assert_eq!(idx.to_position(text, 5, PosEncoding::Utf16), (0, 3));
-        assert_eq!(idx.to_position(text, 10, PosEncoding::Utf16), (2, 0));
-    }
-
-    #[test]
-    fn strict_json_single_span_fixes() {
-        let trailing = "{\"a\": 1,}";
-        assert_eq!(find_trailing_comma(trailing), Some(7));
-
-        let unq = "{foo: 1}";
-        assert_eq!(
-            find_unquoted_or_single_quoted_key(unq),
-            Some((1, 4, "\"foo\"".into()))
-        );
-
-        let sq = "{'bar': 2}";
-        assert_eq!(
-            find_unquoted_or_single_quoted_key(sq),
-            Some((1, 6, "\"bar\"".into()))
-        );
-
-        // Text inside double-quoted strings must never be treated as a key.
-        let in_str = r#"{"msg": "{foo: 1}, 'bar': 2, \"baz\": 3"}"#;
-        assert_eq!(find_unquoted_or_single_quoted_key(in_str), None);
-
-        // Single-quoted array element must not be treated as an object key.
-        assert_eq!(find_unquoted_or_single_quoted_key("[1, 'foo']"), None);
-        assert_eq!(
-            find_unquoted_or_single_quoted_key("{\"a\": [1, 'foo'], 'b': 2}"),
-            Some((18, 21, "\"b\"".into()))
-        );
-
-        // Single-quoted escape rewriting and multiline colon spacing.
-        assert_eq!(
-            find_unquoted_or_single_quoted_key("{'a\\'b': 1}"),
-            Some((1, 7, "\"a'b\"".into()))
-        );
-        assert_eq!(
-            find_unquoted_or_single_quoted_key("{'a\"b': 1}"),
-            Some((1, 6, "\"a\\\"b\"".into()))
-        );
-        assert_eq!(
-            find_unquoted_or_single_quoted_key(r#"{'a\"b': 1}"#),
-            Some((1, 7, r#""a\"b""#.into()))
-        );
-        assert_eq!(
-            find_unquoted_or_single_quoted_key(r#"{'a\\b': 1}"#),
-            Some((1, 7, r#""a\\b""#.into()))
-        );
-        assert_eq!(
-            find_unquoted_or_single_quoted_key("{'foo'\n  : 1}"),
-            Some((1, 6, "\"foo\"".into()))
-        );
-        assert_eq!(
-            find_unquoted_or_single_quoted_key("{foo\r\n: 1}"),
-            Some((1, 4, "\"foo\"".into()))
-        );
-    }
-
-    #[test]
-    fn cancelled_ids_fifo_capped_and_sort_keys_skips_duplicates() {
-        let o = CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        };
-        let mut st = LspState::new(&o, None);
-        for i in 0..(MAX_CANCELLED_IDS + 5) {
-            st.insert_cancelled_id(format!("i:{i}"));
-        }
-        assert_eq!(st.cancelled_ids.len(), MAX_CANCELLED_IDS);
-        assert!(!st.remove_cancelled_id("i:0"));
-        assert!(!st.remove_cancelled_id("i:4"));
-        assert!(st.remove_cancelled_id("i:5"));
-        assert!(st.remove_cancelled_id(&format!("i:{}", MAX_CANCELLED_IDS + 4)));
-
-        // Duplicate keys (including escaped equivalents) disable sortKeys rather than dropping entries.
-        let dup =
-            fjson::build_with_options(br#"{"b":1,"a":2,"b":3}"#, fjson::ParseOptions::default())
-                .unwrap();
-        assert_eq!(sort_json_tape_if_unsorted(&dup), None);
-        let esc_dup =
-            fjson::build_with_options(br#"{"\u0061":1,"a":2}"#, fjson::ParseOptions::default())
-                .unwrap();
-        assert_eq!(sort_json_tape_if_unsorted(&esc_dup), None);
-
-        // Preserves exact raw number text (e.g. 1e400 and > u64::MAX).
-        let big = fjson::build_with_options(
-            br#"{"z":1e400,"a":999999999999999999999999999999,"m":1.00}"#,
-            fjson::ParseOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            sort_json_tape_if_unsorted(&big),
-            Some(r#"{"a":999999999999999999999999999999,"m":1.00,"z":1e400}"#.into())
-        );
-
-        // Already-sorted pretty-printed JSON and arrays without objects do NOT trigger sortKeys.
-        let pretty_sorted = fjson::build_with_options(
-            b"{\n  \"a\": 1,\n  \"b\": 2\n}",
-            fjson::ParseOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(sort_json_tape_if_unsorted(&pretty_sorted), None);
-        let plain_arr =
-            fjson::build_with_options(b"[3, 1, 2]", fjson::ParseOptions::default()).unwrap();
-        assert_eq!(sort_json_tape_if_unsorted(&plain_arr), None);
-
-        // Post-shutdown notifications (other than exit) are ignored.
-        st.shutdown_received = true;
-        let mut sink = Vec::new();
-        st.handle_notification(
-            "$/cancelRequest",
-            Some(&s_obj(vec![sf("id", SV::Int64(99999))])),
-            &mut sink,
-        );
-        assert!(!st.remove_cancelled_id("i:99999"));
-        st.handle_notification("exit", None, &mut sink);
-        assert_eq!(st.exit_code, Some(EXIT_OK));
-    }
-
-    #[test]
-    fn find_node_at_offset_skips_inline_typed_arena_and_zero_len_nodes() {
-        let tape =
-            fjson::build_with_options(br#"{"a":123,"b":"hi"}"#, fjson::ParseOptions::default())
-                .unwrap();
-        let res = find_node_at_offset(&tape, 6);
-        assert!(res.is_some());
-        // A YAML tape with arena-decoded strings must not misread arena offsets as source offsets.
-        let src = b"k: 'hello\\nworld'\n";
-        if let Ok(yt) = stury::formats::dispatch::with_doc_tape::<_, SourceError>(
-            src,
-            F::Yaml,
-            &ReadOptions::default(),
-            |t, _| Ok(find_node_at_offset(t, 0).map(|(_, _, k, _)| k)),
-        ) {
-            assert!(yt.is_some());
-        }
-        // A zero-length literal/number node at offset 0 (e.g. CBOR `{"a": null}`) must not hijack hover at offset 0.
-        if let Ok(cbor_hit) = stury::formats::dispatch::with_doc_tape::<_, SourceError>(
-            b"\xa1\x61a\xf6",
-            F::Cbor,
-            &ReadOptions::default(),
-            |t, _| Ok(find_node_at_offset(t, 0)),
-        ) {
-            assert_eq!(cbor_hit, Some((0, ".".into(), "object", None)));
-        }
-        // Root JSON string opening quote (offset 0) and root CBOR null fall back to root node.
-        let root_str =
-            fjson::build_with_options(br#""hi""#, fjson::ParseOptions::default()).unwrap();
-        assert_eq!(
-            find_node_at_offset(&root_str, 0),
-            Some((0, ".".into(), "string", None))
-        );
-        if let Ok(cbor_null) = stury::formats::dispatch::with_doc_tape::<_, SourceError>(
-            b"\xf6",
-            F::Cbor,
-            &ReadOptions::default(),
-            |t, _| Ok(find_node_at_offset(t, 0)),
-        ) {
-            assert_eq!(cbor_null, Some((0, ".".into(), "null", None)));
-        }
-    }
-
-    #[test]
-    fn missing_method_with_id_returns_invalid_request() {
-        let o = CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        };
-        let mut st = LspState::new(&o, None);
-        let mut out = Vec::new();
-        st.handle_message(br#"{"jsonrpc":"2.0","id":7}"#, &mut out);
-        let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("-32600"), "{s}");
-        assert!(s.contains("Missing method"), "{s}");
-    }
-
-    #[test]
-    fn completion_escapes_json_keys_and_leaves_yaml_raw() {
-        let o = CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        };
-        let mut st = LspState::new(&o, None);
-        st.docs.insert(
-            "file:///a.json".into(),
-            DocEntry {
-                format: F::Json,
-                version: 1,
-                text: r#"{"a\"b": 1}"#.into(),
-                too_large: false,
-            },
-        );
-        st.docs.insert(
-            "file:///a.yaml".into(),
-            DocEntry {
-                format: F::Yaml,
-                version: 1,
-                text: "foo: 1\n".into(),
-                too_large: false,
-            },
-        );
-        let params_for = |uri: &str| {
-            s_obj(vec![
-                sf("textDocument", s_obj(vec![ss("uri", uri)])),
-                sf(
-                    "position",
-                    s_obj(vec![
-                        sf("line", SV::Int64(0)),
-                        sf("character", SV::Int64(0)),
-                    ]),
-                ),
-            ])
-        };
-        let j_resp = st.handle_completion(SV::Int64(1), Some(&params_for("file:///a.json")));
-        assert!(j_resp.contains(r#""insertText":"\"a\\\"b\"""#), "{j_resp}");
-        let y_resp = st.handle_completion(SV::Int64(2), Some(&params_for("file:///a.yaml")));
-        assert!(y_resp.contains(r#""insertText":"foo""#), "{y_resp}");
-    }
-
-    #[test]
-    fn non_json_schema_validation_does_not_fallback_to_json() {
-        let doc = super::super::schema::load_schema_bytes(
-            br#"{"type":"object"}"#,
-            stury::ops::schema::SchemaDialect::JsonDraft202012,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-        )
-        .unwrap();
-        let opts = ValidateOptions::default();
-        let mut sc = ValidateScratch::new();
-        let rep = super::super::schema::validate_doc_bytes(
-            &doc,
-            F::Toml,
-            br#"not = valid = toml"#,
-            &opts,
-            &ReadOptions::default(),
-            &mut sc,
-            None,
-        );
-        assert!(!rep.valid);
-        assert_eq!(rep.details.first().map(|d| d.rule_id), Some("syntax"));
-        assert!(rep.result.findings[0].message.contains("toml"));
-    }
 }

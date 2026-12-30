@@ -2581,7 +2581,7 @@ fn is_entity_leading_amp(bytes: &[u8], i: usize) -> bool {
     super::inline::decode_md_char_ref(&bytes[i..]).is_some()
 }
 
-fn push_escaped_title(out: &mut String, title: &str) {
+pub(super) fn push_escaped_title_quoted(out: &mut String, title: &str, close_q: char) {
     let bytes = title.as_bytes();
     for (i, ch) in title.char_indices() {
         if ch == '\n' {
@@ -2592,11 +2592,15 @@ fn push_escaped_title(out: &mut String, title: &str) {
             out.push_str("&#13;");
             continue;
         }
-        if ch == '"' || ch == '\\' || (ch == '&' && is_entity_leading_amp(bytes, i)) {
+        if ch == close_q || ch == '\\' || (ch == '&' && is_entity_leading_amp(bytes, i)) {
             out.push('\\');
         }
         out.push(ch);
     }
+}
+
+fn push_escaped_title(out: &mut String, title: &str) {
+    push_escaped_title_quoted(out, title, '"');
 }
 
 fn push_escaped_alt(out: &mut String, alt: &str) {
@@ -2637,7 +2641,7 @@ fn max_run_len(s: &str, ch: u8) -> usize {
     best
 }
 
-fn push_escaped_cell_inner(out: &mut String, cell: &str, escape_html: bool) {
+pub(super) fn push_escaped_cell_inner(out: &mut String, cell: &str, escape_html: bool) {
     if !escape_html {
         for ch in cell.chars() {
             match ch {

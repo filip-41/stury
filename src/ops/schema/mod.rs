@@ -1,9 +1,9 @@
 //! Unified multi-format Schema Engine IR and parsers (`#![no_std] + alloc`, `#![forbid(unsafe_code)]`).
 //!
 //! Lowers JSON Schema (Draft-04, Draft-06, Draft-07, Draft 2019-09, Draft 2020-12), SQL DDL (`CREATE TABLE`
-//! / `ALTER TABLE`), native `.sty` columnar metadata, and XSD 1.0 schemas into a single frozen
-//! cache-aligned arena IR ([`SchemaDoc`]) with Tarjan SCC execution-tier classification and
-//! cross-dialect regex normalization.
+//! / `ALTER TABLE`), native `.sty` columnar metadata, W3C XSD 1.0, XML DTD, Protocol Buffers (`.proto`),
+//! and Apache Avro (`.avsc`) schemas into a single frozen cache-aligned arena IR ([`SchemaDoc`]) with
+//! Tarjan SCC execution-tier classification and cross-dialect regex normalization.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +35,12 @@ pub(crate) mod dtd;
 // W3C XML Schema (XSD) 1.0 loader with Counting Glushkov automata and compile-time UPA checking.
 #[cfg(feature = "fmt-xml")]
 pub(crate) mod parse_xsd;
+// Protocol Buffers (`.proto`, proto2/proto3) schema loader.
+#[cfg(feature = "fmt-protobuf")]
+pub(crate) mod parse_proto;
+// Apache Avro (`.avsc`, 1.11.1) schema loader.
+#[cfg(feature = "fmt-avro")]
+pub(crate) mod parse_avro;
 // 0%-FP refutational bounded-DNF schema subsumption engine.
 #[cfg(feature = "schema-tools")]
 mod subsumption;
@@ -74,11 +80,17 @@ pub(crate) use ir::SchemaType;
 pub use ir::{Decimal128, SchemaDoc, StringFormat};
 #[doc(hidden)]
 pub use ir::{ExecTier, NodeMeta, SchemaLiteral, SchemaNode, SchemaNodeId, SymbolId, SymbolPool};
+#[cfg(feature = "fmt-avro")]
+#[doc(hidden)]
+pub use parse_avro::parse_avro_schema;
 pub use parse_ddl::parse_ddl_schema_with_options;
 #[doc(hidden)]
 pub use parse_ddl::parse_ddl_tables;
 #[doc(hidden)]
 pub use parse_json::parse_json_schema;
+#[cfg(feature = "fmt-protobuf")]
+#[doc(hidden)]
+pub use parse_proto::parse_proto_schema;
 #[cfg(feature = "fmt-xml")]
 #[doc(hidden)]
 pub use parse_xsd::parse_xsd_schema;
@@ -118,6 +130,10 @@ pub enum SchemaDialect {
     StyMeta = 7,
     /// W3C XML 1.0 Document Type Definition (DTD).
     XmlDtd = 8,
+    /// Protocol Buffers schema (`.proto`, proto2 / proto3).
+    Proto = 9,
+    /// Apache Avro schema (`.avsc`, 1.11.1).
+    Avro = 10,
 }
 
 impl SchemaDialect {
@@ -154,6 +170,31 @@ impl SchemaDialect {
             Self::SqlDdl => "sql-ddl",
             Self::StyMeta => "sty",
             Self::XmlDtd => "xml-dtd",
+            Self::Proto => "proto",
+            Self::Avro => "avro",
+        }
+    }
+    /// Parses a case-insensitive schema dialect name or common alias
+    /// (`json`/`json-schema`, `ddl`/`sql`/`sql-ddl`, `xsd`, `dtd`/`xml-dtd`,
+    /// `proto`/`protobuf`, `avro`/`avsc`, and canonical `as_str()` JSON draft names).
+    #[must_use]
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "json-draft-04" => Some(Self::JsonDraft04),
+            "json-draft-06" => Some(Self::JsonDraft06),
+            "json-draft-07" => Some(Self::JsonDraft07),
+            "json-draft-2019-09" => Some(Self::JsonDraft201909),
+            "json-draft-2020-12"
+            | "json-schema"
+            | "json"
+            | "jsonschema"
+            | "json-schema-2020-12" => Some(Self::JsonDraft202012),
+            "sql-ddl" | "sql" | "ddl" => Some(Self::SqlDdl),
+            "xsd" | "xsd-1.0" => Some(Self::Xsd10),
+            "dtd" | "xml-dtd" => Some(Self::XmlDtd),
+            "proto" | "protobuf" => Some(Self::Proto),
+            "avro" | "avsc" => Some(Self::Avro),
+            _ => None,
         }
     }
     /// Identifies a JSON Schema draft from a `$schema` meta-schema URI.
@@ -351,6 +392,8 @@ pub struct SchemaLoadOptions {
     pub max_depth: usize,
     /// Maximum arena node count permitted during loading (default `131_072`).
     pub max_nodes: usize,
+    /// Optional target root type/message name (e.g. `.proto` message name; defaults to first declared message).
+    pub root_name: Option<String>,
 }
 
 impl Default for SchemaLoadOptions {
@@ -362,6 +405,7 @@ impl Default for SchemaLoadOptions {
             assert_format: None,
             max_depth: 128,
             max_nodes: 131_072,
+            root_name: None,
         }
     }
 }
@@ -390,6 +434,20 @@ pub fn load_xsd_schema(
 #[cfg(feature = "fmt-xml")]
 pub fn load_dtd_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaDoc, SchemaError> {
     dtd::parse_dtd(src, opts)
+}
+/// Parses and compiles a Protocol Buffers (`.proto`, proto2 or proto3) schema document.
+#[cfg(feature = "fmt-protobuf")]
+pub fn load_proto_schema(
+    src: &[u8],
+    opts: &SchemaLoadOptions,
+    resolver: &dyn SchemaResolver,
+) -> Result<SchemaDoc, SchemaError> {
+    parse_proto::parse_proto_schema(src, opts, resolver)
+}
+/// Parses and compiles an Apache Avro (`.avsc`, 1.11.1) schema document.
+#[cfg(feature = "fmt-avro")]
+pub fn load_avro_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaDoc, SchemaError> {
+    parse_avro::parse_avro_schema(src, opts)
 }
 /// Parses and compiles a schema document using an explicit [`SchemaDialect`].
 pub fn load_schema(
@@ -427,6 +485,22 @@ pub fn load_schema(
             dialect: SchemaDialect::XmlDtd,
             feature: "fmt-xml",
             detail: String::from("enable crate feature `fmt-xml` to load XML DTD schemas"),
+        }),
+        #[cfg(feature = "fmt-protobuf")]
+        SchemaDialect::Proto => parse_proto::parse_proto_schema(src, opts, resolver),
+        #[cfg(not(feature = "fmt-protobuf"))]
+        SchemaDialect::Proto => Err(SchemaError::UnsupportedDialectFeature {
+            dialect: SchemaDialect::Proto,
+            feature: "fmt-protobuf",
+            detail: String::from("enable crate feature `fmt-protobuf` to load .proto schemas"),
+        }),
+        #[cfg(feature = "fmt-avro")]
+        SchemaDialect::Avro => parse_avro::parse_avro_schema(src, opts),
+        #[cfg(not(feature = "fmt-avro"))]
+        SchemaDialect::Avro => Err(SchemaError::UnsupportedDialectFeature {
+            dialect: SchemaDialect::Avro,
+            feature: "fmt-avro",
+            detail: String::from("enable crate feature `fmt-avro` to load Avro .avsc schemas"),
         }),
         _ => Err(SchemaError::UnsupportedDialectFeature {
             dialect,

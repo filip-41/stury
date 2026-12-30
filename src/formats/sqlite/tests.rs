@@ -46,7 +46,7 @@ fn format_id_aliases_and_header_validation() {
     assert_eq!(FormatId::from_extension(".sqlite3"), Some(FormatId::Sqlite));
     assert_eq!(FormatId::from_extension(".db"), Some(FormatId::Sqlite));
 
-    // Read-only: no WRITE_* or HAS_CST.
+    // Tabular read + batch write; no WRITE_TREE or HAS_CST.
     let flags = FormatId::Sqlite.caps().flags;
     use crate::model::format::CapFlags as C;
     assert!(flags.contains(C::READ_TREE));
@@ -54,7 +54,7 @@ fn format_id_aliases_and_header_validation() {
     assert!(flags.contains(C::TABULAR_NATIVE));
     assert!(flags.contains(C::NATIVE_BYTES));
     assert!(!flags.contains(C::WRITE_TREE));
-    assert!(!flags.contains(C::WRITE_BATCH));
+    assert!(flags.contains(C::WRITE_BATCH));
     assert!(!flags.contains(C::HAS_CST));
 
     // 65536-byte page size encoded as 1.

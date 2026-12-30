@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::lang::sql::lex::{LexBinOp, Tok, Token, tokenize_ddl};
 
-#[cfg(feature = "fmt-sty")]
+#[cfg(all(test, feature = "fmt-sty"))]
 use super::ir::ArraySpec;
 use super::ir::{
     BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec, POW10_U128,
@@ -725,22 +725,6 @@ fn lower_table_to_schema(
     Ok(doc)
 }
 
-fn push_int_range(
-    doc: &mut SchemaDoc,
-    ty: SchemaType,
-    lo: i128,
-    hi: i128,
-) -> Result<SchemaNodeId, SchemaError> {
-    doc.push_num(
-        ty,
-        NumSpec {
-            min: Some(Decimal128::from_i128(lo)),
-            max: Some(Decimal128::from_i128(hi)),
-            ..NumSpec::default()
-        },
-    )
-}
-
 fn push_fmt(
     doc: &mut SchemaDoc,
     ty: SchemaType,
@@ -760,7 +744,7 @@ fn push_fmt(
 fn lower_sql_type(doc: &mut SchemaDoc, ty: &SqlType) -> Result<SchemaNodeId, SchemaError> {
     match *ty {
         SqlType::Bool => doc.push_type(SchemaType::BOOL),
-        SqlType::IntRange(lo, hi) => push_int_range(doc, SchemaType::SEMANTIC_INT, lo, hi),
+        SqlType::IntRange(lo, hi) => doc.push_int_range(SchemaType::SEMANTIC_INT, lo, hi),
         SqlType::Float | SqlType::Numeric(None, None) => doc.push_type(SchemaType::JSON_NUM),
         SqlType::Numeric(p, sc) => {
             doc.push_num(SchemaType::JSON_NUM, numeric_spec(p, sc.unwrap_or(0)))
@@ -1184,10 +1168,8 @@ fn try_lower_check(
     )
 }
 
-#[cfg(feature = "fmt-sty")]
-pub(crate) fn from_sty_meta(
-    meta: &crate::formats::sty::StyFileMeta,
-) -> Result<SchemaDoc, SchemaError> {
+#[cfg(all(test, feature = "fmt-sty"))]
+fn from_sty_meta(meta: &crate::formats::sty::StyFileMeta) -> Result<SchemaDoc, SchemaError> {
     let (names, types) = (meta.column_names(), meta.logical_types());
     let cols: Vec<(&str, crate::model::columnar::LogicalType)> =
         names.iter().map(String::as_str).zip(types).collect();
@@ -1195,8 +1177,8 @@ pub(crate) fn from_sty_meta(
 }
 
 /// Converts a list of `(column_name, LogicalType)` pairs into a compiled [`SchemaDoc`].
-#[cfg(feature = "fmt-sty")]
-pub fn from_logical_columns(
+#[cfg(all(test, feature = "fmt-sty"))]
+fn from_logical_columns(
     cols: &[(&str, crate::model::columnar::LogicalType)],
 ) -> Result<SchemaDoc, SchemaError> {
     let (mut doc, mut obj) = (
@@ -1217,7 +1199,7 @@ pub fn from_logical_columns(
     Ok(doc)
 }
 
-#[cfg(feature = "fmt-sty")]
+#[cfg(all(test, feature = "fmt-sty"))]
 fn lower_logical_type(
     doc: &mut SchemaDoc,
     ty: &crate::model::columnar::LogicalType,
@@ -1228,9 +1210,9 @@ fn lower_logical_type(
     match ty.unwrap_dict() {
         LogicalType::Null => doc.push_type(SchemaType::NULL),
         LogicalType::Bool => doc.push_type(opt(SchemaType::BOOL)),
-        LogicalType::Int32 => push_int_range(doc, si, i128::from(i32::MIN), i128::from(i32::MAX)),
-        LogicalType::Int64 => push_int_range(doc, si, i128::from(i64::MIN), i128::from(i64::MAX)),
-        LogicalType::UInt64 => push_int_range(doc, si, 0, i128::from(u64::MAX)),
+        LogicalType::Int32 => doc.push_int_range(si, i128::from(i32::MIN), i128::from(i32::MAX)),
+        LogicalType::Int64 => doc.push_int_range(si, i128::from(i64::MIN), i128::from(i64::MAX)),
+        LogicalType::UInt64 => doc.push_int_range(si, 0, i128::from(u64::MAX)),
         LogicalType::Float64 => doc.push_type(opt(SchemaType::JSON_NUM)),
         LogicalType::Decimal { precision, scale } => {
             let s = u8::try_from((*scale).max(0)).unwrap_or(0).min(38);

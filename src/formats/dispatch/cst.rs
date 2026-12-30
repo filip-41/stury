@@ -47,6 +47,8 @@ pub(crate) fn cst_driver(fmt: F) -> Option<&'static dyn CstEditDriver> {
         F::Xml => Some(fmts::xml::cst::xml_driver()),
         #[cfg(feature = "fmt-html")]
         F::Html => Some(fmts::html::cst::html_driver()),
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => Some(fmts::markdown::cst::markdown_driver()),
         #[cfg(feature = "fmt-config")]
         F::Toml => Some(fmts::toml::toml_driver()),
         #[cfg(feature = "fmt-config")]
