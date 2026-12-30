@@ -17,13 +17,93 @@ use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::edit::EditSession;
 
 use super::position::prov_byte_span;
-use super::schema_ctx::quote_json_string;
 use super::{DocEntry, PosEncoding, lsp_range};
 use crate::cli::input::{s_obj, sf, ss};
+use crate::cli::io::json_quote;
 
 type Span = (usize, usize);
 type NamedDefMap = HashMap<String, (usize, String, Span, Span)>;
 type RefOccList = Vec<(String, Span, Span)>;
+
+#[derive(Default)]
+struct SiteTable {
+    sites: Vec<SymbolSite>,
+    next_group: usize,
+}
+
+impl SiteTable {
+    fn new() -> Self {
+        Self {
+            sites: Vec::new(),
+            next_group: 1,
+        }
+    }
+
+    fn alloc_group(&mut self) -> usize {
+        let g = self.next_group;
+        self.next_group += 1;
+        g
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        hit_span: Span,
+        edit_span: Span,
+        def_span: Option<Span>,
+        name: String,
+        group_id: usize,
+        kind: SiteKind,
+        renameable: bool,
+    ) {
+        self.sites.push(SymbolSite {
+            hit_span,
+            edit_span,
+            def_span,
+            name,
+            group_id,
+            kind,
+            renameable,
+        });
+    }
+
+    fn push_ref_from_defs(
+        &mut self,
+        defs: &HashMap<String, (usize, Span)>,
+        name: &str,
+        hit_span: Span,
+        edit_span: Span,
+        kind: SiteKind,
+    ) {
+        let (gid, def_span) = defs
+            .get(name)
+            .map_or_else(|| (self.alloc_group(), None), |&(g, ds)| (g, Some(ds)));
+        self.push(
+            hit_span,
+            edit_span,
+            def_span,
+            name.to_owned(),
+            gid,
+            kind,
+            true,
+        );
+    }
+
+    fn get_or_insert_def(
+        &mut self,
+        defs: &mut HashMap<String, (usize, Span)>,
+        name: &str,
+        def_span: Span,
+    ) -> usize {
+        if let Some(&(g, _)) = defs.get(name) {
+            g
+        } else {
+            let g = self.alloc_group();
+            defs.insert(name.to_owned(), (g, def_span));
+            g
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct SymbolSite {
@@ -216,7 +296,7 @@ fn format_site_replacement(site: &SymbolSite, new_name: &str) -> String {
 }
 
 fn escape_json_inner(s: &str) -> String {
-    let q = quote_json_string(s);
+    let q = json_quote(s);
     q[1..q.len().saturating_sub(1)].to_owned()
 }
 
@@ -238,16 +318,13 @@ fn collect_symbol_sites(doc: &DocEntry, session: Option<&EditSession>) -> Vec<Sy
 // ============================================================================
 
 fn collect_yaml_sites(tree: &CstTree) -> Vec<SymbolSite> {
-    let mut sites = Vec::new();
+    let mut tb = SiteTable::new();
     // Tracks active anchor `(group_id, def_span)` per anchor name (reset across `---` / `...`).
     let mut active_anchors: HashMap<String, (usize, Span)> = HashMap::new();
-    let mut next_group = 1usize;
 
     for idx in 0..tree.tokens().len() {
         let tid = TokenId(idx as u32);
-        let Some(tok) = tree.token(tid) else {
-            continue;
-        };
+        let Some(tok) = tree.token(tid) else { continue };
         if tok.span.is_synth() {
             continue;
         }
@@ -257,10 +334,7 @@ fn collect_yaml_sites(tree: &CstTree) -> Vec<SymbolSite> {
             active_anchors.clear();
             continue;
         }
-        if kind != TokenKind::ANCHOR && kind != TokenKind::ALIAS {
-            continue;
-        }
-        if raw.len() < 2 {
+        if !matches!(kind, TokenKind::ANCHOR | TokenKind::ALIAS) || raw.len() < 2 {
             continue;
         }
         let Ok(name) = core::str::from_utf8(&raw[1..]) else {
@@ -268,41 +342,32 @@ fn collect_yaml_sites(tree: &CstTree) -> Vec<SymbolSite> {
         };
         let start = tok.span.offset() as usize;
         let end = start.saturating_add(tok.span.len() as usize);
-        let name_span = (start + 1, end);
+        let hit = (start, end);
+        let edit = (start + 1, end);
 
         if kind == TokenKind::ANCHOR {
-            let gid = next_group;
-            next_group += 1;
-            active_anchors.insert(name.to_owned(), (gid, (start, end)));
-            sites.push(SymbolSite {
-                hit_span: (start, end),
-                edit_span: name_span,
-                def_span: Some((start, end)),
-                name: name.to_owned(),
-                group_id: gid,
-                kind: SiteKind::YamlAnchorOrAlias,
-                renameable: true,
-            });
+            let gid = tb.alloc_group();
+            active_anchors.insert(name.to_owned(), (gid, hit));
+            tb.push(
+                hit,
+                edit,
+                Some(hit),
+                name.to_owned(),
+                gid,
+                SiteKind::YamlAnchorOrAlias,
+                true,
+            );
         } else {
-            let (gid, def_span) = if let Some(&(g, ds)) = active_anchors.get(name) {
-                (g, Some(ds))
-            } else {
-                let g = next_group;
-                next_group += 1;
-                (g, None)
-            };
-            sites.push(SymbolSite {
-                hit_span: (start, end),
-                edit_span: name_span,
-                def_span,
-                name: name.to_owned(),
-                group_id: gid,
-                kind: SiteKind::YamlAnchorOrAlias,
-                renameable: true,
-            });
+            tb.push_ref_from_defs(
+                &active_anchors,
+                name,
+                hit,
+                edit,
+                SiteKind::YamlAnchorOrAlias,
+            );
         }
     }
-    sites
+    tb.sites
 }
 
 // ============================================================================
@@ -764,37 +829,15 @@ fn collect_xml_sites(text: &str, tree: &CstTree) -> Vec<SymbolSite> {
         }
     }
 
-    let mut sites = Vec::new();
+    let mut tb = SiteTable::new();
     for (name, gid, sp) in def_list {
-        sites.push(SymbolSite {
-            hit_span: sp,
-            edit_span: sp,
-            def_span: Some(sp),
-            name,
-            group_id: gid,
-            kind: SiteKind::XmlIdOrRef,
-            renameable: true,
-        });
+        tb.push(sp, sp, Some(sp), name, gid, SiteKind::XmlIdOrRef, true);
     }
+    tb.next_group = next_group;
     for (name, hit_span, edit_span) in refs {
-        let (gid, def_span) = if let Some(&(g, ds)) = defs.get(&name) {
-            (g, Some(ds))
-        } else {
-            let g = next_group;
-            next_group += 1;
-            (g, None)
-        };
-        sites.push(SymbolSite {
-            hit_span,
-            edit_span,
-            def_span,
-            name,
-            group_id: gid,
-            kind: SiteKind::XmlIdOrRef,
-            renameable: true,
-        });
+        tb.push_ref_from_defs(&defs, &name, hit_span, edit_span, SiteKind::XmlIdOrRef);
     }
-    sites
+    tb.sites
 }
 
 // ============================================================================
@@ -805,58 +848,76 @@ fn has_hcl_template(s: &str) -> bool {
     s.contains("${") || s.contains("%{")
 }
 
+/// Advances `*i` past an HCL `#` / `//` line comment or `/* ... */` block comment if present.
+fn skip_hcl_comment(b: &[u8], i: &mut usize) -> bool {
+    if b[*i] == b'#' || (b[*i] == b'/' && b.get(*i + 1) == Some(&b'/')) {
+        while *i < b.len() && b[*i] != b'\n' {
+            *i += 1;
+        }
+        return true;
+    }
+    if b[*i] == b'/' && b.get(*i + 1) == Some(&b'*') {
+        *i += 2;
+        while *i + 1 < b.len() && !(b[*i] == b'*' && b[*i + 1] == b'/') {
+            *i += 1;
+        }
+        *i = (*i + 2).min(b.len());
+        return true;
+    }
+    false
+}
+
+/// Scans an HCL double-quoted string starting at `b[start] == b'"'`, returning the byte offset
+/// immediately after the closing `"` (or `b.len()` if unclosed).
+fn scan_hcl_quoted(b: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = (i + 2).min(b.len());
+        } else if b[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    b.len()
+}
+
 fn collect_hcl_local_sites(tree: &CstTree) -> Vec<SymbolSite> {
     let mut defs: HashMap<String, (usize, Span)> = HashMap::new();
-    let mut sites = Vec::new();
-    let mut next_group = 1usize;
+    let mut tb = SiteTable::new();
 
     for idx in 0..tree.nodes().len() {
         let nid = NodeId(idx as u32);
-        let Some(node) = tree.node(nid) else {
-            continue;
-        };
-        if node.syntax_kind() != SK_BLOCK {
-            continue;
+        if tree.node(nid).is_some_and(|n| n.syntax_kind() == SK_BLOCK)
+            && tree
+                .first_token(nid)
+                .is_some_and(|t| tree.token_bytes(t) == b"locals")
+        {
+            collect_hcl_block_local_attrs(tree, nid, &mut defs, &mut tb);
         }
-        let Some(first_tid) = tree.first_token(nid) else {
-            continue;
-        };
-        if tree.token_bytes(first_tid) != b"locals" {
-            continue;
-        }
-        collect_hcl_block_local_attrs(tree, nid, &mut defs, &mut sites, &mut next_group);
     }
 
     for idx in 0..tree.nodes().len() {
         let nid = NodeId(idx as u32);
-        let Some(node) = tree.node(nid) else {
+        let Some(sk) = tree.node(nid).map(|n| n.syntax_kind()) else {
             continue;
         };
-        let sk = node.syntax_kind();
-        if sk == SK_EXPR {
-            for &ch in tree.children_of(nid) {
-                let Some(tid) = ch.as_token() else { continue };
-                let Some(tok) = tree.token(tid) else { continue };
-                if tok.span.is_synth() {
-                    continue;
-                }
-                if let Ok(expr_s) = core::str::from_utf8(tree.token_bytes(tid)) {
-                    let base = tok.span.offset() as usize;
-                    scan_expr_for_local_refs(expr_s, base, &defs, &mut sites, &mut next_group);
-                }
+        if !matches!(sk, SK_EXPR | SK_HEREDOC) {
+            continue;
+        }
+        for &ch in tree.children_of(nid) {
+            let Some(tid) = ch.as_token() else { continue };
+            let Some(tok) = tree.token(tid) else { continue };
+            if tok.span.is_synth() {
+                continue;
             }
-        } else if sk == SK_HEREDOC {
-            for &ch in tree.children_of(nid) {
-                let Some(tid) = ch.as_token() else { continue };
-                let Some(tok) = tree.token(tid) else { continue };
-                if tok.span.is_synth() {
-                    continue;
-                }
-                if let Ok(raw_s) = core::str::from_utf8(tree.token_bytes(tid))
-                    && has_hcl_template(raw_s)
-                {
-                    let base = tok.span.offset() as usize;
-                    scan_hcl_template_locals(raw_s, base, &defs, &mut sites, &mut next_group);
+            if let Ok(s) = core::str::from_utf8(tree.token_bytes(tid)) {
+                let base = tok.span.offset() as usize;
+                if sk == SK_EXPR {
+                    scan_expr_for_local_refs(s, base, &defs, &mut tb);
+                } else if has_hcl_template(s) {
+                    scan_hcl_template_locals(s, base, &defs, &mut tb);
                 }
             }
         }
@@ -876,54 +937,40 @@ fn collect_hcl_local_sites(tree: &CstTree) -> Vec<SymbolSite> {
             && let Ok(raw_s) = core::str::from_utf8(raw)
             && has_hcl_template(raw_s)
         {
-            let tok_off = tok.span.offset() as usize;
-            scan_hcl_template_locals(raw_s, tok_off, &defs, &mut sites, &mut next_group);
-        } else if tok.token_kind() == TokenKind::IDENT && raw == b"local" {
-            let prev_is_dot = i > 0 && tree.token_bytes(TokenId((i - 1) as u32)) == b".";
-            if !prev_is_dot
-                && i + 2 < tokens.len()
-                && tree.token_bytes(TokenId((i + 1) as u32)) == b"."
-                && tokens[i + 2].token_kind() == TokenKind::IDENT
-                && !tokens[i + 2].span.is_synth()
-            {
-                let name_tid = TokenId((i + 2) as u32);
-                if let Ok(name) = core::str::from_utf8(tree.token_bytes(name_tid)) {
-                    let local_s = tok.span.offset() as usize;
-                    let name_s = tokens[i + 2].span.offset() as usize;
-                    let name_e = name_s.saturating_add(tokens[i + 2].span.len() as usize);
-                    let (gid, def_span) = if let Some(&(g, ds)) = defs.get(name) {
-                        (g, Some(ds))
-                    } else {
-                        let g = next_group;
-                        next_group += 1;
-                        (g, None)
-                    };
-                    sites.push(SymbolSite {
-                        hit_span: (local_s, name_e),
-                        edit_span: (name_s, name_e),
-                        def_span,
-                        name: name.to_owned(),
-                        group_id: gid,
-                        kind: SiteKind::HclLocal,
-                        renameable: true,
-                    });
-                    i += 3;
-                    continue;
-                }
-            }
+            scan_hcl_template_locals(raw_s, tok.span.offset() as usize, &defs, &mut tb);
+        } else if tok.token_kind() == TokenKind::IDENT
+            && raw == b"local"
+            && !(i > 0 && tree.token_bytes(TokenId((i - 1) as u32)) == b".")
+            && i + 2 < tokens.len()
+            && tree.token_bytes(TokenId((i + 1) as u32)) == b"."
+            && tokens[i + 2].token_kind() == TokenKind::IDENT
+            && !tokens[i + 2].span.is_synth()
+            && let Ok(name) = core::str::from_utf8(tree.token_bytes(TokenId((i + 2) as u32)))
+        {
+            let local_s = tok.span.offset() as usize;
+            let name_s = tokens[i + 2].span.offset() as usize;
+            let name_e = name_s.saturating_add(tokens[i + 2].span.len() as usize);
+            tb.push_ref_from_defs(
+                &defs,
+                name,
+                (local_s, name_e),
+                (name_s, name_e),
+                SiteKind::HclLocal,
+            );
+            i += 3;
+            continue;
         }
         i += 1;
     }
 
-    sites
+    tb.sites
 }
 
 fn collect_hcl_block_local_attrs(
     tree: &CstTree,
     block_nid: NodeId,
     defs: &mut HashMap<String, (usize, Span)>,
-    sites: &mut Vec<SymbolSite>,
-    next_group: &mut usize,
+    tb: &mut SiteTable,
 ) {
     let mut stack = vec![block_nid];
     while let Some(cur) = stack.pop() {
@@ -937,24 +984,17 @@ fn collect_hcl_block_local_attrs(
                     && let Ok(name) = core::str::from_utf8(tree.token_bytes(ktid))
                 {
                     let s = ktok.span.offset() as usize;
-                    let e = s.saturating_add(ktok.span.len() as usize);
-                    let gid = if let Some(&(g, _)) = defs.get(name) {
-                        g
-                    } else {
-                        let g = *next_group;
-                        *next_group += 1;
-                        defs.insert(name.to_owned(), (g, (s, e)));
-                        g
-                    };
-                    sites.push(SymbolSite {
-                        hit_span: (s, e),
-                        edit_span: (s, e),
-                        def_span: Some((s, e)),
-                        name: name.to_owned(),
-                        group_id: gid,
-                        kind: SiteKind::HclLocal,
-                        renameable: true,
-                    });
+                    let sp = (s, s.saturating_add(ktok.span.len() as usize));
+                    let gid = tb.get_or_insert_def(defs, name, sp);
+                    tb.push(
+                        sp,
+                        sp,
+                        Some(sp),
+                        name.to_owned(),
+                        gid,
+                        SiteKind::HclLocal,
+                        true,
+                    );
                 }
             } else if node.syntax_kind() != SK_BLOCK {
                 stack.push(cn);
@@ -967,64 +1007,38 @@ fn scan_hcl_template_locals(
     raw: &str,
     base_off: usize,
     defs: &HashMap<String, (usize, Span)>,
-    sites: &mut Vec<SymbolSite>,
-    next_group: &mut usize,
+    tb: &mut SiteTable,
 ) {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     while i + 2 < bytes.len() {
         // Skip escaped `$${` and `%%{`.
-        if (bytes[i] == b'$' && bytes[i + 1] == b'$' && bytes[i + 2] == b'{')
-            || (bytes[i] == b'%' && bytes[i + 1] == b'%' && bytes[i + 2] == b'{')
-        {
+        if matches!(bytes[i], b'$' | b'%') && bytes[i + 1] == bytes[i] && bytes[i + 2] == b'{' {
             i += 3;
             continue;
         }
-        if (bytes[i] == b'$' || bytes[i] == b'%') && bytes[i + 1] == b'{' {
+        if matches!(bytes[i], b'$' | b'%') && bytes[i + 1] == b'{' {
             let expr_start = i + 2;
-            let mut depth = 1usize;
-            let mut j = expr_start;
-            let mut in_str = false;
-            let mut esc = false;
+            let (mut depth, mut j) = (1usize, expr_start);
             while j < bytes.len() && depth > 0 {
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if bytes[j] == b'\\' {
-                        esc = true;
-                    } else if bytes[j] == b'"' {
-                        in_str = false;
-                    }
-                    j += 1;
-                } else if bytes[j] == b'#' || (bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'/'))
-                {
-                    while j < bytes.len() && bytes[j] != b'\n' {
+                if skip_hcl_comment(bytes, &mut j) {
+                    continue;
+                }
+                match bytes[j] {
+                    b'"' => j = scan_hcl_quoted(bytes, j),
+                    b'{' => {
+                        depth += 1;
                         j += 1;
                     }
-                } else if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
-                    j += 2;
-                    while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                    b'}' => {
+                        depth -= 1;
                         j += 1;
                     }
-                    j = (j + 2).min(bytes.len());
-                } else {
-                    match bytes[j] {
-                        b'"' => in_str = true,
-                        b'{' => depth += 1,
-                        b'}' => depth -= 1,
-                        _ => {}
-                    }
-                    j += 1;
+                    _ => j += 1,
                 }
             }
             let expr_end = if depth == 0 { j - 1 } else { j };
-            scan_expr_for_local_refs(
-                &raw[expr_start..expr_end],
-                base_off + expr_start,
-                defs,
-                sites,
-                next_group,
-            );
+            scan_expr_for_local_refs(&raw[expr_start..expr_end], base_off + expr_start, defs, tb);
             i = j;
             continue;
         }
@@ -1036,82 +1050,46 @@ fn scan_expr_for_local_refs(
     expr: &str,
     base_off: usize,
     defs: &HashMap<String, (usize, Span)>,
-    sites: &mut Vec<SymbolSite>,
-    next_group: &mut usize,
+    tb: &mut SiteTable,
 ) {
     let b = expr.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
-        if b[i] == b'#' || (b[i] == b'/' && b.get(i + 1) == Some(&b'/')) {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(b.len());
+        if skip_hcl_comment(b, &mut i) {
             continue;
         }
         if b[i] == b'"' {
             let s_start = i;
-            i += 1;
-            let mut esc = false;
-            while i < b.len() {
-                if esc {
-                    esc = false;
-                } else if b[i] == b'\\' {
-                    esc = true;
-                } else if b[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = scan_hcl_quoted(b, i);
             let lit = &expr[s_start..i];
             if has_hcl_template(lit) {
-                scan_hcl_template_locals(lit, base_off + s_start, defs, sites, next_group);
+                scan_hcl_template_locals(lit, base_off + s_start, defs, tb);
             }
             continue;
         }
-        if b[i..].starts_with(b"local.") {
-            let prev_ok = i == 0
-                || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'-' | b'.'));
-            if prev_ok {
-                let name_start = i + 6;
-                if name_start < b.len()
-                    && (b[name_start].is_ascii_alphabetic() || b[name_start] == b'_')
+        if b[i..].starts_with(b"local.")
+            && (i == 0
+                || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'-' | b'.')))
+        {
+            let name_start = i + 6;
+            if name_start < b.len()
+                && (b[name_start].is_ascii_alphabetic() || b[name_start] == b'_')
+            {
+                let mut name_end = name_start + 1;
+                while name_end < b.len()
+                    && (b[name_end].is_ascii_alphanumeric() || matches!(b[name_end], b'_' | b'-'))
                 {
-                    let mut name_end = name_start + 1;
-                    while name_end < b.len()
-                        && (b[name_end].is_ascii_alphanumeric()
-                            || matches!(b[name_end], b'_' | b'-'))
-                    {
-                        name_end += 1;
-                    }
-                    let name = &expr[name_start..name_end];
-                    let (gid, def_span) = if let Some(&(g, ds)) = defs.get(name) {
-                        (g, Some(ds))
-                    } else {
-                        let g = *next_group;
-                        *next_group += 1;
-                        (g, None)
-                    };
-                    sites.push(SymbolSite {
-                        hit_span: (base_off + i, base_off + name_end),
-                        edit_span: (base_off + name_start, base_off + name_end),
-                        def_span,
-                        name: name.to_owned(),
-                        group_id: gid,
-                        kind: SiteKind::HclLocal,
-                        renameable: true,
-                    });
-                    i = name_end;
-                    continue;
+                    name_end += 1;
                 }
+                tb.push_ref_from_defs(
+                    defs,
+                    &expr[name_start..name_end],
+                    (base_off + i, base_off + name_end),
+                    (base_off + name_start, base_off + name_end),
+                    SiteKind::HclLocal,
+                );
+                i = name_end;
+                continue;
             }
         }
         i += 1;

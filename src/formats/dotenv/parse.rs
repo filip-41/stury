@@ -28,8 +28,8 @@ macro_rules! env_p_helpers {
     ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
 env_p_helpers!(
-    pub(crate) fn is_key_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
-    pub(crate) fn is_key_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    fn is_key_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
+    fn is_key_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
     pub(crate) fn is_valid_key(key: &str) -> bool = { let b = key.as_bytes(); !b.is_empty() && is_key_start(b[0]) && b[1..].iter().all(|&c| is_key_cont(c)) };
     fn push_checked(out: &mut Vec<u8>, chunk: &[u8], budget: &mut usize) -> Result<(), EE> = { if chunk.len() > *budget { return Err(EE::Limit(CstLimitError::NodeLimitExceeded)); } *budget -= chunk.len(); out.extend_from_slice(chunk); Ok(()) };
     pub(crate) fn member_has_export(t: &CstTree, m: NodeId) -> bool = t.children_of(m).first().and_then(|c| c.as_token()).is_some_and(|tk| t.is_tok_kind(tk, TK::DIRECTIVE));

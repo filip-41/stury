@@ -11,12 +11,11 @@ use stury::formats::yaml::cst::{QuotingPolicy, needs_quoting as yaml_needs_quoti
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::FormatId as F;
 use stury::model::pointer::decode_seg;
-use stury::model::write::write_json_escaped_str;
 use stury::ops::edit::ValueSpec;
 use stury::ops::schema::{CodegenOptions, CodegenTarget, SchemaDoc, codegen_emit};
 
 use super::position::PathSeg;
-use crate::cli::io::{lexical_clean, strip_win_verbatim_path};
+use crate::cli::io::{json_quote, lexical_clean, percent_decode_utf8, strip_win_verbatim_path};
 use crate::cli::jail::{JailPolicy, JailedWorkspace};
 use crate::cli::jsonrpc::s_get;
 
@@ -239,12 +238,18 @@ impl SchemaView {
             Some(SV::Utf8(s)) => Some(s.clone()),
             _ => None,
         };
-        if info.title.is_none() {
-            info.title = str_opt("title");
-        }
-        if info.description.is_none() {
-            info.description = str_opt("description");
-        }
+        let fill = |dst: &mut Option<String>, val: Option<String>| {
+            if dst.is_none() {
+                *dst = val;
+            }
+        };
+        let fill_u64 = |dst: &mut Option<u64>, k: &str| {
+            if dst.is_none() {
+                *dst = scalar_u64(s_get(resolved, k));
+            }
+        };
+        fill(&mut info.title, str_opt("title"));
+        fill(&mut info.description, str_opt("description"));
         if info.default.is_none() {
             info.default = s_get(resolved, "default").cloned();
         }
@@ -276,46 +281,35 @@ impl SchemaView {
             }
         }
 
-        if info.minimum.is_none() {
-            info.minimum = scalar_num_str(s_get(resolved, "minimum"));
-        }
-        if info.exclusive_minimum.is_none() {
-            info.exclusive_minimum = scalar_num_str(s_get(resolved, "exclusiveMinimum"));
-        }
-        if info.maximum.is_none() {
-            info.maximum = scalar_num_str(s_get(resolved, "maximum"));
-        }
-        if info.exclusive_maximum.is_none() {
-            info.exclusive_maximum = scalar_num_str(s_get(resolved, "exclusiveMaximum"));
-        }
-        if info.multiple_of.is_none() {
-            info.multiple_of = scalar_num_str(s_get(resolved, "multipleOf"));
-        }
-        if info.min_length.is_none() {
-            info.min_length = scalar_u64(s_get(resolved, "minLength"));
-        }
-        if info.max_length.is_none() {
-            info.max_length = scalar_u64(s_get(resolved, "maxLength"));
-        }
-        if info.pattern.is_none() {
-            info.pattern = str_opt("pattern");
-        }
-        if info.format.is_none() {
-            info.format = str_opt("format");
-        }
-        if info.min_items.is_none() {
-            info.min_items = scalar_u64(s_get(resolved, "minItems"));
-        }
-        if info.max_items.is_none() {
-            info.max_items = scalar_u64(s_get(resolved, "maxItems"));
-        }
+        fill(
+            &mut info.minimum,
+            scalar_num_str(s_get(resolved, "minimum")),
+        );
+        fill(
+            &mut info.exclusive_minimum,
+            scalar_num_str(s_get(resolved, "exclusiveMinimum")),
+        );
+        fill(
+            &mut info.maximum,
+            scalar_num_str(s_get(resolved, "maximum")),
+        );
+        fill(
+            &mut info.exclusive_maximum,
+            scalar_num_str(s_get(resolved, "exclusiveMaximum")),
+        );
+        fill(
+            &mut info.multiple_of,
+            scalar_num_str(s_get(resolved, "multipleOf")),
+        );
+        fill_u64(&mut info.min_length, "minLength");
+        fill_u64(&mut info.max_length, "maxLength");
+        fill(&mut info.pattern, str_opt("pattern"));
+        fill(&mut info.format, str_opt("format"));
+        fill_u64(&mut info.min_items, "minItems");
+        fill_u64(&mut info.max_items, "maxItems");
         info.unique_items |= matches!(s_get(resolved, "uniqueItems"), Some(SV::Bool(true)));
-        if info.min_properties.is_none() {
-            info.min_properties = scalar_u64(s_get(resolved, "minProperties"));
-        }
-        if info.max_properties.is_none() {
-            info.max_properties = scalar_u64(s_get(resolved, "maxProperties"));
-        }
+        fill_u64(&mut info.min_properties, "minProperties");
+        fill_u64(&mut info.max_properties, "maxProperties");
         if let Some(SV::Bool(b)) = s_get(resolved, "additionalProperties") {
             info.additional_properties_allowed = Some(match info.additional_properties_allowed {
                 Some(false) => false,
@@ -492,7 +486,7 @@ pub(super) fn format_scalar_display(v: &SV) -> String {
         | SV::Int128(_)
         | SV::Float64(_)
         | SV::Decimal128 { .. } => scalar_num_str(Some(v)).unwrap_or_else(|| "null".into()),
-        SV::Utf8(s) => quote_json_string(s),
+        SV::Utf8(s) => json_quote(s),
         SV::List(xs) => {
             let inner: Vec<String> = xs.iter().take(8).map(format_scalar_display).collect();
             if xs.len() > 8 {
@@ -505,7 +499,7 @@ pub(super) fn format_scalar_display(v: &SV) -> String {
             let inner: Vec<String> = fs
                 .iter()
                 .take(6)
-                .map(|(k, v)| format!("{}: {}", quote_json_string(k), format_scalar_display(v)))
+                .map(|(k, v)| format!("{}: {}", json_quote(k), format_scalar_display(v)))
                 .collect();
             if fs.len() > 6 {
                 format!("{{{}, ...}}", inner.join(", "))
@@ -527,13 +521,13 @@ pub(super) fn format_value_for_format(v: &SV, fmt: F, in_quotes: bool) -> String
             match fmt {
                 F::Yaml => {
                     if yaml_needs_quoting(s, true, false, QuotingPolicy::Yaml11Safe) {
-                        quote_json_string(s)
+                        json_quote(s)
                     } else {
                         s.clone()
                     }
                 }
                 F::Ini | F::Dotenv | F::Properties | F::Xml | F::Html => s.clone(),
-                _ => quote_json_string(s),
+                _ => json_quote(s),
             }
         }
         SV::Null | SV::Absent => match fmt {
@@ -542,12 +536,6 @@ pub(super) fn format_value_for_format(v: &SV, fmt: F, in_quotes: bool) -> String
         },
         _ => format_scalar_display(v),
     }
-}
-
-pub(super) fn quote_json_string(s: &str) -> String {
-    let mut escaped = Vec::with_capacity(s.len() + 2);
-    write_json_escaped_str(s.as_bytes(), false, &mut escaped);
-    String::from_utf8(escaped).unwrap_or_else(|_| format!("\"{s}\""))
 }
 
 /// Resolves an offline-only local `$schema` reference strictly inside the jailed workspace root(s)
@@ -653,29 +641,7 @@ pub(super) fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
         let path_part = path_part
             .split_once(['?', '#'])
             .map_or(path_part, |(p, _)| p);
-        let bytes = path_part.as_bytes();
-        let mut decoded = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let Ok(hex) = core::str::from_utf8(&bytes[i + 1..i + 3])
-                && let Ok(b) = u8::from_str_radix(hex, 16)
-            {
-                if b == 0 {
-                    return None;
-                }
-                decoded.push(b);
-                i += 3;
-                continue;
-            }
-            if bytes[i] == 0 {
-                return None;
-            }
-            decoded.push(bytes[i]);
-            i += 1;
-        }
-        let s = String::from_utf8(decoded).ok()?;
+        let s = percent_decode_utf8(path_part, false).ok()?;
         let sb = s.as_bytes();
         let normalized = if sb.len() >= 3
             && sb[0] == b'/'

@@ -92,15 +92,9 @@ impl<'a> RleDecoder<'a> {
 /// Decodes a Parquet big-endian two's-complement `Decimal` byte slice (`1..=16` bytes) into `i128`.
 #[inline]
 pub(crate) fn decode_be_decimal_i128(bytes: &[u8]) -> Result<i128, ParquetError> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        return Err(ParquetError::Corrupt(
-            "FIXED_LEN_BYTE_ARRAY decimal width must be 1..=16",
-        ));
-    }
-    let sign_byte = if (bytes[0] & 0x80) != 0 { 0xFF } else { 0x00 };
-    let mut buf = [sign_byte; 16];
-    buf[16 - bytes.len()..].copy_from_slice(bytes);
-    Ok(i128::from_be_bytes(buf))
+    crate::model::wire::decode_be_decimal_i128(bytes).ok_or(ParquetError::Corrupt(
+        "FIXED_LEN_BYTE_ARRAY decimal width must be 1..=16",
+    ))
 }
 
 #[inline(always)]

@@ -145,92 +145,10 @@ impl OutSink<'_> {
     }
 }
 
-#[cfg(feature = "__columnar")]
-fn encode_json_subtree(tape: &TreeTape<'_>, idx: usize, ascii: bool, out: &mut Vec<u8>) {
-    let sv = tape.to_scalar(idx);
-    let mut raw = String::new();
-    format_scalar_json(&sv, &mut raw);
-    write_logfmt_quoted(raw.as_bytes(), ascii, out);
-}
-
-#[cfg(not(feature = "__columnar"))]
 fn encode_json_subtree(tape: &TreeTape<'_>, idx: usize, ascii: bool, out: &mut Vec<u8>) {
     let mut raw = Vec::new();
-    write_tape_compact_json(tape, idx, 0, &mut raw);
+    crate::model::write::write_tape_json_compact_at(tape, idx, &mut raw);
     write_logfmt_quoted(&raw, ascii, out);
-}
-
-#[cfg(not(feature = "__columnar"))]
-fn write_tape_compact_json(tape: &TreeTape<'_>, idx: usize, depth: usize, out: &mut Vec<u8>) {
-    if depth > DEFAULT_MAX_DEPTH {
-        return;
-    }
-    let nodes = tape.nodes();
-    let Some(&n) = nodes.get(idx) else {
-        return;
-    };
-    match n.kind() {
-        Some(NodeKind::Null) => out.extend_from_slice(b"null"),
-        Some(NodeKind::True) => out.extend_from_slice(b"true"),
-        Some(NodeKind::False) => out.extend_from_slice(b"false"),
-        Some(NodeKind::Number) => out.extend_from_slice(tape.raw_bytes(n).unwrap_or(b"0")),
-        Some(NodeKind::Float) => write_f64_display_bytes(f64::from_bits(n.lo()), out),
-        Some(NodeKind::String | NodeKind::Text) => {
-            let mut sc = Vec::new();
-            let raw = decode_tape_str_bytes(tape, n, &mut sc);
-            write_quoted_escaped_str(raw, b'"', false, out);
-        }
-        Some(NodeKind::Bytes) => {
-            let mut sc = Vec::new();
-            let raw = decode_tape_str_bytes(tape, n, &mut sc);
-            out.push(b'"');
-            encode_base64_std_sink(raw, out);
-            out.push(b'"');
-        }
-        Some(NodeKind::Array) => {
-            out.push(b'[');
-            let end = idx.saturating_add(n.n() as usize).min(nodes.len());
-            let mut ci = idx + 1;
-            let mut first = true;
-            while ci < end {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                write_tape_compact_json(tape, ci, depth + 1, out);
-                ci = tape.next_sibling(ci);
-            }
-            out.push(b']');
-        }
-        Some(NodeKind::Object) => {
-            out.push(b'{');
-            let end = idx.saturating_add(n.n() as usize).min(nodes.len());
-            let mut ki = idx + 1;
-            let mut first = true;
-            while ki < end {
-                let vi = tape.next_sibling(ki);
-                if vi >= end {
-                    break;
-                }
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                let mut sc = Vec::new();
-                let kb = decode_tape_str_bytes(tape, nodes[ki], &mut sc);
-                write_quoted_escaped_str(kb, b'"', false, out);
-                out.push(b':');
-                write_tape_compact_json(tape, vi, depth + 1, out);
-                ki = tape.next_sibling(vi);
-            }
-            out.push(b'}');
-        }
-        _ => {
-            if !write_tape_num_bool(n, true, out) && !write_tape_temporal(n, true, out) {
-                out.extend_from_slice(b"null");
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,6 +353,27 @@ fn flush_sorted_pairs(
     Ok(buf.len() as u64)
 }
 
+fn emit_one_record(
+    sort_keys: bool,
+    buf: &mut Vec<u8>,
+    out: &mut dyn ByteWrite,
+    emit: impl FnOnce(&mut OutSink<'_>) -> Result<(), WriteError>,
+) -> Result<u64, WriteError> {
+    if sort_keys {
+        let mut pairs = Vec::new();
+        let mut sink = OutSink::Sorted(&mut pairs);
+        emit(&mut sink)?;
+        flush_sorted_pairs(pairs, out, buf)
+    } else {
+        buf.clear();
+        let mut sink = OutSink::Direct { buf, count: 0 };
+        emit(&mut sink)?;
+        buf.push(b'\n');
+        out.write_all(buf)?;
+        Ok(buf.len() as u64)
+    }
+}
+
 /// Streaming `logfmt` document writer implementing [`FormatWriter`].
 #[derive(Debug, Clone)]
 pub struct LogfmtWriter {
@@ -468,44 +407,15 @@ impl LogfmtWriter {
         obj_idx: usize,
         out: &mut dyn ByteWrite,
     ) -> Result<u64, WriteError> {
-        if self.opts.sort_keys {
-            let mut pairs = Vec::new();
-            let mut sink = OutSink::Sorted(&mut pairs);
-            emit_object_pairs(
-                tape,
-                obj_idx,
-                "",
-                0,
-                self.opts.ascii,
-                self.opts.binary_format,
-                &mut self.key_scratch,
-                &mut self.val_scratch,
-                &mut self.val_buf,
-                &mut sink,
-            )?;
-            flush_sorted_pairs(pairs, out, &mut self.buf)
-        } else {
-            self.buf.clear();
-            let mut sink = OutSink::Direct {
-                buf: &mut self.buf,
-                count: 0,
-            };
-            emit_object_pairs(
-                tape,
-                obj_idx,
-                "",
-                0,
-                self.opts.ascii,
-                self.opts.binary_format,
-                &mut self.key_scratch,
-                &mut self.val_scratch,
-                &mut self.val_buf,
-                &mut sink,
-            )?;
-            self.buf.push(b'\n');
-            out.write_all(&self.buf)?;
-            Ok(self.buf.len() as u64)
-        }
+        let (ascii, binary_format) = (self.opts.ascii, self.opts.binary_format);
+        let (ks, vs, vb) = (
+            &mut self.key_scratch,
+            &mut self.val_scratch,
+            &mut self.val_buf,
+        );
+        emit_one_record(self.opts.sort_keys, &mut self.buf, out, |sink| {
+            emit_object_pairs(tape, obj_idx, "", 0, ascii, binary_format, ks, vs, vb, sink)
+        })
     }
 
     #[cfg(feature = "__columnar")]
@@ -514,38 +424,11 @@ impl LogfmtWriter {
         val: &ScalarValue,
         out: &mut dyn ByteWrite,
     ) -> Result<u64, WriteError> {
-        if self.opts.sort_keys {
-            let mut pairs = Vec::new();
-            let mut sink = OutSink::Sorted(&mut pairs);
-            emit_scalar_pairs(
-                val,
-                "",
-                0,
-                self.opts.ascii,
-                self.opts.binary_format,
-                &mut self.val_buf,
-                &mut sink,
-            )?;
-            flush_sorted_pairs(pairs, out, &mut self.buf)
-        } else {
-            self.buf.clear();
-            let mut sink = OutSink::Direct {
-                buf: &mut self.buf,
-                count: 0,
-            };
-            emit_scalar_pairs(
-                val,
-                "",
-                0,
-                self.opts.ascii,
-                self.opts.binary_format,
-                &mut self.val_buf,
-                &mut sink,
-            )?;
-            self.buf.push(b'\n');
-            out.write_all(&self.buf)?;
-            Ok(self.buf.len() as u64)
-        }
+        let (ascii, binary_format) = (self.opts.ascii, self.opts.binary_format);
+        let vb = &mut self.val_buf;
+        emit_one_record(self.opts.sort_keys, &mut self.buf, out, |sink| {
+            emit_scalar_pairs(val, "", 0, ascii, binary_format, vb, sink)
+        })
     }
 }
 

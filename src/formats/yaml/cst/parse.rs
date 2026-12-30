@@ -552,23 +552,6 @@ pub fn validate_yaml(src: &[u8]) -> Result<(), EE> {
     )
 }
 
-#[cfg(test)]
-pub(crate) fn validate_yaml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
-    validate_yaml_with_opts(
-        src,
-        super::project::YamlReadOptions::with_depth(src.len(), max_depth),
-    )
-}
-
-pub fn validate_yaml_with_limits(
-    src: &[u8],
-    limits: super::project::YamlProjectionLimits,
-) -> Result<(), EE> {
-    let mut opts = super::project::YamlReadOptions::for_source_len(src.len());
-    opts.limits = limits;
-    validate_yaml_with_opts(src, opts)
-}
-
 pub fn validate_yaml_with_opts(
     src: &[u8],
     opts: super::project::YamlReadOptions,

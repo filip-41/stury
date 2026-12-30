@@ -530,98 +530,28 @@ fn push_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::cst::source::{SourceBuf, SourceEncoding, SpanRef};
-    use crate::model::cst::tree::CstBuilder;
+    use crate::model::cst::source::{SourceBuf, SourceEncoding};
+    use crate::model::cst::tree::TestCst;
     use crate::model::cst::{FormatId, node_flags};
 
     fn build_two_member_json() -> (CstTree, NodeId, TokenId) {
-        let raw = b"{\"a\": 1, \"b\": 2}".to_vec();
-        let src = SourceBuf::from_utf8(raw).unwrap();
-        let mut b = CstBuilder::new(FormatId::Json, src);
-        let obj = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            0,
-            SpanRef::source(1, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(4, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 5, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(6, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(7, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 8, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            0,
-            SpanRef::source(9, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(12, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 13, 1).unwrap()],
-        )
-        .unwrap();
-        let val_b = b
-            .push_token(
-                TokenKind::NUMBER,
-                0,
-                SpanRef::source(14, 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(15, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        (b.finish().unwrap(), obj, val_b)
+        let mut c = TestCst::new(FormatId::Json);
+        let obj = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok(TokenKind::PUNCT, b"{");
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok(TokenKind::STRING, b"\"a\"");
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TriviaKind::Space, b" ")]);
+        c.tok(TokenKind::NUMBER, b"1");
+        c.tok_t(TokenKind::PUNCT, &[], b",", &[(TriviaKind::Space, b" ")]);
+        c.end();
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok(TokenKind::STRING, b"\"b\"");
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TriviaKind::Space, b" ")]);
+        let val_b = c.tok(TokenKind::NUMBER, b"2");
+        c.end();
+        c.tok(TokenKind::PUNCT, b"}");
+        c.end();
+        (c.finish().0, obj, val_b)
     }
 
     #[test]
@@ -667,46 +597,17 @@ mod tests {
     #[test]
     fn deep_nesting_2000_levels_iterative_no_stack_overflow() {
         const DEPTH: usize = if cfg!(miri) { 64 } else { 2000 };
-        let mut raw = vec![b'['; DEPTH];
-        raw.push(b'1');
-        raw.resize(DEPTH * 2 + 1, b']');
-
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Json, src);
-        for i in 0..DEPTH {
-            b.start_node(SyntaxKind::ARRAY, node_flags::FLOW, 0)
-                .unwrap();
-            b.push_token(
-                TokenKind::PUNCT,
-                0,
-                SpanRef::source(i, 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
+        let mut c = TestCst::new(FormatId::Json);
+        for _ in 0..DEPTH {
+            c.start(SyntaxKind::ARRAY, node_flags::FLOW, 0);
+            c.tok(TokenKind::PUNCT, b"[");
         }
-        let leaf = b
-            .push_token(
-                TokenKind::NUMBER,
-                0,
-                SpanRef::source(DEPTH, 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-        for i in (0..DEPTH).rev() {
-            b.push_token(
-                TokenKind::PUNCT,
-                0,
-                SpanRef::source(DEPTH + 1 + (DEPTH - 1 - i), 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-            b.finish_node().unwrap();
+        let leaf = c.tok(TokenKind::NUMBER, b"1");
+        for _ in 0..DEPTH {
+            c.tok(TokenKind::PUNCT, b"]");
+            c.end();
         }
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        let (mut tree, raw) = c.finish();
 
         let leaf_owner = tree.find_token_parent(leaf).unwrap();
         let mut ed = BatchEditor::new(&mut tree);

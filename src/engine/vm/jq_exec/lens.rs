@@ -13,9 +13,9 @@ use super::super::jq::{
     type_name_of,
 };
 use super::super::jq_math::handle_as_f64;
-use super::super::store::{LINE_TAPE_ID, VmStore};
+use super::super::store::VmStore;
 use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
-use super::cold::{classify_limit_error, eval_err, make_limits};
+use super::cold::{eval_err, make_limits};
 use super::session::{ForkKind, LensFrame, LensIterSrc, PathMark};
 use super::{JqEvalError, JqEvalErrorKind, JqVm, LENS_DELETED, LENS_NOOP, LENS_WRITTEN};
 
@@ -98,11 +98,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
             VT::ArenaObj => container.arena_slot().unwrap(),
             VT::TreeNode => {
                 let (tid, nidx) = container.as_tree_node().unwrap();
-                let real_tid = if tid == LINE_TAPE_ID {
-                    self.store.materialize_line_tape().unwrap_or(tid)
-                } else {
-                    tid
-                };
+                let real_tid = self.resolve_tid(tid);
                 promote_tree_object_shallow(self.store, real_tid, nidx).unwrap()
             }
             _ => promote_variant_object(container, self.store).unwrap(),
@@ -191,11 +187,9 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 Err(m) => return Ok(Some(self.throw_msg(m)?)),
             },
             ty => {
-                if self.is_error_suppressed() {
-                    return Ok(Some(self.throw_suppressed()?));
-                }
-                let msg = alloc::format!("Cannot index {ty} with number ({raw_idx})");
-                return Ok(Some(self.throw_msg(msg)?));
+                let npc = self
+                    .throw_fmt(|_| alloc::format!("Cannot index {ty} with number ({raw_idx})"))?;
+                return Ok(Some(npc));
             }
         };
         let (resolved_u, child) = if is_null {
@@ -325,11 +319,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 Ok(None)
             }
             _ => {
-                if self.is_error_suppressed() {
-                    return Ok(Some(self.throw_suppressed()?));
-                }
-                let msg = alloc::format!("Cannot iterate over {ty} ({})", self.short(target));
-                Ok(Some(self.throw_msg(msg)?))
+                let npc = self.throw_fmt(|vm| {
+                    alloc::format!("Cannot iterate over {ty} ({})", vm.short(target))
+                })?;
+                Ok(Some(npc))
             }
         }
     }
@@ -593,12 +586,9 @@ impl JqVm<'_, '_, '_, '_, '_> {
         let (ph, _) = self.pop_val_prov();
         let (tgt, tgt_prov) = self.pop_val_prov();
         if self.path_active() && !self.check_path_target(tgt, tgt_prov) {
-            let npc = if self.is_error_suppressed() {
-                self.throw_suppressed()?
-            } else {
-                let msg = alloc::format!("Invalid path expression with result {}", self.short(tgt));
-                self.throw_msg(msg)?
-            };
+            let npc = self.throw_fmt(|vm| {
+                alloc::format!("Invalid path expression with result {}", vm.short(tgt))
+            })?;
             return Ok(Some((npc, false)));
         }
         let pp = match promote_container(ph, self.store) {
@@ -665,35 +655,22 @@ impl JqVm<'_, '_, '_, '_, '_> {
         let (end, start) = self.pop2();
         let (tgt, tgt_prov) = self.pop_val_prov();
         if self.path_active() && !self.check_path_target(tgt, tgt_prov) {
-            let npc = if self.is_error_suppressed() {
-                self.throw_suppressed()?
-            } else {
-                let msg = alloc::format!(
+            let npc = self.throw_fmt(|vm| {
+                alloc::format!(
                     "Invalid path expression near attempt to access element {{\"start\":{},\"end\":{}}} of {}",
-                    self.short(start),
-                    self.short(end),
-                    self.short(tgt)
-                );
-                self.throw_msg(msg)?
-            };
+                    vm.short(start),
+                    vm.short(end),
+                    vm.short(tgt)
+                )
+            })?;
             return Ok(Some((npc, false)));
         }
         let v = match eval_jq_slice(tgt, start, end, self.store) {
             Ok(v) => v,
-            Err(m) => {
-                if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
-                    return Err(err);
-                }
-                if opt {
-                    if missing == VH::ABSENT {
-                        VH::ABSENT
-                    } else {
-                        return Ok(Some((pc, true)));
-                    }
-                } else {
-                    return Ok(Some((self.throw_msg(m)?, false)));
-                }
-            }
+            Err(m) => match self.handle_opt_err(m, pc, opt, missing)? {
+                Ok(v) => v,
+                Err(ctrl) => return Ok(Some(ctrl)),
+            },
         };
         let child_prov = self.next_prov();
         if self.path_active() {

@@ -19,8 +19,8 @@ use crate::lang::sql::{ColumnDef, TableSchema};
 use crate::model::columnar::{
     BudgetAccount, ColumnData, ColumnPredicate, ColumnStats, ColumnVector, DynamicFilter,
     DynamicFilterSlot, LogicalType, OwnedBatch, ScalarValue, ScanPredicate, SelectivityGate,
-    TableStats, ValidityBitmap, VectorBatch, apply_dynamic_filters_to_batch, coerce_scalar_to_type,
-    eval_column_predicate, widen_logical_type,
+    TableStats, ValidityBitmap, VectorBatch, apply_dynamic_filters_to_batch, apply_scan_predicates,
+    coerce_scalar_to_type, eval_column_predicate, widen_logical_type,
 };
 #[cfg(feature = "fmt-json")]
 use crate::model::columnar::{CmpOp, PredicateOp, col_spec_for_logical_type};
@@ -256,62 +256,47 @@ struct DynFilterWorkerState {
     dyn_pred: Option<Arc<ColumnPredicate>>,
     dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
     dyn_gates: Vec<SelectivityGate>,
+    always_false: bool,
 }
 
-fn filter_batch_predicates(
-    b: &mut VectorBatch<'_>,
-    predicates: &[ScanPredicate],
-    sel: &mut Vec<u32>,
-) {
-    for pred in predicates {
-        if let Some(col) = b.columns.get(pred.col) {
-            eval_column_predicate(col, &pred.op, b.sel.as_deref(), b.raw_len, sel);
-            b.apply_selection(sel.clone());
-            if b.is_empty() {
-                break;
-            }
+impl DynFilterWorkerState {
+    #[inline(always)]
+    fn apply_slot(&mut self, batch: &mut VectorBatch<'_>, slot: &DynamicFilterSlot) -> bool {
+        if slot.refresh_all(
+            &mut self.dyn_gen,
+            &mut self.dyn_pred,
+            &mut self.dyn_filters,
+            &mut self.always_false,
+        ) {
+            self.dyn_gates.clear();
         }
-    }
-}
-
-fn apply_slot(
-    batch: &mut VectorBatch<'_>,
-    slot: &DynamicFilterSlot,
-    st: &mut DynFilterWorkerState,
-) -> bool {
-    if slot.is_always_false() {
-        batch.sel = Some(Vec::new());
-        return false;
-    }
-    let g = slot.generation();
-    if g != 0 {
-        if g != st.dyn_gen {
-            (st.dyn_filters, st.dyn_pred, st.dyn_gen) =
-                (slot.filters_snapshot(), slot.snapshot(), g);
-            st.dyn_gates.clear();
-        }
-        if let Some(filters) = &st.dyn_filters {
-            apply_dynamic_filters_to_batch(filters, batch, &mut st.sel, &mut st.dyn_gates);
-        } else if let Some(pred) = &st.dyn_pred {
-            filter_batch_predicates(batch, pred.predicates(), &mut st.sel);
-        }
-    }
-    !batch.is_empty()
-}
-
-fn apply_preds_and_slot(
-    batch: &mut VectorBatch<'_>,
-    predicates: &[ScanPredicate],
-    dynamic_filter: Option<&DynamicFilterSlot>,
-    st: &mut DynFilterWorkerState,
-) -> bool {
-    if !predicates.is_empty() {
-        filter_batch_predicates(batch, predicates, &mut st.sel);
-        if batch.is_empty() {
+        if self.always_false {
+            batch.sel = Some(Vec::new());
             return false;
         }
+        if let Some(filters) = &self.dyn_filters {
+            apply_dynamic_filters_to_batch(filters, batch, &mut self.sel, &mut self.dyn_gates);
+        } else if let Some(pred) = &self.dyn_pred {
+            apply_scan_predicates(pred.predicates(), batch, &mut self.sel);
+        }
+        !batch.is_empty()
     }
-    dynamic_filter.is_none_or(|slot| apply_slot(batch, slot, st))
+
+    #[inline(always)]
+    fn apply_preds_and_slot(
+        &mut self,
+        batch: &mut VectorBatch<'_>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<&DynamicFilterSlot>,
+    ) -> bool {
+        if !predicates.is_empty() {
+            apply_scan_predicates(predicates, batch, &mut self.sel);
+            if batch.is_empty() {
+                return false;
+            }
+        }
+        dynamic_filter.is_none_or(|slot| self.apply_slot(batch, slot))
+    }
 }
 
 struct FilteredDynSource {
@@ -339,7 +324,7 @@ impl DynMorselCursor<'static> for FilteredDynCursor<'_> {
         }
         while self.inner.next_batch(out, cancel)? {
             if !self.predicates.is_empty() {
-                filter_batch_predicates(out, self.predicates, &mut self.pred_sel);
+                apply_scan_predicates(self.predicates, out, &mut self.pred_sel);
                 if out.is_empty() {
                     continue;
                 }
@@ -348,9 +333,12 @@ impl DynMorselCursor<'static> for FilteredDynCursor<'_> {
                 .slots
                 .iter()
                 .zip(&mut self.states)
-                .all(|(slot, st)| apply_slot(out, slot, st))
+                .all(|(slot, st)| st.apply_slot(out, slot))
             {
                 return Ok(true);
+            }
+            if self.states.iter().any(|st| st.always_false) {
+                return Ok(false);
             }
         }
         Ok(false)
@@ -382,21 +370,29 @@ impl DynMorselSource<'static> for FilteredDynSource {
     }
 }
 
+fn wrap_filtered_dyn(
+    inner: Box<dyn DynMorselSource<'static>>,
+    predicates: Vec<ScanPredicate>,
+    slots: Vec<Arc<DynamicFilterSlot>>,
+) -> Box<dyn DynMorselSource<'static>> {
+    if predicates.is_empty() && slots.is_empty() {
+        inner
+    } else {
+        Box::new(FilteredDynSource {
+            inner,
+            predicates,
+            slots,
+        })
+    }
+}
+
 /// Wraps an already-opened [`DynMorselSource`] with additional [`DynamicFilterSlot`]s (used when
 /// multiple joins push dynamic filters onto the same `Scan`).
 pub(super) fn wrap_extra_dynamic_filters(
     inner: Box<dyn DynMorselSource<'static>>,
     extra_slots: Vec<Arc<DynamicFilterSlot>>,
 ) -> Box<dyn DynMorselSource<'static>> {
-    if extra_slots.is_empty() {
-        inner
-    } else {
-        Box::new(FilteredDynSource {
-            inner,
-            predicates: Vec::new(),
-            slots: extra_slots,
-        })
-    }
+    wrap_filtered_dyn(inner, Vec::new(), extra_slots)
 }
 
 fn wrap_filtered<S: MorselSource<'static> + 'static>(
@@ -404,15 +400,11 @@ fn wrap_filtered<S: MorselSource<'static> + 'static>(
     predicates: &[ScanPredicate],
     dynamic_filter: Option<Arc<DynamicFilterSlot>>,
 ) -> Box<dyn DynMorselSource<'static>> {
-    if predicates.is_empty() && dynamic_filter.is_none() {
-        Box::new(inner)
-    } else {
-        Box::new(FilteredDynSource {
-            inner: Box::new(inner),
-            predicates: predicates.to_vec(),
-            slots: dynamic_filter.into_iter().collect(),
-        })
-    }
+    wrap_filtered_dyn(
+        Box::new(inner),
+        predicates.to_vec(),
+        dynamic_filter.into_iter().collect(),
+    )
 }
 
 pub(super) struct OwnedBatchMorselSource {
@@ -443,7 +435,7 @@ impl OwnedBatchMorselSource {
 }
 
 #[inline]
-fn check_cancel(cancel: &dyn CancelToken) -> Result<(), EngineError> {
+pub(super) fn check_cancel(cancel: &dyn CancelToken) -> Result<(), EngineError> {
     if cancel.is_cancelled() {
         Err(EngineError::Cancelled)
     } else {
@@ -794,6 +786,74 @@ impl BatchTableSource {
         })
     }
 
+    /// Infers a unified `(column_names, column_types)` schema across an iterator of object field
+    /// lists using `widen_fn` and materializes dense batches (optionally chunked to `chunk_size`),
+    /// invoking `on_batch` after each batch for cancellation/budget checks.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn from_object_entries_chunked<I, F, K>(
+        objects: I,
+        widen_fn: fn(&LogicalType, &LogicalType) -> LogicalType,
+        chunk_size: Option<usize>,
+        mut on_batch: impl FnMut(&OwnedBatch) -> Result<(), EngineError>,
+    ) -> Result<(Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>), EngineError>
+    where
+        I: IntoIterator<Item = F>,
+        F: IntoIterator<Item = (K, ScalarValue)>,
+        K: Into<String>,
+    {
+        let mut col_names: Vec<String> = Vec::new();
+        let mut col_types: Vec<LogicalType> = Vec::new();
+        let mut col_index: alloc::collections::BTreeMap<String, usize> =
+            alloc::collections::BTreeMap::new();
+        let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
+        for fields in objects {
+            let mut row = vec![ScalarValue::Null; col_names.len()];
+            for (k, val) in fields {
+                let (key, vty) = (k.into(), val.logical_type());
+                let cpos = if let Some(&p) = col_index.get(&key) {
+                    col_types[p] = widen_fn(&col_types[p], &vty);
+                    p
+                } else {
+                    let p = col_names.len();
+                    col_index.insert(key.clone(), p);
+                    col_names.push(key);
+                    col_types.push(vty);
+                    row.push(ScalarValue::Null);
+                    p
+                };
+                row[cpos] = val;
+            }
+            rows.push(row);
+        }
+        if rows.is_empty() {
+            return Ok((col_names, col_types, Vec::new()));
+        }
+        let step = chunk_size.unwrap_or(rows.len()).max(1);
+        let mut batches = Vec::with_capacity(rows.len().div_ceil(step));
+        for (seq, chunk) in rows.chunks(step).enumerate() {
+            let cols = col_types
+                .iter()
+                .enumerate()
+                .map(|(c, ty)| {
+                    let vals: Vec<ScalarValue> = chunk
+                        .iter()
+                        .map(|r| {
+                            coerce_scalar_to_type(
+                                ty,
+                                r.get(c).cloned().unwrap_or(ScalarValue::Null),
+                            )
+                        })
+                        .collect();
+                    scalars_to_column(ty.clone(), &vals)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let batch = OwnedBatch::dense(cols, chunk.len(), seq as u64);
+            on_batch(&batch)?;
+            batches.push(batch);
+        }
+        Ok((col_names, col_types, batches))
+    }
+
     /// Builds a [`BatchTableSource`] by inferring a unified column schema across an iterator of
     /// object field lists (`(key, value)` pairs per row).
     pub(super) fn from_object_entries<I, F, K>(objects: I) -> Result<Self, EngineError>
@@ -802,37 +862,12 @@ impl BatchTableSource {
         F: IntoIterator<Item = (K, ScalarValue)>,
         K: Into<String>,
     {
-        let (mut col_names, mut col_types): (Vec<String>, Vec<LogicalType>) =
-            (Vec::new(), Vec::new());
-        let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
-        for fields in objects {
-            let mut row = vec![ScalarValue::Null; col_names.len()];
-            for (k, val) in fields {
-                let (key, vty) = (k.into(), val.logical_type());
-                let cpos = if let Some(p) = col_names.iter().position(|n| n == &key) {
-                    col_types[p] = widen_logical_type(&col_types[p], &vty);
-                    p
-                } else {
-                    col_names.push(key);
-                    col_types.push(vty);
-                    rows.iter_mut().for_each(|r| r.push(ScalarValue::Null));
-                    row.push(ScalarValue::Null);
-                    col_names.len() - 1
-                };
-                row[cpos] = val;
-            }
-            rows.push(row);
-        }
-        for row in &mut rows {
-            for (slot, ty) in row.iter_mut().zip(&col_types) {
-                let v = core::mem::replace(slot, ScalarValue::Null);
-                *slot = coerce_scalar_to_type(ty, v);
-            }
-        }
-        Self::from_rows(
+        let (col_names, col_types, batches) =
+            Self::from_object_entries_chunked(objects, widen_logical_type, None, |_| Ok(()))?;
+        Ok(Self::new(
             TableSchema::from_pairs(col_names.into_iter().zip(col_types)),
-            &rows,
-        )
+            batches,
+        ))
     }
 
     /// Tabularizes a [`ScalarValue`] (array of structs, single struct, or scalar) into a
@@ -1335,14 +1370,16 @@ impl DynMorselCursor<'static> for UnionMorselCursor<'_> {
             nb.outlier_rows = raw.outlier_rows;
             nb.batch_seq = ((entry.file_idx as u64) << 32) | (raw.batch_seq & 0xFFFF_FFFF);
             nb.batch_sub_seq = raw.batch_sub_seq;
-            if apply_preds_and_slot(
+            if self.df_state.apply_preds_and_slot(
                 &mut nb,
                 &entry.residual_preds,
                 self.parent.dynamic_filter.as_deref(),
-                &mut self.df_state,
             ) {
                 *out = nb;
                 return Ok(true);
+            }
+            if self.df_state.always_false {
+                return Ok(false);
             }
         }
     }
@@ -2727,22 +2764,16 @@ impl TableSource for LogfmtTableSource {
         )
         .with_budget(budget);
         let raw_active = reader_inner.pushes_raw_predicates();
-        let src: Box<dyn DynMorselSource<'static>> = Box::new(LogfmtDynSource(reader_inner));
-        let slots: Vec<_> = dynamic_filter.into_iter().collect();
         let outer_preds = if raw_active {
             residual_preds
         } else {
             predicates.to_vec()
         };
-        if outer_preds.is_empty() && slots.is_empty() {
-            Ok(src)
-        } else {
-            Ok(Box::new(FilteredDynSource {
-                inner: src,
-                predicates: outer_preds,
-                slots,
-            }))
-        }
+        Ok(wrap_filtered_dyn(
+            Box::new(LogfmtDynSource(reader_inner)),
+            outer_preds,
+            dynamic_filter.into_iter().collect(),
+        ))
     }
 }
 

@@ -1657,154 +1657,45 @@ pub fn read_parquet_source_batches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::parquet::thrift::{PhysicalType, TestColChunk, build_test_parquet};
     use crate::host::{NeverCancel, OwnedReadAt};
     use crate::model::columnar::{ColumnData, ScalarValue};
 
-    fn varint(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push((v as u8 & 0x7F) | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
-    fn zigzag(out: &mut Vec<u8>, v: i64) {
-        varint(out, ((v << 1) ^ (v >> 63)) as u64);
-    }
-    fn fhdr(out: &mut Vec<u8>, last: &mut i16, id: i16, ty: u8) {
-        let d = id - *last;
-        if (1..=15).contains(&d) {
-            out.push(((d as u8) << 4) | ty);
-        } else {
-            out.push(ty);
-            zigzag(out, i64::from(id));
-        }
-        *last = id;
-    }
-    fn encode_v1_page(vals: &[i64]) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(vals.len() * 8);
-        for &v in vals {
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        let mut hdr = Vec::new();
-        let mut l = 0;
-        fhdr(&mut hdr, &mut l, 1, 5);
-        zigzag(&mut hdr, 0); // DATA_PAGE
-        fhdr(&mut hdr, &mut l, 2, 5);
-        zigzag(&mut hdr, payload.len() as i64);
-        fhdr(&mut hdr, &mut l, 3, 5);
-        zigzag(&mut hdr, payload.len() as i64);
-        fhdr(&mut hdr, &mut l, 5, 12);
-        {
-            let mut dl = 0;
-            fhdr(&mut hdr, &mut dl, 1, 5);
-            zigzag(&mut hdr, vals.len() as i64);
-            fhdr(&mut hdr, &mut dl, 2, 5);
-            zigzag(&mut hdr, 0); // PLAIN
-            fhdr(&mut hdr, &mut dl, 3, 5);
-            zigzag(&mut hdr, 3); // RLE
-            fhdr(&mut hdr, &mut dl, 4, 5);
-            zigzag(&mut hdr, 3); // RLE
-            hdr.push(0);
-        }
-        hdr.push(0);
-        hdr.extend_from_slice(&payload);
-        hdr
-    }
     fn build_two_i64_col_parquet(c0: &[i64], c1: &[i64]) -> Vec<u8> {
         assert_eq!(c0.len(), c1.len());
-        let nrows = c0.len() as i64;
-        let p0 = encode_v1_page(c0);
-        let p1 = encode_v1_page(c1);
-        let mut file = Vec::from(&b"PAR1"[..]);
-        let off0 = file.len() as i64;
-        file.extend_from_slice(&p0);
-        let off1 = file.len() as i64;
-        file.extend_from_slice(&p1);
-
-        let mut footer = Vec::new();
-        let mut l = 0;
-        fhdr(&mut footer, &mut l, 1, 5);
-        zigzag(&mut footer, 1); // version
-        // schema: list<SchemaElement> of 3 (root, c0, c1)
-        fhdr(&mut footer, &mut l, 2, 9);
-        footer.push((3u8 << 4) | 12);
-        // root
-        {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 4, 8);
-            varint(&mut footer, 4);
-            footer.extend_from_slice(b"root");
-            fhdr(&mut footer, &mut sl, 5, 5);
-            zigzag(&mut footer, 2);
-            footer.push(0);
-        }
-        // leaf cols
-        for name in [b"c0", b"c1"] {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 1, 5);
-            zigzag(&mut footer, 2); // INT64
-            fhdr(&mut footer, &mut sl, 3, 5);
-            zigzag(&mut footer, 0); // REQUIRED
-            fhdr(&mut footer, &mut sl, 4, 8);
-            varint(&mut footer, name.len() as u64);
-            footer.extend_from_slice(name);
-            footer.push(0);
-        }
-        fhdr(&mut footer, &mut l, 3, 6);
-        zigzag(&mut footer, nrows);
-        // row_groups: list<RowGroup> of 1
-        fhdr(&mut footer, &mut l, 4, 9);
-        footer.push((1u8 << 4) | 12);
-        {
-            let mut rl = 0;
-            fhdr(&mut footer, &mut rl, 1, 9);
-            footer.push((2u8 << 4) | 12);
-            for (name, off, page_len) in [
-                (&b"c0"[..], off0, p0.len() as i64),
-                (&b"c1"[..], off1, p1.len() as i64),
-            ] {
-                let mut cl = 0;
-                fhdr(&mut footer, &mut cl, 2, 6);
-                zigzag(&mut footer, off);
-                fhdr(&mut footer, &mut cl, 3, 12);
-                {
-                    let mut ml = 0;
-                    fhdr(&mut footer, &mut ml, 1, 5);
-                    zigzag(&mut footer, 2); // INT64
-                    fhdr(&mut footer, &mut ml, 2, 9);
-                    footer.push((1u8 << 4) | 5);
-                    zigzag(&mut footer, 0); // PLAIN
-                    fhdr(&mut footer, &mut ml, 3, 9);
-                    footer.push((1u8 << 4) | 8);
-                    varint(&mut footer, name.len() as u64);
-                    footer.extend_from_slice(name);
-                    fhdr(&mut footer, &mut ml, 4, 5);
-                    zigzag(&mut footer, 0); // UNCOMPRESSED
-                    fhdr(&mut footer, &mut ml, 5, 6);
-                    zigzag(&mut footer, nrows);
-                    fhdr(&mut footer, &mut ml, 6, 6);
-                    zigzag(&mut footer, page_len);
-                    fhdr(&mut footer, &mut ml, 7, 6);
-                    zigzag(&mut footer, page_len);
-                    fhdr(&mut footer, &mut ml, 9, 6);
-                    zigzag(&mut footer, off);
-                    footer.push(0);
+        let p0: Vec<u8> = c0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let p1: Vec<u8> = c1.iter().flat_map(|v| v.to_le_bytes()).collect();
+        build_test_parquet(
+            c0.len() as i64,
+            3,
+            |w| {
+                w.elem(|s| {
+                    s.fbin(4, b"root");
+                    s.f32(5, 2);
+                });
+                for name in [b"c0", b"c1"] {
+                    w.elem(|s| {
+                        s.f32(1, PhysicalType::Int64 as i32);
+                        s.f32(3, 0);
+                        s.fbin(4, name);
+                    });
                 }
-                footer.push(0);
-            }
-            fhdr(&mut footer, &mut rl, 2, 6);
-            zigzag(&mut footer, (p0.len() + p1.len()) as i64);
-            fhdr(&mut footer, &mut rl, 3, 6);
-            zigzag(&mut footer, nrows);
-            footer.push(0);
-        }
-        footer.push(0);
-
-        let flen = footer.len() as u32;
-        file.extend_from_slice(&footer);
-        file.extend_from_slice(&flen.to_le_bytes());
-        file.extend_from_slice(b"PAR1");
-        file
+            },
+            &[
+                TestColChunk {
+                    physical: PhysicalType::Int64,
+                    path: &["c0"],
+                    num_values: c0.len() as i64,
+                    payload: &p0,
+                },
+                TestColChunk {
+                    physical: PhysicalType::Int64,
+                    path: &["c1"],
+                    num_values: c1.len() as i64,
+                    payload: &p1,
+                },
+            ],
+        )
     }
 
     #[test]
@@ -1887,118 +1778,29 @@ mod tests {
         let mut payload = Vec::with_capacity(32);
         payload.extend_from_slice(&u0);
         payload.extend_from_slice(&u1);
-        let mut page = Vec::new();
-        let mut l = 0;
-        fhdr(&mut page, &mut l, 1, 5);
-        zigzag(&mut page, 0); // DATA_PAGE
-        fhdr(&mut page, &mut l, 2, 5);
-        zigzag(&mut page, payload.len() as i64);
-        fhdr(&mut page, &mut l, 3, 5);
-        zigzag(&mut page, payload.len() as i64);
-        fhdr(&mut page, &mut l, 5, 12);
-        {
-            let mut dl = 0;
-            fhdr(&mut page, &mut dl, 1, 5);
-            zigzag(&mut page, 2);
-            fhdr(&mut page, &mut dl, 2, 5);
-            zigzag(&mut page, 0); // PLAIN
-            fhdr(&mut page, &mut dl, 3, 5);
-            zigzag(&mut page, 3);
-            fhdr(&mut page, &mut dl, 4, 5);
-            zigzag(&mut page, 3);
-            page.push(0);
-        }
-        page.push(0);
-        page.extend_from_slice(&payload);
-
-        let mut file = Vec::from(&b"PAR1"[..]);
-        let off = file.len() as i64;
-        file.extend_from_slice(&page);
-
-        let mut footer = Vec::new();
-        let mut l = 0;
-        fhdr(&mut footer, &mut l, 1, 5);
-        zigzag(&mut footer, 1);
-        fhdr(&mut footer, &mut l, 2, 9);
-        footer.push((2u8 << 4) | 12);
-        {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 4, 8);
-            varint(&mut footer, 4);
-            footer.extend_from_slice(b"root");
-            fhdr(&mut footer, &mut sl, 5, 5);
-            zigzag(&mut footer, 1);
-            footer.push(0);
-        }
-        {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 1, 5);
-            zigzag(&mut footer, 7); // FIXED_LEN_BYTE_ARRAY
-            fhdr(&mut footer, &mut sl, 2, 5);
-            zigzag(&mut footer, 16); // type_length = 16
-            fhdr(&mut footer, &mut sl, 3, 5);
-            zigzag(&mut footer, 0); // REQUIRED
-            fhdr(&mut footer, &mut sl, 4, 8);
-            varint(&mut footer, 2);
-            footer.extend_from_slice(b"id");
-            fhdr(&mut footer, &mut sl, 10, 12); // logicalType = UUID (field 14)
-            {
-                let mut ll = 0;
-                fhdr(&mut footer, &mut ll, 14, 12);
-                footer.push(0);
-                footer.push(0);
-            }
-            footer.push(0);
-        }
-        fhdr(&mut footer, &mut l, 3, 6);
-        zigzag(&mut footer, 2);
-        fhdr(&mut footer, &mut l, 4, 9);
-        footer.push((1u8 << 4) | 12);
-        {
-            let mut rl = 0;
-            fhdr(&mut footer, &mut rl, 1, 9);
-            footer.push((1u8 << 4) | 12);
-            {
-                let mut cl = 0;
-                fhdr(&mut footer, &mut cl, 2, 6);
-                zigzag(&mut footer, off);
-                fhdr(&mut footer, &mut cl, 3, 12);
-                {
-                    let mut ml = 0;
-                    fhdr(&mut footer, &mut ml, 1, 5);
-                    zigzag(&mut footer, 7);
-                    fhdr(&mut footer, &mut ml, 2, 9);
-                    footer.push((1u8 << 4) | 5);
-                    zigzag(&mut footer, 0);
-                    fhdr(&mut footer, &mut ml, 3, 9);
-                    footer.push((1u8 << 4) | 8);
-                    varint(&mut footer, 2);
-                    footer.extend_from_slice(b"id");
-                    fhdr(&mut footer, &mut ml, 4, 5);
-                    zigzag(&mut footer, 0);
-                    fhdr(&mut footer, &mut ml, 5, 6);
-                    zigzag(&mut footer, 2);
-                    fhdr(&mut footer, &mut ml, 6, 6);
-                    zigzag(&mut footer, page.len() as i64);
-                    fhdr(&mut footer, &mut ml, 7, 6);
-                    zigzag(&mut footer, page.len() as i64);
-                    fhdr(&mut footer, &mut ml, 9, 6);
-                    zigzag(&mut footer, off);
-                    footer.push(0);
-                }
-                footer.push(0);
-            }
-            fhdr(&mut footer, &mut rl, 2, 6);
-            zigzag(&mut footer, page.len() as i64);
-            fhdr(&mut footer, &mut rl, 3, 6);
-            zigzag(&mut footer, 2);
-            footer.push(0);
-        }
-        footer.push(0);
-        let flen = footer.len() as u32;
-        file.extend_from_slice(&footer);
-        file.extend_from_slice(&flen.to_le_bytes());
-        file.extend_from_slice(b"PAR1");
+        let file = build_test_parquet(
+            2,
+            2,
+            |w| {
+                w.elem(|s| {
+                    s.fbin(4, b"root");
+                    s.f32(5, 1);
+                });
+                w.elem(|s| {
+                    s.f32(1, PhysicalType::FixedLenByteArray as i32);
+                    s.f32(2, 16);
+                    s.f32(3, 0);
+                    s.fbin(4, b"id");
+                    s.fstruct(10, |l| l.fstruct(14, |_| {}));
+                });
+            },
+            &[TestColChunk {
+                physical: PhysicalType::FixedLenByteArray,
+                path: &["id"],
+                num_values: 2,
+                payload: &payload,
+            }],
+        );
 
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
         let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();

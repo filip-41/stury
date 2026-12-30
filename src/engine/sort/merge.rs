@@ -804,24 +804,29 @@ pub(super) fn gather_sorted_into_sink(
         wave_chunks = wave_chunks.min(pool.limit().saturating_sub(pool.used()) / est_chunk);
     }
 
-    if total < 16_384 || exec.parallelism() <= 1 || num_chunks <= 1 || wave_chunks <= 1 {
-        for seq in 0..num_chunks {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
+    let emit_sorted_serial =
+        |start_seq: usize, sink: &mut dyn BatchSink| -> Result<(), EngineError> {
+            for seq in start_seq..num_chunks {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let lo = seq * BATCH_SIZE;
+                let hi = lo.saturating_add(BATCH_SIZE).min(total);
+                sink.push_batch(gather_sorted_chunk(
+                    batches,
+                    codec,
+                    sorted,
+                    &flat_schema,
+                    &plans,
+                    lo..hi,
+                    seq as u64,
+                )?)?;
             }
-            let lo = seq * BATCH_SIZE;
-            let hi = lo.saturating_add(BATCH_SIZE).min(total);
-            sink.push_batch(gather_sorted_chunk(
-                batches,
-                codec,
-                sorted,
-                &flat_schema,
-                &plans,
-                lo..hi,
-                seq as u64,
-            )?)?;
-        }
-        return Ok(());
+            Ok(())
+        };
+
+    if total < 16_384 || exec.parallelism() <= 1 || num_chunks <= 1 || wave_chunks <= 1 {
+        return emit_sorted_serial(0, sink);
     }
 
     let mut wave_res = budget.map(|p| p.register_reservation(0));
@@ -865,23 +870,7 @@ pub(super) fn gather_sorted_into_sink(
             // drop the multi-chunk wave and stream remaining chunks serially 1-by-1 cleanly.
             drop(ready);
             let _ = res.set_usage(0);
-            for seq in wave_start..num_chunks {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                let lo = seq * BATCH_SIZE;
-                let hi = lo.saturating_add(BATCH_SIZE).min(total);
-                sink.push_batch(gather_sorted_chunk(
-                    batches,
-                    codec,
-                    sorted,
-                    &flat_schema,
-                    &plans,
-                    lo..hi,
-                    seq as u64,
-                )?)?;
-            }
-            return Ok(());
+            return emit_sorted_serial(wave_start, sink);
         }
         for (b, bytes) in ready {
             if let Some(res) = wave_res.as_mut() {

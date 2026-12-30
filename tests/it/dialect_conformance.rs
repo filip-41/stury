@@ -13,7 +13,6 @@
 //! - Generic arena-indexed `PlanGraph<PlanOp>` DAG
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use stury::engine::vm::{
     ArenaSlotKind, BigIntVal, ValueHandle, ValueTag, VectorVmOperator, VmStore,
@@ -28,7 +27,7 @@ use stury::formats::json::{
     Framing, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource, ParseOptions,
     build as json_build, parse,
 };
-use stury::host::{InlineExecutor, IoError, NeverCancel, NoopClock, OwnedReadAt, ReadAt};
+use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ReadAt};
 use stury::ir::{
     ACC_STEP_BACKTRACK, AggOp, AggregateSpec, BinaryOp, BuiltinId, CmpMode, ColId, DialectConfig,
     EvalDialect, ExprArena, Instr, JqProgram, LogicMode, LogicPlanes, Op, PlanArena, PlanOp,
@@ -47,15 +46,7 @@ use stury::model::columnar::{
 };
 
 fn one_row_batch(cols: Vec<ColumnVector<'static>>) -> VectorBatch<'static> {
-    VectorBatch {
-        columns: cols,
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+    VectorBatch::dense(cols, 1, 0)
 }
 
 fn col_i64_valid(v: i64) -> ColumnVector<'static> {
@@ -105,15 +96,7 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
     c1.set_null(1);
     assert!(!c1.has_absent());
 
-    let batch = VectorBatch {
-        columns: vec![c0.clone(), c1.clone()],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![c0.clone(), c1.clone()], 4, 0);
 
     let mut a = ExprArena::new();
     let (ac0, ac1) = (a.col(ColId(0)), a.col(ColId(1)));
@@ -320,15 +303,7 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
 
         let mut c_out = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 100, 0]));
         c_out.set_null(2);
-        let mut b_out = VectorBatch {
-            columns: vec![c_out],
-            sel: None,
-            raw_len: 3,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+        let mut b_out = VectorBatch::dense(vec![c_out], 3, 0);
         b_out.mark_outlier(2);
         apply_filter_arena(&mut b_out, &a, gt_0_50, d, &mut scratch).unwrap();
         assert_eq!(b_out.len(), 2);
@@ -577,15 +552,7 @@ fn parquet_variant_v1_round_trip_predicate_sort_hash_and_dead_buffer_compaction(
     );
 
     // Sort & TopK on VariantColumn preserve JqTotalOrder and metadata losslessly!
-    let batch = VectorBatch {
-        columns: vec![col.clone()],
-        sel: None,
-        raw_len: col.len(),
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![col.clone()], col.len(), 0);
     let sorted = sort_batches(
         std::slice::from_ref(&batch),
         &[SortKey::asc(0)],
@@ -829,18 +796,14 @@ fn arc_dictionary_composition_and_lossless_vm_variant_output() {
         EvalDialect::Jq2vl,
     );
     let mut vm_op = VectorVmOperator::from_program(&prog_id, store);
-    let in_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let in_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![0, 1, 2, 3, 4, 5]),
         )],
-        sel: None,
-        raw_len: 6,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        6,
+        0,
+    );
     vm_op.push_input(in_batch, vec![h_date, h_ts, h_dec128, h_big, h_arr, h_obj]);
     let out = vm_op.get_output().unwrap().unwrap();
     let out_col = out.columns.last().unwrap();
@@ -921,21 +884,17 @@ fn arc_dictionary_composition_and_lossless_vm_variant_output() {
     let h_zc = st_zc.from_string_view(sv_in, &remap, false);
     assert_eq!(st_zc.str_bytes(&h_zc), backing.as_slice());
     let mut op_zc = VectorVmOperator::from_program(&prog_id, st_zc);
-    let zc_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let zc_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Utf8,
             ColumnData::StringView {
                 views: vec![sv_in],
                 buffers: BufferBackingList::One(backing),
             },
         )],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     op_zc.push_input(zc_batch, vec![h_zc]);
     let zc_out = op_zc.get_output().unwrap().unwrap();
     assert_eq!(
@@ -1015,18 +974,14 @@ fn jqvm_multi_chunk_detach_including_consts_compaction_and_safety() {
     let out_pool = Arc::new(BudgetPool::new(512 * 1024, None));
     let mut op = VectorVmOperator::from_program(&prog_compact, st)
         .with_output_budget(Arc::clone(&out_pool) as Arc<dyn BudgetAccount>);
-    let in_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let in_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![10, 20]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     op.push_input(in_batch, vec![arr0, arr1]);
 
     let tight_pool = BudgetPool::new(256 * 1024, None);
@@ -1453,33 +1408,10 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
     assert_eq!(pool.used(), 0);
 
     // Linear O(L) tail reads on giant single-line ReadAt record.
-    struct CountingReadAt {
-        data: Vec<u8>,
-        bytes_read: Arc<AtomicUsize>,
-    }
-    impl ReadAt for CountingReadAt {
-        fn len(&self) -> u64 {
-            self.data.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            let start = offset as usize;
-            let end = start + buf.len();
-            if end > self.data.len() {
-                return Err(IoError::UnexpectedEof);
-            }
-            buf.copy_from_slice(&self.data[start..end]);
-            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
-            Ok(())
-        }
-    }
     let long_val = "x".repeat(200_000);
     let line = format!("{{\"a\":\"{long_val}\"}}\n");
     let total_bytes = line.len();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let reader_cnt = Arc::new(CountingReadAt {
-        data: line.into_bytes(),
-        bytes_read: Arc::clone(&counter),
-    });
+    let reader_cnt = Arc::new(crate::common::mocks::CountingReadAt::new(line.into_bytes()));
     let plan_a = ProjectionPlan::compile(
         &[(&["a"], ColSpec::Utf8)],
         Duplicates::Last,
@@ -1487,7 +1419,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
     )
     .unwrap();
     let src_cnt = NdjsonReadAtSource::new(
-        reader_cnt,
+        Arc::clone(&reader_cnt) as Arc<dyn ReadAt>,
         plan_a,
         NdjsonScanOptions {
             chunk_size: 4096,
@@ -1508,7 +1440,7 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         }
     }
     assert_eq!(rows, 1);
-    assert!(counter.load(Ordering::Relaxed) <= total_bytes * 2);
+    assert!(reader_cnt.bytes() <= total_bytes * 2);
 
     // Pipeline parity between on-demand NdjsonMorselSource and NdjsonReadAtMorselSource.
     let mut ndjson = String::new();
@@ -1632,15 +1564,7 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
     let make_batch = |mark_row0_outlier: bool| {
         let mut c0 = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 2, 5]));
         c0.set_absent(0);
-        let mut batch = VectorBatch {
-            columns: vec![c0],
-            sel: None,
-            raw_len: 3,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+        let mut batch = VectorBatch::dense(vec![c0], 3, 0);
         if mark_row0_outlier {
             batch.mark_outlier(0);
         }
@@ -1668,18 +1592,14 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
 
     // Division by zero on an outlier row under Jq2vl must not abort filter or project,
     // whereas division by zero on a clean row must fail fast.
-    let mut b_div_out = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let mut b_div_out = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![0, 2, 5]),
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     b_div_out.mark_outlier(0);
     let div_expr = a.binary(BinaryOp::Div, l10, c0);
     let div_pred = a.binary(BinaryOp::Gt, div_expr, l3);
@@ -1753,19 +1673,15 @@ fn variant_comparisons_across_all_three_dialects() {
         ],
         BufferBackingList::Empty,
     );
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc_a))),
             ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc_b))),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 15, 0, 10])),
         ],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
 
     let mut a = ExprArena::new();
     let (c0, c1, c2) = (a.col(ColId(0)), a.col(ColId(1)), a.col(ColId(2)));
@@ -1831,8 +1747,8 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         } else {
             BufferBackingList::One(BufferBacking::from_vec(obj))
         };
-        VectorBatch {
-            columns: vec![
+        VectorBatch::dense(
+            vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![id])),
                 ColumnVector::new(
                     LogicalType::Variant,
@@ -1843,13 +1759,9 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
                     ))),
                 ),
             ],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+            1,
+            0,
+        )
     };
 
     let b1 = make_obj_batch(b"zeta_field_name", 101, 2);
@@ -1919,18 +1831,14 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
     // 3. TryCatch splicing a Variant fallback preserves object metadata.
     let sc1 = b1.columns[1].slice_row_typed_scalar(0);
     let sc2 = b2.columns[1].slice_row_typed_scalar(0);
-    let tc_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let tc_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![1, 0]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let mut tca = ExprArena::new();
     let tc0 = tca.col(ColId(0));
     let tc10 = tca.lit_expr(ScalarValue::Int64(10));
@@ -1963,18 +1871,14 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
     );
     let mut vm_id = VectorVmOperator::from_program(&id_prog, store);
     vm_id.push_input(
-        VectorBatch {
-            columns: vec![ColumnVector::new(
+        VectorBatch::dense(
+            vec![ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vec![1, 2]),
             )],
-            sel: None,
-            raw_len: 2,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        },
+            2,
+            0,
+        ),
         vec![h1, h2],
     );
     let vm_out = vm_id.get_output().unwrap().unwrap();
@@ -2057,15 +1961,7 @@ fn sq_absent_equality_and_predicate_pushdown_guard() {
     let mut col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 0, 0]));
     col.set_null(1);
     col.set_absent(2);
-    let mut batch = VectorBatch {
-        columns: vec![col],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let mut batch = VectorBatch::dense(vec![col], 3, 0);
     let mut scratch = Vec::new();
     apply_filter_arena(&mut batch, &a, eq_abs, EvalDialect::Sq, &mut scratch).unwrap();
     assert_eq!(batch.len(), 1);
@@ -2132,8 +2028,8 @@ fn jq_object_key_first_ordering_and_timestamp_unit_normalization() {
         Some(std::cmp::Ordering::Equal)
     );
 
-    let ts_batch = VectorBatch {
-        columns: vec![
+    let ts_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Timestamp64 {
                     unit: TimeUnit::Second,
@@ -2149,13 +2045,9 @@ fn jq_object_key_first_ordering_and_timestamp_unit_normalization() {
                 ColumnData::FlatI64(vec![1_500_000]),
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     let mut tsa = ExprArena::new();
     let (tc0, tc1) = (tsa.col(ColId(0)), tsa.col(ColId(1)));
     let gt01 = tsa.binary(BinaryOp::Gt, tc0, tc1);
@@ -2192,8 +2084,8 @@ fn jq_object_key_first_ordering_and_timestamp_unit_normalization() {
 #[test]
 fn logical_type_decimal_scale_and_temporal_comparisons() {
     // Decimal(9, 2) value 100 (= 1.00) compared against Int64(1) and Int64(50).
-    let dec_batch = VectorBatch {
-        columns: vec![
+    let dec_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Decimal {
                     precision: 9,
@@ -2217,13 +2109,9 @@ fn logical_type_decimal_scale_and_temporal_comparisons() {
             ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(vec![100])),
             ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![100])),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
 
     let mut da = ExprArena::new();
     let (dc0, dc1, dc2, dc3, dc4, dc5, dc6) = (
@@ -2351,15 +2239,7 @@ fn bigint_over_128_bit_and_decimal64_overflow_materialization() {
 fn topk_absent_preservation_and_ungrouped_variant_null_count() {
     let mut col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![30, 0, 10]));
     col.set_absent(1);
-    let batch = VectorBatch {
-        columns: vec![col],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![col], 3, 0);
     let mut topk = TopKCollector::new(
         vec![LogicalType::Int64],
         vec![SortKey::asc(0)],
@@ -2394,18 +2274,14 @@ fn topk_absent_preservation_and_ungrouped_variant_null_count() {
         ],
         BufferBackingList::Empty,
     );
-    let var_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let var_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Variant,
             ColumnData::Variant(Box::new(vc)),
         )],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
     // Single-source invariant: top-level Variant::Null rows are lifted to outer `validity[r] == 0`.
     assert!(!var_batch.columns[0].is_fast_all_valid());
     assert!(var_batch.columns[0].is_valid(0));
@@ -2501,18 +2377,14 @@ fn vm_push_input_selection_vector_and_mid_row_detach() {
 #[test]
 fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
     // 1. Sql3vl short-circuit suppresses RHS errors on dominant LHS.
-    let sc_batch = VectorBatch {
-        columns: vec![
+    let sc_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![0, 1])),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 0])),
         ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let mut sca = ExprArena::new();
     let (sc0, sc1, sc2, sc3) = (
         sca.col(ColId(0)),
@@ -2541,8 +2413,8 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
     variant_enc::encode_f64(&mut enc_nan, f64::NAN);
     let mut enc_zero = Vec::new();
     variant_enc::encode_f64(&mut enc_zero, 0.0);
-    let nan_batch = VectorBatch {
-        columns: vec![
+    let nan_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![f64::NAN])),
             ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![0.0])),
             ColumnVector::new(
@@ -2562,13 +2434,9 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
                 ))),
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     for (op, expected) in [
         (BinaryOp::Eq, false), // NaN == NaN
         (BinaryOp::Ne, true),  // NaN != NaN
@@ -2658,21 +2526,17 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
         },
     );
     c_str.set_absent(1);
-    let cast_batch = VectorBatch {
-        columns: vec![
+    let cast_batch = VectorBatch::dense(
+        vec![
             c_str,
             ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vec![i64::from(i32::MAX) + 1, 5]),
             ),
         ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let cast_c0_i32 = sca.cast(sc0, LogicalType::Int32);
     let cast_c1_i32 = sca.cast(sc1, LogicalType::Int32);
     let c32 = eval_expr_arena(&cast_batch, &sca, cast_c0_i32, EvalDialect::Sq).unwrap();
@@ -2705,15 +2569,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
         &mut sel,
     );
     assert_eq!(sel, vec![0, 2]);
-    let ubatch = VectorBatch {
-        columns: vec![ucol.clone()],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let ubatch = VectorBatch::dense(vec![ucol.clone()], 3, 0);
     let sorted = sort_batches(
         std::slice::from_ref(&ubatch),
         &[SortKey::asc(0)],
@@ -2798,15 +2654,7 @@ fn columnar_uint64_struct_list_dict_keys_and_per_row_variant_meta() {
             )),
         },
     );
-    let mut nested_batch = VectorBatch {
-        columns: vec![s_col, l_col],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let mut nested_batch = VectorBatch::dense(vec![s_col, l_col], 2, 0);
     let mut compacted_nested = nested_batch.clone();
     compacted_nested.apply_selection(vec![1]);
     compacted_nested.compact();
@@ -2933,15 +2781,7 @@ fn dual_arena_builtins_path_get_and_multi_chunk_logic_planes() {
             _ => {}
         }
     }
-    let logic_batch = VectorBatch {
-        columns: vec![c_a, c_b],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let logic_batch = VectorBatch::dense(vec![c_a, c_b], n, 0);
     let mut la = ExprArena::new();
     let e_c0 = la.col(ColId(0));
     let e_c1 = la.col(ColId(1));
@@ -3116,15 +2956,7 @@ fn dual_arena_builtins_path_get_and_multi_chunk_logic_planes() {
     let num_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![-42, 7]));
     let mut opt_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 55]));
     opt_col.set_null(0);
-    let batch = VectorBatch {
-        columns: vec![struct_col, var_col, num_col, opt_col],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![struct_col, var_col, num_col, opt_col], 2, 0);
 
     let out = apply_project_arena(&batch, plan.exprs(), &proj_ids, EvalDialect::Sq).unwrap();
     assert_eq!(
@@ -3374,19 +3206,15 @@ fn jqvm_reduce_foreach_path_locals_schema_drift_passthrough_cancel_and_tree_tape
         if !pack.is_empty() {
             let _ = vc.buffers.push(BufferBacking::from_vec(pack));
         }
-        VectorBatch {
-            columns: vec![
+        VectorBatch::dense(
+            vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids.to_vec())),
                 ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc))),
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(scores.to_vec())),
             ],
-            sel: None,
-            raw_len: vals.len(),
-            batch_seq: seq,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+            vals.len(),
+            seq,
+        )
     };
     let mixed_batches = vec![
         make_var_batch(

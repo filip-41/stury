@@ -29,20 +29,20 @@ use stury::model::write::FormatBatchWriter;
 use stury::{FormatId, WriteOptions};
 
 /// Deterministic PRNG (SplitMix64) so generated fixtures are byte-identical everywhere.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self(seed)
     }
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-    fn range(&mut self, bound: usize) -> usize {
+    pub(crate) fn range(&mut self, bound: usize) -> usize {
         (self.next_u64() as usize) % bound
     }
 }
@@ -571,7 +571,7 @@ fn csv_to_parquet_snappy(csv_bytes: &[u8]) -> Result<Vec<u8>, String> {
     write_parquet_snappy(&col_names, &logical_types, &batches)
 }
 
-const SERVICES: &[&str] = &[
+pub(crate) const SERVICES: &[&str] = &[
     "auth-api",
     "billing-core",
     "catalog-svc",
@@ -582,7 +582,7 @@ const SERVICES: &[&str] = &[
     "storage-node",
 ];
 const LEVELS: &[&str] = &["DEBUG", "INFO", "WARN", "ERROR"];
-const REGIONS: &[&str] = &["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"];
+pub(crate) const REGIONS: &[&str] = &["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"];
 const DEPTS: &[&str] = &[
     "eng", "infra", "data", "ml", "sec", "ops", "product", "sales",
 ];
@@ -1251,7 +1251,7 @@ fn gen_events_schema_draft06() -> Vec<u8> {
     .to_vec()
 }
 
-fn make_utf8_col(vals: &[&str]) -> ColumnVector<'static> {
+pub(crate) fn make_utf8_col(vals: &[&str]) -> ColumnVector<'static> {
     let mut raw = Vec::new();
     let mut views = Vec::with_capacity(vals.len());
     for s in vals {
@@ -1270,6 +1270,82 @@ fn make_utf8_col(vals: &[&str]) -> ColumnVector<'static> {
         BufferBackingList::One(BufferBacking::from_vec(raw))
     };
     ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_nested_stury_batch(
+    ids: Vec<i64>,
+    svcs: &[&str],
+    regs: &[&str],
+    scores: Vec<i64>,
+    meta_bm: Option<ValidityBitmap>,
+    tag_offs: Vec<u32>,
+    tag_vals: &[&str],
+    map_offs: Vec<u32>,
+    map_keys: &[&str],
+    map_vals: Vec<i64>,
+) -> VectorBatch<'static> {
+    let n = ids.len();
+    let meta_col = ColumnVector::with_validity(
+        LogicalType::Struct(std::sync::Arc::from([
+            (Box::from("service"), LogicalType::Utf8),
+            (Box::from("region"), LogicalType::Utf8),
+            (Box::from("score"), LogicalType::Int64),
+        ])),
+        ColumnData::Struct {
+            fields: vec![
+                (Box::from("service"), make_utf8_col(svcs)),
+                (Box::from("region"), make_utf8_col(regs)),
+                (
+                    Box::from("score"),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(scores)),
+                ),
+            ],
+            len: n,
+        },
+        meta_bm,
+    );
+    let tags_col = ColumnVector::new(
+        LogicalType::List(Box::new(LogicalType::Utf8)),
+        ColumnData::List {
+            offsets: tag_offs,
+            values: Box::new(make_utf8_col(tag_vals)),
+        },
+    );
+    let map_entry_lt = LogicalType::Struct(std::sync::Arc::from([
+        (Box::from("key"), LogicalType::Utf8),
+        (Box::from("value"), LogicalType::Int64),
+    ]));
+    let map_entries = ColumnVector::new(
+        map_entry_lt.clone(),
+        ColumnData::Struct {
+            fields: vec![
+                (Box::from("key"), make_utf8_col(map_keys)),
+                (
+                    Box::from("value"),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(map_vals)),
+                ),
+            ],
+            len: map_keys.len(),
+        },
+    );
+    let attrs_col = ColumnVector::new(
+        LogicalType::List(Box::new(map_entry_lt)),
+        ColumnData::List {
+            offsets: map_offs,
+            values: Box::new(map_entries),
+        },
+    );
+    VectorBatch::dense(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+            meta_col,
+            tags_col,
+            attrs_col,
+        ],
+        n,
+        0,
+    )
 }
 
 fn gen_nested_parquet(rows: usize) -> Result<Vec<u8>, String> {
@@ -1317,70 +1393,15 @@ fn gen_nested_parquet(rows: usize) -> Result<Vec<u8>, String> {
             map_offs.push(map_keys.len() as u32);
         }
 
-        let mut meta_col = ColumnVector::new(
-            LogicalType::Struct(std::sync::Arc::from([
-                (Box::from("service"), LogicalType::Utf8),
-                (Box::from("region"), LogicalType::Utf8),
-                (Box::from("score"), LogicalType::Int64),
-            ])),
-            ColumnData::Struct {
-                fields: vec![
-                    (Box::from("service"), make_utf8_col(&svcs)),
-                    (Box::from("region"), make_utf8_col(&regs)),
-                    (
-                        Box::from("score"),
-                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(scores)),
-                    ),
-                ],
-                len: n,
-            },
-        );
-        if !meta_nulls.is_empty() {
+        let meta_bm = (!meta_nulls.is_empty()).then(|| {
             let mut bm = ValidityBitmap::all_valid(n);
             for r in meta_nulls {
                 bm.set_null(r);
             }
-            meta_col.set_arrow_validity(Some(bm));
-        }
-
-        let tags_col = ColumnVector::new(
-            LogicalType::List(Box::new(LogicalType::Utf8)),
-            ColumnData::List {
-                offsets: tag_offs,
-                values: Box::new(make_utf8_col(&tag_vals)),
-            },
-        );
-
-        let map_entry_lt = LogicalType::Struct(std::sync::Arc::from([
-            (Box::from("key"), LogicalType::Utf8),
-            (Box::from("value"), LogicalType::Int64),
-        ]));
-        let map_entries = ColumnVector::new(
-            map_entry_lt.clone(),
-            ColumnData::Struct {
-                fields: vec![
-                    (Box::from("key"), make_utf8_col(&map_keys)),
-                    (
-                        Box::from("value"),
-                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(map_vals)),
-                    ),
-                ],
-                len: map_keys.len(),
-            },
-        );
-        let attrs_col = ColumnVector::new(
-            LogicalType::List(Box::new(map_entry_lt)),
-            ColumnData::List {
-                offsets: map_offs,
-                values: Box::new(map_entries),
-            },
-        );
-
-        let id_col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids));
-        batches.push(VectorBatch::dense(
-            vec![id_col, meta_col, tags_col, attrs_col],
-            n,
-            0,
+            bm
+        });
+        batches.push(build_nested_stury_batch(
+            ids, &svcs, &regs, scores, meta_bm, tag_offs, &tag_vals, map_offs, &map_keys, map_vals,
         ));
         produced += n;
     }

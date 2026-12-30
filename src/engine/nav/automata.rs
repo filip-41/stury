@@ -1,8 +1,7 @@
-//! Four linear-guaranteed preorder-tape navigation evaluators:
-//! 1. Interval-Frontier ASTA (`k` `u32` registers, 0 heap) for pure descendant chains.
-//! 2. Bit-Parallel ASTA (`u64` masks, `O(depth)` stack, dead-subtree skips) for mixed `/`/`//`.
-//! 3. Reverse-Preorder Sibling-Folding Stack Automaton (`O(N)`, `<= depth+1` frames) for `:has()`.
-//! 4. Grust Staircase Pruning with L1-resident `TapeBitSet` deduplication.
+//! Three linear-guaranteed preorder-tape navigation evaluators:
+//! 1. Bit-Parallel ASTA (`u64` masks, `O(depth)` stack, dead-subtree skips) for `Child`/`Descendant`.
+//! 2. Reverse-Preorder Sibling-Folding Stack Automaton (`O(N)`, `<= depth+1` frames) for `:has()`.
+//! 3. Grust Staircase Pruning with L1-resident `TapeBitSet` deduplication.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +15,6 @@ use super::eval::EvalCtx;
 use super::index::{ElementView, TapeBitSet, TapeIndex, is_vns};
 use super::pred::{elem_allows_html_ci, is_css_ws};
 
-pub(crate) const MAX_INTERVAL_STEPS: usize = 32;
 pub(crate) const MAX_BITPAR_STEPS: usize = 64;
 
 pub(crate) const BLOOM_TAG: u8 = 1 << 0;
@@ -62,54 +60,7 @@ fn elem_bloom_bits(idx: &TapeIndex<'_, '_>, elem: u32, node: Node, flags: u8, ht
     bits
 }
 
-/// 1. Interval-Frontier ASTA: pure descendant chain using `k` `u32` registers and 0 heap.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_interval_descendant_chain<F>(
-    idx: &TapeIndex<'_, '_>,
-    root_start: u32,
-    root_end: u32,
-    k: usize,
-    steps: &mut usize,
-    max_steps: usize,
-    mut matches_step: F,
-    out: &mut Vec<u32>,
-) -> Result<(), NavError>
-where
-    F: FnMut(usize, u32) -> bool,
-{
-    debug_assert!((1..=MAX_INTERVAL_STEPS).contains(&k));
-    let nodes = idx.tape().nodes();
-    let end = (root_end as usize).min(nodes.len());
-    let mut frontier = [0u32; MAX_INTERVAL_STEPS];
-    frontier[0] = end as u32;
-    for (i, &node) in nodes
-        .iter()
-        .enumerate()
-        .take(end)
-        .skip((root_start as usize).min(end))
-    {
-        *steps += 1;
-        if *steps > max_steps {
-            return Err(NavError::StepLimitExceeded);
-        }
-        if node.role() == Some(NodeRole::Key) || node.kind() == Some(NodeKind::Attr) {
-            continue;
-        }
-        let (u, node_end) = (i as u32, idx.node_end(i as u32));
-        for s in (0..k).rev() {
-            if u < frontier[s] && matches_step(s, u) {
-                if s + 1 == k {
-                    out.push(u);
-                } else {
-                    frontier[s + 1] = frontier[s + 1].max(node_end);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 2. Bit-Parallel ASTA: mixed `Child`/`Descendant` chains (`k <= 64`) with dead-subtree skips,
+/// 1. Bit-Parallel ASTA: `Child`/`Descendant` chains (`k <= 64`) with dead-subtree skips,
 ///    redundant-step & leaf-element pruning, inline `name_hash16`/`attr_count` screening, and
 ///    attribute-slot jumps (`first_content`).
 #[allow(clippy::too_many_arguments)]

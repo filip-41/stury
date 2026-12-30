@@ -434,12 +434,17 @@ fn parse_cell_end(
 ) -> Result<usize, SqliteError> {
     let usable_slice = &page[..usable];
     match page_type {
-        PAGE_LEAF_TABLE => {
+        PAGE_LEAF_TABLE | PAGE_LEAF_INDEX => {
+            let is_table = page_type == PAGE_LEAF_TABLE;
             let mut pos = cp;
             let payload_len = take_varint(usable_slice, &mut pos)?;
-            let rowid = take_varint(usable_slice, &mut pos)? as i64;
+            let rowid = if is_table {
+                take_varint(usable_slice, &mut pos)? as i64
+            } else {
+                0
+            };
             let (total, local, end) =
-                validate_payload_bounds(page_no, pos, payload_len, usable, max_pages, true)?;
+                validate_payload_bounds(page_no, pos, payload_len, usable, max_pages, is_table)?;
             if let Some(out) = cells {
                 let pos_u16 = if local == 0 && total == 0 {
                     0
@@ -462,40 +467,6 @@ fn parse_cell_end(
                 })?;
                 out.push(LeafCellMeta {
                     rowid,
-                    pos: pos_u16,
-                    local_len: local_u16,
-                    total_len: total_u32,
-                });
-            }
-            Ok(end)
-        }
-        PAGE_LEAF_INDEX => {
-            let mut pos = cp;
-            let payload_len = take_varint(usable_slice, &mut pos)?;
-            let (total, local, end) =
-                validate_payload_bounds(page_no, pos, payload_len, usable, max_pages, false)?;
-            if let Some(out) = cells {
-                let pos_u16 = if local == 0 && total == 0 {
-                    0
-                } else {
-                    u16::try_from(pos).map_err(|_| {
-                        SqliteError::Corrupt(format!(
-                            "SQLite cell payload offset {pos} overflows u16 on page {page_no}"
-                        ))
-                    })?
-                };
-                let local_u16 = u16::try_from(local).map_err(|_| {
-                    SqliteError::Corrupt(format!(
-                        "SQLite cell local payload length {local} overflows u16 on page {page_no}"
-                    ))
-                })?;
-                let total_u32 = u32::try_from(total).map_err(|_| {
-                    SqliteError::Corrupt(format!(
-                        "SQLite cell total payload length {total} overflows u32 on page {page_no}"
-                    ))
-                })?;
-                out.push(LeafCellMeta {
-                    rowid: 0,
                     pos: pos_u16,
                     local_len: local_u16,
                     total_len: total_u32,
@@ -1257,7 +1228,7 @@ impl<R: ReadAt> BtreeCore<R> {
                 None => return Ok(None),
             };
             match page_type {
-                PAGE_LEAF_TABLE => {
+                PAGE_LEAF_TABLE | PAGE_LEAF_INDEX => {
                     if next_idx >= hdr.cell_count {
                         self.pop_frame();
                         continue;
@@ -1290,46 +1261,9 @@ impl<R: ReadAt> BtreeCore<R> {
                         )?;
                         &self.ovf_payload[..total]
                     };
+                    let is_table = page_type == PAGE_LEAF_TABLE;
                     return Ok(Some(BtreeCellRef {
-                        rowid: Some(meta.rowid),
-                        payload,
-                    }));
-                }
-                PAGE_LEAF_INDEX => {
-                    if next_idx >= hdr.cell_count {
-                        self.pop_frame();
-                        continue;
-                    }
-                    let frame = self.stack.last_mut().unwrap();
-                    frame.next_idx += 1;
-                    let meta = frame.cells[next_idx];
-                    let pos = meta.pos as usize;
-                    let local = meta.local_len as usize;
-                    let total = meta.total_len as usize;
-                    let page = page_slice(&frame.page, &self.reader);
-                    let payload = if local == total {
-                        &page[pos..pos + total]
-                    } else {
-                        load_overflow_payload(
-                            &self.reader,
-                            &self.header,
-                            self.max_pages,
-                            page,
-                            pos,
-                            local,
-                            total,
-                            self.base_visited.as_deref(),
-                            self.base_overflow.as_deref(),
-                            &self.visited,
-                            &mut self.seen_overflow,
-                            &mut self.ovf_buf,
-                            &mut self.ovf_payload,
-                            self.read_ahead.as_mut(),
-                        )?;
-                        &self.ovf_payload[..total]
-                    };
-                    return Ok(Some(BtreeCellRef {
-                        rowid: None,
+                        rowid: is_table.then_some(meta.rowid),
                         payload,
                     }));
                 }

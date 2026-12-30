@@ -4,26 +4,11 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::sqlite::{SqliteReader, read_sqlite_batches, read_sqlite_batches_projected};
-use stury::host::{InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
+use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
+use stury_fuzz::NonSliceReadAt;
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const MAX_SCAN_ROWS: usize = 256;
-
-struct NonSliceReadAt(Vec<u8>);
-
-impl ReadAt for NonSliceReadAt {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
-        Ok(())
-    }
-}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 || data.len() > MAX_FUZZ_INPUT {

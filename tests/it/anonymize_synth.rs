@@ -3,30 +3,19 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::common::cli::stury_bin;
+use crate::common::mocks::TempDir;
 use stury::model::sketches::DdSketch;
 use stury::ops::anonymize::{AnonMode, AnonRule, AnonymizeOptions, Anonymizer, derive_tag};
 use stury::ops::schema::{InferOptions, SchemaInferrer};
 use stury::ops::synth::SynthProfile;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-fn stury_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_stury"))
-}
-
 fn temp_dir(label: &str) -> PathBuf {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "stury_anon_synth_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    let dir = TempDir::new(label);
+    let path = dir.0.clone();
+    std::mem::forget(dir);
+    path
 }
 
 fn run_stury(args: &[&str]) -> Output {

@@ -44,6 +44,8 @@ enum PendingSlot {
     Ready(Py<PyAny>),
     /// Raw captured value awaiting validation/hooks at `on_close`.
     Deferred(CapturedVal),
+    /// Shared captured value when a direct field and an `AliasPath` prefix share the same key.
+    DeferredShared(std::sync::Arc<CapturedVal>),
     /// Fast-path direct scalar with deferred validation error location/details (cleared if overwritten).
     DeferredWithErr { errs: ErrorCollector },
 }
@@ -84,7 +86,7 @@ enum Frame {
         fields_set_lo: u64,
         fields_set_ovf: Option<Vec<u64>>,
         /// Per-`alias_group_idx` winning prefix subtree (`Vec::new()` when `sp.alias_groups` is empty).
-        alias_winners: Vec<Option<CapturedVal>>,
+        alias_winners: Vec<Option<std::sync::Arc<CapturedVal>>>,
         /// Per-struct seen unescaped keys (known + unknown) for `duplicate_keys="refuse"`.
         all_keys_seen: Option<HashSet<Box<str>>>,
         extra_dict: Option<Py<PyDict>>,
@@ -398,6 +400,7 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                     let store_alias = ag_idx < alias_winners.len()
                         && (eff_dup != DuplicateMode::First || alias_winners[ag_idx].is_none());
                     let mut cap_opt = Some(cap);
+                    let mut shared_opt: Option<std::sync::Arc<CapturedVal>> = None;
                     if let Some((fi, priority)) = direct_field {
                         let (accept, is_dup) = accept_priority(eff_dup, priority, best_prio[fi]);
                         if is_dup {
@@ -407,21 +410,22 @@ impl<'a, 'py> PyModelSink<'a, 'py> {
                                 format!("Duplicate key for field '{}'", sp.fields[fi].name),
                                 sp.fields[fi].name.as_ref(),
                             );
-                        } else if accept {
-                            let direct_cap = if store_alias {
-                                cap_opt.clone()
+                        } else if accept && let Some(c) = cap_opt.take() {
+                            let slot = if store_alias {
+                                let shared = std::sync::Arc::new(c);
+                                shared_opt = Some(std::sync::Arc::clone(&shared));
+                                PendingSlot::DeferredShared(shared)
                             } else {
-                                cap_opt.take()
+                                PendingSlot::Deferred(c)
                             };
-                            if let Some(c) = direct_cap {
-                                slots[fi] = Some(PendingSlot::Deferred(c));
-                                best_prio[fi] = priority;
-                                set_bit(fields_set_lo, fields_set_ovf, fi);
-                            }
+                            slots[fi] = Some(slot);
+                            best_prio[fi] = priority;
+                            set_bit(fields_set_lo, fields_set_ovf, fi);
                         }
                     }
                     if store_alias {
-                        alias_winners[ag_idx] = cap_opt;
+                        alias_winners[ag_idx] =
+                            shared_opt.or_else(|| cap_opt.map(std::sync::Arc::new));
                     }
                 }
             }
@@ -1749,7 +1753,7 @@ impl DemandSink for PyModelSink<'_, '_> {
                 if !alias_winners.is_empty() {
                     let eff_dup = self.effective_dup_mode(sp.config.duplicate_keys);
                     for (ag_idx, winner_opt) in alias_winners.iter().enumerate() {
-                        let Some(winner) = winner_opt.as_ref() else {
+                        let Some(winner) = winner_opt.as_deref() else {
                             continue;
                         };
                         let Some(grp) = sp.alias_groups.get(ag_idx) else {
@@ -1799,8 +1803,10 @@ impl DemandSink for PyModelSink<'_, '_> {
                 for (fi, slot_opt) in slots.into_iter().enumerate() {
                     let alias_cap = alias_extracted.get(fi).copied().flatten();
                     let fp = &sp.fields[fi];
-                    let owned_cap: Option<CapturedVal> = if alias_cap.is_some() {
-                        None
+                    let owned_cap: CapturedVal;
+                    let shared_cap: std::sync::Arc<CapturedVal>;
+                    let deferred_cap: &CapturedVal = if let Some(c) = alias_cap {
+                        c
                     } else {
                         match slot_opt {
                             Some(PendingSlot::Ready(v)) => {
@@ -1813,12 +1819,16 @@ impl DemandSink for PyModelSink<'_, '_> {
                                 frame_ec.pop();
                                 continue;
                             }
-                            Some(PendingSlot::Deferred(cap)) => Some(cap),
+                            Some(PendingSlot::Deferred(cap)) => {
+                                owned_cap = cap;
+                                &owned_cap
+                            }
+                            Some(PendingSlot::DeferredShared(arc)) => {
+                                shared_cap = arc;
+                                &shared_cap
+                            }
                             None => continue,
                         }
-                    };
-                    let Some(deferred_cap) = alias_cap.or(owned_cap.as_ref()) else {
-                        continue;
                     };
                     let prev_depth = self.ctx.depth;
                     self.ctx.depth = self.frames.len() + 1;

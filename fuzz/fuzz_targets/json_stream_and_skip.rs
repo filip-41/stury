@@ -1,17 +1,16 @@
 #![no_main]
 
-use std::sync::OnceLock;
-
 use libfuzzer_sys::fuzz_target;
 use stury::formats::json::{
     Framing, ParseOptions, StreamOptions, parse_with_tier, validate_stream_with_tier,
 };
-use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
+use stury::host::{InlineExecutor, NeverCancel};
 use stury::kern::{IsaTier, detect_tier};
 use stury::model::{
     DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, unescape_json_string,
     unescape_json_string_append,
 };
+use stury_fuzz::shared_pool;
 
 fn decode_hex_nibble_ref(b: u8) -> Option<u16> {
     match b {
@@ -123,11 +122,6 @@ fn ref_unescape_json_string(raw: &[u8]) -> Result<Vec<u8>, ParseErrorKind> {
         }
     }
     Ok(out)
-}
-
-fn shared_pool() -> &'static ThreadPoolExecutor {
-    static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
-    POOL.get_or_init(|| ThreadPoolExecutor::new(2))
 }
 
 #[derive(Clone, Copy)]

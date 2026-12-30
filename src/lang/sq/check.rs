@@ -132,7 +132,7 @@ fn std_mod_fns(m: &str) -> Option<&'static str> {
 }
 
 /// Checks whether a name belongs to a built-in `std/<module>` namespace.
-pub(crate) fn std_module_contains(std_mod: &str, fn_name: &str) -> bool {
+fn std_module_contains(std_mod: &str, fn_name: &str) -> bool {
     std_mod_fns(std_mod).is_some_and(|fns| fns.split(' ').any(|f| f == fn_name))
 }
 
@@ -832,11 +832,7 @@ impl<'a> Checker<'a> {
         for a in args.iter_mut() {
             cats.push(self.check_expr(a)?.0);
         }
-        let bi_sp = |s: BuiltinSig| {
-            let m =
-                u64::from(s.seq_mask & !ALL_SEQ) | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63);
-            (s.min, s.max, m, s.returns_seq)
-        };
+        let bi_sp = |s: BuiltinSig| (s.min, s.max, builtin_seq_mask(s), s.returns_seq);
         let (mut name, mut spec, mut rty, mut done) =
             (None, (0, usize::MAX, 0u64, false), None, false);
         if let ExprKind::Field {
@@ -905,13 +901,11 @@ impl<'a> Checker<'a> {
             let m = format!("function '{nm}' expects {exp} arguments, got {n}");
             return Err(self.err(off, m));
         }
-        let all = (mask & (1u64 << 63)) != 0;
-        let mut seqs = 0usize;
-        for (i, &c) in cats.iter().enumerate() {
-            if c == Category::Sequence && !(all || (i < 63 && ((mask >> i) & 1) != 0)) {
-                seqs += 1;
-            }
-        }
+        let seqs = cats
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| c == Category::Sequence && !arg_accepts_seq(mask, i))
+            .count();
         if seqs > 1 {
             let who = name.map_or(String::new(), |x| format!(" '{x}'"));
             let m = format!("cannot auto-map{who} over more than one sequence argument");
@@ -1445,63 +1439,12 @@ fn visit_update_items(
 
 fn visit(e: &mut Expr, sh: &BTreeSet<String>, f: &mut impl FnMut(&mut String, &BTreeSet<String>)) {
     use ExprKind as EK;
-    if let EK::Lambda { params, body } = &mut e.kind {
-        let mut sh2 = sh.clone();
-        sh2.extend(params.iter().cloned());
-        return visit(body, &sh2, f);
-    }
-    let mut v = |x: &mut Expr| visit(x, sh, f);
     match &mut e.kind {
         EK::Ident(n) => f(n, sh),
-        EK::Unary { expr: x, .. }
-        | EK::ProjectAll(x)
-        | EK::Field { base: x, .. }
-        | EK::FactStep { base: x, .. } => v(x),
-        EK::DocUpdate { target, items } => {
-            visit(target, sh, f);
-            visit_update_items(items, sh, f);
-        }
-        EK::Binary { lhs, rhs, .. } => {
-            v(lhs);
-            v(rhs);
-        }
-        EK::Index { base, index, .. } => {
-            v(base);
-            v(index);
-        }
-        EK::Slice { base, lo, hi, .. } => {
-            v(base);
-            lo.iter_mut().chain(hi.iter_mut()).for_each(|x| v(x));
-        }
-        EK::Call { callee, args } => {
-            v(callee);
-            args.iter_mut().for_each(v);
-        }
-        EK::If { branches, else_br } => {
-            branches.iter_mut().for_each(|(c, b)| {
-                v(c);
-                v(b);
-            });
-            else_br.iter_mut().for_each(|x| v(x));
-        }
-        EK::Array(is) => is.iter_mut().for_each(|it| match it {
-            ArrayItem::Elem(x) | ArrayItem::Spread(x) => v(x),
-        }),
-        EK::Object(is) => is.iter_mut().for_each(|it| match it {
-            ObjectItem::KeyVal { value, .. } | ObjectItem::Spread(value) => v(value),
-            ObjectItem::Computed { key, value } => {
-                v(key);
-                v(value);
-            }
-        }),
-        EK::FStr(ps) => ps.iter_mut().for_each(|p| {
-            if let FStrPart::Expr(x) = p {
-                v(x);
-            }
-        }),
-        EK::WithFacts { base, entries } => {
-            v(base);
-            entries.iter_mut().for_each(|ent| v(&mut ent.value));
+        EK::Lambda { params, body } => {
+            let mut sh2 = sh.clone();
+            sh2.extend(params.iter().cloned());
+            visit(body, &sh2, f);
         }
         EK::For(fb) => visit_for(fb, sh, f),
         EK::Group(gb) => visit_group(gb, sh, f),
@@ -1516,15 +1459,11 @@ fn visit(e: &mut Expr, sh: &BTreeSet<String>, f: &mut impl FnMut(&mut String, &B
                 visit(&mut arm.body, &sh2, f);
             }
         }
-        EK::Embed(em) => em.target.iter_mut().for_each(|t| v(t)),
-        EK::Window(w) => {
-            w.args.iter_mut().for_each(|a| visit(a, sh, f));
-            w.partition_by.iter_mut().for_each(|p| visit(p, sh, f));
-            w.order_by
-                .iter_mut()
-                .for_each(|ok| visit(&mut ok.expr, sh, f));
+        EK::DocUpdate { target, items } => {
+            visit(target, sh, f);
+            visit_update_items(items, sh, f);
         }
-        EK::Lit(_) | EK::PatternLit(_) | EK::Lambda { .. } => {}
+        _ => e.for_each_child_mut(&mut |c| visit(c, sh, f)),
     }
 }
 
@@ -1568,6 +1507,53 @@ fn qualify_pat_binds(pat: &mut Pattern, ns: &str) {
     }
 }
 
+#[inline]
+fn builtin_seq_mask(s: BuiltinSig) -> u64 {
+    u64::from(s.seq_mask & !ALL_SEQ) | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63)
+}
+
+#[inline]
+fn arg_accepts_seq(mask: u64, idx: usize) -> bool {
+    (mask & (1u64 << 63)) != 0 || (idx < 63 && ((mask >> idx) & 1) != 0)
+}
+
+fn resolve_callee_seq_info(
+    callee: &Expr,
+    defs: &BTreeMap<String, DefSig>,
+    std_aliases: &BTreeMap<String, String>,
+) -> (u64, bool) {
+    match &callee.kind {
+        ExprKind::Field {
+            base,
+            name: mn,
+            optional: false,
+        } => {
+            if let ExprKind::Ident(al) = &base.kind {
+                if let Some(sm) = std_aliases.get(al) {
+                    if std_module_contains(sm, mn)
+                        && let Some(s) = lookup_builtin_sig(mn)
+                    {
+                        return (builtin_seq_mask(s), s.returns_seq);
+                    }
+                } else if let Some(sig) = defs.get(&format!("{al}.{mn}")) {
+                    return (sig.seq_mask, sig.returns_seq);
+                }
+            }
+            (0, false)
+        }
+        ExprKind::Ident(n) => {
+            if let Some(sig) = defs.get(n) {
+                (sig.seq_mask, sig.returns_seq)
+            } else if let Some(s) = lookup_builtin_sig(n) {
+                (builtin_seq_mask(s), s.returns_seq)
+            } else {
+                (0, false)
+            }
+        }
+        _ => (0, false),
+    }
+}
+
 fn expr_may_return_seq(
     expr: &Expr,
     seq_vars: &BTreeSet<String>,
@@ -1590,51 +1576,9 @@ fn expr_may_return_seq(
             expr_may_return_seq(base, seq_vars, defs, std_aliases)
         }
         EK::Call { callee, args } => {
-            let (mask, rseq) = match &callee.kind {
-                EK::Field {
-                    base,
-                    name: mn,
-                    optional: false,
-                } if matches!(&base.kind, EK::Ident(_)) => {
-                    let EK::Ident(al) = &base.kind else {
-                        unreachable!();
-                    };
-                    if let Some(sm) = std_aliases.get(al) {
-                        if std_module_contains(sm, mn)
-                            && let Some(s) = lookup_builtin_sig(mn)
-                        {
-                            let m = u64::from(s.seq_mask & !ALL_SEQ)
-                                | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63);
-                            (m, s.returns_seq)
-                        } else {
-                            (0, false)
-                        }
-                    } else if let Some(sig) = defs.get(&format!("{al}.{mn}")) {
-                        (sig.seq_mask, sig.returns_seq)
-                    } else {
-                        (0, false)
-                    }
-                }
-                EK::Ident(n) => {
-                    if let Some(sig) = defs.get(n) {
-                        (sig.seq_mask, sig.returns_seq)
-                    } else if let Some(s) = lookup_builtin_sig(n) {
-                        let m = u64::from(s.seq_mask & !ALL_SEQ)
-                            | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63);
-                        (m, s.returns_seq)
-                    } else {
-                        (0, false)
-                    }
-                }
-                _ => (0, false),
-            };
-            if rseq {
-                return true;
-            }
-            let all = (mask & (1u64 << 63)) != 0;
-            args.iter().enumerate().any(|(i, a)| {
-                !(all || (i < 63 && ((mask >> i) & 1) != 0))
-                    && expr_may_return_seq(a, seq_vars, defs, std_aliases)
+            let (mask, rseq) = resolve_callee_seq_info(callee, defs, std_aliases);
+            rseq || args.iter().enumerate().any(|(i, a)| {
+                !arg_accepts_seq(mask, i) && expr_may_return_seq(a, seq_vars, defs, std_aliases)
             })
         }
         _ => false,

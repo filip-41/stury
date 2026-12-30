@@ -40,7 +40,7 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    AsciiSink, FormatWriter, WriteError, WriteReport, encode_base64_std, present_facts_fast,
+    FormatWriter, WriteError, WriteReport, encode_base64_std, present_facts_fast,
     write_date32_bytes, write_decimal128_bytes, write_i64_bytes, write_timestamp64_raw_bytes,
     write_u64_bytes,
 };
@@ -159,51 +159,6 @@ pub fn cmp_utf16(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Minimal stack-backed [`AsciiSink`] large enough for any single `dtoa::write_f64_json` output
-/// (max 24 bytes: `-1.7976931348623157e+308`).
-struct FloatStackBuf {
-    buf: [u8; 32],
-    len: usize,
-}
-
-impl FloatStackBuf {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self {
-            buf: [0u8; 32],
-            len: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
-impl AsciiSink for FloatStackBuf {
-    #[inline(always)]
-    fn push_ascii(&mut self, b: u8) {
-        self.buf[self.len] = b;
-        self.len += 1;
-    }
-
-    #[inline(always)]
-    fn extend_ascii(&mut self, s: &[u8]) {
-        self.buf[self.len..self.len + s.len()].copy_from_slice(s);
-        self.len += s.len();
-    }
-
-    #[inline(always)]
-    fn reserve_extra(&mut self, _additional: usize) {}
-
-    #[inline(always)]
-    fn extend_short_32(&mut self, buf: &[u8; 32], len: usize) {
-        self.buf[self.len..self.len + len].copy_from_slice(&buf[..len]);
-        self.len += len;
-    }
-}
-
 /// Formats an IEEE-754 `f64` into `out` following ECMAScript ES6/ES2015 `Number::toString()`
 /// (RFC 8785 §3.2.2.3).
 ///
@@ -223,9 +178,9 @@ pub fn write_jcs_f64(value: f64, out: &mut Vec<u8>) -> Result<(), WriteError> {
         return Ok(());
     }
 
-    let mut fb = FloatStackBuf::new();
-    crate::model::dtoa::write_f64_json(value, &mut fb);
-    let s = fb.as_slice();
+    let start = out.len();
+    crate::model::dtoa::write_f64_json(value, out);
+    let s = &out[start..];
 
     // `dtoa::write_f64_json` uses exact Schubfach shortest-roundtrip (ties-to-even) digits and
     // matches ES6 `Number::toString()` everywhere except `e10 == -5` and `e10 == -6`, where ES6
@@ -237,7 +192,11 @@ pub fn write_jcs_f64(value: f64, out: &mut Vec<u8>) -> Result<(), WriteError> {
     } else {
         None
     } {
-        let mut mantissa = &s[..s.len() - 3];
+        let len = s.len();
+        let mut tmp = [0u8; 32];
+        tmp[..len].copy_from_slice(s);
+        out.truncate(start);
+        let mut mantissa = &tmp[..len - 3];
         if let Some(rest) = mantissa.strip_prefix(b"-") {
             out.push(b'-');
             mantissa = rest;
@@ -248,8 +207,6 @@ pub fn write_jcs_f64(value: f64, out: &mut Vec<u8>) -> Result<(), WriteError> {
         if mantissa.len() > 2 {
             out.extend_from_slice(&mantissa[2..]);
         }
-    } else {
-        out.extend_from_slice(s);
     }
     Ok(())
 }
@@ -431,6 +388,57 @@ fn dedup_sorted_entries<K: AsRef<str>, V>(
     Ok(write + 1)
 }
 
+/// Shared LIFO object-entry pool frame for iterative JCS serialization.
+struct ObjPoolFrame {
+    pool_start: usize,
+    cur: usize,
+    end: usize,
+}
+
+fn prepare_jcs_object<K: AsRef<str>, V>(
+    pool: &mut Vec<(K, V)>,
+    pool_start: usize,
+    opts: JcsOptions,
+    out: &mut Vec<u8>,
+) -> Result<Option<ObjPoolFrame>, WriteError> {
+    let slice = &mut pool[pool_start..];
+    slice.sort_by(|a, b| cmp_utf16(a.0.as_ref(), b.0.as_ref()));
+    let end = pool_start + dedup_sorted_entries(slice, opts.duplicate_keys)?;
+    pool.truncate(end);
+    if pool_start == end {
+        out.extend_from_slice(b"{}");
+        Ok(None)
+    } else {
+        out.push(b'{');
+        Ok(Some(ObjPoolFrame {
+            pool_start,
+            cur: pool_start,
+            end,
+        }))
+    }
+}
+
+fn step_jcs_object<K: AsRef<str>, V: Copy>(
+    frame: &mut ObjPoolFrame,
+    pool: &mut Vec<(K, V)>,
+    out: &mut Vec<u8>,
+) -> Option<V> {
+    if frame.cur >= frame.end {
+        out.push(b'}');
+        pool.truncate(frame.pool_start);
+        return None;
+    }
+    if frame.cur > frame.pool_start {
+        out.push(b',');
+    }
+    let (key, val) = &pool[frame.cur];
+    write_jcs_str(key.as_ref(), out);
+    out.push(b':');
+    let next = *val;
+    frame.cur += 1;
+    Some(next)
+}
+
 /// Iterative container frame for [`write_jcs_tape_with_options`].
 enum TapeFrame {
     Array {
@@ -441,11 +449,7 @@ enum TapeFrame {
     /// Fast path for 1-key objects (zero entry-pool usage).
     SingleObjClose,
     /// Multi-key object backed by `entries_pool[pool_start..end]`.
-    Object {
-        pool_start: usize,
-        cur: usize,
-        end: usize,
-    },
+    Object(ObjPoolFrame),
 }
 
 /// Writes a scalar tape node into `out`. Returns `Ok(true)` if handled as a scalar, or
@@ -609,8 +613,6 @@ pub fn write_jcs_tape_with_options(
                         continue;
                     }
 
-                    // Multi-key object: gather entries into the LIFO pool, sort by UTF-16 code
-                    // units, and deduplicate according to `opts.duplicate_keys`.
                     let pool_start = entries_pool.len();
                     let mut ki = ki0;
                     while ki < end {
@@ -618,22 +620,14 @@ pub fn write_jcs_tape_with_options(
                         if vi >= end {
                             break;
                         }
-                        let key = decode_tape_key(tape, nodes[ki])?;
-                        entries_pool.push((key, vi));
+                        entries_pool.push((decode_tape_key(tape, nodes[ki])?, vi));
                         ki = tape.next_sibling(vi);
                     }
-                    let slice = &mut entries_pool[pool_start..];
-                    slice.sort_by(|a, b| cmp_utf16(&a.0, &b.0));
-                    let unique_len = dedup_sorted_entries(slice, opts.duplicate_keys)?;
-                    let pool_end = pool_start + unique_len;
-                    entries_pool.truncate(pool_end);
-
-                    out.push(b'{');
-                    stack.push(TapeFrame::Object {
-                        pool_start,
-                        cur: pool_start,
-                        end: pool_end,
-                    });
+                    if let Some(frame) =
+                        prepare_jcs_object(&mut entries_pool, pool_start, opts, out)?
+                    {
+                        stack.push(TapeFrame::Object(frame));
+                    }
                 }
                 _ => {
                     return Err(WriteError::UnsupportedValue(
@@ -664,26 +658,11 @@ pub fn write_jcs_tape_with_options(
                 out.push(b'}');
                 stack.pop();
             }
-            Some(TapeFrame::Object {
-                pool_start,
-                cur,
-                end,
-            }) => {
-                if *cur >= *end {
-                    let start = *pool_start;
-                    out.push(b'}');
-                    entries_pool.truncate(start);
-                    stack.pop();
-                } else {
-                    if *cur > *pool_start {
-                        out.push(b',');
-                    }
-                    let (key, val_idx) = &entries_pool[*cur];
-                    write_jcs_str(key, out);
-                    out.push(b':');
-                    let next_val = *val_idx;
-                    *cur += 1;
+            Some(TapeFrame::Object(frame)) => {
+                if let Some(next_val) = step_jcs_object(frame, &mut entries_pool, out) {
                     pending = Some(next_val);
+                } else {
+                    stack.pop();
                 }
             }
         }
@@ -864,11 +843,7 @@ enum JcsNode<'a> {
 enum JcsFrame<'a> {
     ScalarList(&'a [ScalarValue], usize),
     VariantArray(crate::model::columnar::VariantArrayRef<'a>, usize),
-    Object {
-        pool_start: usize,
-        cur: usize,
-        end: usize,
-    },
+    Object(ObjPoolFrame),
 }
 
 #[cfg(feature = "__columnar")]
@@ -933,31 +908,6 @@ fn write_jcs_value_view_scalar(
 }
 
 #[cfg(feature = "__columnar")]
-fn push_jcs_object<'a>(
-    pool: &mut Vec<(&'a str, JcsNode<'a>)>,
-    pool_start: usize,
-    opts: JcsOptions,
-    out: &mut Vec<u8>,
-    stack: &mut Vec<JcsFrame<'a>>,
-) -> Result<(), WriteError> {
-    let slice = &mut pool[pool_start..];
-    slice.sort_by(|a, b| cmp_utf16(a.0, b.0));
-    let pool_end = pool_start + dedup_sorted_entries(slice, opts.duplicate_keys)?;
-    pool.truncate(pool_end);
-    if pool_start == pool_end {
-        out.extend_from_slice(b"{}");
-    } else {
-        out.push(b'{');
-        stack.push(JcsFrame::Object {
-            pool_start,
-            cur: pool_start,
-            end: pool_end,
-        });
-    }
-    Ok(())
-}
-
-#[cfg(feature = "__columnar")]
 fn write_jcs_scalar(
     root: &ScalarValue,
     opts: JcsOptions,
@@ -971,59 +921,47 @@ fn write_jcs_scalar(
     loop {
         if let Some(node) = pending.take() {
             match node {
-                JcsNode::Scalar(val) => match val {
-                    ScalarValue::Null | ScalarValue::Absent => out.extend_from_slice(b"null"),
-                    ScalarValue::Bool(b) => {
-                        out.extend_from_slice(if *b { b"true" } else { b"false" });
+                JcsNode::Scalar(val) => {
+                    if write_jcs_value_view_scalar(val.as_view(), out, &mut scratch)? {
+                        continue;
                     }
-                    ScalarValue::Int32(v) => write_i64_bytes(i64::from(*v), out),
-                    ScalarValue::Int64(v) => write_jcs_i64(*v, out)?,
-                    ScalarValue::UInt64(v) => write_jcs_u64(*v, out)?,
-                    ScalarValue::Int128(v) => write_jcs_int128(*v, out)?,
-                    ScalarValue::Decimal128 { value, scale, .. } => {
-                        scratch.clear();
-                        write_decimal128_bytes(*value, *scale, &mut scratch);
-                        write_jcs_number_raw(&scratch, out)?;
+                    match val {
+                        ScalarValue::Variant(_) => {
+                            let (meta, vbytes) = val
+                                .variant_parts()
+                                .ok_or(WriteError::UnsupportedValue("invalid framed variant"))?;
+                            let vref = VariantRef::decode(meta, vbytes)
+                                .ok_or(WriteError::UnsupportedValue("malformed variant payload"))?;
+                            pending = Some(JcsNode::Variant(vref));
+                        }
+                        ScalarValue::List(items) if items.is_empty() => {
+                            out.extend_from_slice(b"[]");
+                        }
+                        ScalarValue::List(items) => {
+                            out.push(b'[');
+                            stack.push(JcsFrame::ScalarList(items, 0));
+                        }
+                        ScalarValue::Struct(fields) if fields.is_empty() => {
+                            out.extend_from_slice(b"{}");
+                        }
+                        ScalarValue::Struct(fields) => {
+                            let pool_start = pool.len();
+                            pool.extend(
+                                fields.iter().map(|(k, v)| (k.as_ref(), JcsNode::Scalar(v))),
+                            );
+                            if let Some(frame) =
+                                prepare_jcs_object(&mut pool, pool_start, opts, out)?
+                            {
+                                stack.push(JcsFrame::Object(frame));
+                            }
+                        }
+                        _ => {
+                            return Err(WriteError::UnsupportedValue(
+                                "scalar value cannot be represented in JCS",
+                            ));
+                        }
                     }
-                    ScalarValue::Date32(d) => {
-                        scratch.clear();
-                        write_date32_bytes(*d, &mut scratch);
-                        write_jcs_scratch_str(&scratch, out)?;
-                    }
-                    ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-                        scratch.clear();
-                        write_timestamp64_bytes(*ticks, *unit, *tz_id, &mut scratch);
-                        write_jcs_scratch_str(&scratch, out)?;
-                    }
-                    ScalarValue::Float64(f) => write_jcs_f64(*f, out)?,
-                    ScalarValue::Utf8(s) => write_jcs_str(s, out),
-                    ScalarValue::Binary(b) => {
-                        let mut b64 = String::new();
-                        encode_base64_std(b, &mut b64);
-                        write_jcs_str(&b64, out);
-                    }
-                    ScalarValue::Variant(_) => {
-                        let (meta, vbytes) = val
-                            .variant_parts()
-                            .ok_or(WriteError::UnsupportedValue("invalid framed variant"))?;
-                        let vref = VariantRef::decode(meta, vbytes)
-                            .ok_or(WriteError::UnsupportedValue("malformed variant payload"))?;
-                        pending = Some(JcsNode::Variant(vref));
-                    }
-                    ScalarValue::List(items) if items.is_empty() => out.extend_from_slice(b"[]"),
-                    ScalarValue::List(items) => {
-                        out.push(b'[');
-                        stack.push(JcsFrame::ScalarList(items, 0));
-                    }
-                    ScalarValue::Struct(fields) if fields.is_empty() => {
-                        out.extend_from_slice(b"{}");
-                    }
-                    ScalarValue::Struct(fields) => {
-                        let pool_start = pool.len();
-                        pool.extend(fields.iter().map(|(k, v)| (k.as_ref(), JcsNode::Scalar(v))));
-                        push_jcs_object(&mut pool, pool_start, opts, out, &mut stack)?;
-                    }
-                },
+                }
                 JcsNode::Variant(vref) => {
                     if let Some(view) = vref.as_value_view()
                         && write_jcs_value_view_scalar(view, out, &mut scratch)?
@@ -1047,7 +985,11 @@ fn write_jcs_scalar(
                                     pool.push((k, JcsNode::Variant(val)));
                                 }
                             }
-                            push_jcs_object(&mut pool, pool_start, opts, out, &mut stack)?;
+                            if let Some(frame) =
+                                prepare_jcs_object(&mut pool, pool_start, opts, out)?
+                            {
+                                stack.push(JcsFrame::Object(frame));
+                            }
                         }
                         _ => {
                             return Err(WriteError::UnsupportedValue(
@@ -1090,25 +1032,11 @@ fn write_jcs_scalar(
                     }
                 }
             }
-            Some(JcsFrame::Object {
-                pool_start,
-                cur,
-                end,
-            }) => {
-                if *cur >= *end {
-                    let start = *pool_start;
-                    out.push(b'}');
-                    pool.truncate(start);
-                    stack.pop();
+            Some(JcsFrame::Object(frame)) => {
+                if let Some(next) = step_jcs_object(frame, &mut pool, out) {
+                    pending = Some(next);
                 } else {
-                    if *cur > *pool_start {
-                        out.push(b',');
-                    }
-                    let (k, v) = pool[*cur];
-                    write_jcs_str(k, out);
-                    out.push(b':');
-                    *cur += 1;
-                    pending = Some(v);
+                    stack.pop();
                 }
             }
         }
@@ -1230,124 +1158,100 @@ mod tests {
 
     #[test]
     fn rfc8785_utf16_key_sorting_and_surrogate_order() {
-        // Direct UTF-16 comparison: U+1F600 (0xD83D 0xDE00) < U+E000 (0xE000) < U+FB33 (0xFB33).
-        assert_eq!(cmp_utf16("\u{1F600}", "\u{E000}"), Ordering::Less);
-        assert_eq!(cmp_utf16("\u{E000}", "\u{1F600}"), Ordering::Greater);
-        assert_eq!(cmp_utf16("\u{1F600}", "\u{FB33}"), Ordering::Less);
-        assert_eq!(cmp_utf16("\u{E000}", "\u{FB33}"), Ordering::Less);
-        assert_eq!(cmp_utf16("\r", "1"), Ordering::Less);
-        assert_eq!(cmp_utf16("a", "ab"), Ordering::Less);
-        assert_eq!(cmp_utf16("😀", "😀"), Ordering::Equal);
+        for (a, b, ord) in [
+            ("\u{1F600}", "\u{E000}", Ordering::Less),
+            ("\u{E000}", "\u{1F600}", Ordering::Greater),
+            ("\u{1F600}", "\u{FB33}", Ordering::Less),
+            ("\u{E000}", "\u{FB33}", Ordering::Less),
+            ("\r", "1", Ordering::Less),
+            ("a", "ab", Ordering::Less),
+            ("😀", "😀", Ordering::Equal),
+        ] {
+            assert_eq!(cmp_utf16(a, b), ord);
+        }
 
-        // Official RFC 8785 §3.2.3 sorting example.
-        let input = r#"{
-            "\u20ac": "Euro Sign",
-            "\r": "Carriage Return",
-            "1": "One",
-            "\u0080": "Control",
-            "\ufb33": "Hebrew Letter Dalet With Dagesh",
-            "\ud83d\ude00": "Emoji: Grinning Face",
-            "\u00f6": "Latin Small Letter O With Diaeresis"
-        }"#;
-        let expected = concat!(
-            r#"{"\r":"Carriage Return","1":"One","#,
-            "\"\u{0080}\":\"Control\",",
-            "\"\u{00f6}\":\"Latin Small Letter O With Diaeresis\",",
-            "\"\u{20ac}\":\"Euro Sign\",",
-            "\"\u{1F600}\":\"Emoji: Grinning Face\",",
-            "\"\u{FB33}\":\"Hebrew Letter Dalet With Dagesh\"}"
-        );
-        let got = canon_str(input);
-        assert_eq!(got, expected);
-        validate_jcs(got.as_bytes()).unwrap();
-
-        // Explicit U+E000 vs U+1F600 test.
-        let surr_input = "{\"\\uE000\":1,\"\\uD83D\\uDE00\":2}";
-        let surr_expected = "{\"\u{1F600}\":2,\"\u{E000}\":1}";
-        assert_eq!(canon_str(surr_input), surr_expected);
-        validate_jcs(surr_expected.as_bytes()).unwrap();
+        for (input, expected) in [
+            (
+                r#"{"\u20ac":"Euro Sign","\r":"Carriage Return","1":"One","\u0080":"Control","\ufb33":"Hebrew Letter Dalet With Dagesh","\ud83d\ude00":"Emoji: Grinning Face","\u00f6":"Latin Small Letter O With Diaeresis"}"#,
+                concat!(
+                    r#"{"\r":"Carriage Return","1":"One","#,
+                    "\"\u{0080}\":\"Control\",",
+                    "\"\u{00f6}\":\"Latin Small Letter O With Diaeresis\",",
+                    "\"\u{20ac}\":\"Euro Sign\",",
+                    "\"\u{1F600}\":\"Emoji: Grinning Face\",",
+                    "\"\u{FB33}\":\"Hebrew Letter Dalet With Dagesh\"}"
+                ),
+            ),
+            (
+                "{\"\\uE000\":1,\"\\uD83D\\uDE00\":2}",
+                "{\"\u{1F600}\":2,\"\u{E000}\":1}",
+            ),
+        ] {
+            let got = canon_str(input);
+            assert_eq!(got, expected);
+            validate_jcs(got.as_bytes()).unwrap();
+        }
     }
 
     #[test]
     fn rfc8785_string_escaping_and_appendix_b_documents() {
-        // Minimal string escaping: controls 0x00..=0x1F, quotes, backslash, raw >= 0x20 (incl. `/` and 0x7F).
-        let mut all_ctrl = String::new();
-        for c in 0u8..=0x1F {
-            all_ctrl.push(c as char);
-        }
+        let mut all_ctrl: String = (0u8..=0x1F).map(|c| c as char).collect();
         all_ctrl.push_str(" /\"\\\x7f€😀");
         let mut out = Vec::new();
         write_jcs_str(&all_ctrl, &mut out);
         let escaped = String::from_utf8(out).unwrap();
         let want = concat!(
-            r#""\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007"#,
-            r#"\b\t\n\u000b\f\r\u000e\u000f"#,
-            r#"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017"#,
-            r#"\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"#,
+            r#""\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f"#,
+            r#"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"#,
             " /\\\"\\\\\x7f€😀\""
         );
         assert_eq!(escaped, want);
         validate_jcs(escaped.as_bytes()).unwrap();
 
-        // Official RFC 8785 §3.2.2.3 combined document example.
-        let doc = r#"{
-            "numbers": [333333333.33333329, 1E30, 4.50, 2e-3, 0.000000000000000000000000001],
-            "string": "\u20ac$\u000F\nA'B\"\\\/",
-            "literals": [null, true, false]
-        }"#;
-        let doc_want = r#"{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\/"}"#;
-        assert_eq!(canon_str(doc), doc_want);
-        validate_jcs(doc_want.as_bytes()).unwrap();
-
-        // Official RFC 8785 structures example (nested objects, arrays preserve order).
-        let structs_in = r#"{
-            "1": {"f": {"f": "hi", "F": 5}, "\n": 56.0},
-            "10": {},
-            "": "empty",
-            "a": {},
-            "111": [{"e": "yes", "E": "no"}],
-            "A": {}
-        }"#;
-        let structs_want = r#"{"":"empty","1":{"\n":56,"f":{"F":5,"f":"hi"}},"10":{},"111":[{"E":"no","e":"yes"}],"A":{},"a":{}}"#;
-        assert_eq!(canon_str(structs_in), structs_want);
-        validate_jcs(structs_want.as_bytes()).unwrap();
+        for (input, expected) in [
+            (
+                r#"{"numbers":[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001],"string":"\u20ac$\u000F\nA'B\"\\\/","literals":[null,true,false]}"#,
+                r#"{"literals":[null,true,false],"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"string":"€$\u000f\nA'B\"\\/"}"#,
+            ),
+            (
+                r#"{"1":{"f":{"f":"hi","F":5},"\n":56.0},"10":{},"":"empty","a":{},"111":[{"e":"yes","E":"no"}],"A":{}}"#,
+                r#"{"":"empty","1":{"\n":56,"f":{"F":5,"f":"hi"}},"10":{},"111":[{"E":"no","e":"yes"}],"A":{},"a":{}}"#,
+            ),
+        ] {
+            assert_eq!(canon_str(input), expected);
+            validate_jcs(expected.as_bytes()).unwrap();
+        }
     }
 
     #[test]
     fn duplicate_key_policies() {
         let src = br#"{"b":1,"a":2,"\u0061":3,"b":4}"#;
-
-        let last = canonicalize_json_with_options(
-            src,
-            ParseOptions::default(),
-            JcsOptions {
-                duplicate_keys: DuplicateKeyPolicy::LastWins,
-            },
-        )
-        .unwrap();
-        assert_eq!(last, br#"{"a":3,"b":4}"#);
-
-        let first = canonicalize_json_with_options(
-            src,
-            ParseOptions::default(),
-            JcsOptions {
-                duplicate_keys: DuplicateKeyPolicy::FirstWins,
-            },
-        )
-        .unwrap();
-        assert_eq!(first, br#"{"a":2,"b":1}"#);
-
-        let rej = canonicalize_json_with_options(
-            src,
-            ParseOptions::default(),
-            JcsOptions {
-                duplicate_keys: DuplicateKeyPolicy::Reject,
-            },
-        );
-        assert!(matches!(
-            rej,
-            Err(JcsError::Write(WriteError::UnsupportedValue(_)))
-        ));
+        for (policy, want) in [
+            (
+                DuplicateKeyPolicy::LastWins,
+                Some(br#"{"a":3,"b":4}"#.as_slice()),
+            ),
+            (
+                DuplicateKeyPolicy::FirstWins,
+                Some(br#"{"a":2,"b":1}"#.as_slice()),
+            ),
+            (DuplicateKeyPolicy::Reject, None),
+        ] {
+            let res = canonicalize_json_with_options(
+                src,
+                ParseOptions::default(),
+                JcsOptions {
+                    duplicate_keys: policy,
+                },
+            );
+            match want {
+                Some(exp) => assert_eq!(res.unwrap(), exp),
+                None => assert!(matches!(
+                    res,
+                    Err(JcsError::Write(WriteError::UnsupportedValue(_)))
+                )),
+            }
+        }
     }
 
     #[test]
@@ -1431,68 +1335,49 @@ mod tests {
 
     #[test]
     fn deep_nesting_iterative_without_stack_overflow() {
-        // 6,000 levels of nested arrays and objects (plus 50,000 levels under non-Miri).
+        let make_nested = |depth: usize, open: &[u8], mid: &[u8], close: &[u8]| {
+            let mut v = Vec::with_capacity(depth * (open.len() + close.len()) + mid.len());
+            for _ in 0..depth {
+                v.extend_from_slice(open);
+            }
+            v.extend_from_slice(mid);
+            for _ in 0..depth {
+                v.extend_from_slice(close);
+            }
+            v
+        };
         let depth = if cfg!(miri) { 256 } else { 6_000 };
-        let parse_opts = ParseOptions {
-            max_depth: depth + 16,
+        let opts = |d: usize| ParseOptions {
+            max_depth: d + 16,
             ..ParseOptions::default()
         };
-
-        // Deep arrays: [[[...0...]]]
-        let mut arr = Vec::with_capacity(depth * 2 + 1);
-        arr.resize(depth, b'[');
-        arr.push(b'0');
-        arr.resize(depth * 2 + 1, b']');
-        let got_arr =
-            canonicalize_json_with_options(&arr, parse_opts, JcsOptions::default()).unwrap();
-        assert_eq!(got_arr, arr);
-        validate_jcs_with_options(&got_arr, parse_opts).unwrap();
-
-        // Deep single-key objects: {"a":{"a":...1...}}
-        let mut obj1 = Vec::with_capacity(depth * 6 + 1);
-        for _ in 0..depth {
-            obj1.extend_from_slice(br#"{"a":"#);
+        for (input, want) in [
+            (
+                make_nested(depth, b"[", b"0", b"]"),
+                make_nested(depth, b"[", b"0", b"]"),
+            ),
+            (
+                make_nested(depth, br#"{"a":"#, b"1", b"}"),
+                make_nested(depth, br#"{"a":"#, b"1", b"}"),
+            ),
+            (
+                make_nested(depth, br#"{"z":0,"a":"#, b"1", b"}"),
+                make_nested(depth, br#"{"a":"#, b"1", br#","z":0}"#),
+            ),
+        ] {
+            let got =
+                canonicalize_json_with_options(&input, opts(depth), JcsOptions::default()).unwrap();
+            assert_eq!(got, want);
+            validate_jcs_with_options(&got, opts(depth)).unwrap();
         }
-        obj1.push(b'1');
-        obj1.resize(obj1.len() + depth, b'}');
-        let got_obj1 =
-            canonicalize_json_with_options(&obj1, parse_opts, JcsOptions::default()).unwrap();
-        assert_eq!(got_obj1, obj1);
-        validate_jcs_with_options(&got_obj1, parse_opts).unwrap();
-
-        // Deep multi-key unsorted objects exercising the LIFO entries pool at every depth!
-        let mut obj2 = Vec::with_capacity(depth * 14 + 1);
-        let mut obj2_want = Vec::with_capacity(depth * 14 + 1);
-        for _ in 0..depth {
-            obj2.extend_from_slice(br#"{"z":0,"a":"#);
-            obj2_want.extend_from_slice(br#"{"a":"#);
-        }
-        obj2.push(b'1');
-        obj2_want.push(b'1');
-        obj2.resize(obj2.len() + depth, b'}');
-        for _ in 0..depth {
-            obj2_want.extend_from_slice(br#","z":0}"#);
-        }
-        let got_obj2 =
-            canonicalize_json_with_options(&obj2, parse_opts, JcsOptions::default()).unwrap();
-        assert_eq!(got_obj2, obj2_want);
-        validate_jcs_with_options(&got_obj2, parse_opts).unwrap();
-
-        // 100,000-level nesting smoke check (stack-safe iterative traversal).
         #[cfg(not(miri))]
         {
             let deep = 100_000usize;
-            let deep_opts = ParseOptions {
-                max_depth: deep + 16,
-                ..ParseOptions::default()
-            };
-            let mut deep_arr = Vec::with_capacity(deep * 2 + 1);
-            deep_arr.resize(deep, b'[');
-            deep_arr.push(b'0');
-            deep_arr.resize(deep * 2 + 1, b']');
-            let got = canonicalize_json_with_options(&deep_arr, deep_opts, JcsOptions::default())
-                .unwrap();
-            assert_eq!(got, deep_arr);
+            let arr = make_nested(deep, b"[", b"0", b"]");
+            assert_eq!(
+                canonicalize_json_with_options(&arr, opts(deep), JcsOptions::default()).unwrap(),
+                arr
+            );
         }
     }
 

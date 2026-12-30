@@ -535,51 +535,19 @@ fn bare_key_stop_offset_in_stream_fast_last() {
 
 #[test]
 fn funnel_skip_ws_does_not_skip_past_bare_cr_anomaly() {
-    struct NoopSink;
-    impl DemandSink for NoopSink {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            _: &[u8],
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-    }
+    use crate::common::mocks::NoopDemandSink;
 
     // Case 1: 128 spaces + bare `\r` at EOF (matches non-fast-path `strip_suffix(b"\r")`).
     let mut c1 = vec![b' '; 128];
     c1.push(b'\r');
-    let last_c1 = stream_logfmt_zero_dom(&c1, LogfmtOptions::default(), &mut NoopSink);
+    let last_c1 = stream_logfmt_zero_dom(&c1, LogfmtOptions::default(), &mut NoopDemandSink::new());
     let first_c1 = stream_logfmt_zero_dom(
         &c1,
         LogfmtOptions {
             duplicates: Duplicates::First,
             ..Default::default()
         },
-        &mut NoopSink,
+        &mut NoopDemandSink::new(),
     );
     assert_eq!(last_c1.is_ok(), first_c1.is_ok(), "case 1 parity");
     assert_eq!(last_c1.unwrap(), c1.len());
@@ -589,7 +557,8 @@ fn funnel_skip_ws_does_not_skip_past_bare_cr_anomaly() {
     c2.push(b'\r');
     c2.extend(core::iter::repeat_n(b' ', 128));
     c2.extend_from_slice(b"a=1\n");
-    let err2 = stream_logfmt_zero_dom(&c2, LogfmtOptions::default(), &mut NoopSink).unwrap_err();
+    let err2 = stream_logfmt_zero_dom(&c2, LogfmtOptions::default(), &mut NoopDemandSink::new())
+        .unwrap_err();
     assert_eq!(err2.kind, ParseErrorKind::UnexpectedByte);
 
     // Case 3: `a=1` + 128 spaces + bare `\r` + 128 spaces + `b=2\n`.
@@ -598,33 +567,18 @@ fn funnel_skip_ws_does_not_skip_past_bare_cr_anomaly() {
     c3.push(b'\r');
     c3.extend(core::iter::repeat_n(b' ', 128));
     c3.extend_from_slice(b"b=2\n");
-    let err3 = stream_logfmt_zero_dom(&c3, LogfmtOptions::default(), &mut NoopSink).unwrap_err();
+    let err3 = stream_logfmt_zero_dom(&c3, LogfmtOptions::default(), &mut NoopDemandSink::new())
+        .unwrap_err();
     assert_eq!(err3.kind, ParseErrorKind::UnexpectedByte);
 
     // Also verify columnar table decode & projected reader reject cases 2 & 3 consistently.
     #[cfg(feature = "__columnar")]
     {
+        use crate::common::mocks::SliceReadAt as SliceRa;
         use std::sync::Arc;
         use stury::formats::logfmt::{LogfmtProjectedReader, read_logfmt_table_batches_parallel};
-        use stury::host::{InlineExecutor, IoError, NeverCancel, ReadAt};
+        use stury::host::{InlineExecutor, NeverCancel, ReadAt};
         use stury::model::columnar::{LogicalType, OwnedBatch};
-
-        struct SliceRa(Arc<[u8]>);
-        impl ReadAt for SliceRa {
-            fn len(&self) -> u64 {
-                self.0.len() as u64
-            }
-            fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-                let s = offset as usize;
-                let end = s.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-                let src = self.0.get(s..end).ok_or(IoError::UnexpectedEof)?;
-                dst.copy_from_slice(src);
-                Ok(())
-            }
-            fn as_slice(&self) -> Option<&[u8]> {
-                Some(&self.0)
-            }
-        }
 
         for (label, data) in [("leading-cr", &c2), ("mid-cr", &c3)] {
             assert!(
@@ -682,53 +636,13 @@ fn funnel_skip_ws_does_not_skip_past_bare_cr_anomaly() {
 #[cfg(feature = "__columnar")]
 #[test]
 fn funnel_lexer_rejects_anomalies_at_byte_140_across_all_paths() {
+    use crate::common::mocks::{NoopDemandSink, SliceReadAt as SliceRa};
     use std::sync::Arc;
     use stury::formats::logfmt::{
         LogfmtProjectedReader, read_logfmt_table_batches, validate_logfmt,
     };
-    use stury::host::{IoError, NeverCancel, ReadAt};
+    use stury::host::{NeverCancel, ReadAt};
     use stury::model::columnar::{LogicalType, OwnedBatch};
-
-    struct SliceRa(Arc<[u8]>);
-    impl ReadAt for SliceRa {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            let s = offset as usize;
-            let end = s.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-            let src = self.0.get(s..end).ok_or(IoError::UnexpectedEof)?;
-            dst.copy_from_slice(src);
-            Ok(())
-        }
-        fn as_slice(&self) -> Option<&[u8]> {
-            Some(&self.0)
-        }
-    }
-
-    struct NoopSink;
-    impl DemandSink for NoopSink {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-    }
 
     let cases: [(&str, &[u8]); 5] = [
         ("nul", b"abc=\x00"),
@@ -759,7 +673,7 @@ fn funnel_lexer_rejects_anomalies_at_byte_140_across_all_paths() {
                 validate_logfmt(&data).is_err(),
                 "validate_logfmt must reject {label} ({dup:?})"
             );
-            let mut sink = NoopSink;
+            let mut sink = NoopDemandSink::new();
             assert!(
                 stream_logfmt_zero_dom(&data, opts, &mut sink).is_err(),
                 "stream_logfmt_zero_dom must reject {label} ({dup:?})"
@@ -821,27 +735,11 @@ fn funnel_lexer_rejects_anomalies_at_byte_140_across_all_paths() {
 #[cfg(feature = "__columnar")]
 #[test]
 fn sniff_and_projected_reader_strip_only_one_leading_bom() {
+    use crate::common::mocks::SliceReadAt as SliceRa;
     use std::sync::Arc;
     use stury::formats::logfmt::{LogfmtProjectedReader, sniff_logfmt_schema};
-    use stury::host::{IoError, NeverCancel, ReadAt};
+    use stury::host::{NeverCancel, ReadAt};
     use stury::model::columnar::{OwnedBatch, ScalarValue};
-
-    struct SliceRa(Arc<[u8]>);
-    impl ReadAt for SliceRa {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            let s = offset as usize;
-            let end = s.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-            let src = self.0.get(s..end).ok_or(IoError::UnexpectedEof)?;
-            dst.copy_from_slice(src);
-            Ok(())
-        }
-        fn as_slice(&self) -> Option<&[u8]> {
-            Some(&self.0)
-        }
-    }
 
     let input = b"\xEF\xBB\xBF\xEF\xBB\xBFa=1 b=2\n\xEF\xBB\xBFa=3 b=4\n";
     let opts = LogfmtOptions::default();
@@ -868,27 +766,11 @@ fn sniff_and_projected_reader_strip_only_one_leading_bom() {
 #[cfg(feature = "__columnar")]
 #[test]
 fn projected_reader_multi_batch_via_sink_and_validate_only_edge_cases() {
+    use crate::common::mocks::SliceReadAt as SliceRa;
     use std::sync::Arc;
     use stury::formats::logfmt::LogfmtProjectedReader;
-    use stury::host::{IoError, NeverCancel, ReadAt};
+    use stury::host::{NeverCancel, ReadAt};
     use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
-
-    struct SliceRa(Arc<[u8]>);
-    impl ReadAt for SliceRa {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            let s = offset as usize;
-            let end = s.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-            let src = self.0.get(s..end).ok_or(IoError::UnexpectedEof)?;
-            dst.copy_from_slice(src);
-            Ok(())
-        }
-        fn as_slice(&self) -> Option<&[u8]> {
-            Some(&self.0)
-        }
-    }
 
     // Multi-batch (> 2048 rows) on drain_chunk_via_sink via Duplicates::Refuse.
     let mut many = Vec::new();
@@ -961,27 +843,11 @@ fn projected_reader_multi_batch_via_sink_and_validate_only_edge_cases() {
 #[cfg(feature = "__columnar")]
 #[test]
 fn non_slice_read_at_error_offset_with_leading_bom_across_64k() {
+    use crate::common::mocks::{NonSliceReadAt, SliceReadAt as SliceRa};
     use std::sync::Arc;
     use stury::formats::logfmt::LogfmtProjectedReader;
-    use stury::host::{IoError, NeverCancel, ReadAt};
+    use stury::host::{NeverCancel, ReadAt};
     use stury::model::columnar::{LogicalType, OwnedBatch};
-
-    struct NonSliceRa(Arc<[u8]>);
-    impl ReadAt for NonSliceRa {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            let s = offset as usize;
-            let end = s.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-            let src = self.0.get(s..end).ok_or(IoError::UnexpectedEof)?;
-            dst.copy_from_slice(src);
-            Ok(())
-        }
-        fn as_slice(&self) -> Option<&[u8]> {
-            None
-        }
-    }
 
     let mut data = Vec::with_capacity(70 * 1024);
     data.extend_from_slice(b"\xEF\xBB\xBF");
@@ -993,25 +859,8 @@ fn non_slice_read_at_error_offset_with_leading_bom_across_64k() {
     data.extend_from_slice(b"a=\"unterminated\n");
     let expected_off = err_line_start + 2; // opening quote of unterminated string
 
-    struct SliceRa(Arc<[u8]>);
-    impl ReadAt for SliceRa {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            let s = offset as usize;
-            let end = s.checked_add(dst.len()).ok_or(IoError::UnexpectedEof)?;
-            let src = self.0.get(s..end).ok_or(IoError::UnexpectedEof)?;
-            dst.copy_from_slice(src);
-            Ok(())
-        }
-        fn as_slice(&self) -> Option<&[u8]> {
-            Some(&self.0)
-        }
-    }
-
     let buf: Arc<[u8]> = Arc::from(data.as_slice());
-    let ra_non_slice: Arc<dyn ReadAt> = Arc::new(NonSliceRa(Arc::clone(&buf)));
+    let ra_non_slice: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(data));
     let ra_slice: Arc<dyn ReadAt> = Arc::new(SliceRa(buf));
     let mut offsets = Vec::new();
     for ra in [ra_non_slice, ra_slice] {

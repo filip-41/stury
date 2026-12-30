@@ -80,7 +80,7 @@ fns!(
     /// Iteratively scans an HCL2 heredoc starting at `src[start]`, returning `(close_hi, indented, has_tpl)`.
     pub(crate) fn scan_hcl_heredoc_budgeted(src: &[u8], start: usize, max_d: usize, budget: &mut usize) -> Result<(usize, bool, bool), EE> = { let frame = open_heredoc_frame(src, start, src.len(), budget)?; run_str_scan(src, start, frame, max_d, budget) };
     /// Iteratively finds the closing `}` of a `${...}` / `%{...}` template starting just after `${` / `%{`.
-    pub(crate) fn scan_hcl_template_close(src: &[u8], start: usize, lim: usize, max_d: usize) -> Result<usize, EE> = { let mut budget = lim.saturating_sub(start).saturating_mul(4).max(64 * 1024); scan_hcl_template_close_budgeted(src, start, lim, max_d, &mut budget) };
+    fn scan_hcl_template_close(src: &[u8], start: usize, lim: usize, max_d: usize) -> Result<usize, EE> = { let mut budget = lim.saturating_sub(start).saturating_mul(4).max(64 * 1024); scan_hcl_template_close_budgeted(src, start, lim, max_d, &mut budget) };
     /// Parses an HCL2 numeric literal (allowing leading zeros such as `08` or `-007`).
     pub(crate) fn parse_hcl_number(raw: &[u8]) -> Result<HclNumber, EE> = { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; if !s.contains(['.', 'e', 'E']) && let Ok(v) = s.parse::<i64>() { return Ok(HclNumber::Int(v)); } Ok(HclNumber::Float(s.parse::<f64>().map_err(|_| EE::SyntaxError)?)) };
     /// Writes an HCL2 double-quoted plain string literal into `out`, escaping quotes, backslashes, controls, and `${`/`%{` when `escape_templates` is `true`.
@@ -184,7 +184,7 @@ pub(crate) fn scan_ident_end(src: &[u8], start: usize) -> Result<Option<usize>, 
 }
 
 /// Decodes one HCL2 backslash escape at `src[i]` (including UTF-16 surrogate pairs `\uD83D\uDE00`).
-pub(crate) fn decode_hcl_escape(src: &[u8], i: usize) -> Result<(char, usize), EE> {
+fn decode_hcl_escape(src: &[u8], i: usize) -> Result<(char, usize), EE> {
     match *src.get(i + 1).ok_or(EE::SyntaxError)? {
         b'n' => Ok(('\n', i + 2)),
         b'r' => Ok(('\r', i + 2)),

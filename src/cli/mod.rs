@@ -312,3 +312,70 @@ pub(crate) fn strip_diag_filename(msg: &str, files: &[String]) -> String {
     }
     msg.to_owned()
 }
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::RunExit;
+    use super::args::{CliOptions, parse_args_from};
+    use super::diag::CliError;
+
+    pub(crate) struct TempDir(pub(crate) PathBuf);
+
+    impl TempDir {
+        pub(crate) fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "stury-cli-test-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        pub(crate) fn write(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
+            let p = self.0.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dir");
+            }
+            std::fs::write(&p, content).expect("write test fixture");
+            p
+        }
+
+        pub(crate) fn path_str(&self, rel: &str) -> String {
+            self.0.join(rel).to_string_lossy().into_owned()
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn parse_cli_res(args: &[&str]) -> Result<CliOptions, CliError> {
+        parse_args_from(lexopt::Parser::from_args(args.iter().copied()))
+    }
+
+    pub(crate) fn parse_cli(args: &[&str]) -> CliOptions {
+        parse_cli_res(args).expect("valid CLI args")
+    }
+
+    pub(crate) const fn exit_code(r: RunExit) -> u8 {
+        match r {
+            RunExit::Code(c) => c,
+            RunExit::BrokenPipe => 255,
+        }
+    }
+}

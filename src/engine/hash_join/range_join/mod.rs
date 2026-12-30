@@ -32,7 +32,7 @@ use super::asof_keys::{
     encode_eq32, encode_eq64, encode_order_key_u64, eq_rows_exact, for_each_matched_hash_group,
     gallop_advance_ge, gather_packed_column, gather_packed_pairs, gather_packed_single,
     hash_eq_keys, mask_is_all_zero, resolve_hash_collisions, resolve_range_key_domain,
-    validate_generic_order_scalar, validate_order_key_types,
+    validate_generic_order_cols, validate_generic_order_scalar, validate_order_key_types,
 };
 use super::asof_sort::{
     ScatterBufs, choose_partition_count, lsd_radix_sort_24, part_hash_u64, worst_case_scratch_bytes,
@@ -720,6 +720,102 @@ const _: () = {
     assert!(core::mem::size_of::<ZoneMap32>() == 32);
 };
 
+#[inline(always)]
+const fn ord_before_lo(ord: Ordering, lo_inc: bool) -> bool {
+    if lo_inc {
+        matches!(ord, Ordering::Less)
+    } else {
+        !matches!(ord, Ordering::Greater)
+    }
+}
+
+#[inline(always)]
+const fn ord_within_hi(ord: Ordering, hi_inc: bool) -> bool {
+    if hi_inc {
+        !matches!(ord, Ordering::Greater)
+    } else {
+        matches!(ord, Ordering::Less)
+    }
+}
+
+#[inline(always)]
+const fn ord_matches_ineq(cmp: AsofCmp, ord: Ordering) -> bool {
+    matches!(
+        (cmp, ord),
+        (AsofCmp::Ge, Ordering::Greater | Ordering::Equal)
+            | (AsofCmp::Gt, Ordering::Greater)
+            | (AsofCmp::Le, Ordering::Less | Ordering::Equal)
+            | (AsofCmp::Lt, Ordering::Less)
+    )
+}
+
+#[inline(always)]
+const fn interval_is_empty(ord: Ordering, lo_inc: bool, hi_inc: bool) -> bool {
+    matches!(ord, Ordering::Greater) || (matches!(ord, Ordering::Equal) && (!lo_inc || !hi_inc))
+}
+
+#[inline(always)]
+fn for_each_mask_row(mask: &[u64; 32], raw_len: usize, mut f: impl FnMut(usize)) {
+    let n_words = raw_len.div_ceil(64);
+    for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
+        let mut w = mw;
+        while w != 0 {
+            let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+            f(p);
+            w &= w - 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn try_for_each_mask_row<E>(
+    mask: &[u64; 32],
+    raw_len: usize,
+    mut f: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let n_words = raw_len.div_ceil(64);
+    for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
+        let mut w = mw;
+        while w != 0 {
+            let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+            f(p)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn scatter_eq_key<T: Copy>(
+    sb: &mut ScatterBufs<T>,
+    num_parts: usize,
+    eq_tier: EqKeyTier,
+    b: &OwnedBatch,
+    p: usize,
+    keys: &[usize],
+    seed: u64,
+    make: impl FnOnce(u64, u32) -> T,
+) {
+    let (ek, aux) = match eq_tier {
+        EqKeyTier::None => (0, 0),
+        EqKeyTier::Exact32 => (encode_eq32(&b.columns[keys[0]], p) as u64, 0),
+        EqKeyTier::Exact64 => (encode_eq64(&b.columns[keys[0]], p), 0),
+        EqKeyTier::Hashed => hash_eq_keys(b, p, keys, seed),
+    };
+    let entry = make(ek, aux);
+    if num_parts == 1 {
+        sb.parts[0].push(entry);
+    } else {
+        let h = if eq_tier == EqKeyTier::Hashed {
+            ek
+        } else {
+            part_hash_u64(ek, seed)
+        };
+        sb.push(h, entry);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn sweep_range_group<L, R>(
@@ -743,41 +839,26 @@ fn sweep_range_group<L, R>(
     }
     if emit.semi_anti_fast() {
         if let Some(cmp) = ineq_cmp {
-            match cmp {
+            let slice = match cmp {
                 AsofCmp::Ge | AsofCmp::Gt => {
                     let r_min = &r_grp[0];
                     let start = gallop_advance_ge(l_grp, 0, |l| {
-                        let ord = cmp_l_rlo(l, r_min);
-                        if cmp == AsofCmp::Ge {
-                            ord == Ordering::Less
-                        } else {
-                            ord != Ordering::Greater
-                        }
+                        !ord_matches_ineq(cmp, cmp_l_rlo(l, r_min))
                     });
-                    for (idx, l) in l_grp[start..].iter().enumerate() {
-                        if (idx & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        emit.mark_l(l_ref(l));
-                    }
+                    &l_grp[start..]
                 }
                 AsofCmp::Le | AsofCmp::Lt => {
                     let r_max = &r_grp[r_grp.len() - 1];
-                    let end = gallop_advance_ge(l_grp, 0, |l| {
-                        let ord = cmp_l_rlo(l, r_max);
-                        if cmp == AsofCmp::Le {
-                            ord != Ordering::Greater
-                        } else {
-                            ord == Ordering::Less
-                        }
-                    });
-                    for (idx, l) in l_grp[..end].iter().enumerate() {
-                        if (idx & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        emit.mark_l(l_ref(l));
-                    }
+                    let end =
+                        gallop_advance_ge(l_grp, 0, |l| ord_matches_ineq(cmp, cmp_l_rlo(l, r_max)));
+                    &l_grp[..end]
                 }
+            };
+            for (idx, l) in slice.iter().enumerate() {
+                if (idx & 1023) == 0 && cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                emit.mark_l(l_ref(l));
             }
         } else {
             let mut l_lo = 0usize;
@@ -786,25 +867,13 @@ fn sweep_range_group<L, R>(
                 if (idx & 1023) == 0 && cancel.is_cancelled() {
                     return Err(EngineError::Cancelled);
                 }
-                l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
-                    let ord = cmp_l_rlo(l, r);
-                    if lo_inc {
-                        ord == Ordering::Less
-                    } else {
-                        ord != Ordering::Greater
-                    }
-                });
+                l_lo = gallop_advance_ge(l_grp, l_lo, |l| ord_before_lo(cmp_l_rlo(l, r), lo_inc));
                 let mark_start = l_lo.max(l_mark_hwm);
                 if mark_start >= l_grp.len() {
                     break;
                 }
                 let l_hi = gallop_advance_ge(l_grp, mark_start, |l| {
-                    let ord = cmp_l_rhi(l, r);
-                    if hi_inc {
-                        ord != Ordering::Greater
-                    } else {
-                        ord == Ordering::Less
-                    }
+                    ord_within_hi(cmp_l_rhi(l, r), hi_inc)
                 });
                 if l_hi > mark_start {
                     for l in &l_grp[mark_start..l_hi] {
@@ -821,42 +890,21 @@ fn sweep_range_group<L, R>(
         r_refs_buf.clear();
         r_refs_buf.extend(r_grp.iter().map(&r_ref));
         let mut r_pos = 0usize;
-        match cmp {
-            AsofCmp::Ge | AsofCmp::Gt => {
-                for (idx, l) in l_grp.iter().enumerate() {
-                    if (idx & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
-                        let ord = cmp_l_rlo(l, r);
-                        if cmp == AsofCmp::Ge {
-                            ord != Ordering::Less
-                        } else {
-                            ord == Ordering::Greater
-                        }
-                    });
-                    if r_pos > 0 {
-                        emit.push_run_fixed_left(l_ref(l), &r_refs_buf[..r_pos], cancel, sink)?;
-                    }
-                }
+        let is_prefix = matches!(cmp, AsofCmp::Ge | AsofCmp::Gt);
+        for (idx, l) in l_grp.iter().enumerate() {
+            if (idx & 1023) == 0 && cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
             }
-            AsofCmp::Le | AsofCmp::Lt => {
-                for (idx, l) in l_grp.iter().enumerate() {
-                    if (idx & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
-                        let ord = cmp_l_rlo(l, r);
-                        if cmp == AsofCmp::Le {
-                            ord == Ordering::Greater
-                        } else {
-                            ord != Ordering::Less
-                        }
-                    });
-                    if r_pos < r_refs_buf.len() {
-                        emit.push_run_fixed_left(l_ref(l), &r_refs_buf[r_pos..], cancel, sink)?;
-                    }
-                }
+            r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
+                ord_matches_ineq(cmp, cmp_l_rlo(l, r)) == is_prefix
+            });
+            let run = if is_prefix {
+                &r_refs_buf[..r_pos]
+            } else {
+                &r_refs_buf[r_pos..]
+            };
+            if !run.is_empty() {
+                emit.push_run_fixed_left(l_ref(l), run, cancel, sink)?;
             }
         }
     } else {
@@ -867,25 +915,11 @@ fn sweep_range_group<L, R>(
             if (idx & 1023) == 0 && cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
-                let ord = cmp_l_rlo(l, r);
-                if lo_inc {
-                    ord == Ordering::Less
-                } else {
-                    ord != Ordering::Greater
-                }
-            });
+            l_lo = gallop_advance_ge(l_grp, l_lo, |l| ord_before_lo(cmp_l_rlo(l, r), lo_inc));
             if l_lo >= l_grp.len() {
                 break;
             }
-            let l_hi = gallop_advance_ge(l_grp, l_lo, |l| {
-                let ord = cmp_l_rhi(l, r);
-                if hi_inc {
-                    ord != Ordering::Greater
-                } else {
-                    ord == Ordering::Less
-                }
-            });
+            let l_hi = gallop_advance_ge(l_grp, l_lo, |l| ord_within_hi(cmp_l_rhi(l, r), hi_inc));
             if l_hi > l_lo {
                 emit.push_run_fixed_right(&l_refs_buf[l_lo..l_hi], r_ref(r), cancel, sink)?;
             }
@@ -1036,41 +1070,25 @@ fn execute_range_primitive_u64(
         if mask_is_all_zero(&mask) {
             continue;
         }
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                let p = (w_idx << 6) | bit;
-                if let Some(ok) = encode_order_key_u64(&b.columns[l_col], p, domain) {
-                    let (ek, aux) = match eq_tier {
-                        EqKeyTier::None => (0, 0),
-                        EqKeyTier::Exact32 => {
-                            (encode_eq32(&b.columns[spec.left_keys[0]], p) as u64, 0)
-                        }
-                        EqKeyTier::Exact64 => (encode_eq64(&b.columns[spec.left_keys[0]], p), 0),
-                        EqKeyTier::Hashed => hash_eq_keys(b, p, &spec.left_keys, seed),
-                    };
-                    let entry = AsOfEntry24 {
+        for_each_mask_row(&mask, b.raw_len, |p| {
+            if let Some(ok) = encode_order_key_u64(&b.columns[l_col], p, domain) {
+                scatter_eq_key(
+                    &mut l_sb,
+                    num_parts,
+                    eq_tier,
+                    b,
+                    p,
+                    &spec.left_keys,
+                    seed,
+                    |ek, aux| AsOfEntry24 {
                         eq_key_or_hash: ek,
                         order_key: ok,
                         row_ref: PackedRowRef::pack(bi as u32, p as u32),
                         aux_tag: aux,
-                    };
-                    if num_parts == 1 {
-                        l_sb.parts[0].push(entry);
-                    } else {
-                        let h = if is_hashed {
-                            ek
-                        } else {
-                            part_hash_u64(ek, seed)
-                        };
-                        l_sb.push(h, entry);
-                    }
-                }
-                w &= w - 1;
+                    },
+                );
             }
-        }
+        });
     }
     let mut l_parts = l_sb.finish();
 
@@ -1094,56 +1112,38 @@ fn execute_range_primitive_u64(
         if mask_is_all_zero(&mask) {
             continue;
         }
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                let p = (w_idx << 6) | bit;
-                if let Some(lo_k) = encode_order_key_u64(&b.columns[r_lo_col], p, domain) {
-                    let hi_k = match r_hi_col {
-                        Some(hc) => {
-                            let Some(hk) = encode_order_key_u64(&b.columns[hc], p, domain) else {
-                                w &= w - 1;
-                                continue;
-                            };
-                            if lo_k > hk || (lo_k == hk && (!lo_inc || !hi_inc)) {
-                                w &= w - 1;
-                                continue;
-                            }
-                            hk
+        for_each_mask_row(&mask, b.raw_len, |p| {
+            if let Some(lo_k) = encode_order_key_u64(&b.columns[r_lo_col], p, domain) {
+                let hi_k = match r_hi_col {
+                    Some(hc) => {
+                        let Some(hk) = encode_order_key_u64(&b.columns[hc], p, domain) else {
+                            return;
+                        };
+                        if interval_is_empty(lo_k.cmp(&hk), lo_inc, hi_inc) {
+                            return;
                         }
-                        None => 0,
-                    };
-                    let (ek, aux) = match eq_tier {
-                        EqKeyTier::None => (0, 0),
-                        EqKeyTier::Exact32 => {
-                            (encode_eq32(&b.columns[spec.right_keys[0]], p) as u64, 0)
-                        }
-                        EqKeyTier::Exact64 => (encode_eq64(&b.columns[spec.right_keys[0]], p), 0),
-                        EqKeyTier::Hashed => hash_eq_keys(b, p, &spec.right_keys, seed),
-                    };
-                    let entry = RightInterval32 {
+                        hk
+                    }
+                    None => 0,
+                };
+                scatter_eq_key(
+                    &mut r_sb,
+                    num_parts,
+                    eq_tier,
+                    b,
+                    p,
+                    &spec.right_keys,
+                    seed,
+                    |ek, aux| RightInterval32 {
                         eq_key: ek,
                         lo_key: lo_k,
                         hi_key: hi_k,
                         row_ref: PackedRowRef::pack(bi as u32, p as u32),
                         aux_tag: aux,
-                    };
-                    if num_parts == 1 {
-                        r_sb.parts[0].push(entry);
-                    } else {
-                        let h = if is_hashed {
-                            ek
-                        } else {
-                            part_hash_u64(ek, seed)
-                        };
-                        r_sb.push(h, entry);
-                    }
-                }
-                w &= w - 1;
+                    },
+                );
             }
-        }
+        });
     }
     let mut r_parts = r_sb.finish();
 
@@ -1416,32 +1416,25 @@ fn execute_range_bnl_zoned_u64(
             max_k2: 0,
             has_any: false,
         };
-        let n_words = rb.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-                if let Some(lo_k) = encode_order_key_u64(&rb.columns[r_lo_col], p, domain) {
-                    if let Some(hc) = r_hi_col {
-                        if let Some(hi_k) = encode_order_key_u64(&rb.columns[hc], p, domain) {
-                            if lo_k > hi_k || (lo_k == hi_k && (!lo_inc || !hi_inc)) {
-                                w &= w - 1;
-                                continue;
-                            }
-                            zm.min_k1 = zm.min_k1.min(lo_k);
-                            zm.max_k1 = zm.max_k1.max(lo_k);
-                            zm.max_k2 = zm.max_k2.max(hi_k);
-                            zm.has_any = true;
+        for_each_mask_row(&mask, rb.raw_len, |p| {
+            if let Some(lo_k) = encode_order_key_u64(&rb.columns[r_lo_col], p, domain) {
+                if let Some(hc) = r_hi_col {
+                    if let Some(hi_k) = encode_order_key_u64(&rb.columns[hc], p, domain) {
+                        if interval_is_empty(lo_k.cmp(&hi_k), lo_inc, hi_inc) {
+                            return;
                         }
-                    } else {
                         zm.min_k1 = zm.min_k1.min(lo_k);
                         zm.max_k1 = zm.max_k1.max(lo_k);
+                        zm.max_k2 = zm.max_k2.max(hi_k);
                         zm.has_any = true;
                     }
+                } else {
+                    zm.min_k1 = zm.min_k1.min(lo_k);
+                    zm.max_k1 = zm.max_k1.max(lo_k);
+                    zm.has_any = true;
                 }
-                w &= w - 1;
             }
-        }
+        });
         r_zones.push(zm);
     }
 
@@ -1454,19 +1447,13 @@ fn execute_range_bnl_zoned_u64(
             continue;
         }
         let (mut l_min, mut l_max, mut l_any) = (u64::MAX, 0u64, false);
-        let lw_n = lb.raw_len.div_ceil(64);
-        for (w_idx, &mw) in l_mask.iter().enumerate().take(lw_n) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-                if let Some(lk) = encode_order_key_u64(&lb.columns[l_col], p, domain) {
-                    l_min = l_min.min(lk);
-                    l_max = l_max.max(lk);
-                    l_any = true;
-                }
-                w &= w - 1;
+        for_each_mask_row(&l_mask, lb.raw_len, |p| {
+            if let Some(lk) = encode_order_key_u64(&lb.columns[l_col], p, domain) {
+                l_min = l_min.min(lk);
+                l_max = l_max.max(lk);
+                l_any = true;
             }
-        }
+        });
         if !l_any {
             continue;
         }
@@ -1480,20 +1467,15 @@ fn execute_range_bnl_zoned_u64(
                 continue;
             }
             let can_overlap = match ineq_cmp {
-                Some(AsofCmp::Ge) => l_max >= zm.min_k1,
-                Some(AsofCmp::Gt) => l_max > zm.min_k1,
-                Some(AsofCmp::Le) => l_min <= zm.max_k1,
-                Some(AsofCmp::Lt) => l_min < zm.max_k1,
+                Some(cmp @ (AsofCmp::Ge | AsofCmp::Gt)) => {
+                    ord_matches_ineq(cmp, l_max.cmp(&zm.min_k1))
+                }
+                Some(cmp @ (AsofCmp::Le | AsofCmp::Lt)) => {
+                    ord_matches_ineq(cmp, l_min.cmp(&zm.max_k1))
+                }
                 None => {
-                    (if lo_inc {
-                        l_max >= zm.min_k1
-                    } else {
-                        l_max > zm.min_k1
-                    }) && (if hi_inc {
-                        l_min <= zm.max_k2
-                    } else {
-                        l_min < zm.max_k2
-                    })
+                    !ord_before_lo(l_max.cmp(&zm.min_k1), lo_inc)
+                        && ord_within_hi(l_min.cmp(&zm.max_k2), hi_inc)
                 }
             };
             if !can_overlap {
@@ -1504,65 +1486,47 @@ fn execute_range_bnl_zoned_u64(
                 None => &[r_lo_col],
             };
             let r_mask = build_qualified_mask(rb, &spec.right_keys, &spec.null_eq, ord_cols);
-            let rw_n = rb.raw_len.div_ceil(64);
-            for (lw_idx, &lmw) in l_mask.iter().enumerate().take(lw_n) {
-                let mut lw = lmw;
-                while lw != 0 {
-                    if cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let lp = (lw_idx << 6) | (lw.trailing_zeros() as usize);
-                    let l_ref = PackedRowRef::pack(lbi as u32, lp as u32);
-                    if let Some(lk) = encode_order_key_u64(&lb.columns[l_col], lp, domain) {
-                        for (rw_idx, &rmw) in r_mask.iter().enumerate().take(rw_n) {
-                            let mut rw = rmw;
-                            while rw != 0 {
-                                let rp = (rw_idx << 6) | (rw.trailing_zeros() as usize);
-                                let r_ref = PackedRowRef::pack(rbi as u32, rp as u32);
-                                let eq_ok = !has_eq
-                                    || eq_rows_exact(
-                                        l_arena,
-                                        l_ref,
-                                        &spec.left_keys,
-                                        r_arena,
-                                        r_ref,
-                                        &spec.right_keys,
-                                        &spec.null_eq,
-                                        cmp_mode,
-                                    );
-                                if eq_ok
-                                    && let Some(lo_k) =
-                                        encode_order_key_u64(&rb.columns[r_lo_col], rp, domain)
-                                {
-                                    let ok = match ineq_cmp {
-                                        Some(AsofCmp::Ge) => lk >= lo_k,
-                                        Some(AsofCmp::Gt) => lk > lo_k,
-                                        Some(AsofCmp::Le) => lk <= lo_k,
-                                        Some(AsofCmp::Lt) => lk < lo_k,
-                                        None => {
-                                            let hc = r_hi_col.unwrap();
-                                            encode_order_key_u64(&rb.columns[hc], rp, domain)
-                                                .is_some_and(|hi_k| {
-                                                    (if lo_inc { lk >= lo_k } else { lk > lo_k })
-                                                        && (if hi_inc {
-                                                            lk <= hi_k
-                                                        } else {
-                                                            lk < hi_k
-                                                        })
-                                                })
-                                        }
-                                    };
-                                    if ok {
-                                        emit.push_pair(l_ref, r_ref, cancel, sink)?;
-                                    }
-                                }
-                                rw &= rw - 1;
+            try_for_each_mask_row(&l_mask, lb.raw_len, |lp| {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let l_ref = PackedRowRef::pack(lbi as u32, lp as u32);
+                let Some(lk) = encode_order_key_u64(&lb.columns[l_col], lp, domain) else {
+                    return Ok(());
+                };
+                try_for_each_mask_row(&r_mask, rb.raw_len, |rp| {
+                    let r_ref = PackedRowRef::pack(rbi as u32, rp as u32);
+                    let eq_ok = !has_eq
+                        || eq_rows_exact(
+                            l_arena,
+                            l_ref,
+                            &spec.left_keys,
+                            r_arena,
+                            r_ref,
+                            &spec.right_keys,
+                            &spec.null_eq,
+                            cmp_mode,
+                        );
+                    if eq_ok
+                        && let Some(lo_k) = encode_order_key_u64(&rb.columns[r_lo_col], rp, domain)
+                    {
+                        let ok = match ineq_cmp {
+                            Some(cmp) => ord_matches_ineq(cmp, lk.cmp(&lo_k)),
+                            None => {
+                                encode_order_key_u64(&rb.columns[r_hi_col.unwrap()], rp, domain)
+                                    .is_some_and(|hi_k| {
+                                        !ord_before_lo(lk.cmp(&lo_k), lo_inc)
+                                            && ord_within_hi(lk.cmp(&hi_k), hi_inc)
+                                    })
                             }
+                        };
+                        if ok {
+                            emit.push_pair(l_ref, r_ref, cancel, sink)?;
                         }
                     }
-                    lw &= lw - 1;
-                }
-            }
+                    Ok(())
+                })
+            })?;
         }
     }
     Ok(())
@@ -1588,50 +1552,26 @@ fn validate_generic_range_keys(
         Some(hc) => &[r_lo_col, hc],
         None => &[r_lo_col],
     };
-    for b in l_arena.batches() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let mask = build_qualified_mask(b, &spec.left_keys, &spec.null_eq, &[l_col]);
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-                let sv = b.columns[l_col].slice_row_typed_scalar(p);
-                let _ =
-                    validate_generic_order_scalar(&sv, &mut runtime_cat, &mut runtime_tz, None)?;
-                w &= w - 1;
-            }
-        }
-    }
-    for b in r_arena.batches() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let mask = build_qualified_mask(b, &spec.right_keys, &spec.null_eq, ord_cols_r);
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-                let lo = b.columns[r_lo_col].slice_row_typed_scalar(p);
-                let _ =
-                    validate_generic_order_scalar(&lo, &mut runtime_cat, &mut runtime_tz, None)?;
-                if let Some(hc) = r_hi_col {
-                    let hi = b.columns[hc].slice_row_typed_scalar(p);
-                    let _ = validate_generic_order_scalar(
-                        &hi,
-                        &mut runtime_cat,
-                        &mut runtime_tz,
-                        None,
-                    )?;
-                }
-                w &= w - 1;
-            }
-        }
-    }
-    Ok(())
+    validate_generic_order_cols(
+        l_arena,
+        &spec.left_keys,
+        &spec.null_eq,
+        &[l_col],
+        &mut runtime_cat,
+        &mut runtime_tz,
+        None,
+        cancel,
+    )?;
+    validate_generic_order_cols(
+        r_arena,
+        &spec.right_keys,
+        &spec.null_eq,
+        ord_cols_r,
+        &mut runtime_cat,
+        &mut runtime_tz,
+        None,
+        cancel,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1680,7 +1620,6 @@ fn execute_range_generic_bnl(
         if mask_is_all_zero(&l_mask) {
             continue;
         }
-        let lw_n = lb.raw_len.div_ceil(64);
         for (rbi, rb) in r_arena.batches().iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -1689,101 +1628,63 @@ fn execute_range_generic_bnl(
             if mask_is_all_zero(&r_mask) {
                 continue;
             }
-            let rw_n = rb.raw_len.div_ceil(64);
-            for (lw_idx, &lmw) in l_mask.iter().enumerate().take(lw_n) {
-                let mut lw = lmw;
-                while lw != 0 {
-                    if cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let lp = (lw_idx << 6) | (lw.trailing_zeros() as usize);
-                    let lr = PackedRowRef::pack(lbi as u32, lp as u32);
-                    let lv = lb.columns[l_col].slice_row_typed_scalar(lp);
-                    if matches!(lv, ScalarValue::Null | ScalarValue::Absent)
-                        || matches!(lv, ScalarValue::Float64(f) if f.is_nan())
+            try_for_each_mask_row(&l_mask, lb.raw_len, |lp| {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let lr = PackedRowRef::pack(lbi as u32, lp as u32);
+                let lv = lb.columns[l_col].slice_row_typed_scalar(lp);
+                if matches!(lv, ScalarValue::Null | ScalarValue::Absent)
+                    || matches!(lv, ScalarValue::Float64(f) if f.is_nan())
+                {
+                    return Ok(());
+                }
+                try_for_each_mask_row(&r_mask, rb.raw_len, |rp| {
+                    let rr = PackedRowRef::pack(rbi as u32, rp as u32);
+                    if !has_eq
+                        || eq_rows_exact(
+                            l_arena,
+                            lr,
+                            &spec.left_keys,
+                            r_arena,
+                            rr,
+                            &spec.right_keys,
+                            &spec.null_eq,
+                            cmp_mode,
+                        )
                     {
-                        lw &= lw - 1;
-                        continue;
-                    }
-                    for (rw_idx, &rmw) in r_mask.iter().enumerate().take(rw_n) {
-                        let mut rw = rmw;
-                        while rw != 0 {
-                            let rp = (rw_idx << 6) | (rw.trailing_zeros() as usize);
-                            let rr = PackedRowRef::pack(rbi as u32, rp as u32);
-                            if !has_eq
-                                || eq_rows_exact(
-                                    l_arena,
-                                    lr,
-                                    &spec.left_keys,
-                                    r_arena,
-                                    rr,
-                                    &spec.right_keys,
-                                    &spec.null_eq,
-                                    cmp_mode,
-                                )
-                            {
-                                let rlo = rb.columns[r_lo_col].slice_row_typed_scalar(rp);
-                                if !matches!(rlo, ScalarValue::Null | ScalarValue::Absent)
-                                    && !matches!(rlo, ScalarValue::Float64(f) if f.is_nan())
-                                {
-                                    let ok = match ineq_cmp {
-                                        Some(cmp) => {
-                                            let ord =
-                                                cmp_order_scalars_strict(&lv, &rlo, date_as_nanos);
-                                            matches!(
-                                                (cmp, ord),
-                                                (AsofCmp::Ge, Ordering::Greater | Ordering::Equal)
-                                                    | (AsofCmp::Gt, Ordering::Greater)
-                                                    | (
-                                                        AsofCmp::Le,
-                                                        Ordering::Less | Ordering::Equal
-                                                    )
-                                                    | (AsofCmp::Lt, Ordering::Less)
-                                            )
-                                        }
-                                        None => {
-                                            let rhi = rb.columns[r_hi_col.unwrap()]
-                                                .slice_row_typed_scalar(rp);
-                                            if matches!(
-                                                rhi,
-                                                ScalarValue::Null | ScalarValue::Absent
-                                            ) || matches!(rhi, ScalarValue::Float64(f) if f.is_nan())
-                                            {
-                                                false
-                                            } else {
-                                                let lo_ord = cmp_order_scalars_strict(
-                                                    &lv,
-                                                    &rlo,
-                                                    date_as_nanos,
-                                                );
-                                                let hi_ord = cmp_order_scalars_strict(
-                                                    &lv,
-                                                    &rhi,
-                                                    date_as_nanos,
-                                                );
-                                                (if lo_inc {
-                                                    lo_ord != Ordering::Less
-                                                } else {
-                                                    lo_ord == Ordering::Greater
-                                                }) && (if hi_inc {
-                                                    hi_ord != Ordering::Greater
-                                                } else {
-                                                    hi_ord == Ordering::Less
-                                                })
-                                            }
-                                        }
-                                    };
-                                    if ok {
-                                        emit.push_pair(lr, rr, cancel, sink)?;
-                                    }
+                        let rlo = rb.columns[r_lo_col].slice_row_typed_scalar(rp);
+                        if !matches!(rlo, ScalarValue::Null | ScalarValue::Absent)
+                            && !matches!(rlo, ScalarValue::Float64(f) if f.is_nan())
+                        {
+                            let ok = match ineq_cmp {
+                                Some(cmp) => ord_matches_ineq(
+                                    cmp,
+                                    cmp_order_scalars_strict(&lv, &rlo, date_as_nanos),
+                                ),
+                                None => {
+                                    let rhi =
+                                        rb.columns[r_hi_col.unwrap()].slice_row_typed_scalar(rp);
+                                    !(matches!(rhi, ScalarValue::Null | ScalarValue::Absent)
+                                        || matches!(rhi, ScalarValue::Float64(f) if f.is_nan())
+                                        || ord_before_lo(
+                                            cmp_order_scalars_strict(&lv, &rlo, date_as_nanos),
+                                            lo_inc,
+                                        ))
+                                        && ord_within_hi(
+                                            cmp_order_scalars_strict(&lv, &rhi, date_as_nanos),
+                                            hi_inc,
+                                        )
                                 }
+                            };
+                            if ok {
+                                emit.push_pair(lr, rr, cancel, sink)?;
                             }
-                            rw &= rw - 1;
                         }
                     }
-                    lw &= lw - 1;
-                }
-            }
+                    Ok(())
+                })
+            })?;
         }
     }
     Ok(())
@@ -1918,14 +1819,15 @@ fn execute_range_generic(
                     None => None,
                 };
                 if lo_ok {
-                    if let Some(ref hi) = hi_opt {
-                        let ord = cmp_order_scalars_strict(&lo, hi, date_as_nanos);
-                        if ord == Ordering::Greater
-                            || (ord == Ordering::Equal && (!lo_inc || !hi_inc))
-                        {
-                            w &= w - 1;
-                            continue;
-                        }
+                    if let Some(ref hi) = hi_opt
+                        && interval_is_empty(
+                            cmp_order_scalars_strict(&lo, hi, date_as_nanos),
+                            lo_inc,
+                            hi_inc,
+                        )
+                    {
+                        w &= w - 1;
+                        continue;
                     }
                     let extra = lo
                         .heap_bytes()

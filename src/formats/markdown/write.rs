@@ -106,62 +106,11 @@ pub fn write_markdown_at(
     out: &mut dyn ByteWrite,
 ) -> Result<WriteReport, WriteError> {
     validate_indent(&opts.base)?;
-    let present = present_facts(tape, facts);
-    let dropped = present - FormatId::Markdown.caps().native_facts;
-    let nodes = tape.nodes();
+    let dropped = present_facts(tape, facts) - FormatId::Markdown.caps().native_facts;
     let mut buf = String::with_capacity(tape.src().len().clamp(64, 64 * 1024));
-    match nodes.get(idx).and_then(|n| n.kind()) {
-        Some(NodeKind::Document | NodeKind::Element | NodeKind::Text | NodeKind::Comment) => {
-            let mut ctx = MarkupSerializer {
-                tape,
-                facts: if opts.preserve_styles { facts } else { None },
-                out: &mut buf,
-                writer: out,
-                bytes_written: 0,
-                io_err: None,
-                max_depth: DEFAULT_MAX_DEPTH,
-                max_width: opts.max_width,
-                prefix_stack: Vec::new(),
-            };
-            ctx.emit_root(idx);
-            if let Some(e) = ctx.io_err {
-                return Err(e);
-            }
-            ctx.flush();
-            if let Some(e) = ctx.io_err {
-                return Err(e);
-            }
-            Ok(WriteReport {
-                bytes_written: ctx.bytes_written,
-                dropped_facts: dropped,
-            })
-        }
-        Some(NodeKind::Array | NodeKind::Object) => {
-            render_structured_table(tape, idx, opts.base.sort_keys, &mut buf);
-            let bytes = buf.as_bytes();
-            out.write_all(bytes).map_err(WriteError::Io)?;
-            Ok(WriteReport {
-                bytes_written: bytes.len() as u64,
-                dropped_facts: dropped,
-            })
-        }
-        Some(_) => {
-            scalar_node_to_string(tape, idx, &mut buf);
-            if !buf.is_empty() && !buf.ends_with('\n') {
-                buf.push('\n');
-            }
-            let bytes = buf.as_bytes();
-            out.write_all(bytes).map_err(WriteError::Io)?;
-            Ok(WriteReport {
-                bytes_written: bytes.len() as u64,
-                dropped_facts: dropped,
-            })
-        }
-        None => Ok(WriteReport {
-            bytes_written: 0,
-            dropped_facts: dropped,
-        }),
-    }
+    let mut ctx = MarkupSerializer::new(tape, facts, opts, &mut buf, out);
+    ctx.emit_any_node(idx, opts.base.sort_keys);
+    ctx.finish(dropped)
 }
 
 /// Serializes multiple matched `TreeTape` node handles (e.g. from CSS/XPath queries) as Markdown:
@@ -284,17 +233,7 @@ pub fn write_markdown_matches_counted(
     };
 
     let mut buf = String::with_capacity(tape.src().len().clamp(64, 64 * 1024));
-    let mut ctx = MarkupSerializer {
-        tape,
-        facts: if opts.preserve_styles { facts } else { None },
-        out: &mut buf,
-        writer: out,
-        bytes_written: 0,
-        io_err: None,
-        max_depth: DEFAULT_MAX_DEPTH,
-        max_width: opts.max_width,
-        prefix_stack: Vec::new(),
-    };
+    let mut ctx = MarkupSerializer::new(tape, facts, opts, &mut buf, out);
 
     let mut cell_scratch = String::new();
     let mut row_cells: Vec<String> = Vec::new();
@@ -363,27 +302,7 @@ pub fn write_markdown_matches_counted(
                 }
             }
         } else {
-            match nodes[idx].kind() {
-                Some(
-                    NodeKind::Document | NodeKind::Element | NodeKind::Text | NodeKind::Comment,
-                ) => {
-                    ctx.emit_root(idx);
-                }
-                Some(NodeKind::Array | NodeKind::Object) => {
-                    render_structured_table(tape, idx, opts.base.sort_keys, ctx.out);
-                }
-                Some(_) => {
-                    inline_buf.clear();
-                    scalar_node_to_string(tape, idx, &mut inline_buf);
-                    if !inline_buf.is_empty() {
-                        ctx.out.push_str(&inline_buf);
-                        if !inline_buf.ends_with('\n') {
-                            ctx.write_line_sep();
-                        }
-                    }
-                }
-                None => {}
-            }
+            ctx.emit_any_node(idx, opts.base.sort_keys);
         }
 
         if ctx.out.len() == after_sep_len && ctx.bytes_written == after_sep_bw {
@@ -397,20 +316,7 @@ pub fn write_markdown_matches_counted(
         }
     }
 
-    if let Some(e) = ctx.io_err {
-        return Err(e);
-    }
-    ctx.flush();
-    if let Some(e) = ctx.io_err {
-        return Err(e);
-    }
-    Ok((
-        WriteReport {
-            bytes_written: ctx.bytes_written,
-            dropped_facts: dropped,
-        },
-        matches_written,
-    ))
+    Ok((ctx.finish(dropped)?, matches_written))
 }
 
 /// Emits the header + GFM alignment separator row for `tv` when present, returning
@@ -671,7 +577,63 @@ struct ElemView<'a> {
     end: usize,
 }
 
-impl<'a> MarkupSerializer<'a, '_> {
+impl<'a, 'w> MarkupSerializer<'a, 'w> {
+    fn new(
+        tape: &'a TreeTape<'a>,
+        facts: Option<&'a TreeFacts>,
+        opts: &MarkdownWriteOptions,
+        out: &'a mut String,
+        writer: &'w mut dyn ByteWrite,
+    ) -> Self {
+        Self {
+            tape,
+            facts: if opts.preserve_styles { facts } else { None },
+            out,
+            writer,
+            bytes_written: 0,
+            io_err: None,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_width: opts.max_width,
+            prefix_stack: Vec::new(),
+        }
+    }
+
+    fn finish(
+        mut self,
+        dropped_facts: crate::model::facts::FactMask,
+    ) -> Result<WriteReport, WriteError> {
+        if let Some(e) = self.io_err {
+            return Err(e);
+        }
+        self.flush();
+        if let Some(e) = self.io_err {
+            return Err(e);
+        }
+        Ok(WriteReport {
+            bytes_written: self.bytes_written,
+            dropped_facts,
+        })
+    }
+
+    fn emit_any_node(&mut self, idx: usize, sort_keys: bool) {
+        match self.tape.nodes().get(idx).and_then(|n| n.kind()) {
+            Some(NodeKind::Document | NodeKind::Element | NodeKind::Text | NodeKind::Comment) => {
+                self.emit_root(idx);
+            }
+            Some(NodeKind::Array | NodeKind::Object) => {
+                render_structured_table(self.tape, idx, sort_keys, self.out);
+            }
+            Some(_) => {
+                let start = self.out.len();
+                scalar_node_to_string(self.tape, idx, self.out);
+                if self.out.len() > start && !self.out.ends_with('\n') {
+                    self.write_line_sep();
+                }
+            }
+            None => {}
+        }
+    }
+
     #[inline]
     fn maybe_flush(&mut self) {
         if self.out.len() >= FLUSH_THRESHOLD {
@@ -1236,7 +1198,7 @@ impl<'a> MarkupSerializer<'a, '_> {
         } else {
             '`'
         };
-        let fence_len = max_run_len(&body, fence_ch as u8).max(2) + 1;
+        let fence_len = max_run_len(body.as_bytes(), fence_ch as u8).max(2) + 1;
         self.write_prefix();
         for _ in 0..fence_len {
             self.out.push(fence_ch);
@@ -1421,34 +1383,21 @@ impl<'a> MarkupSerializer<'a, '_> {
 
     fn write_pipe_header(&mut self, header: &[(String, &'static str)]) {
         self.write_prefix();
-        self.out.push('|');
-        for (h, _) in header {
-            self.out.push(' ');
-            push_escaped_cell_inner(self.out, h, false);
-            self.out.push_str(" |");
-        }
-        self.write_line_sep();
+        push_pipe_row(self.out, header.iter().map(|(h, _)| h.as_str()), false);
+        self.maybe_flush();
         self.write_prefix();
-        self.out.push('|');
-        for (_, sep) in header {
-            self.out.push(' ');
-            self.out.push_str(sep);
-            self.out.push_str(" |");
-        }
-        self.write_line_sep();
+        push_pipe_row(self.out, header.iter().map(|(_, sep)| *sep), false);
+        self.maybe_flush();
     }
 
     fn write_pipe_row(&mut self, row: &[String], ncols: usize) {
         self.write_prefix();
-        self.out.push('|');
-        for ci in 0..ncols {
-            self.out.push(' ');
-            if let Some(cell) = row.get(ci) {
-                push_escaped_cell_inner(self.out, cell, false);
-            }
-            self.out.push_str(" |");
-        }
-        self.write_line_sep();
+        push_pipe_row(
+            self.out,
+            (0..ncols).map(|ci| row.get(ci).map_or("", String::as_str)),
+            false,
+        );
+        self.maybe_flush();
     }
 
     fn emit_table(&mut self, ev: ElemView<'a>, depth: usize) -> bool {
@@ -1770,7 +1719,7 @@ impl<'a> MarkupSerializer<'a, '_> {
                             buf.push_str("~~");
                         } else if ev.tag.eq_ignore_ascii_case(b"code") {
                             let body = self.collect_raw_text(ev.children_start, ev.end);
-                            let ticks = max_run_len(&body, b'`') + 1;
+                            let ticks = max_run_len(body.as_bytes(), b'`') + 1;
                             for _ in 0..ticks {
                                 buf.push('`');
                             }
@@ -2244,29 +2193,20 @@ fn push_escaped_md_text(out: &mut String, text: &str, ctx: EscapeCtx) {
     }
 }
 
-/// Escapes a block marker, task-list prefix (`[ ]`/`[x]`/`[X]`), or GFM callout marker
-/// (`[!NOTE]`..`[!CAUTION]`) exposed at column 0 of the first line after trimming leading
-/// whitespace from rendered inline output.
-fn escape_trimmed_block_start<'a>(text: &'a str) -> Cow<'a, str> {
+/// Returns the byte offset where a `\` must be inserted to prevent `text`'s first line from
+/// starting a Markdown block marker (and optionally a task-list or GFM callout prefix).
+fn line_start_escape_pos(text: &str, check_task_callout: bool) -> Option<usize> {
     let first_line = text.split('\n').next().unwrap_or("");
     if first_line.is_empty() || first_line.starts_with('<') {
-        return Cow::Borrowed(text);
+        return None;
     }
     match super::block::classify_line_start(first_line) {
-        super::block::LineStartKind::OrderedList(j) => {
-            let mut s = String::with_capacity(text.len() + 1);
-            s.push_str(&text[..j]);
-            s.push('\\');
-            s.push_str(&text[j..]);
-            return Cow::Owned(s);
-        }
-        super::block::LineStartKind::BlockMarker => {
-            let mut s = String::with_capacity(text.len() + 1);
-            s.push('\\');
-            s.push_str(text);
-            return Cow::Owned(s);
-        }
+        super::block::LineStartKind::OrderedList(j) => return Some(j),
+        super::block::LineStartKind::BlockMarker => return Some(0),
         super::block::LineStartKind::Plain => {}
+    }
+    if !check_task_callout {
+        return None;
     }
     let fb = first_line.as_bytes();
     let is_task = fb.len() >= 3
@@ -2285,35 +2225,29 @@ fn escape_trimmed_block_start<'a>(text: &'a str) -> Cow<'a, str> {
                 || k.eq_ignore_ascii_case("warning")
                 || k.eq_ignore_ascii_case("caution")
         });
-    if is_task || is_callout {
-        let mut s = String::with_capacity(text.len() + 1);
-        s.push('\\');
-        s.push_str(text);
-        return Cow::Owned(s);
-    }
-    Cow::Borrowed(text)
+    (is_task || is_callout).then_some(0)
 }
 
-/// Escapes Markdown block markers (`1. `, `1) `, `- `, `* `, `+ `, `# `, `> `, `---`, `===`,
-/// `` ``` ``, `~~~`, `[ref]:`, `[^fn]:`, raw HTML block starts) via `block::classify_line_start`
-/// when a wrapped line begins at column 0.
-fn push_wrapped_line_escaped(out: &mut String, line: &str) {
-    if line.starts_with('<') {
-        // Stage-1 text escaping already turned literal HTML-like `<tag` into `\<tag`;
-        // any remaining leading `<` is raw inline HTML that must not be escaped.
-        out.push_str(line);
-        return;
-    }
-    match super::block::classify_line_start(line) {
-        super::block::LineStartKind::Plain => out.push_str(line),
-        super::block::LineStartKind::OrderedList(j) => {
-            out.push_str(&line[..j]);
+fn escape_line_start_into(out: &mut String, text: &str, check_task_callout: bool) {
+    match line_start_escape_pos(text, check_task_callout) {
+        None => out.push_str(text),
+        Some(j) => {
+            out.push_str(&text[..j]);
             out.push('\\');
-            out.push_str(&line[j..]);
+            out.push_str(&text[j..]);
         }
-        super::block::LineStartKind::BlockMarker => {
-            out.push('\\');
-            out.push_str(line);
+    }
+}
+
+fn escape_trimmed_block_start<'a>(text: &'a str) -> Cow<'a, str> {
+    match line_start_escape_pos(text, true) {
+        None => Cow::Borrowed(text),
+        Some(j) => {
+            let mut s = String::with_capacity(text.len() + 1);
+            s.push_str(&text[..j]);
+            s.push('\\');
+            s.push_str(&text[j..]);
+            Cow::Owned(s)
         }
     }
 }
@@ -2354,7 +2288,7 @@ fn wrap_markdown_paragraph(text: &str, max_width: usize) -> String {
                 if wrapped_line_idx == 0 {
                     out.push_str(&line_buf);
                 } else {
-                    push_wrapped_line_escaped(&mut out, &line_buf);
+                    escape_line_start_into(&mut out, &line_buf, false);
                 }
                 out.push('\n');
                 line_buf.clear();
@@ -2367,7 +2301,7 @@ fn wrap_markdown_paragraph(text: &str, max_width: usize) -> String {
             if wrapped_line_idx == 0 {
                 out.push_str(&line_buf);
             } else {
-                push_wrapped_line_escaped(&mut out, &line_buf);
+                escape_line_start_into(&mut out, &line_buf, false);
             }
         }
         if had_hard_break {
@@ -2527,7 +2461,25 @@ fn has_unbalanced_parens(s: &str) -> bool {
     depth != 0
 }
 
-fn push_md_url(out: &mut String, url: &str, has_title: bool) {
+pub(super) fn push_angle_url_inner(out: &mut String, url: &str) {
+    let bytes = url.as_bytes();
+    for (i, ch) in url.char_indices() {
+        match ch {
+            '<' | '>' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '&' if is_entity_leading_amp(bytes, i) => {
+                out.push_str("\\&");
+            }
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c => out.push(c),
+        }
+    }
+}
+
+pub(super) fn push_md_url(out: &mut String, url: &str, has_title: bool) {
     let needs_angle = (url.is_empty() && has_title)
         || url.starts_with('<')
         || url.contains([' ', '\t', '\r', '\n'])
@@ -2537,20 +2489,7 @@ fn push_md_url(out: &mut String, url: &str, has_title: bool) {
     let bytes = url.as_bytes();
     if needs_angle {
         out.push('<');
-        for (i, ch) in url.char_indices() {
-            match ch {
-                '<' | '>' | '\\' => {
-                    out.push('\\');
-                    out.push(ch);
-                }
-                '&' if is_entity_leading_amp(bytes, i) => {
-                    out.push_str("\\&");
-                }
-                '\r' => out.push_str("%0D"),
-                '\n' => out.push_str("%0A"),
-                c => out.push(c),
-            }
-        }
+        push_angle_url_inner(out, url);
         out.push('>');
     } else if memchr::memchr(b'&', bytes).is_some() {
         for (i, ch) in url.char_indices() {
@@ -2613,9 +2552,9 @@ fn push_escaped_alt(out: &mut String, alt: &str) {
     }
 }
 
-fn max_run_len(s: &str, ch: u8) -> usize {
+pub(super) fn max_run_len(bytes: &[u8], ch: u8) -> usize {
     let (mut best, mut cur) = (0usize, 0usize);
-    for b in s.bytes() {
+    for &b in bytes {
         if b == ch {
             cur += 1;
             if cur > best {
@@ -2675,11 +2614,7 @@ fn push_pipe_row<'a>(
 }
 
 fn push_pipe_sep(out: &mut String, ncols: usize) {
-    out.push('|');
-    for _ in 0..ncols {
-        out.push_str(" --- |");
-    }
-    out.push('\n');
+    push_pipe_row(out, core::iter::repeat_n("---", ncols), false);
 }
 
 #[cfg(feature = "__columnar")]

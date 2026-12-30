@@ -149,7 +149,7 @@ pub(crate) const Q_BS: u8 = 0;
 
 /// Skips a single- or double-quoted literal starting at `bytes[*i]`.
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
-pub(crate) fn skip_quoted_lit(bytes: &[u8], i: &mut usize, qmask: u8) {
+fn skip_quoted_lit(bytes: &[u8], i: &mut usize, qmask: u8) {
     let q = bytes[*i];
     let doubled = (qmask & if q == b'\'' { 1 } else { 2 }) != 0;
     *i += 1;

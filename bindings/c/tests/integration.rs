@@ -47,7 +47,7 @@ use stury_c::edit::{
 };
 use stury_c::error::{
     STURY_ERR_BUSY, STURY_ERR_INVALID_ARG, STURY_ERR_NOT_FOUND, STURY_ERR_QUERY,
-    STURY_ERR_SCHEMA_INVALID, STURY_ERR_SYNTAX, STURY_ERR_TYPE_MISMATCH, STURY_OK,
+    STURY_ERR_SCHEMA_INVALID, STURY_ERR_SYNTAX, STURY_ERR_TYPE_MISMATCH, STURY_OK, SturyErr,
     stury_last_error, stury_last_error_clear,
 };
 use stury_c::ops::{
@@ -91,6 +91,289 @@ fn temp_db_path(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+fn c_fmt_name(name: &str) -> u32 {
+    // SAFETY: `name` points to `name.len()` readable UTF-8 bytes.
+    unsafe { stury_format_from_name(name.as_ptr().cast(), name.len()) }
+}
+
+fn c_validate(data: &[u8], fmt: u32) -> SturyErr {
+    // SAFETY: `data` points to `data.len()` readable bytes.
+    unsafe { stury_validate(data.as_ptr(), data.len(), fmt) }
+}
+
+fn c_convert(data: &[u8], from: u32, to: u32, flags: u32) -> Vec<u8> {
+    let mut out = SturyBytes::empty();
+    // SAFETY: `data` is readable and `out` is a valid stack pointer.
+    let rc = unsafe { stury_convert(data.as_ptr(), data.len(), from, to, flags, &mut out) };
+    assert_eq!(rc, STURY_OK, "convert err: {}", last_err_str());
+    take_bytes(out)
+}
+
+fn c_query_str(data: &[u8], fmt: u32, lang: u32, expr: &str) -> String {
+    let mut out = SturyBytes::empty();
+    // SAFETY: `data` and `expr` are readable slices; `out` is a valid stack pointer.
+    let rc = unsafe {
+        stury_query(
+            data.as_ptr(),
+            data.len(),
+            fmt,
+            lang,
+            expr.as_ptr().cast(),
+            expr.len(),
+            &mut out,
+        )
+    };
+    assert_eq!(rc, STURY_OK, "query err: {}", last_err_str());
+    String::from_utf8(take_bytes(out)).unwrap()
+}
+
+fn c_inspect_str(data: &[u8], fmt: u32) -> String {
+    let mut out = SturyBytes::empty();
+    // SAFETY: `data` is readable and `out` is a valid stack pointer.
+    let rc = unsafe { stury_c::inspect::stury_inspect(data.as_ptr(), data.len(), fmt, &mut out) };
+    assert_eq!(rc, STURY_OK, "inspect err: {}", last_err_str());
+    String::from_utf8(take_bytes(out)).unwrap()
+}
+
+fn drain_stream(stream: &mut ArrowArrayStream) -> (Vec<String>, Vec<OwnedBatch>) {
+    let mut schema = ArrowSchema::empty();
+    assert_eq!(
+        // SAFETY: `stream` is live and `schema` is writable stack storage.
+        unsafe { stream.get_schema.unwrap()(stream, &mut schema) },
+        0
+    );
+    let mut names = Vec::new();
+    let mut batches = Vec::new();
+    loop {
+        let mut arr = ArrowArray::empty();
+        // SAFETY: `stream` is live and `arr` is writable stack storage.
+        assert_eq!(unsafe { stream.get_next.unwrap()(stream, &mut arr) }, 0);
+        if arr.release.is_none() {
+            break;
+        }
+        // SAFETY: `schema` and `arr` were produced by `stream`.
+        let (n, b) = unsafe { import_batch(&schema, &arr) }.unwrap();
+        names = n;
+        batches.push(b);
+        arr.release_in_place();
+    }
+    schema.release_in_place();
+    stream.release_in_place();
+    (names, batches)
+}
+
+fn c_cursor_field(parent: *const StuCursorV1, name: &str) -> *mut StuCursorV1 {
+    let mut out: *mut StuCursorV1 = ptr::null_mut();
+    assert_eq!(
+        // SAFETY: `parent` is a live cursor, `name` is readable, and `out` is writable.
+        unsafe { stury_cursor_field(parent, name.as_ptr().cast(), name.len(), &mut out) },
+        STURY_OK
+    );
+    out
+}
+
+fn c_edit_open(src: &[u8], fmt: u32) -> *mut SturyEdit {
+    let mut ed: *mut SturyEdit = ptr::null_mut();
+    assert_eq!(
+        // SAFETY: `src` is readable and `ed` is writable.
+        unsafe { stury_edit_open(src.as_ptr(), src.len(), fmt, &mut ed) },
+        STURY_OK
+    );
+    ed
+}
+
+fn c_edit_set(ed: *mut SturyEdit, path: &str, val: &[u8]) {
+    assert_eq!(
+        // SAFETY: `ed` is live; `path` and `val` are readable slices.
+        unsafe {
+            stury_edit_set(
+                ed,
+                path.as_ptr().cast(),
+                path.len(),
+                val.as_ptr(),
+                val.len(),
+            )
+        },
+        STURY_OK
+    );
+}
+
+fn c_edit_insert(ed: *mut SturyEdit, path: &str, key: Option<&str>, idx: i64, val: &[u8]) {
+    let (kp, kl) = key.map_or((ptr::null(), 0), |k| (k.as_ptr().cast(), k.len()));
+    assert_eq!(
+        // SAFETY: `ed` is live; slices are readable.
+        unsafe {
+            stury_edit_insert(
+                ed,
+                path.as_ptr().cast(),
+                path.len(),
+                kp,
+                kl,
+                idx,
+                val.as_ptr(),
+                val.len(),
+            )
+        },
+        STURY_OK,
+        "insert err: {}",
+        last_err_str()
+    );
+}
+
+fn c_edit_commit_and_free(ed: *mut SturyEdit) -> String {
+    let mut out = SturyBytes::empty();
+    assert_eq!(
+        // SAFETY: `ed` is live and `out` is writable.
+        unsafe { stury_edit_commit(ed, STURY_FORMAT_UNKNOWN, 0, &mut out) },
+        STURY_OK
+    );
+    // SAFETY: `ed` is freed once here.
+    unsafe { stury_edit_free(ed) };
+    String::from_utf8(take_bytes(out)).unwrap()
+}
+
+struct TestDb {
+    dir: std::path::PathBuf,
+    ptr: *mut SturyDb,
+}
+
+impl TestDb {
+    fn open(tag: &str) -> Self {
+        let dir = temp_db_path(tag);
+        let path_str = dir.to_string_lossy().into_owned();
+        let mut ptr: *mut SturyDb = ptr::null_mut();
+        assert_eq!(
+            // SAFETY: `path_str` is readable and `ptr` is writable.
+            unsafe {
+                stury_db_open(
+                    path_str.as_ptr().cast(),
+                    path_str.len(),
+                    STURY_DB_CREATE,
+                    &mut ptr,
+                )
+            },
+            STURY_OK,
+            "open error: {}",
+            last_err_str()
+        );
+        Self { dir, ptr }
+    }
+
+    fn begin_write(&self) -> *mut SturyDbWrite {
+        let mut w: *mut SturyDbWrite = ptr::null_mut();
+        // SAFETY: `self.ptr` is live and `w` is writable.
+        assert_eq!(unsafe { stury_db_begin_write(self.ptr, &mut w) }, STURY_OK);
+        w
+    }
+
+    fn begin_read(&self) -> *mut SturyDbRead {
+        let mut r: *mut SturyDbRead = ptr::null_mut();
+        // SAFETY: `self.ptr` is live and `r` is writable.
+        assert_eq!(unsafe { stury_db_begin_read(self.ptr, &mut r) }, STURY_OK);
+        r
+    }
+
+    fn add_index(&self, tbl: &str, name: &str, cols: &str, kind: u32) {
+        assert_eq!(
+            // SAFETY: `self.ptr` is live and all string slices are readable.
+            unsafe {
+                stury_db_index_add(
+                    self.ptr,
+                    tbl.as_ptr().cast(),
+                    tbl.len(),
+                    name.as_ptr().cast(),
+                    name.len(),
+                    cols.as_ptr().cast(),
+                    cols.len(),
+                    kind,
+                )
+            },
+            STURY_OK,
+            "{}",
+            last_err_str()
+        );
+    }
+
+    fn query_params(&self, sql: &str, params: Option<&[u8]>) -> Result<ArrowArrayStream, SturyErr> {
+        let (pp, pl) = params.map_or((ptr::null(), 0), |b| (b.as_ptr(), b.len()));
+        let mut stream = ArrowArrayStream::empty();
+        // SAFETY: `self.ptr` is live; `sql`, optional `params`, and `stream` are valid.
+        let rc = unsafe {
+            stury_db_query_stream_params(
+                self.ptr,
+                sql.as_ptr().cast(),
+                sql.len(),
+                pp,
+                pl,
+                &mut stream,
+            )
+        };
+        if rc == STURY_OK { Ok(stream) } else { Err(rc) }
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` is closed once on drop.
+        assert_eq!(unsafe { stury_db_close(self.ptr) }, STURY_OK);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn db_w_create_table(w: *mut SturyDbWrite, tbl: &str, cols: &[u8]) {
+    assert_eq!(
+        // SAFETY: `w` is a live write tx; `tbl` and `cols` are readable slices.
+        unsafe {
+            stury_db_write_create_table(
+                w,
+                tbl.as_ptr().cast(),
+                tbl.len(),
+                cols.as_ptr(),
+                cols.len(),
+            )
+        },
+        STURY_OK,
+        "{}",
+        last_err_str()
+    );
+}
+
+fn db_w_put_rc(w: *mut SturyDbWrite, tbl: &str, row: &[u8]) -> SturyErr {
+    // SAFETY: `w` is a live write tx; `tbl` and `row` are readable slices.
+    unsafe { stury_db_write_put(w, tbl.as_ptr().cast(), tbl.len(), row.as_ptr(), row.len()) }
+}
+
+fn db_w_put(w: *mut SturyDbWrite, tbl: &str, row: &[u8]) {
+    assert_eq!(db_w_put_rc(w, tbl, row), STURY_OK, "{}", last_err_str());
+}
+
+fn db_r_get_by_index(
+    rtx: *const SturyDbRead,
+    tbl: &str,
+    idx: &str,
+    key: &[u8],
+) -> Result<String, SturyErr> {
+    let mut out = SturyBytes::empty();
+    // SAFETY: `rtx` is a live read tx; slices and `out` are valid.
+    let rc = unsafe {
+        stury_db_read_get_by_index(
+            rtx,
+            tbl.as_ptr().cast(),
+            tbl.len(),
+            idx.as_ptr().cast(),
+            idx.len(),
+            key.as_ptr(),
+            key.len(),
+            &mut out,
+        )
+    };
+    if rc == STURY_OK {
+        Ok(String::from_utf8(take_bytes(out)).unwrap())
+    } else {
+        Err(rc)
+    }
+}
+
 #[test]
 fn discovery_version_sniff_and_null_safety() {
     assert_eq!(stury_abi_version(), STURY_ABI_VERSION);
@@ -99,59 +382,30 @@ fn discovery_version_sniff_and_null_safety() {
     assert!(!ver.is_empty());
 
     let json = br#"{"hello": "world"}"#;
-    // SAFETY: Valid slice pointers.
+    let lf = b"level=info status=200 msg=\"ok\"\n";
+    // SAFETY: Valid slice pointers and explicit NULL-safety checks.
     unsafe {
         assert_eq!(stury_sniff(json.as_ptr(), json.len()), STURY_FORMAT_JSON);
         assert_eq!(stury_sniff(ptr::null(), 0), STURY_FORMAT_UNKNOWN);
-        assert_eq!(
-            stury_format_from_name(c"parquet".as_ptr(), 7),
-            STURY_FORMAT_PARQUET
-        );
-        assert_eq!(
-            stury_format_from_name(c"logfmt".as_ptr(), 6),
-            stury_c::STURY_FORMAT_LOGFMT
-        );
-        assert_eq!(
-            stury_format_from_name(c"clf".as_ptr(), 3),
-            stury_c::STURY_FORMAT_LOGFMT
-        );
-        let lf = b"level=info status=200 msg=\"ok\"\n";
+        assert_eq!(c_fmt_name("parquet"), STURY_FORMAT_PARQUET);
+        assert_eq!(c_fmt_name("logfmt"), stury_c::STURY_FORMAT_LOGFMT);
+        assert_eq!(c_fmt_name("clf"), stury_c::STURY_FORMAT_LOGFMT);
         assert_eq!(
             stury_sniff(lf.as_ptr(), lf.len()),
             stury_c::STURY_FORMAT_LOGFMT
         );
+        assert_eq!(c_validate(lf, stury_c::STURY_FORMAT_LOGFMT), STURY_OK);
         assert_eq!(
-            stury_validate(lf.as_ptr(), lf.len(), stury_c::STURY_FORMAT_LOGFMT),
-            STURY_OK
-        );
-        let mut out = SturyBytes::default();
-        assert_eq!(
-            stury_convert(
-                lf.as_ptr(),
-                lf.len(),
+            c_convert(
+                lf,
                 stury_c::STURY_FORMAT_LOGFMT,
                 STURY_FORMAT_JSON,
-                STURY_WRITE_COMPACT,
-                &mut out,
+                STURY_WRITE_COMPACT
             ),
-            STURY_OK
+            b"{\"level\":\"info\",\"status\":200,\"msg\":\"ok\"}\n"
         );
-        assert_eq!(
-            take_bytes(out),
-            br#"{"level":"info","status":200,"msg":"ok"}"#
-                .iter()
-                .copied()
-                .chain(*b"\n")
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            stury_format_from_name(c"json".as_ptr(), 4),
-            STURY_FORMAT_JSON
-        );
-        assert_eq!(
-            stury_format_from_name(c"nonexistent".as_ptr(), 11),
-            STURY_FORMAT_UNKNOWN
-        );
+        assert_eq!(c_fmt_name("json"), STURY_FORMAT_JSON);
+        assert_eq!(c_fmt_name("nonexistent"), STURY_FORMAT_UNKNOWN);
         assert_eq!(stury_format_from_name(ptr::null(), 0), STURY_FORMAT_UNKNOWN);
 
         // NULL safety for free functions and invalid args.
@@ -193,7 +447,6 @@ fn cursor_v1_traversal_and_doc_lifetime() {
 
         let mut root: *mut StuCursorV1 = ptr::null_mut();
         assert_eq!(stury_cursor_root(doc, &mut root), STURY_OK);
-        // Verify versioned cursor header.
         assert_eq!((*root).version, STURY_ABI_VERSION);
         assert!((*root).size as usize >= std::mem::size_of::<u64>());
 
@@ -205,65 +458,37 @@ fn cursor_v1_traversal_and_doc_lifetime() {
         assert_eq!(stury_cursor_len(root, &mut obj_len), STURY_OK);
         assert_eq!(obj_len, 6);
 
-        // Field lookup: bool
-        let mut c_ok: *mut StuCursorV1 = ptr::null_mut();
-        assert_eq!(
-            stury_cursor_field(root, c"ok".as_ptr(), 2, &mut c_ok),
-            STURY_OK
-        );
+        let c_ok = c_cursor_field(root, "ok");
         assert_eq!(stury_cursor_kind(c_ok), STURY_KIND_BOOL);
         let mut b = false;
         assert_eq!(stury_cursor_bool(c_ok, &mut b), STURY_OK);
         assert!(b);
         stury_cursor_free(c_ok);
 
-        // Field lookup: int
-        let mut c_n: *mut StuCursorV1 = ptr::null_mut();
-        assert_eq!(
-            stury_cursor_field(root, c"n".as_ptr(), 1, &mut c_n),
-            STURY_OK
-        );
+        let c_n = c_cursor_field(root, "n");
         assert_eq!(stury_cursor_kind(c_n), STURY_KIND_INT);
         let mut n = 0i64;
         assert_eq!(stury_cursor_i64(c_n, &mut n), STURY_OK);
         assert_eq!(n, 42);
         stury_cursor_free(c_n);
 
-        // Field lookup: float
-        let mut c_pi: *mut StuCursorV1 = ptr::null_mut();
-        assert_eq!(
-            stury_cursor_field(root, c"pi".as_ptr(), 2, &mut c_pi),
-            STURY_OK
-        );
+        let c_pi = c_cursor_field(root, "pi");
         assert_eq!(stury_cursor_kind(c_pi), STURY_KIND_FLOAT);
         let mut f = 0.0f64;
         assert_eq!(stury_cursor_f64(c_pi, &mut f), STURY_OK);
         assert!((f - 3.5).abs() < 1e-12);
         stury_cursor_free(c_pi);
 
-        // Field lookup: escaped string decoded lazily into cursor scratch
-        let mut c_esc: *mut StuCursorV1 = ptr::null_mut();
-        assert_eq!(
-            stury_cursor_field(root, c"esc".as_ptr(), 3, &mut c_esc),
-            STURY_OK
-        );
+        let c_esc = c_cursor_field(root, "esc");
         assert_eq!(stury_cursor_kind(c_esc), STURY_KIND_STRING);
-        let mut sp: *const c_char = ptr::null();
-        let mut sl = 0usize;
+        let (mut sp, mut sl, mut str_len) = (ptr::null::<c_char>(), 0usize, 0usize);
         assert_eq!(stury_cursor_str(c_esc, &mut sp, &mut sl), STURY_OK);
-        let decoded = std::slice::from_raw_parts(sp.cast::<u8>(), sl);
-        assert_eq!(decoded, b"hi\nA");
-        let mut str_len = 0usize;
+        assert_eq!(std::slice::from_raw_parts(sp.cast::<u8>(), sl), b"hi\nA");
         assert_eq!(stury_cursor_len(c_esc, &mut str_len), STURY_OK);
         assert_eq!(str_len, 4);
         stury_cursor_free(c_esc);
 
-        // Array child_at + next iteration
-        let mut c_arr: *mut StuCursorV1 = ptr::null_mut();
-        assert_eq!(
-            stury_cursor_field(root, c"arr".as_ptr(), 3, &mut c_arr),
-            STURY_OK
-        );
+        let c_arr = c_cursor_field(root, "arr");
         assert_eq!(stury_cursor_kind(c_arr), STURY_KIND_ARRAY);
         let mut elem: *mut StuCursorV1 = ptr::null_mut();
         assert_eq!(stury_cursor_child_at(c_arr, 0, &mut elem), STURY_OK);
@@ -282,7 +507,6 @@ fn cursor_v1_traversal_and_doc_lifetime() {
         stury_cursor_free(elem);
         stury_cursor_free(c_arr);
 
-        // Missing field returns STURY_ERR_NOT_FOUND
         let mut missing: *mut StuCursorV1 = ptr::null_mut();
         assert_eq!(
             stury_cursor_field(root, c"nope".as_ptr(), 4, &mut missing),
@@ -295,55 +519,30 @@ fn cursor_v1_traversal_and_doc_lifetime() {
 
 #[test]
 fn ops_validate_convert_diff_and_query_languages() {
-    // SAFETY: All pointers are valid stack locals / slices.
-    unsafe {
-        // Validate
-        let good = br#"{"a":1,"b":2}"#;
-        let bad = br#"{"a": }"#;
-        assert_eq!(
-            stury_validate(good.as_ptr(), good.len(), STURY_FORMAT_JSON),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_validate(bad.as_ptr(), bad.len(), STURY_FORMAT_JSON),
-            STURY_ERR_SYNTAX
-        );
+    let good = br#"{"a":1,"b":2}"#;
+    let bad = br#"{"a": }"#;
+    assert_eq!(c_validate(good, STURY_FORMAT_JSON), STURY_OK);
+    assert_eq!(c_validate(bad, STURY_FORMAT_JSON), STURY_ERR_SYNTAX);
 
-        // Convert JSON -> TOML -> JSON
-        let mut toml_out = SturyBytes::empty();
-        assert_eq!(
-            stury_convert(
-                good.as_ptr(),
-                good.len(),
-                STURY_FORMAT_JSON,
-                STURY_FORMAT_TOML,
-                0,
-                &mut toml_out
-            ),
-            STURY_OK
-        );
-        let toml_bytes = take_bytes(toml_out);
-        let mut json_back = SturyBytes::empty();
-        assert_eq!(
-            stury_convert(
-                toml_bytes.as_ptr(),
-                toml_bytes.len(),
-                STURY_FORMAT_TOML,
-                STURY_FORMAT_JSON,
-                STURY_WRITE_COMPACT | STURY_WRITE_SORT_KEYS,
-                &mut json_back
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            String::from_utf8(take_bytes(json_back)).unwrap().trim(),
-            r#"{"a":1,"b":2}"#
-        );
+    // Convert JSON -> TOML -> JSON
+    let toml_bytes = c_convert(good, STURY_FORMAT_JSON, STURY_FORMAT_TOML, 0);
+    let json_back = c_convert(
+        &toml_bytes,
+        STURY_FORMAT_TOML,
+        STURY_FORMAT_JSON,
+        STURY_WRITE_COMPACT | STURY_WRITE_SORT_KEYS,
+    );
+    assert_eq!(
+        String::from_utf8(json_back).unwrap().trim(),
+        r#"{"a":1,"b":2}"#
+    );
 
-        // Diff (cross-format JSON vs YAML)
-        let mut patch = SturyBytes::empty();
-        let yaml = b"a: 1\nb: 9\n";
-        assert_eq!(
+    // Diff (cross-format JSON vs YAML)
+    let mut patch = SturyBytes::empty();
+    let yaml = b"a: 1\nb: 9\n";
+    assert_eq!(
+        // SAFETY: All pointers are valid stack locals / slices.
+        unsafe {
             stury_diff(
                 good.as_ptr(),
                 good.len(),
@@ -351,154 +550,72 @@ fn ops_validate_convert_diff_and_query_languages() {
                 yaml.as_ptr(),
                 yaml.len(),
                 STURY_FORMAT_YAML,
-                &mut patch
-            ),
-            STURY_OK
-        );
-        let patch_str = String::from_utf8(take_bytes(patch)).unwrap();
-        assert!(
-            patch_str.contains("\"replace\"") && patch_str.contains("/b"),
-            "{patch_str}"
-        );
+                &mut patch,
+            )
+        },
+        STURY_OK
+    );
+    let patch_str = String::from_utf8(take_bytes(patch)).unwrap();
+    assert!(
+        patch_str.contains("\"replace\"") && patch_str.contains("/b"),
+        "{patch_str}"
+    );
 
-        // 1. SQL
-        let csv = b"team,pts\na,10\nb,25\na,15\n";
-        let sql = "SELECT team, SUM(pts) AS total FROM input GROUP BY team ORDER BY team";
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                csv.as_ptr(),
-                csv.len(),
-                STURY_FORMAT_CSV,
-                STURY_LANG_SQL,
-                sql.as_ptr().cast(),
-                sql.len(),
-                &mut out
-            ),
-            STURY_OK
-        );
-        let sql_s = String::from_utf8(take_bytes(out)).unwrap();
-        assert!(
-            sql_s.contains("\"team\":\"a\"") && sql_s.contains("25"),
-            "{sql_s}"
-        );
+    // All 7 query languages
+    let csv = b"team,pts\na,10\nb,25\na,15\n";
+    let sql = "SELECT team, SUM(pts) AS total FROM input GROUP BY team ORDER BY team";
+    let sql_s = c_query_str(csv, STURY_FORMAT_CSV, STURY_LANG_SQL, sql);
+    assert!(
+        sql_s.contains("\"team\":\"a\"") && sql_s.contains("25"),
+        "{sql_s}"
+    );
+    let jq_in = br#"{"items":[1,2,3]}"#;
+    assert_eq!(
+        c_query_str(
+            jq_in,
+            STURY_FORMAT_JSON,
+            STURY_LANG_JQ,
+            ".items | map(. * 2)"
+        ),
+        "[[2,4,6]]"
+    );
+    assert_eq!(
+        c_query_str(good, STURY_FORMAT_JSON, STURY_LANG_SQ, "input.a + input.b"),
+        "[3]"
+    );
+    assert_eq!(
+        c_query_str(jq_in, STURY_FORMAT_JSON, STURY_LANG_JSONPATH, "$.items[*]"),
+        "[1,2,3]"
+    );
+    assert_eq!(
+        c_query_str(
+            b"<root><item>alpha</item><item>beta</item></root>",
+            STURY_FORMAT_XML,
+            STURY_LANG_XPATH,
+            "//item/text()",
+        ),
+        r#"["alpha","beta"]"#
+    );
+    let css_s = c_query_str(
+        b"<html><body><p class='hi'>hello</p></body></html>",
+        STURY_FORMAT_HTML,
+        STURY_LANG_CSS,
+        "p.hi",
+    );
+    assert!(css_s.contains("hello"), "{css_s}");
+    let peg_s = c_query_str(
+        b"42:ada",
+        STURY_FORMAT_UNKNOWN,
+        STURY_LANG_PEG,
+        "row <- (?<id:int> [0-9]+) ':' (?<name> [a-z]+)",
+    );
+    assert!(peg_s.contains("42") && peg_s.contains("ada"), "{peg_s}");
 
-        // 2. jq
-        let jq_expr = ".items | map(. * 2)";
-        let jq_in = br#"{"items":[1,2,3]}"#;
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                jq_in.as_ptr(),
-                jq_in.len(),
-                STURY_FORMAT_JSON,
-                STURY_LANG_JQ,
-                jq_expr.as_ptr().cast(),
-                jq_expr.len(),
-                &mut out
-            ),
-            STURY_OK
-        );
-        assert_eq!(String::from_utf8(take_bytes(out)).unwrap(), "[[2,4,6]]");
-
-        // 3. sq
-        let sq_expr = "input.a + input.b";
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                good.as_ptr(),
-                good.len(),
-                STURY_FORMAT_JSON,
-                STURY_LANG_SQ,
-                sq_expr.as_ptr().cast(),
-                sq_expr.len(),
-                &mut out
-            ),
-            STURY_OK
-        );
-        assert_eq!(String::from_utf8(take_bytes(out)).unwrap(), "[3]");
-
-        // 4. JSONPath
-        let jp = "$.items[*]";
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                jq_in.as_ptr(),
-                jq_in.len(),
-                STURY_FORMAT_JSON,
-                STURY_LANG_JSONPATH,
-                jp.as_ptr().cast(),
-                jp.len(),
-                &mut out
-            ),
-            STURY_OK
-        );
-        assert_eq!(String::from_utf8(take_bytes(out)).unwrap(), "[1,2,3]");
-
-        // 5. XPath
-        let xml = b"<root><item>alpha</item><item>beta</item></root>";
-        let xp = "//item/text()";
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                xml.as_ptr(),
-                xml.len(),
-                STURY_FORMAT_XML,
-                STURY_LANG_XPATH,
-                xp.as_ptr().cast(),
-                xp.len(),
-                &mut out
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            String::from_utf8(take_bytes(out)).unwrap(),
-            r#"["alpha","beta"]"#
-        );
-
-        // 6. CSS
-        let html = b"<html><body><p class='hi'>hello</p></body></html>";
-        let css_q = "p.hi";
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                html.as_ptr(),
-                html.len(),
-                STURY_FORMAT_HTML,
-                STURY_LANG_CSS,
-                css_q.as_ptr().cast(),
-                css_q.len(),
-                &mut out
-            ),
-            STURY_OK
-        );
-        let css_s = String::from_utf8(take_bytes(out)).unwrap();
-        assert!(css_s.contains("hello"), "{css_s}");
-
-        // 7. PEG
-        let peg_in = b"42:ada";
-        let peg_g = "row <- (?<id:int> [0-9]+) ':' (?<name> [a-z]+)";
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                peg_in.as_ptr(),
-                peg_in.len(),
-                STURY_FORMAT_UNKNOWN,
-                STURY_LANG_PEG,
-                peg_g.as_ptr().cast(),
-                peg_g.len(),
-                &mut out
-            ),
-            STURY_OK,
-            "peg error: {}",
-            last_err_str()
-        );
-        let peg_s = String::from_utf8(take_bytes(out)).unwrap();
-        assert!(peg_s.contains("42") && peg_s.contains("ada"), "{peg_s}");
-
-        // Streaming SQL query via ArrowArrayStream
-        let mut stream = ArrowArrayStream::empty();
-        assert_eq!(
+    // Streaming SQL query via ArrowArrayStream
+    let mut stream = ArrowArrayStream::empty();
+    assert_eq!(
+        // SAFETY: `csv`, `sql`, and `stream` are valid pointers.
+        unsafe {
             stury_query_stream(
                 csv.as_ptr(),
                 csv.len(),
@@ -506,89 +623,41 @@ fn ops_validate_convert_diff_and_query_languages() {
                 STURY_LANG_SQL,
                 sql.as_ptr().cast(),
                 sql.len(),
-                &mut stream
-            ),
-            STURY_OK
-        );
-        let mut schema = ArrowSchema::empty();
-        assert_eq!(stream.get_schema.unwrap()(&mut stream, &mut schema), 0);
-        assert_eq!(schema.n_children, 2);
-
-        let mut total_rows = 0usize;
-        loop {
-            let mut arr = ArrowArray::empty();
-            assert_eq!(stream.get_next.unwrap()(&mut stream, &mut arr), 0);
-            if arr.release.is_none() {
-                break;
-            }
-            let (names, batch) = import_batch(&schema, &arr).unwrap();
-            assert_eq!(names, vec!["team", "total"]);
-            total_rows += batch.len();
-            arr.release_in_place();
-        }
-        assert_eq!(total_rows, 2);
-        schema.release_in_place();
-        stream.release_in_place();
-    }
+                &mut stream,
+            )
+        },
+        STURY_OK
+    );
+    let (names, batches) = drain_stream(&mut stream);
+    assert_eq!(names, vec!["team", "total"]);
+    assert_eq!(batches.iter().map(OwnedBatch::len).sum::<usize>(), 2);
 }
 
 #[test]
 fn lossless_cst_edit_preserves_comments() {
     let src = b"// top comment\n{\n  \"a\": 1,\n  /* keep me */\n  \"arr\": [10, 20]\n}\n";
-    let mut edit: *mut SturyEdit = ptr::null_mut();
-    // SAFETY: All pointers are valid stack locals / slices.
-    unsafe {
-        assert_eq!(
-            stury_edit_open(src.as_ptr(), src.len(), STURY_FORMAT_JSONC, &mut edit),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_edit_set(edit, c"/a".as_ptr(), 2, b"99".as_ptr(), 2),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_edit_insert(
-                edit,
-                c"".as_ptr(),
-                0,
-                c"added".as_ptr(),
-                5,
-                -1,
-                b"true".as_ptr(),
-                4
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_edit_insert(
-                edit,
-                c"/arr".as_ptr(),
-                4,
-                ptr::null(),
-                0,
-                -1,
-                b"30".as_ptr(),
-                2
-            ),
-            STURY_OK
-        );
-        assert_eq!(stury_edit_delete(edit, c"/arr/0".as_ptr(), 6), STURY_OK);
-
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_edit_commit(edit, STURY_FORMAT_UNKNOWN, 0, &mut out),
-            STURY_OK
-        );
-        let rendered = String::from_utf8(take_bytes(out)).unwrap();
-        assert!(rendered.contains("// top comment"), "{rendered}");
-        assert!(rendered.contains("/* keep me */"), "{rendered}");
-        assert!(rendered.contains("\"a\": 99"), "{rendered}");
-        assert!(rendered.contains("\"added\": true"), "{rendered}");
+    let edit = c_edit_open(src, STURY_FORMAT_JSONC);
+    c_edit_set(edit, "/a", b"99");
+    c_edit_insert(edit, "", Some("added"), -1, b"true");
+    c_edit_insert(edit, "/arr", None, -1, b"30");
+    assert_eq!(
+        // SAFETY: `edit` is live and path slice is readable.
+        unsafe { stury_edit_delete(edit, c"/arr/0".as_ptr(), 6) },
+        STURY_OK
+    );
+    let rendered = c_edit_commit_and_free(edit);
+    for needle in [
+        "// top comment",
+        "/* keep me */",
+        "\"a\": 99",
+        "\"added\": true",
+        "20",
+        "30",
+    ] {
         assert!(
-            rendered.contains("20") && rendered.contains("30"),
-            "{rendered}"
+            rendered.contains(needle),
+            "missing {needle:?} in {rendered}"
         );
-        stury_edit_free(edit);
     }
 }
 
@@ -677,75 +746,40 @@ fn schema_compile_check_and_infer() {
 
 #[test]
 fn dbsty_crud_busy_and_arrow_query_stream() {
-    let dir = temp_db_path("crud");
-    let path_str = dir.to_string_lossy().into_owned();
-    let mut db: *mut SturyDb = ptr::null_mut();
-
-    // SAFETY: All pointers are valid stack locals / slices.
+    let db = TestDb::open("crud");
+    let w1 = db.begin_write();
+    // SAFETY: All pointers are valid live handles / stack locals.
     unsafe {
-        assert_eq!(
-            stury_db_open(
-                path_str.as_ptr().cast(),
-                path_str.len(),
-                STURY_DB_CREATE,
-                &mut db
-            ),
-            STURY_OK,
-            "open error: {}",
-            last_err_str()
-        );
-
-        let mut w1: *mut SturyDbWrite = ptr::null_mut();
-        assert_eq!(stury_db_begin_write(db, &mut w1), STURY_OK);
-
-        // Second exclusive write attempt via try_begin_write MUST immediately return STURY_ERR_BUSY!
         let mut w2: *mut SturyDbWrite = ptr::null_mut();
-        assert_eq!(stury_db_try_begin_write(db, &mut w2), STURY_ERR_BUSY);
+        assert_eq!(stury_db_try_begin_write(db.ptr, &mut w2), STURY_ERR_BUSY);
         assert!(w2.is_null());
 
-        let cols = br#"[{"name":"id","type":"int64","pk":true},{"name":"name","type":"utf8","nullable":false},{"name":"score","type":"float64","nullable":true}]"#;
-        assert_eq!(
-            stury_db_write_create_table(w1, c"users".as_ptr(), 5, cols.as_ptr(), cols.len()),
-            STURY_OK,
-            "{}",
-            last_err_str()
+        db_w_create_table(
+            w1,
+            "users",
+            br#"[{"name":"id","type":"int64","pk":true},{"name":"name","type":"utf8","nullable":false},{"name":"score","type":"float64","nullable":true}]"#,
         );
-
-        let r1 = br#"{"id":1,"name":"ada","score":98.5}"#;
-        let r2 = br#"{"id":2,"name":"grace","score":99.0}"#;
-        let r3 = br#"{"id":3,"name":"temp","score":1.0}"#;
-        assert_eq!(
-            stury_db_write_put(w1, c"users".as_ptr(), 5, r1.as_ptr(), r1.len()),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_write_put(w1, c"users".as_ptr(), 5, r2.as_ptr(), r2.len()),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_write_put(w1, c"users".as_ptr(), 5, r3.as_ptr(), r3.len()),
-            STURY_OK
-        );
+        for row in [
+            br#"{"id":1,"name":"ada","score":98.5}"#.as_slice(),
+            br#"{"id":2,"name":"grace","score":99.0}"#.as_slice(),
+            br#"{"id":3,"name":"temp","score":1.0}"#.as_slice(),
+        ] {
+            db_w_put(w1, "users", row);
+        }
         assert_eq!(
             stury_db_write_delete(w1, c"users".as_ptr(), 5, b"3".as_ptr(), 1),
             STURY_OK
         );
-
         let mut seq = 0u64;
         assert_eq!(stury_db_write_commit(w1, &mut seq), STURY_OK);
         assert!(seq >= 1);
 
-        // Now try_begin_write succeeds and can be aborted cleanly!
         let mut w3: *mut SturyDbWrite = ptr::null_mut();
-        assert_eq!(stury_db_try_begin_write(db, &mut w3), STURY_OK);
+        assert_eq!(stury_db_try_begin_write(db.ptr, &mut w3), STURY_OK);
         stury_db_write_abort(w3);
 
-        // Read transaction point lookup
-        let mut rtx: *mut SturyDbRead = ptr::null_mut();
-        assert_eq!(stury_db_begin_read(db, &mut rtx), STURY_OK);
-
-        let mut found = false;
-        let mut row_json = SturyBytes::empty();
+        let rtx = db.begin_read();
+        let (mut found, mut row_json) = (false, SturyBytes::empty());
         assert_eq!(
             stury_db_read_get(
                 rtx,
@@ -764,8 +798,6 @@ fn dbsty_crud_busy_and_arrow_query_stream() {
             row_s.contains("\"name\":\"ada\"") && row_s.contains("98.5"),
             "{row_s}"
         );
-
-        // Deleted key is absent
         assert_eq!(
             stury_db_read_get(
                 rtx,
@@ -781,33 +813,26 @@ fn dbsty_crud_busy_and_arrow_query_stream() {
         assert!(!found);
         stury_db_read_free(rtx);
 
-        // SQL query over `.dbsty/` returning ArrowArrayStream!
         let sql = "SELECT id, name FROM users ORDER BY id";
         let mut stream = ArrowArrayStream::empty();
         assert_eq!(
-            stury_db_query_stream(db, sql.as_ptr().cast(), sql.len(), &mut stream),
+            stury_db_query_stream(db.ptr, sql.as_ptr().cast(), sql.len(), &mut stream),
             STURY_OK,
             "{}",
             last_err_str()
         );
-        let mut schema = ArrowSchema::empty();
-        assert_eq!(stream.get_schema.unwrap()(&mut stream, &mut schema), 0);
-        let mut rows = Vec::new();
-        loop {
-            let mut arr = ArrowArray::empty();
-            assert_eq!(stream.get_next.unwrap()(&mut stream, &mut arr), 0);
-            if arr.release.is_none() {
-                break;
-            }
-            let (_, batch) = import_batch(&schema, &arr).unwrap();
-            for r in 0..batch.len() {
-                rows.push((
-                    batch.columns[0].slice_row_typed_scalar(r),
-                    batch.columns[1].slice_row_typed_scalar(r),
-                ));
-            }
-            arr.release_in_place();
-        }
+        let (_, batches) = drain_stream(&mut stream);
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    (
+                        b.columns[0].slice_row_typed_scalar(r),
+                        b.columns[1].slice_row_typed_scalar(r),
+                    )
+                })
+            })
+            .collect();
         assert_eq!(
             rows,
             vec![
@@ -815,13 +840,7 @@ fn dbsty_crud_busy_and_arrow_query_stream() {
                 (ScalarValue::Int64(2), ScalarValue::Utf8("grace".into())),
             ]
         );
-        schema.release_in_place();
-        stream.release_in_place();
-
-        assert_eq!(stury_db_close(db), STURY_OK);
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1090,78 +1109,65 @@ fn arrow_c_data_roundtrip_all_types_nulls_sel_and_cross_thread_release() {
     assert_eq!(imp_names, names);
     assert_eq!(imp_batch.len(), 3);
     assert_eq!(
-        imp_batch.columns[0].slice_row_typed_scalar(0),
-        ScalarValue::Int32(1)
-    );
-    assert_eq!(
-        imp_batch.columns[0].slice_row_typed_scalar(1),
-        ScalarValue::Null
-    );
-    assert_eq!(
-        imp_batch.columns[0].slice_row_typed_scalar(2),
-        ScalarValue::Int32(4)
-    );
-    assert_eq!(
-        imp_batch.columns[2].slice_row_typed_scalar(2),
-        ScalarValue::UInt64(u64::MAX)
-    );
-    assert_eq!(
-        imp_batch.columns[4].slice_row_typed_scalar(0),
-        ScalarValue::Bool(true)
-    );
-    assert_eq!(
-        imp_batch.columns[4].slice_row_typed_scalar(1),
-        ScalarValue::Bool(true)
-    );
-    assert_eq!(
         imp_batch.columns[6].logical_type,
         LogicalType::Timestamp64 {
             unit: TimeUnit::Microsecond,
             tz_id: 1
         }
     );
-    assert_eq!(
-        imp_batch.columns[7].slice_row_typed_scalar(0),
-        ScalarValue::Utf8("short".into())
-    );
-    assert_eq!(
-        imp_batch.columns[7].slice_row_typed_scalar(1),
-        ScalarValue::Null
-    );
-    assert_eq!(
-        imp_batch.columns[7].slice_row_typed_scalar(2),
-        ScalarValue::Utf8(String::from_utf8(long_b.to_vec()).unwrap())
-    );
-    assert_eq!(
-        imp_batch.columns[9].slice_row_typed_scalar(0),
-        ScalarValue::Utf8("red".into())
-    );
-    assert_eq!(
-        imp_batch.columns[9].slice_row_typed_scalar(1),
-        ScalarValue::Null
-    );
-    assert_eq!(
-        imp_batch.columns[9].slice_row_typed_scalar(2),
-        ScalarValue::Utf8("blue".into())
-    );
-    assert_eq!(
-        imp_batch.columns[10].slice_row_typed_scalar(0),
-        ScalarValue::List(vec![ScalarValue::Int64(10), ScalarValue::Int64(20)])
-    );
     assert_eq!(imp_batch.columns[12].logical_type, LogicalType::Variant);
-    // Parquet VARIANT v1 byte 0x04 decodes to Bool(true), 0x08 to Bool(false).
-    assert_eq!(
-        imp_batch.columns[12].slice_row_typed_scalar(0),
-        ScalarValue::Bool(true)
-    );
-    assert_eq!(
-        imp_batch.columns[12].slice_row_typed_scalar(1),
-        ScalarValue::Null
-    );
-    assert_eq!(
-        imp_batch.columns[12].slice_row_typed_scalar(2),
-        ScalarValue::Bool(false)
-    );
+    for (col_idx, row_idx, expected) in [
+        (0, 0, ScalarValue::Int32(1)),
+        (0, 1, ScalarValue::Null),
+        (0, 2, ScalarValue::Int32(4)),
+        (2, 2, ScalarValue::UInt64(u64::MAX)),
+        (4, 0, ScalarValue::Bool(true)),
+        (4, 1, ScalarValue::Bool(true)),
+        (7, 0, ScalarValue::Utf8("short".into())),
+        (7, 1, ScalarValue::Null),
+        (
+            7,
+            2,
+            ScalarValue::Utf8(String::from_utf8(long_b.to_vec()).unwrap()),
+        ),
+        (9, 0, ScalarValue::Utf8("red".into())),
+        (9, 1, ScalarValue::Null),
+        (9, 2, ScalarValue::Utf8("blue".into())),
+        (
+            10,
+            0,
+            ScalarValue::List(vec![ScalarValue::Int64(10), ScalarValue::Int64(20)]),
+        ),
+        // Parquet VARIANT v1 byte 0x04 decodes to Bool(true), 0x08 to Bool(false).
+        (12, 0, ScalarValue::Bool(true)),
+        (12, 1, ScalarValue::Null),
+        (12, 2, ScalarValue::Bool(false)),
+        (
+            13,
+            0,
+            ScalarValue::Decimal128 {
+                value: 100,
+                precision: 8,
+                scale: 2,
+            },
+        ),
+        (
+            14,
+            0,
+            ScalarValue::Decimal128 {
+                value: 12345678901234567890,
+                precision: 30,
+                scale: 4,
+            },
+        ),
+        (15, 2, ScalarValue::Int64(777)),
+        (16, 0, ScalarValue::Null),
+    ] {
+        assert_eq!(
+            imp_batch.columns[col_idx].slice_row_typed_scalar(row_idx),
+            expected
+        );
+    }
     if let ColumnData::Variant(vc) = &imp_batch.columns[12].data {
         assert_eq!(vc.metadata.meta_for_row(0), big_meta.as_slice());
         assert_eq!(vc.metadata.meta_for_row(2), big_meta.as_slice());
@@ -1170,30 +1176,6 @@ fn arrow_c_data_roundtrip_all_types_nulls_sel_and_cross_thread_release() {
     } else {
         panic!("expected ColumnData::Variant");
     }
-    assert_eq!(
-        imp_batch.columns[13].slice_row_typed_scalar(0),
-        ScalarValue::Decimal128 {
-            value: 100,
-            precision: 8,
-            scale: 2
-        }
-    );
-    assert_eq!(
-        imp_batch.columns[14].slice_row_typed_scalar(0),
-        ScalarValue::Decimal128 {
-            value: 12345678901234567890,
-            precision: 30,
-            scale: 4
-        }
-    );
-    assert_eq!(
-        imp_batch.columns[15].slice_row_typed_scalar(2),
-        ScalarValue::Int64(777)
-    );
-    assert_eq!(
-        imp_batch.columns[16].slice_row_typed_scalar(0),
-        ScalarValue::Null
-    );
 
     // Cross-thread release test! Preserve pointer provenance across threads with `SendPtr<T>`.
     struct SendPtr<T>(*mut T);
@@ -1226,18 +1208,14 @@ fn arrow_c_data_roundtrip_all_types_nulls_sel_and_cross_thread_release() {
     // Test consuming import always releases even on error.
     let (mut s2, mut a2) = export_batch(
         &[String::from("v")],
-        OwnedBatch {
-            columns: vec![ColumnVector::new(
+        OwnedBatch::dense(
+            vec![ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vec![1, 2]),
             )],
-            sel: None,
-            raw_len: 2,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        },
+            2,
+            0,
+        ),
     )
     .unwrap();
     // Corrupt length to trigger import error and verify release STILL runs!
@@ -1262,18 +1240,14 @@ fn arrow_c_stream_backpressure_early_cancel_and_last_error() {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let batch = OwnedBatch {
-                    columns: vec![ColumnVector::new(
+                let batch = OwnedBatch::dense(
+                    vec![ColumnVector::new(
                         LogicalType::Int64,
                         ColumnData::FlatI64(vec![i, i + 1]),
                     )],
-                    sel: None,
-                    raw_len: 2,
-                    batch_seq: i as u64,
-                    batch_sub_seq: 0,
-                    outlier_mask: None,
-                    outlier_rows: None,
-                };
+                    2,
+                    i as u64,
+                );
                 if sink.push_batch(batch).is_err() {
                     break;
                 }
@@ -1343,19 +1317,8 @@ fn arrow_c_stream_backpressure_early_cancel_and_last_error() {
             BufferBackingList::Empty,
         ))),
     );
-    let (mut vs, mut va) = export_batch(
-        &[String::from("v")],
-        OwnedBatch {
-            columns: vec![vcol],
-            sel: None,
-            raw_len: 2,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        },
-    )
-    .unwrap();
+    let (mut vs, mut va) =
+        export_batch(&[String::from("v")], OwnedBatch::dense(vec![vcol], 2, 0)).unwrap();
     // SAFETY: `vs` and `va` are valid exported Arrow C Data structs.
     let (_, v_imp) = unsafe { import_batch(&vs, &va).unwrap() };
     assert_eq!(v_imp.columns[0].logical_type, LogicalType::Variant);
@@ -1396,8 +1359,8 @@ fn arrow_c_stream_backpressure_early_cancel_and_last_error() {
     );
     let (mut s3, mut a3) = export_batch(
         &[String::from("b"), String::from("d64"), String::from("du32")],
-        OwnedBatch {
-            columns: vec![
+        OwnedBatch::dense(
+            vec![
                 ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(bools.clone())),
                 ColumnVector::new(
                     LogicalType::Decimal {
@@ -1408,13 +1371,9 @@ fn arrow_c_stream_backpressure_early_cancel_and_last_error() {
                 ),
                 dict_u32,
             ],
-            sel: None,
-            raw_len: m,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        },
+            m,
+            0,
+        ),
     )
     .unwrap();
     // Test sliced import (`offset > 0`) on the exported ArrowArray!
@@ -1452,21 +1411,17 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     let mut exp_tz = TimezoneTable::new();
     let ny_id = exp_tz.try_intern(Some("America/New_York")).unwrap();
     assert!(ny_id >= 2);
-    let ts_batch = OwnedBatch {
-        columns: vec![ColumnVector::new(
+    let ts_batch = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Timestamp64 {
                 unit: TimeUnit::Microsecond,
                 tz_id: ny_id,
             },
             ColumnData::FlatI64(vec![1_700_000_000_000_000, 1_700_000_001_000_000]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let (mut ts_schema, mut ts_array) =
         export_batch_with_tz(&[String::from("ts_ny")], ts_batch, &exp_tz).unwrap();
     // SAFETY: `ts_schema` is a valid exported `ArrowSchema`.
@@ -1715,40 +1670,24 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     let list_schema = ArrowSchema {
         format: c"+l".as_ptr(),
         name: c"xs".as_ptr(),
-        metadata: ptr::null(),
-        flags: 0,
         n_children: 1,
         children: &mut item_ptr,
-        dictionary: ptr::null_mut(),
-        release: None,
-        private_data: ptr::null_mut(),
+        ..ArrowSchema::empty()
     };
     let mut item_bufs: [*const std::ffi::c_void; 2] = [ptr::null(), ptr::null()];
     let mut item_arr = ArrowArray {
-        length: 0,
-        null_count: 0,
-        offset: 0,
         n_buffers: 2,
-        n_children: 0,
         buffers: item_bufs.as_mut_ptr(),
-        children: ptr::null_mut(),
-        dictionary: ptr::null_mut(),
-        release: None,
-        private_data: ptr::null_mut(),
+        ..ArrowArray::empty()
     };
     let mut item_arr_ptr: *mut ArrowArray = &mut item_arr;
     let mut list_bufs: [*const std::ffi::c_void; 2] = [ptr::null(), ptr::null()];
     let list_arr = ArrowArray {
-        length: 0,
-        null_count: 0,
-        offset: 0,
         n_buffers: 2,
         n_children: 1,
         buffers: list_bufs.as_mut_ptr(),
         children: &mut item_arr_ptr,
-        dictionary: ptr::null_mut(),
-        release: None,
-        private_data: ptr::null_mut(),
+        ..ArrowArray::empty()
     };
     // SAFETY: Stack-constructed valid 0-length Arrow List schema + array.
     let imported_list = unsafe { import_column(&list_schema, &list_arr) }.unwrap();
@@ -1772,25 +1711,13 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     let v_schema = ArrowSchema {
         format: c"vu".as_ptr(),
         name: c"s".as_ptr(),
-        metadata: ptr::null(),
-        flags: 0,
-        n_children: 0,
-        children: ptr::null_mut(),
-        dictionary: ptr::null_mut(),
-        release: None,
-        private_data: ptr::null_mut(),
+        ..ArrowSchema::empty()
     };
     let v_arr = ArrowArray {
         length: 1,
-        null_count: 0,
-        offset: 0,
         n_buffers: 4,
-        n_children: 0,
         buffers: vbufs.as_mut_ptr(),
-        children: ptr::null_mut(),
-        dictionary: ptr::null_mut(),
-        release: None,
-        private_data: ptr::null_mut(),
+        ..ArrowArray::empty()
     };
     // SAFETY: Valid stack-constructed Arrow Utf8View with forged prefix.
     assert!(unsafe { import_column(&v_schema, &v_arr) }.is_err());
@@ -1831,16 +1758,10 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     let mut deep_s = export_field_schema_with_tz("deep", &ty, true, &exp_tz).unwrap();
     let mut deep_nodes: Vec<ArrowArray> = (0..=MAX_ARROW_DEPTH + 1)
         .map(|_| ArrowArray {
-            length: 0,
-            null_count: 0,
-            offset: 0,
             n_buffers: 2,
             n_children: 1,
             buffers: list_bufs.as_mut_ptr(),
-            children: ptr::null_mut(),
-            dictionary: ptr::null_mut(),
-            release: None,
-            private_data: ptr::null_mut(),
+            ..ArrowArray::empty()
         })
         .collect();
     let mut child_ptrs: Vec<*mut ArrowArray> = vec![ptr::null_mut(); deep_nodes.len()];
@@ -1860,38 +1781,10 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     deep_s.release_in_place();
 
     // 8. `stury_edit_insert` numeric-segment key-fallback retry into `{"0": {}}` via `"/0"`.
-    let num_obj = br#"{"0": {}}"#;
-    let mut ed: *mut SturyEdit = ptr::null_mut();
-    // SAFETY: Valid pointers to stack locals / slices.
-    unsafe {
-        assert_eq!(
-            stury_edit_open(num_obj.as_ptr(), num_obj.len(), STURY_FORMAT_JSON, &mut ed),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_edit_insert(
-                ed,
-                c"/0".as_ptr(),
-                2,
-                c"k".as_ptr(),
-                1,
-                -1,
-                b"42".as_ptr(),
-                2
-            ),
-            STURY_OK,
-            "insert err: {}",
-            last_err_str()
-        );
-        let mut out = SturyBytes::empty();
-        assert_eq!(
-            stury_edit_commit(ed, STURY_FORMAT_UNKNOWN, 0, &mut out),
-            STURY_OK
-        );
-        let s = String::from_utf8(take_bytes(out)).unwrap();
-        assert!(s.contains("\"k\": 42") || s.contains("\"k\":42"), "{s}");
-        stury_edit_free(ed);
-    }
+    let ed = c_edit_open(br#"{"0": {}}"#, STURY_FORMAT_JSON);
+    c_edit_insert(ed, "/0", Some("k"), -1, b"42");
+    let s = c_edit_commit_and_free(ed);
+    assert!(s.contains("\"k\": 42") || s.contains("\"k\":42"), "{s}");
 
     // 9. `OwnedTape::parse` preserves CBOR `Bytes` natively without lossy JSON roundtrip!
     // CBOR byte string (major 2, len 3): 0x43, 0xDE, 0xAD, 0xBE
@@ -1930,257 +1823,115 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
 
 #[test]
 fn dbsty_params_verify_index_lookup_and_savepoint() {
-    let dir = temp_db_path("parity");
-    let path_str = dir.to_string_lossy().into_owned();
-    let mut db: *mut SturyDb = ptr::null_mut();
+    let db = TestDb::open("parity");
+    let w = db.begin_write();
+    db_w_create_table(
+        w,
+        "emp",
+        br#"[{"name":"id","type":"int64","pk":true},{"name":"dept","type":"utf8"},{"name":"score","type":"int64"}]"#,
+    );
+    db_w_put(w, "emp", br#"{"id":1,"dept":"eng","score":90}"#);
+    db_w_put(w, "emp", br#"{"id":2,"dept":"eng","score":75}"#);
 
-    // SAFETY: All pointers are valid stack locals / slices.
+    // SAFETY: All pointers are live handles / stack locals.
     unsafe {
-        assert_eq!(
-            stury_db_open(
-                path_str.as_ptr().cast(),
-                path_str.len(),
-                STURY_DB_CREATE,
-                &mut db
-            ),
-            STURY_OK,
-            "open error: {}",
-            last_err_str()
-        );
-
-        let mut w: *mut SturyDbWrite = ptr::null_mut();
-        assert_eq!(stury_db_begin_write(db, &mut w), STURY_OK);
-
-        let cols = br#"[{"name":"id","type":"int64","pk":true},{"name":"dept","type":"utf8"},{"name":"score","type":"int64"}]"#;
-        assert_eq!(
-            stury_db_write_create_table(w, c"emp".as_ptr(), 3, cols.as_ptr(), cols.len()),
-            STURY_OK
-        );
-
-        let r1 = br#"{"id":1,"dept":"eng","score":90}"#;
-        let r2 = br#"{"id":2,"dept":"eng","score":75}"#;
-        let r3 = br#"{"id":3,"dept":"ops","score":85}"#;
-        assert_eq!(
-            stury_db_write_put(w, c"emp".as_ptr(), 3, r1.as_ptr(), r1.len()),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_write_put(w, c"emp".as_ptr(), 3, r2.as_ptr(), r2.len()),
-            STURY_OK
-        );
-
         // Savepoint + rollback_to discards uncommitted insert
         let mut sp = 0usize;
         assert_eq!(stury_db_write_savepoint(w, &mut sp), STURY_OK);
-        assert_eq!(
-            stury_db_write_put(w, c"emp".as_ptr(), 3, r3.as_ptr(), r3.len()),
-            STURY_OK
-        );
+        db_w_put(w, "emp", br#"{"id":3,"dept":"ops","score":85}"#);
         assert_eq!(stury_db_write_rollback_to(w, sp), STURY_OK);
 
         // Savepoint + rollback_to drops uncommitted created table cache entry
         let mut sp_tbl = 0usize;
         assert_eq!(stury_db_write_savepoint(w, &mut sp_tbl), STURY_OK);
-        let tmp_cols = br#"[{"name":"k","type":"int64","pk":true}]"#;
-        assert_eq!(
-            stury_db_write_create_table(w, c"tmp_t".as_ptr(), 5, tmp_cols.as_ptr(), tmp_cols.len()),
-            STURY_OK
-        );
+        db_w_create_table(w, "tmp_t", br#"[{"name":"k","type":"int64","pk":true}]"#);
         assert_eq!(stury_db_write_rollback_to(w, sp_tbl), STURY_OK);
-        assert_eq!(
-            stury_db_write_put(w, c"tmp_t".as_ptr(), 5, br#"{"k":1}"#.as_ptr(), 7),
-            STURY_ERR_NOT_FOUND
-        );
+        assert_eq!(db_w_put_rc(w, "tmp_t", br#"{"k":1}"#), STURY_ERR_NOT_FOUND);
 
         // NULL out_sp rejected
         assert_eq!(
             stury_db_write_savepoint(w, ptr::null_mut()),
             STURY_ERR_INVALID_ARG
         );
-
         let mut seq = 0u64;
         assert_eq!(stury_db_write_commit(w, &mut seq), STURY_OK);
 
-        // Add secondary index on dept
-        assert_eq!(
-            stury_db_index_add(
-                db,
-                c"emp".as_ptr(),
-                3,
-                c"idx_dept".as_ptr(),
-                8,
-                c"dept".as_ptr(),
-                4,
-                STURY_DB_INDEX_SECONDARY
-            ),
-            STURY_OK,
-            "{}",
-            last_err_str()
-        );
+        db.add_index("emp", "idx_dept", "dept", STURY_DB_INDEX_SECONDARY);
 
         // Verify JSON
         let mut vjson = SturyBytes::empty();
-        assert_eq!(stury_db_verify_json(db, &mut vjson), STURY_OK);
+        assert_eq!(stury_db_verify_json(db.ptr, &mut vjson), STURY_OK);
         let vs = String::from_utf8(take_bytes(vjson)).unwrap();
         assert!(
             vs.contains("\"status\":\"ok\"") && vs.contains("\"live_tables\":1"),
             "{vs}"
         );
         assert_eq!(
-            stury_db_verify_json(db, ptr::null_mut()),
+            stury_db_verify_json(db.ptr, ptr::null_mut()),
             STURY_ERR_INVALID_ARG
         );
 
         // ReadTx get_by_index
-        let mut rtx: *mut SturyDbRead = ptr::null_mut();
-        assert_eq!(stury_db_begin_read(db, &mut rtx), STURY_OK);
-        let mut found_json = SturyBytes::empty();
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_dept".as_ptr(),
-                8,
-                br#""eng""#.as_ptr(),
-                5,
-                &mut found_json
-            ),
-            STURY_OK,
-            "{}",
-            last_err_str()
+        let rtx = db.begin_read();
+        let fs = db_r_get_by_index(rtx, "emp", "idx_dept", br#""eng""#).unwrap();
+        assert!(
+            fs.contains("\"id\":1") && fs.contains("\"id\":2") && !fs.contains("\"id\":3"),
+            "{fs}"
         );
-        let fs = String::from_utf8(take_bytes(found_json)).unwrap();
-        assert!(fs.contains("\"id\":1") && fs.contains("\"id\":2"), "{fs}");
-        assert!(!fs.contains("\"id\":3"), "{fs}");
         stury_db_read_free(rtx);
-
-        // Parameterized SQL query with object params
-        let sql = "SELECT id FROM emp WHERE dept = $d AND score >= $min_s ORDER BY id";
-        let params = br#"{"d":"eng","min_s":80}"#;
-        let mut stream = ArrowArrayStream::empty();
-        assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql.as_ptr().cast(),
-                sql.len(),
-                params.as_ptr(),
-                params.len(),
-                &mut stream
-            ),
-            STURY_OK,
-            "{}",
-            last_err_str()
-        );
-        let mut schema = ArrowSchema::empty();
-        assert_eq!(stream.get_schema.unwrap()(&mut stream, &mut schema), 0);
-        let mut ids = Vec::new();
-        loop {
-            let mut arr = ArrowArray::empty();
-            assert_eq!(stream.get_next.unwrap()(&mut stream, &mut arr), 0);
-            if arr.release.is_none() {
-                break;
-            }
-            let (_, batch) = import_batch(&schema, &arr).unwrap();
-            for r in 0..batch.len() {
-                ids.push(batch.columns[0].slice_row_typed_scalar(r));
-            }
-            arr.release_in_place();
-        }
-        assert_eq!(ids, vec![ScalarValue::Int64(1)]);
-        schema.release_in_place();
-        stream.release_in_place();
-
-        // Non-object params_json rejected
-        let mut bad_stream = ArrowArrayStream::empty();
-        assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql.as_ptr().cast(),
-                sql.len(),
-                b"[1,2]".as_ptr(),
-                5,
-                &mut bad_stream
-            ),
-            STURY_ERR_INVALID_ARG
-        );
-
-        // (NULL, 0) params executes query without params
-        let sql_no_p = "SELECT id FROM emp ORDER BY id";
-        let mut stream2 = ArrowArrayStream::empty();
-        assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql_no_p.as_ptr().cast(),
-                sql_no_p.len(),
-                ptr::null(),
-                0,
-                &mut stream2
-            ),
-            STURY_OK
-        );
-        stream2.release_in_place();
-
-        assert_eq!(stury_db_close(db), STURY_OK);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // Parameterized SQL query with object params, non-object rejection, and (NULL, 0)
+    let sql = "SELECT id FROM emp WHERE dept = $d AND score >= $min_s ORDER BY id";
+    let mut stream = db
+        .query_params(sql, Some(br#"{"d":"eng","min_s":80}"#))
+        .unwrap();
+    let (_, batches) = drain_stream(&mut stream);
+    let ids: Vec<_> = batches
+        .iter()
+        .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_typed_scalar(r)))
+        .collect();
+    assert_eq!(ids, vec![ScalarValue::Int64(1)]);
+    assert_eq!(
+        db.query_params(sql, Some(b"[1,2]")).err(),
+        Some(STURY_ERR_INVALID_ARG)
+    );
+    let mut stream2 = db
+        .query_params("SELECT id FROM emp ORDER BY id", None)
+        .unwrap();
+    stream2.release_in_place();
 }
 
 #[test]
 fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
-    let dir = temp_db_path("edge");
-    let path_str = dir.to_string_lossy().into_owned();
-    let mut db: *mut SturyDb = ptr::null_mut();
+    let db = TestDb::open("edge");
 
-    // SAFETY: All pointers are valid stack locals / slices.
+    // SAFETY: Testing NULL guards and valid live DB handles.
     unsafe {
-        assert_eq!(
-            stury_db_open(
-                path_str.as_ptr().cast(),
-                path_str.len(),
-                STURY_DB_CREATE,
-                &mut db
-            ),
-            STURY_OK
-        );
-
-        // verify_json NULL guards
         assert_eq!(
             stury_db_verify_json(ptr::null(), &mut SturyBytes::empty()),
             STURY_ERR_INVALID_ARG
         );
         assert_eq!(
-            stury_db_verify_json(db, ptr::null_mut()),
+            stury_db_verify_json(db.ptr, ptr::null_mut()),
             STURY_ERR_INVALID_ARG
         );
 
-        let mut w: *mut SturyDbWrite = ptr::null_mut();
-        assert_eq!(stury_db_begin_write(db, &mut w), STURY_OK);
-        let cols = br#"[{"name":"id","type":"int64","pk":true},{"name":"dept","type":"utf8","nullable":false},{"name":"code","type":"utf8","nullable":true},{"name":"note","type":"utf8","nullable":true}]"#;
-        assert_eq!(
-            stury_db_write_create_table(w, c"emp".as_ptr(), 3, cols.as_ptr(), cols.len()),
-            STURY_OK
+        let w = db.begin_write();
+        db_w_create_table(
+            w,
+            "emp",
+            br#"[{"name":"id","type":"int64","pk":true},{"name":"dept","type":"utf8","nullable":false},{"name":"code","type":"utf8","nullable":true},{"name":"note","type":"utf8","nullable":true}]"#,
         );
-        assert_eq!(
-            stury_db_write_put(
-                w,
-                c"emp".as_ptr(),
-                3,
-                br#"{"id":1,"dept":"eng","code":null,"note":"rust arrow"}"#.as_ptr(),
-                53
-            ),
-            STURY_OK
+        db_w_put(
+            w,
+            "emp",
+            br#"{"id":1,"dept":"eng","code":null,"note":"rust arrow"}"#,
         );
-        assert_eq!(
-            stury_db_write_put(
-                w,
-                c"emp".as_ptr(),
-                3,
-                br#"{"id":2,"dept":"eng","code":"B","note":"sql engine"}"#.as_ptr(),
-                52
-            ),
-            STURY_OK
+        db_w_put(
+            w,
+            "emp",
+            br#"{"id":2,"dept":"eng","code":"B","note":"sql engine"}"#,
         );
 
         // Rollback with sp > ops.len() and repeated rollback are safe no-ops
@@ -2192,81 +1943,19 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
         );
         assert_eq!(stury_db_write_rollback_to(w, sp), STURY_OK);
         assert_eq!(stury_db_write_rollback_to(w, sp), STURY_OK);
-
-        // Commit emp
         assert_eq!(stury_db_write_commit(w, ptr::null_mut()), STURY_OK);
 
-        // Create secondary composite, nullable unique, nullable secondary, and search indexes
-        assert_eq!(
-            stury_db_index_add(
-                db,
-                c"emp".as_ptr(),
-                3,
-                c"idx_comp".as_ptr(),
-                8,
-                c"dept,code".as_ptr(),
-                9,
-                STURY_DB_INDEX_SECONDARY
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_index_add(
-                db,
-                c"emp".as_ptr(),
-                3,
-                c"idx_code_u".as_ptr(),
-                10,
-                c"code".as_ptr(),
-                4,
-                STURY_DB_INDEX_UNIQUE
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_index_add(
-                db,
-                c"emp".as_ptr(),
-                3,
-                c"idx_code_s".as_ptr(),
-                10,
-                c"code".as_ptr(),
-                4,
-                STURY_DB_INDEX_SECONDARY
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_index_add(
-                db,
-                c"emp".as_ptr(),
-                3,
-                c"idx_dept_s".as_ptr(),
-                10,
-                c"dept".as_ptr(),
-                4,
-                STURY_DB_INDEX_SECONDARY
-            ),
-            STURY_OK
-        );
-        assert_eq!(
-            stury_db_index_add(
-                db,
-                c"emp".as_ptr(),
-                3,
-                c"idx_fts".as_ptr(),
-                7,
-                c"note".as_ptr(),
-                4,
-                STURY_DB_INDEX_SEARCH
-            ),
-            STURY_OK
-        );
+        for (name, cols, kind) in [
+            ("idx_comp", "dept,code", STURY_DB_INDEX_SECONDARY),
+            ("idx_code_u", "code", STURY_DB_INDEX_UNIQUE),
+            ("idx_code_s", "code", STURY_DB_INDEX_SECONDARY),
+            ("idx_dept_s", "dept", STURY_DB_INDEX_SECONDARY),
+            ("idx_fts", "note", STURY_DB_INDEX_SEARCH),
+        ] {
+            db.add_index("emp", name, cols, kind);
+        }
 
-        let mut rtx: *mut SturyDbRead = ptr::null_mut();
-        assert_eq!(stury_db_begin_read(db, &mut rtx), STURY_OK);
-        let mut out = SturyBytes::empty();
-
+        let rtx = db.begin_read();
         // NULL out_rows_json
         assert_eq!(
             stury_db_read_get_by_index(
@@ -2281,144 +1970,65 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
             ),
             STURY_ERR_INVALID_ARG
         );
-        // Missing table / index
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"missing".as_ptr(),
-                7,
-                c"idx_dept_s".as_ptr(),
-                10,
-                br#""eng""#.as_ptr(),
-                5,
-                &mut out
+        for (tbl, idx, key, expected) in [
+            (
+                "missing",
+                "idx_dept_s",
+                br#""eng""#.as_slice(),
+                STURY_ERR_NOT_FOUND,
             ),
-            STURY_ERR_NOT_FOUND
-        );
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"missing_idx".as_ptr(),
-                11,
-                br#""eng""#.as_ptr(),
-                5,
-                &mut out
+            (
+                "emp",
+                "missing_idx",
+                br#""eng""#.as_slice(),
+                STURY_ERR_NOT_FOUND,
             ),
-            STURY_ERR_NOT_FOUND
-        );
-        // Search index rejected before key decode
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_fts".as_ptr(),
-                7,
-                b"{not-a-key".as_ptr(),
-                10,
-                &mut out
+            (
+                "emp",
+                "idx_fts",
+                b"{not-a-key".as_slice(),
+                STURY_ERR_INVALID_ARG,
             ),
-            STURY_ERR_INVALID_ARG
-        );
-        // Composite key: array succeeds, scalar and wrong len fail
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_comp".as_ptr(),
-                8,
-                br#"["eng","B"]"#.as_ptr(),
-                11,
-                &mut out
+            (
+                "emp",
+                "idx_comp",
+                br#""eng""#.as_slice(),
+                STURY_ERR_INVALID_ARG,
             ),
-            STURY_OK
-        );
+            (
+                "emp",
+                "idx_comp",
+                br#"["eng"]"#.as_slice(),
+                STURY_ERR_INVALID_ARG,
+            ),
+            (
+                "emp",
+                "idx_dept_s",
+                b"null".as_slice(),
+                STURY_ERR_TYPE_MISMATCH,
+            ),
+        ] {
+            assert_eq!(db_r_get_by_index(rtx, tbl, idx, key), Err(expected));
+        }
         assert!(
-            String::from_utf8(take_bytes(out))
+            db_r_get_by_index(rtx, "emp", "idx_comp", br#"["eng","B"]"#)
                 .unwrap()
                 .contains("\"id\":2")
         );
         assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_comp".as_ptr(),
-                8,
-                br#""eng""#.as_ptr(),
-                5,
-                &mut out
-            ),
-            STURY_ERR_INVALID_ARG
-        );
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_comp".as_ptr(),
-                8,
-                br#"["eng"]"#.as_ptr(),
-                7,
-                &mut out
-            ),
-            STURY_ERR_INVALID_ARG
-        );
-        // NULL on nullable unique returns [], nullable secondary matches row 1, non-nullable errors
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_code_u".as_ptr(),
-                10,
-                b"null".as_ptr(),
-                4,
-                &mut out
-            ),
-            STURY_OK
-        );
-        assert_eq!(String::from_utf8(take_bytes(out)).unwrap(), "[]");
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_code_s".as_ptr(),
-                10,
-                b"null".as_ptr(),
-                4,
-                &mut out
-            ),
-            STURY_OK
+            db_r_get_by_index(rtx, "emp", "idx_code_u", b"null").unwrap(),
+            "[]"
         );
         assert!(
-            String::from_utf8(take_bytes(out))
+            db_r_get_by_index(rtx, "emp", "idx_code_s", b"null")
                 .unwrap()
                 .contains("\"id\":1")
-        );
-        assert_eq!(
-            stury_db_read_get_by_index(
-                rtx,
-                c"emp".as_ptr(),
-                3,
-                c"idx_dept_s".as_ptr(),
-                10,
-                b"null".as_ptr(),
-                4,
-                &mut out
-            ),
-            STURY_ERR_TYPE_MISMATCH
         );
         stury_db_read_free(rtx);
 
         // query_stream_params edge cases
         let sql = "SELECT id FROM emp WHERE dept = $d ORDER BY id";
         let mut st = ArrowArrayStream::empty();
-        // NULL db / NULL out_stream
         assert_eq!(
             stury_db_query_stream_params(
                 ptr::null(),
@@ -2432,7 +2042,7 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
         );
         assert_eq!(
             stury_db_query_stream_params(
-                db,
+                db.ptr,
                 sql.as_ptr().cast(),
                 sql.len(),
                 ptr::null(),
@@ -2441,10 +2051,9 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
             ),
             STURY_ERR_INVALID_ARG
         );
-        // (NULL, >0)
         assert_eq!(
             stury_db_query_stream_params(
-                db,
+                db.ptr,
                 sql.as_ptr().cast(),
                 sql.len(),
                 ptr::null(),
@@ -2453,66 +2062,25 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
             ),
             STURY_ERR_INVALID_ARG
         );
-        // (non-null, 0) runs without params
         let sql_plain = "SELECT id FROM emp ORDER BY id";
+        let mut st_plain = db.query_params(sql_plain, Some(b"")).unwrap();
+        st_plain.release_in_place();
         assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql_plain.as_ptr().cast(),
-                sql_plain.len(),
-                b"".as_ptr(),
-                0,
-                &mut st
-            ),
-            STURY_OK
+            db.query_params(sql_plain, Some(b"   ")).err(),
+            Some(STURY_ERR_SYNTAX)
         );
-        st.release_in_place();
-        // whitespace-only params_json is syntax error
         assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql_plain.as_ptr().cast(),
-                sql_plain.len(),
-                b"   ".as_ptr(),
-                3,
-                &mut st
-            ),
-            STURY_ERR_SYNTAX
+            db.query_params(sql, Some(b"{}")).err(),
+            Some(STURY_ERR_QUERY)
         );
-        // Missing $param fails query compilation
-        assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql.as_ptr().cast(),
-                sql.len(),
-                b"{}".as_ptr(),
-                2,
-                &mut st
-            ),
-            STURY_ERR_QUERY
-        );
+
         // SQL-injection payload stays strictly a literal value (0 rows returned)
-        let inj = br#"{"d":"1 OR 1=1"}"#;
-        assert_eq!(
-            stury_db_query_stream_params(
-                db,
-                sql.as_ptr().cast(),
-                sql.len(),
-                inj.as_ptr(),
-                inj.len(),
-                &mut st
-            ),
-            STURY_OK
-        );
+        let mut inj_stream = db.query_params(sql, Some(br#"{"d":"1 OR 1=1"}"#)).unwrap();
         let mut arr = ArrowArray::empty();
-        assert_eq!(st.get_next.unwrap()(&mut st, &mut arr), 0);
+        assert_eq!(inj_stream.get_next.unwrap()(&mut inj_stream, &mut arr), 0);
         assert!(arr.release.is_none());
-        st.release_in_place();
-
-        assert_eq!(stury_db_close(db), STURY_OK);
+        inj_stream.release_in_place();
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2697,253 +2265,119 @@ fn sqlite_c_abi_sniff_validate_convert_and_sql_query() {
     let out = std::process::Command::new("python3")
         .args([
             "-c",
-            r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
-con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, qty INT)")
-con.executemany("INSERT INTO items VALUES (?, ?, ?)", [(1, "apple", 3), (2, "pear", 7)])
-sys.stdout.buffer.write(con.serialize())
-"#,
+            "import sqlite3, sys\ncon = sqlite3.connect(':memory:')\ncon.execute('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, qty INT)')\ncon.executemany('INSERT INTO items VALUES (?, ?, ?)', [(1, 'apple', 3), (2, 'pear', 7)])\nsys.stdout.buffer.write(con.serialize())",
         ])
         .output()
         .expect("python3 sqlite3 required");
     assert!(out.status.success());
     let db = out.stdout;
 
-    // SAFETY: All pointers reference live slices/locals for the duration of each call.
-    unsafe {
-        assert_eq!(stury_sniff(db.as_ptr(), db.len()), STURY_FORMAT_SQLITE);
-        assert_eq!(
-            stury_format_from_name(c"sqlite".as_ptr(), 6),
-            STURY_FORMAT_SQLITE
-        );
-        assert_eq!(
-            stury_format_from_name(c"sqlite3".as_ptr(), 7),
-            STURY_FORMAT_SQLITE
-        );
-        assert_eq!(
-            stury_validate(db.as_ptr(), db.len(), STURY_FORMAT_SQLITE),
-            STURY_OK
-        );
+    assert_eq!(
+        // SAFETY: `db` is a readable slice.
+        unsafe { stury_sniff(db.as_ptr(), db.len()) },
+        STURY_FORMAT_SQLITE
+    );
+    assert_eq!(c_fmt_name("sqlite"), STURY_FORMAT_SQLITE);
+    assert_eq!(c_fmt_name("sqlite3"), STURY_FORMAT_SQLITE);
+    assert_eq!(c_validate(&db, STURY_FORMAT_SQLITE), STURY_OK);
 
-        let mut json_out = SturyBytes::empty();
-        assert_eq!(
-            stury_convert(
-                db.as_ptr(),
-                db.len(),
-                STURY_FORMAT_SQLITE,
-                STURY_FORMAT_JSON,
-                STURY_WRITE_COMPACT,
-                &mut json_out
-            ),
-            STURY_OK
-        );
-        let json_str = String::from_utf8(take_bytes(json_out)).unwrap();
-        assert!(json_str.contains("\"apple\""), "got: {json_str}");
-        assert!(json_str.contains("\"pear\""), "got: {json_str}");
-
-        let sql = b"SELECT label, qty FROM _ ORDER BY id";
-        let mut q_out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                db.as_ptr(),
-                db.len(),
-                STURY_FORMAT_SQLITE,
-                STURY_LANG_SQL,
-                sql.as_ptr().cast(),
-                sql.len(),
-                &mut q_out
-            ),
-            STURY_OK
-        );
-        let q_str = String::from_utf8(take_bytes(q_out)).unwrap();
-        assert!(
-            q_str.contains("apple") && q_str.contains('7'),
-            "got: {q_str}"
-        );
-    }
+    let json_str = String::from_utf8(c_convert(
+        &db,
+        STURY_FORMAT_SQLITE,
+        STURY_FORMAT_JSON,
+        STURY_WRITE_COMPACT,
+    ))
+    .unwrap();
+    assert!(
+        json_str.contains("\"apple\"") && json_str.contains("\"pear\""),
+        "got: {json_str}"
+    );
+    let q_str = c_query_str(
+        &db,
+        STURY_FORMAT_SQLITE,
+        STURY_LANG_SQL,
+        "SELECT label, qty FROM _ ORDER BY id",
+    );
+    assert!(
+        q_str.contains("apple") && q_str.contains('7'),
+        "got: {q_str}"
+    );
 }
 
 #[test]
 fn orc_and_avro_validate_convert_and_sql() {
     use stury_c::{STURY_FORMAT_AVRO, STURY_FORMAT_NDJSON, STURY_FORMAT_ORC};
-    let ndjson = br#"{"id":1,"name":"alice","val":10}
-{"id":2,"name":"bob","val":25}
-"#;
-    // SAFETY: All pointers reference live Rust slices/locals for the duration of each call.
-    unsafe {
-        for (fmt, name) in [(STURY_FORMAT_ORC, c"orc"), (STURY_FORMAT_AVRO, c"avro")] {
-            assert_eq!(
-                stury_format_from_name(name.as_ptr(), name.to_bytes().len()),
-                fmt
-            );
-            let mut bin_out = SturyBytes::empty();
-            assert_eq!(
-                stury_convert(
-                    ndjson.as_ptr(),
-                    ndjson.len(),
-                    STURY_FORMAT_NDJSON,
-                    fmt,
-                    0,
-                    &mut bin_out
-                ),
-                STURY_OK
-            );
-            let bytes = take_bytes(bin_out);
-            assert_eq!(stury_validate(bytes.as_ptr(), bytes.len(), fmt), STURY_OK);
-
-            let sql = b"SELECT COUNT(*), SUM(val) FROM _ WHERE id = 2";
-            let mut q_out = SturyBytes::empty();
-            assert_eq!(
-                stury_query(
-                    bytes.as_ptr(),
-                    bytes.len(),
-                    fmt,
-                    STURY_LANG_SQL,
-                    sql.as_ptr().cast(),
-                    sql.len(),
-                    &mut q_out
-                ),
-                STURY_OK
-            );
-            let q_str = String::from_utf8(take_bytes(q_out)).unwrap();
-            assert!(
-                q_str.contains('1') && q_str.contains("25"),
-                "fmt={fmt} got: {q_str}"
-            );
-        }
+    let ndjson =
+        b"{\"id\":1,\"name\":\"alice\",\"val\":10}\n{\"id\":2,\"name\":\"bob\",\"val\":25}\n";
+    for (fmt, name) in [(STURY_FORMAT_ORC, "orc"), (STURY_FORMAT_AVRO, "avro")] {
+        assert_eq!(c_fmt_name(name), fmt);
+        let bytes = c_convert(ndjson, STURY_FORMAT_NDJSON, fmt, 0);
+        assert_eq!(c_validate(&bytes, fmt), STURY_OK);
+        let q_str = c_query_str(
+            &bytes,
+            fmt,
+            STURY_LANG_SQL,
+            "SELECT COUNT(*), SUM(val) FROM _ WHERE id = 2",
+        );
+        assert!(
+            q_str.contains('1') && q_str.contains("25"),
+            "fmt={fmt} got: {q_str}"
+        );
     }
 }
 
 #[test]
 fn c_abi_protobuf_and_textproto_validate_and_convert() {
     use stury_c::{STURY_FORMAT_PROTOBUF, STURY_FORMAT_TEXTPROTO};
+    assert_eq!(c_fmt_name("protobuf"), STURY_FORMAT_PROTOBUF);
+    assert_eq!(c_fmt_name("textproto"), STURY_FORMAT_TEXTPROTO);
 
-    // SAFETY: valid pointers and lengths.
-    unsafe {
-        assert_eq!(
-            stury_format_from_name(c"protobuf".as_ptr(), 8),
-            STURY_FORMAT_PROTOBUF
-        );
-        assert_eq!(
-            stury_format_from_name(c"textproto".as_ptr(), 9),
-            STURY_FORMAT_TEXTPROTO
-        );
+    let tp = b"name: \"alice\"\ncount: 3\n";
+    assert_eq!(c_validate(tp, STURY_FORMAT_TEXTPROTO), STURY_OK);
+    let jstr = String::from_utf8(c_convert(
+        tp,
+        STURY_FORMAT_TEXTPROTO,
+        STURY_FORMAT_JSON,
+        STURY_WRITE_COMPACT,
+    ))
+    .unwrap();
+    assert!(
+        jstr.contains("\"name\":\"alice\"") && jstr.contains("\"count\":3"),
+        "got: {jstr}"
+    );
 
-        let tp = b"name: \"alice\"\ncount: 3\n";
-        assert_eq!(
-            stury_validate(tp.as_ptr(), tp.len(), STURY_FORMAT_TEXTPROTO),
-            STURY_OK
-        );
-        let mut json_out = SturyBytes::empty();
-        assert_eq!(
-            stury_convert(
-                tp.as_ptr(),
-                tp.len(),
-                STURY_FORMAT_TEXTPROTO,
-                STURY_FORMAT_JSON,
-                STURY_WRITE_COMPACT,
-                &mut json_out,
-            ),
-            STURY_OK
-        );
-        let jstr = String::from_utf8(take_bytes(json_out)).unwrap();
-        assert!(
-            jstr.contains("\"name\":\"alice\"") && jstr.contains("\"count\":3"),
-            "got: {jstr}"
-        );
-
-        // Schemaless protobuf wire: field 1 = 42, field 2 = "hi".
-        let wire: &[u8] = &[0x08, 42, 0x12, 2, b'h', b'i'];
-        assert_eq!(
-            stury_validate(wire.as_ptr(), wire.len(), STURY_FORMAT_PROTOBUF),
-            STURY_OK
-        );
-        let mut pb_json = SturyBytes::empty();
-        assert_eq!(
-            stury_convert(
-                wire.as_ptr(),
-                wire.len(),
-                STURY_FORMAT_PROTOBUF,
-                STURY_FORMAT_JSON,
-                STURY_WRITE_COMPACT,
-                &mut pb_json,
-            ),
-            STURY_OK
-        );
-        let pstr = String::from_utf8(take_bytes(pb_json)).unwrap();
-        assert!(
-            pstr.contains("\"1\":42") && pstr.contains("\"2\":\"hi\""),
-            "got: {pstr}"
-        );
-
-        // Invalid wire type 6 fails validation.
-        let bad_wire: &[u8] = &[0x0E];
-        assert_ne!(
-            stury_validate(bad_wire.as_ptr(), bad_wire.len(), STURY_FORMAT_PROTOBUF),
-            STURY_OK
-        );
-    }
+    let wire: &[u8] = &[0x08, 42, 0x12, 2, b'h', b'i'];
+    assert_eq!(c_validate(wire, STURY_FORMAT_PROTOBUF), STURY_OK);
+    let pstr = String::from_utf8(c_convert(
+        wire,
+        STURY_FORMAT_PROTOBUF,
+        STURY_FORMAT_JSON,
+        STURY_WRITE_COMPACT,
+    ))
+    .unwrap();
+    assert!(
+        pstr.contains("\"1\":42") && pstr.contains("\"2\":\"hi\""),
+        "got: {pstr}"
+    );
+    assert_ne!(c_validate(&[0x0E], STURY_FORMAT_PROTOBUF), STURY_OK);
 }
 
 #[test]
 fn markdown_html_mode_css_and_inspect_and_logfmt_inspect() {
     let md = b"---\nauthor: ada\n---\n\n# Hello\n\n## Section\n";
     let logfmt = b"level=info status=200 msg=\"ok\"\nlevel=warn status=404 msg=\"miss\"\n";
-    // SAFETY: All pointers reference valid stack/static slices.
-    unsafe {
-        // Case-insensitive CSS selector on Markdown (exercises html_mode: true).
-        let sel = b"H2";
-        let mut q_out = SturyBytes::empty();
-        assert_eq!(
-            stury_query(
-                md.as_ptr(),
-                md.len(),
-                stury_c::STURY_FORMAT_MARKDOWN,
-                STURY_LANG_CSS,
-                sel.as_ptr().cast(),
-                sel.len(),
-                &mut q_out
-            ),
-            STURY_OK
-        );
-        let q_str = String::from_utf8(take_bytes(q_out)).unwrap();
-        assert!(q_str.contains("Section"), "got: {q_str}");
-
-        // stury_inspect on Markdown.
-        let mut md_ins = SturyBytes::empty();
-        assert_eq!(
-            stury_c::inspect::stury_inspect(
-                md.as_ptr(),
-                md.len(),
-                stury_c::STURY_FORMAT_MARKDOWN,
-                &mut md_ins
-            ),
-            STURY_OK
-        );
-        let md_s = String::from_utf8(take_bytes(md_ins)).unwrap();
-        assert!(
-            md_s.contains("\"frontmatter\":\"yaml\"") && md_s.contains("\"h2\":1"),
-            "got: {md_s}"
-        );
-
-        // stury_inspect on Logfmt.
-        let mut lf_ins = SturyBytes::empty();
-        assert_eq!(
-            stury_c::inspect::stury_inspect(
-                logfmt.as_ptr(),
-                logfmt.len(),
-                stury_c::STURY_FORMAT_LOGFMT,
-                &mut lf_ins
-            ),
-            STURY_OK
-        );
-        let lf_s = String::from_utf8(take_bytes(lf_ins)).unwrap();
-        assert!(
-            lf_s.contains("\"dialect\":\"logfmt\"") && lf_s.contains("\"records\":2"),
-            "got: {lf_s}"
-        );
-    }
+    let q_str = c_query_str(md, stury_c::STURY_FORMAT_MARKDOWN, STURY_LANG_CSS, "H2");
+    assert!(q_str.contains("Section"), "got: {q_str}");
+    let md_s = c_inspect_str(md, stury_c::STURY_FORMAT_MARKDOWN);
+    assert!(
+        md_s.contains("\"frontmatter\":\"yaml\"") && md_s.contains("\"h2\":1"),
+        "got: {md_s}"
+    );
+    let lf_s = c_inspect_str(logfmt, stury_c::STURY_FORMAT_LOGFMT);
+    assert!(
+        lf_s.contains("\"dialect\":\"logfmt\"") && lf_s.contains("\"records\":2"),
+        "got: {lf_s}"
+    );
 }
 
 #[test]
@@ -3059,7 +2493,7 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
     use stury::formats::dispatch::ReadOptions;
     use stury::host::{InlineExecutor, NeverCancel};
     use stury_c::doc::OwnedTape;
-    use stury_c::edit::{stury_edit_commit, stury_edit_free, stury_fmt_range};
+    use stury_c::edit::stury_fmt_range;
     use stury_c::ops::table_source_from_bytes_with_options;
 
     // 1. Markdown SQL via C ABI uses structured Markdown tabular views (Sections by default, Tables
@@ -3200,36 +2634,14 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
 
     // 4. C ABI lossless HTML edit + range formatting succeed cleanly.
     let html = b"<div><p id=\"a\">old</p></div>";
-    // SAFETY: All pointers reference valid stack slices and out-params.
-    unsafe {
-        let mut ed = std::ptr::null_mut();
-        assert_eq!(
-            stury_edit_open(html.as_ptr(), html.len(), STURY_FORMAT_HTML, &mut ed),
-            STURY_OK
-        );
-        let ptr = c"/div/p";
-        let val = b"\"new\"";
-        assert_eq!(
-            stury_edit_set(ed, ptr.as_ptr(), 6, val.as_ptr(), val.len()),
-            STURY_OK
-        );
-        let attr_ptr = c"/div/p/@id";
-        let attr_val = b"\"b\"";
-        assert_eq!(
-            stury_edit_set(ed, attr_ptr.as_ptr(), 10, attr_val.as_ptr(), attr_val.len()),
-            STURY_OK
-        );
-        let mut committed = SturyBytes::empty();
-        assert_eq!(
-            stury_edit_commit(ed, STURY_FORMAT_UNKNOWN, 0, &mut committed),
-            STURY_OK
-        );
-        stury_edit_free(ed);
-        let out_str = String::from_utf8(take_bytes(committed)).unwrap();
-        assert_eq!(out_str, "<div><p id=\"b\">new</p></div>");
-
-        let mut rf = SturyBytes::empty();
-        assert_eq!(
+    let ed = c_edit_open(html, STURY_FORMAT_HTML);
+    c_edit_set(ed, "/div/p", b"\"new\"");
+    c_edit_set(ed, "/div/p/@id", b"\"b\"");
+    assert_eq!(c_edit_commit_and_free(ed), "<div><p id=\"b\">new</p></div>");
+    let mut rf = SturyBytes::empty();
+    assert_eq!(
+        // SAFETY: `html` is readable and `rf` is writable.
+        unsafe {
             stury_fmt_range(
                 html.as_ptr(),
                 html.len(),
@@ -3237,10 +2649,10 @@ fn format_parity_markdown_sql_logfmt_opts_sqlite_tape_and_html_edit() {
                 5,
                 22,
                 0,
-                &mut rf
-            ),
-            STURY_OK
-        );
-        let _ = take_bytes(rf);
-    }
+                &mut rf,
+            )
+        },
+        STURY_OK
+    );
+    let _ = take_bytes(rf);
 }

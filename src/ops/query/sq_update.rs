@@ -164,7 +164,7 @@ pub(super) fn record_intent(
     Ok(())
 }
 
-#[cfg(all(feature = "cst", any(feature = "fmt-json", feature = "fmt-config")))]
+#[cfg(all(feature = "cst", feature = "fmt-json"))]
 pub(super) fn try_static_root_fast_commit(
     compiled: &CompiledSq,
     bytes: &[u8],
@@ -172,14 +172,7 @@ pub(super) fn try_static_root_fast_commit(
     edit_opts: EditOptions,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<Option<CommitResult>, QueryError> {
-    let supported = match format {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json => true,
-        #[cfg(feature = "fmt-config")]
-        FormatId::Hcl => true,
-        _ => false,
-    };
-    if !supported {
+    if format != FormatId::Json {
         return Ok(None);
     }
     let Some(sets) = compiled.static_root_sets() else {
@@ -200,14 +193,8 @@ pub(super) fn try_static_root_fast_commit(
             value: v.clone(),
         })
         .collect();
-    let pe = |e: crate::ops::edit::EditError| {
-        QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
-    };
-    match format {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json => EditSession::try_fast_json_commit(bytes, &ops, edit_opts).map_err(pe),
-        _ => Ok(None),
-    }
+    EditSession::try_fast_json_commit(bytes, &ops, edit_opts)
+        .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))
 }
 
 pub(super) fn collect_existing_keys_scalar(

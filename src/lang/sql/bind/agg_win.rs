@@ -1074,14 +1074,7 @@ impl<'a> Binder<'a> {
             unreachable!()
         };
         let (lname, offset, nt) = (name.to_ascii_lowercase(), call_expr.offset, *nt);
-        if let Some(pair) = match lname.as_str() {
-            "row_number" => Some((WindowOp::RowNumber, LogicalType::Int64)),
-            "rank" => Some((WindowOp::Rank, LogicalType::Int64)),
-            "dense_rank" => Some((WindowOp::DenseRank, LogicalType::Int64)),
-            "percent_rank" => Some((WindowOp::PercentRank, LogicalType::Float64)),
-            "cume_dist" => Some((WindowOp::CumeDist, LogicalType::Float64)),
-            _ => None,
-        } {
+        if let Some(pair) = crate::lang::lookup_zero_arg_window_op(&lname) {
             if !args.is_empty() || *star {
                 return Err(sem(
                     offset,
@@ -1125,26 +1118,21 @@ impl<'a> Binder<'a> {
             extra_exprs,
             extra_cols,
         );
-        Ok(match lname.as_str() {
-            "count" => (WindowOp::Count(col), LogicalType::Int64),
-            "avg" | "mean" => (WindowOp::Avg(col), LogicalType::Float64),
-            "sum" => (WindowOp::Sum(col), sum_output_type(&ty)),
-            "min" => (WindowOp::Min(col), ty),
-            "max" => (WindowOp::Max(col), ty),
-            "first_value" => (
-                WindowOp::FirstValue {
-                    col,
-                    null_treatment: nt,
-                },
-                ty,
-            ),
-            "last_value" => (
-                WindowOp::LastValue {
-                    col,
-                    null_treatment: nt,
-                },
-                ty,
-            ),
+        let op_name = if lname == "mean" {
+            "avg"
+        } else {
+            lname.as_str()
+        };
+        if let Some(pair) = crate::lang::lookup_simple_col_window_op(
+            op_name,
+            col,
+            ty.clone(),
+            sum_output_type(&ty),
+            nt,
+        ) {
+            return Ok(pair);
+        }
+        Ok(match op_name {
             "nth_value" => {
                 let arg1 = args.get(1).ok_or_else(|| {
                     sem(offset, "window function 'nth_value' requires 2 arguments")
@@ -1161,7 +1149,7 @@ impl<'a> Binder<'a> {
                 )
             }
             "lag" | "lead" => {
-                let mut is_lag = lname == "lag";
+                let mut is_lag = op_name == "lag";
                 let off_n = match args.get(1) {
                     None => 1usize,
                     Some(arg1) => {
@@ -1183,22 +1171,10 @@ impl<'a> Binder<'a> {
                         })
                     })
                     .transpose()?;
-                let op = if is_lag {
-                    WindowOp::Lag {
-                        col,
-                        offset: off_n,
-                        default,
-                        null_treatment: nt,
-                    }
-                } else {
-                    WindowOp::Lead {
-                        col,
-                        offset: off_n,
-                        default,
-                        null_treatment: nt,
-                    }
-                };
-                (op, ty)
+                (
+                    crate::lang::lag_lead_window_op(is_lag, col, off_n, default, nt),
+                    ty,
+                )
             }
             _ => unreachable!("checked above"),
         })

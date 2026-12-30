@@ -599,74 +599,54 @@ fn sniff_csv_inner(
     // are already `Utf8` or the file fits inside the initial head sample.
     if ncols > 0 && types.iter().any(|&t| t != InferredType::Utf8) {
         let local_head_end = rows.last().map_or(start, |r| r.next_offset);
-        let head_sampled_end = (base_offset as u64).saturating_add(local_head_end as u64);
-        if let Some((reader, _head_file_end, total_len)) = extra_reader {
-            if total_len > head_sampled_end.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64)
-                && total_len > (SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES) as u64
-            {
-                let mut win = vec![0u8; EXTRA_SNIFF_SAMPLE_BYTES];
-                let mid_off = (total_len / 2).max(head_sampled_end);
-                let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES as u64;
-                if mid_off.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64) <= tail_off
-                    && reader.read_exact_at(mid_off, &mut win).is_ok()
-                {
-                    refine_types_from_window(
-                        &win,
-                        usize::try_from(mid_off).unwrap_or(usize::MAX),
-                        delimiter,
-                        opts.quote,
-                        opts.comment,
-                        ncols,
-                        false,
-                        &mut types,
-                    );
-                }
-                if types.iter().any(|&t| t != InferredType::Utf8)
-                    && reader.read_exact_at(tail_off, &mut win).is_ok()
-                {
-                    refine_types_from_window(
-                        &win,
-                        usize::try_from(tail_off).unwrap_or(usize::MAX),
-                        delimiter,
-                        opts.quote,
-                        opts.comment,
-                        ncols,
-                        true,
-                        &mut types,
-                    );
-                }
-            }
+        let (head_end, total_len, off_bias) = if let Some((_, _, total_len)) = extra_reader {
+            (
+                (base_offset as u64).saturating_add(local_head_end as u64),
+                total_len,
+                0usize,
+            )
         } else if is_eof {
-            let total_len = src.len();
-            if total_len > local_head_end.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES)
-                && total_len > SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES
-            {
-                let mid_off = (total_len / 2).max(local_head_end);
-                let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES;
-                if mid_off + EXTRA_SNIFF_SAMPLE_BYTES <= tail_off {
-                    refine_types_from_window(
-                        &src[mid_off..mid_off + EXTRA_SNIFF_SAMPLE_BYTES],
-                        base_offset.saturating_add(mid_off),
-                        delimiter,
-                        opts.quote,
-                        opts.comment,
-                        ncols,
-                        false,
-                        &mut types,
-                    );
+            (local_head_end as u64, src.len() as u64, base_offset)
+        } else {
+            (0, 0, 0)
+        };
+        if total_len > head_end.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64)
+            && total_len > (SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES) as u64
+        {
+            let mut win = Vec::new();
+            let mid_off = (total_len / 2).max(head_end);
+            let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES as u64;
+            for (off, at_eof) in [(mid_off, false), (tail_off, true)] {
+                if !at_eof && off.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64) > tail_off {
+                    continue;
                 }
-                if types.iter().any(|&t| t != InferredType::Utf8) {
-                    refine_types_from_window(
-                        &src[tail_off..],
-                        base_offset.saturating_add(tail_off),
-                        delimiter,
-                        opts.quote,
-                        opts.comment,
-                        ncols,
-                        true,
-                        &mut types,
-                    );
+                if at_eof && !types.iter().any(|&t| t != InferredType::Utf8) {
+                    break;
                 }
+                let slice: &[u8] = if let Some((reader, _, _)) = extra_reader {
+                    win.resize(EXTRA_SNIFF_SAMPLE_BYTES, 0);
+                    if reader.read_exact_at(off, &mut win).is_err() {
+                        continue;
+                    }
+                    &win
+                } else {
+                    let o = off as usize;
+                    if at_eof {
+                        &src[o..]
+                    } else {
+                        &src[o..o + EXTRA_SNIFF_SAMPLE_BYTES]
+                    }
+                };
+                refine_types_from_window(
+                    slice,
+                    off_bias.saturating_add(usize::try_from(off).unwrap_or(usize::MAX)),
+                    delimiter,
+                    opts.quote,
+                    opts.comment,
+                    ncols,
+                    at_eof,
+                    &mut types,
+                );
             }
         }
     }

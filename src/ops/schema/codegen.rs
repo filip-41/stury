@@ -6,8 +6,8 @@ use super::SchemaError;
 use super::ir::{
     ArraySpec, BinaryEncoding, Constraint, NodeKind, NumSpec, ObjectSpec, SchemaDoc, SchemaLiteral,
     SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, SymbolId, format_literal_json,
-    node_flags, quote_json_str as qstr, sql_quote_ident, sql_quote_str, sql_scalar_literal,
-    tarjan_scc,
+    node_flags, quote_json_str as qstr, sql_decimal_type, sql_quote_ident, sql_quote_str,
+    sql_scalar_literal, sql_str_type, tarjan_scc,
 };
 use crate::model::write::encode_hex_lower;
 use alloc::boxed::Box;
@@ -48,7 +48,7 @@ pub enum PythonStyle {
     /// Emit `typing.TypedDict` structural mapping types.
     TypedDict,
 }
-/// Configuration options controlling [`lower`] and [`emit`].
+/// Configuration options controlling [`emit`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CodegenOptions {
@@ -78,86 +78,51 @@ impl Default for CodegenOptions {
         }
     }
 }
-/// Lowered target-independent type graph ready for multi-target code emission.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodegenIr {
-    /// Root type expression corresponding to [`SchemaDoc::root`].
-    pub root: CodegenType,
-    /// Ordered nominal declarations (structs, unions, enums, aliases).
-    pub decls: Vec<CodegenDecl>,
+struct CodegenIr {
+    root: CodegenType,
+    decls: Vec<CodegenDecl>,
 }
-/// One named property/field inside a lowered [`CodegenDecl::Struct`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodegenField {
-    /// Original wire property key name.
-    pub wire_name: String,
-    /// Lowered field type.
-    pub ty: CodegenType,
-    /// Whether this property is required (`true`) or optional (`false`).
-    pub required: bool,
-    /// Optional human-readable documentation string.
-    pub description: Option<String>,
+struct CodegenField {
+    wire_name: String,
+    ty: CodegenType,
+    required: bool,
+    description: Option<String>,
 }
-/// One variant inside a lowered [`CodegenDecl::TaggedUnion`] or [`CodegenDecl::UntaggedUnion`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodegenVariant {
-    /// Sanitized PascalCase variant identifier.
-    pub name: String,
-    /// Wire discriminator string value when part of a [`CodegenDecl::TaggedUnion`].
-    pub tag_value: Option<String>,
-    /// Variant payload type.
-    pub payload: CodegenType,
+struct CodegenVariant {
+    name: String,
+    tag_value: Option<String>,
+    payload: CodegenType,
 }
-/// Nominal declaration hosted in [`CodegenIr::decls`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodegenDecl {
-    /// Product / record type with named fields and optional dynamic additional properties.
+enum CodegenDecl {
     Struct {
-        /// Unique PascalCase declaration name.
         name: String,
-        /// Ordered fields of the record.
         fields: Vec<CodegenField>,
-        /// Optional value type for `additionalProperties` when open/typed.
         additional: Option<CodegenType>,
-        /// Optional doc comment.
         description: Option<String>,
     },
-    /// Discriminated union keyed by a constant string `tag_field`.
     TaggedUnion {
-        /// Unique PascalCase declaration name.
         name: String,
-        /// Wire name of the discriminating tag property.
         tag_field: String,
-        /// Union variants (each carrying `tag_value: Some(...)`).
         variants: Vec<CodegenVariant>,
-        /// Optional doc comment.
         description: Option<String>,
     },
-    /// Untagged union of heterogeneous member types.
     UntaggedUnion {
-        /// Unique PascalCase declaration name.
         name: String,
-        /// Union variants.
         variants: Vec<CodegenVariant>,
-        /// Optional doc comment.
         description: Option<String>,
     },
-    /// Finite closed string literal enumeration.
     StringEnum {
-        /// Unique PascalCase declaration name.
         name: String,
-        /// Wire string literal values.
         values: Vec<String>,
-        /// Optional doc comment.
         description: Option<String>,
     },
-    /// Named type alias for a non-nominal root or `$defs` type expression.
     Alias {
-        /// Unique PascalCase declaration name.
         name: String,
-        /// Aliased target type.
         target: CodegenType,
-        /// Optional doc comment.
         description: Option<String>,
     },
 }
@@ -181,69 +146,42 @@ impl CodegenDecl {
             } => (name, description.as_deref()),
         }
     }
-    /// Returns this declaration's canonical PascalCase name.
-    #[must_use]
-    pub fn name(&self) -> &str {
+    fn name(&self) -> &str {
         self.name_desc().0
     }
 }
-/// Target-independent type expression inside [`CodegenIr`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodegenType {
-    /// Unrestricted dynamic JSON value (`true` / `{}`).
+enum CodegenType {
     Any,
-    /// Uninhabited bottom type (`false`).
     Never,
-    /// Explicit `null` unit type.
     Null,
-    /// Boolean (`bool`).
     Bool,
-    /// Signed 64-bit integer (`i64` / `number` / `int`).
     Int,
-    /// IEEE-754 floating-point number (`f64` / `number` / `float`).
     Float,
-    /// Fixed-scale decimal (`NUMERIC(p, s)`).
     Decimal {
-        /// Optional total decimal precision.
         precision: Option<u8>,
-        /// Optional fractional scale.
         scale: Option<u8>,
     },
-    /// UTF-8 string with optional semantic format and character length bounds.
     String {
-        /// Optional semantic string format (e.g. `DateTime`, `Uuid`).
         format: Option<StringFormat>,
-        /// Optional minimum Unicode char count.
         min_len: Option<u32>,
-        /// Optional maximum Unicode char count.
         max_len: Option<u32>,
     },
-    /// Raw byte sequence (`Vec<u8>` / `Uint8Array` / `bytes` / `BYTEA`).
     Bytes,
-    /// Singleton constant literal value.
     Literal(SchemaLiteral),
-    /// Optional / nullable wrapper (`Option<T>` / `T | null` / `T | None`).
     Nullable(Box<CodegenType>),
-    /// Homogeneous list (`Vec<T>` / `T[]` / `list[T]`).
     Array(Box<CodegenType>),
-    /// Fixed-length heterogeneous tuple (`(A, B)` / `readonly [A, B]` / `tuple[A, B]`).
     Tuple(Vec<CodegenType>),
-    /// Dynamic string-keyed map (`BTreeMap<String, V>` / `Record<string, V>` / `dict[str, V]`).
     Map(Box<CodegenType>),
-    /// Reference to a nominal declaration in [`CodegenIr::decls`]; `boxed == true` breaks cycles.
     Named {
-        /// Referenced declaration name.
         name: String,
-        /// Set to `true` by iterative Tarjan SCC cycle detection when `Box<T>` indirection is needed.
         boxed: bool,
     },
-    /// Inline union of member types.
     Union(Vec<CodegenType>),
 }
 use CodegenDecl as D;
 use CodegenType as T;
-/// Lowers a compiled [`SchemaDoc`] into a deduplicated, cycle-annotated [`CodegenIr`].
-pub fn lower(doc: &SchemaDoc, opts: &CodegenOptions) -> Res<CodegenIr> {
+fn lower(doc: &SchemaDoc, opts: &CodegenOptions) -> Res<CodegenIr> {
     let mut lo = Lowerer {
         doc,
         d: 0,
@@ -1040,23 +978,36 @@ fn visit_decl_mut(decl: &mut CodegenDecl, heap: bool, f: &mut impl FnMut(&mut St
         D::StringEnum { .. } => {}
     }
 }
-fn mark_recursive_cycles_tarjan(ir: &mut CodegenIr) {
-    let n = ir.decls.len();
-    let map: BTreeMap<_, _> = ir
-        .decls
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (String::from(d.name()), i))
-        .collect();
+#[allow(clippy::type_complexity)]
+fn decl_scc(
+    decls: &[CodegenDecl],
+    aliases_only: bool,
+    heap: bool,
+) -> (
+    BTreeMap<String, usize>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<Vec<usize>>,
+) {
+    let mut map = BTreeMap::new();
+    for d in decls {
+        if !aliases_only || matches!(d, D::Alias { .. }) {
+            let next = map.len();
+            map.entry(String::from(d.name())).or_insert(next);
+        }
+    }
+    let n = map.len();
     let mut adj = vec![Vec::new(); n];
-    for (i, d) in ir.decls.iter().enumerate() {
-        visit_decl(d, false, &mut |t| {
-            if let T::Named { name, .. } = t
-                && let Some(&idx) = map.get(name.as_str())
-            {
-                adj[i].push(idx);
-            }
-        });
+    for d in decls {
+        if let Some(&u) = map.get(d.name()) {
+            visit_decl(d, heap, &mut |t| {
+                if let T::Named { name, .. } = t
+                    && let Some(&v) = map.get(name.as_str())
+                {
+                    adj[u].push(v);
+                }
+            });
+        }
     }
     let (mut scc_id, mut scc_sz) = (vec![0usize; n], Vec::new());
     tarjan_scc(&adj, |comp| {
@@ -1065,7 +1016,14 @@ fn mark_recursive_cycles_tarjan(ir: &mut CodegenIr) {
         }
         scc_sz.push(comp.len());
     });
-    for (u, decl) in ir.decls.iter_mut().enumerate() {
+    (map, scc_id, scc_sz, adj)
+}
+fn mark_recursive_cycles_tarjan(ir: &mut CodegenIr) {
+    let (map, scc_id, scc_sz, _) = decl_scc(&ir.decls, false, false);
+    for decl in &mut ir.decls {
+        let Some(&u) = map.get(decl.name()) else {
+            continue;
+        };
         let us = scc_id[u];
         visit_decl_mut(decl, false, &mut |name, boxed| {
             if let Some(&v) = map.get(name.as_str())
@@ -1088,37 +1046,10 @@ fn ir_uses_never(ir: &CodegenIr) -> bool {
     found
 }
 fn find_cyclic_aliases(ir: &CodegenIr) -> BTreeSet<String> {
-    let aliases: BTreeMap<&str, usize> = ir
-        .decls
-        .iter()
-        .filter_map(|d| matches!(d, D::Alias { .. }).then_some(d.name()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .enumerate()
-        .map(|(i, n)| (n, i))
-        .collect();
-    let mut adj = vec![Vec::new(); aliases.len()];
-    for d in &ir.decls {
-        if let D::Alias { name, target, .. } = d {
-            visit_types(target, true, &mut |t| {
-                if let T::Named { name: n, .. } = t
-                    && let Some(&v) = aliases.get(n.as_str())
-                {
-                    adj[aliases[name.as_str()]].push(v);
-                }
-            });
-        }
-    }
-    let mut cyclic = vec![false; adj.len()];
-    tarjan_scc(&adj, |comp| {
-        for &u in comp {
-            cyclic[u] = comp.len() > 1 || adj[u].contains(&u);
-        }
-    });
-    aliases
-        .into_iter()
-        .filter(|&(_, i)| cyclic[i])
-        .map(|(n, _)| String::from(n))
+    let (map, scc_id, scc_sz, adj) = decl_scc(&ir.decls, true, true);
+    map.into_iter()
+        .filter(|(_, u)| scc_sz[scc_id[*u]] > 1 || adj[*u].contains(u))
+        .map(|(n, _)| n)
         .collect()
 }
 fn rs_rename(out: &mut String, ind: &str, sr: bool, wire: &str, ident: &str) {
@@ -1835,31 +1766,15 @@ fn sql_lit(lit: &SchemaLiteral) -> (&'static str, String) {
 fn sql_type_from_ir(ty: &CodegenType) -> String {
     match ty {
         T::Nullable(i) => sql_type_from_ir(i),
-        T::Decimal {
-            precision: Some(p),
-            scale,
-        } => format!("NUMERIC({p}, {})", scale.unwrap_or(0)),
+        T::Decimal { precision, scale } => sql_decimal_type(*precision, *scale),
         T::String {
-            format: Some(f), ..
-        } => String::from(match f {
-            StringFormat::DateTime => "TIMESTAMP",
-            StringFormat::Date => "DATE",
-            StringFormat::Time => "TIME",
-            StringFormat::Uuid => "UUID",
-            _ => "TEXT",
-        }),
-        T::String {
-            max_len: Some(n), ..
-        } if *n > 0 && *n <= 65_535 => format!("VARCHAR({n})"),
-        _ => String::from(match ty {
-            T::Bool => "BOOLEAN",
-            T::Int => "BIGINT",
-            T::Float => "DOUBLE PRECISION",
-            T::Decimal { .. } => "NUMERIC",
-            T::String { .. } => "TEXT",
-            T::Bytes => "BYTEA",
-            _ => "JSON",
-        }),
+            format, max_len, ..
+        } => sql_str_type(*format, *max_len, true),
+        T::Bool => String::from("BOOLEAN"),
+        T::Int => String::from("BIGINT"),
+        T::Float => String::from("DOUBLE PRECISION"),
+        T::Bytes => String::from("BYTEA"),
+        _ => String::from("JSON"),
     }
 }
 // Target 5: Canonical sorted-key JSON Schema Draft 2020-12 emitter.
@@ -2747,40 +2662,6 @@ impl<'a> AvroEmitter<'a> {
         fmt_jseq('{', '}', &items, self.ind, lvl)
     }
 
-    fn union_key(&self, ty: &CodegenType) -> String {
-        match ty {
-            T::Null | T::Never | T::Literal(SchemaLiteral::Null) => String::from("null"),
-            T::Bool | T::Literal(SchemaLiteral::Bool(_)) => String::from("boolean"),
-            T::Int
-            | T::String {
-                format: Some(StringFormat::DateTime),
-                ..
-            } => String::from("long"),
-            T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => String::from("long"),
-            T::Float | T::Literal(SchemaLiteral::Number(_)) => String::from("double"),
-            T::Decimal { .. } | T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => {
-                String::from("bytes")
-            }
-            T::String {
-                format: Some(StringFormat::Date | StringFormat::Time),
-                ..
-            } => String::from("int"),
-            T::Array(_) | T::Tuple(_) => String::from("array"),
-            T::Map(_) => String::from("map"),
-            T::Named { name, .. } => {
-                let aname = avro_ident(name, "Record", true);
-                match self.decls.get(name.as_str()).copied() {
-                    None | Some(D::Struct { .. }) => format!("record:{aname}"),
-                    Some(D::StringEnum { values, .. }) if !values.is_empty() => {
-                        format!("enum:{aname}")
-                    }
-                    _ => String::from("string"),
-                }
-            }
-            _ => String::from("string"),
-        }
-    }
-
     fn collect_union_branches(
         &mut self,
         ty: &CodegenType,
@@ -2826,8 +2707,8 @@ impl<'a> AvroEmitter<'a> {
                         _ => {}
                     }
                 }
-                if seen_keys.insert(self.union_key(ty)) {
-                    out.push(self.emit_non_union(ty, lvl, depth + 1));
+                if let Some(s) = self.emit_non_union(ty, lvl, depth + 1, Some(seen_keys)) {
+                    out.push(s);
                 }
             }
             T::Any => {
@@ -2844,8 +2725,8 @@ impl<'a> AvroEmitter<'a> {
                 }
             }
             _ => {
-                if seen_keys.insert(self.union_key(ty)) {
-                    out.push(self.emit_non_union(ty, lvl, depth + 1));
+                if let Some(s) = self.emit_non_union(ty, lvl, depth + 1, Some(seen_keys)) {
+                    out.push(s);
                 }
             }
         }
@@ -2894,20 +2775,35 @@ impl<'a> AvroEmitter<'a> {
                         _ => {}
                     }
                 }
-                self.emit_non_union(ty, lvl, depth + 1)
+                self.emit_non_union(ty, lvl, depth + 1, None)
+                    .unwrap_or_else(|| String::from("\"null\""))
             }
-            _ => self.emit_non_union(ty, lvl, depth + 1),
+            _ => self
+                .emit_non_union(ty, lvl, depth + 1, None)
+                .unwrap_or_else(|| String::from("\"null\"")),
         }
     }
 
-    fn emit_non_union(&mut self, ty: &CodegenType, lvl: usize, depth: usize) -> String {
+    fn emit_non_union(
+        &mut self,
+        ty: &CodegenType,
+        lvl: usize,
+        depth: usize,
+        mut seen: Option<&mut BTreeSet<String>>,
+    ) -> Option<String> {
+        let mut take = |k: &str| {
+            seen.as_deref_mut()
+                .is_none_or(|s| s.insert(String::from(k)))
+        };
+        let prim = |take: &mut dyn FnMut(&str) -> bool, k: &str| take(k).then(|| qstr(k));
         match ty {
-            T::Null | T::Never | T::Literal(SchemaLiteral::Null) => String::from("\"null\""),
-            T::Bool | T::Literal(SchemaLiteral::Bool(_)) => String::from("\"boolean\""),
-            T::Int => String::from("\"long\""),
-            T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => String::from("\"long\""),
-            T::Float | T::Literal(SchemaLiteral::Number(_)) => String::from("\"double\""),
-            T::Decimal { precision, scale } => {
+            T::Null | T::Never | T::Literal(SchemaLiteral::Null) => prim(&mut take, "null"),
+            T::Bool | T::Literal(SchemaLiteral::Bool(_)) => prim(&mut take, "boolean"),
+            T::Int => prim(&mut take, "long"),
+            T::Literal(SchemaLiteral::Number(d)) if d.is_integer() => prim(&mut take, "long"),
+            T::Float | T::Literal(SchemaLiteral::Number(_)) => prim(&mut take, "double"),
+            T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => prim(&mut take, "bytes"),
+            T::Decimal { precision, scale } => take("bytes").then(|| {
                 let p = precision.unwrap_or(38).clamp(1, 38);
                 let s = scale.unwrap_or(0).min(p);
                 self.fmt_pairs(
@@ -2919,72 +2815,59 @@ impl<'a> AvroEmitter<'a> {
                     ],
                     lvl,
                 )
+            }),
+            T::String {
+                format:
+                    Some(
+                        f @ (StringFormat::Date
+                        | StringFormat::Time
+                        | StringFormat::DateTime
+                        | StringFormat::Uuid),
+                    ),
+                ..
+            } => {
+                let (base, logical) = match f {
+                    StringFormat::Date => ("int", "date"),
+                    StringFormat::Time => ("int", "time-millis"),
+                    StringFormat::DateTime => ("long", "timestamp-millis"),
+                    StringFormat::Uuid => ("string", "uuid"),
+                    _ => unreachable!(),
+                };
+                take(base).then(|| {
+                    self.fmt_pairs(&[("type", qstr(base)), ("logicalType", qstr(logical))], lvl)
+                })
             }
-            T::String {
-                format: Some(StringFormat::Date),
-                ..
-            } => self.fmt_pairs(&[("type", qstr("int")), ("logicalType", qstr("date"))], lvl),
-            T::String {
-                format: Some(StringFormat::Time),
-                ..
-            } => self.fmt_pairs(
-                &[("type", qstr("int")), ("logicalType", qstr("time-millis"))],
-                lvl,
-            ),
-            T::String {
-                format: Some(StringFormat::DateTime),
-                ..
-            } => self.fmt_pairs(
-                &[
-                    ("type", qstr("long")),
-                    ("logicalType", qstr("timestamp-millis")),
-                ],
-                lvl,
-            ),
-            T::String {
-                format: Some(StringFormat::Uuid),
-                ..
-            } => self.fmt_pairs(
-                &[("type", qstr("string")), ("logicalType", qstr("uuid"))],
-                lvl,
-            ),
-            T::String { .. } | T::Literal(SchemaLiteral::String(_)) => String::from("\"string\""),
-            T::Bytes | T::Literal(SchemaLiteral::Binary(_)) => String::from("\"bytes\""),
-            T::Array(elem) => {
+            T::Array(elem) => take("array").then(|| {
                 let items = self.emit_type(elem, lvl + 1, depth + 1);
                 self.fmt_pairs(&[("type", qstr("array")), ("items", items)], lvl)
-            }
-            T::Tuple(elems) => {
-                let items = if elems.is_empty() {
-                    String::from("\"null\"")
-                } else if elems.len() == 1 {
-                    self.emit_type(&elems[0], lvl + 1, depth + 1)
-                } else {
-                    self.emit_union_with_opt_null(
+            }),
+            T::Tuple(elems) => take("array").then(|| {
+                let items = match elems.as_slice() {
+                    [] => String::from("\"null\""),
+                    [only] => self.emit_type(only, lvl + 1, depth + 1),
+                    _ => self.emit_union_with_opt_null(
                         &T::Union(elems.clone()),
                         false,
                         lvl + 1,
                         depth + 1,
-                    )
+                    ),
                 };
                 self.fmt_pairs(&[("type", qstr("array")), ("items", items)], lvl)
-            }
-            T::Map(val) => {
+            }),
+            T::Map(val) => take("map").then(|| {
                 let values = self.emit_type(val, lvl + 1, depth + 1);
                 self.fmt_pairs(&[("type", qstr("map")), ("values", values)], lvl)
-            }
+            }),
             T::Named { name, .. } => {
                 let aname = avro_ident(name, "Record", true);
-                let Some(&decl) = self.decls.get(name.as_str()) else {
-                    return qstr(&aname);
-                };
-                match decl {
-                    D::Struct {
+                match self.decls.get(name.as_str()).copied() {
+                    None => take(&format!("record:{aname}")).then(|| qstr(&aname)),
+                    Some(D::Struct {
                         fields,
                         additional,
                         description,
                         ..
-                    } => {
+                    }) => take(&format!("record:{aname}")).then(|| {
                         if !self.defined.insert(aname.clone()) {
                             return qstr(&aname);
                         }
@@ -2996,14 +2879,12 @@ impl<'a> AvroEmitter<'a> {
                                 &avro_ident(&f.wire_name, "field", false),
                                 &mut used_fields,
                             );
-                            let mut fpairs = Vec::new();
-                            fpairs.push(("name", qstr(&fname)));
                             let ftype = if !f.required {
                                 self.emit_union_with_opt_null(&f.ty, true, lvl + 3, depth + 1)
                             } else {
                                 self.emit_type(&f.ty, lvl + 3, depth + 1)
                             };
-                            fpairs.push(("type", ftype));
+                            let mut fpairs = vec![("name", qstr(&fname)), ("type", ftype)];
                             if let Some(ref d) = f.description {
                                 fpairs.push(("doc", qstr(d)));
                             }
@@ -3014,9 +2895,12 @@ impl<'a> AvroEmitter<'a> {
                         }
                         if let Some(add) = additional {
                             let fname = unique_name("extra", &mut used_fields);
-                            let map_ty = T::Map(Box::new(add.clone()));
-                            let ftype =
-                                self.emit_union_with_opt_null(&map_ty, true, lvl + 3, depth + 1);
+                            let ftype = self.emit_union_with_opt_null(
+                                &T::Map(Box::new(add.clone())),
+                                true,
+                                lvl + 3,
+                                depth + 1,
+                            );
                             fitems.push(self.fmt_pairs(
                                 &[
                                     ("name", qstr(&fname)),
@@ -3032,15 +2916,12 @@ impl<'a> AvroEmitter<'a> {
                         }
                         rpairs.push(("fields", fmt_jseq('[', ']', &fitems, self.ind, lvl + 1)));
                         self.fmt_pairs(&rpairs, lvl)
-                    }
-                    D::StringEnum {
+                    }),
+                    Some(D::StringEnum {
                         values,
                         description,
                         ..
-                    } => {
-                        if values.is_empty() {
-                            return String::from("\"string\"");
-                        }
+                    }) if !values.is_empty() => take(&format!("enum:{aname}")).then(|| {
                         if !self.defined.insert(aname.clone()) {
                             return qstr(&aname);
                         }
@@ -3059,11 +2940,11 @@ impl<'a> AvroEmitter<'a> {
                         }
                         epairs.push(("symbols", fmt_jseq('[', ']', &syms, self.ind, lvl + 1)));
                         self.fmt_pairs(&epairs, lvl)
-                    }
-                    _ => String::from("\"string\""),
+                    }),
+                    _ => prim(&mut take, "string"),
                 }
             }
-            _ => String::from("\"string\""),
+            _ => prim(&mut take, "string"),
         }
     }
 }
@@ -3077,177 +2958,168 @@ fn emit_avro(ir: &CodegenIr, opts: &CodegenOptions) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{EmptyResolver, SchemaLoadOptions, load_ddl_schema, load_json_schema};
 
     fn load(src: &str) -> SchemaDoc {
-        load_json_schema(
-            src.as_bytes(),
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
+        tu::json_doc(src.as_bytes())
+    }
+    fn em(doc: &SchemaDoc, target: CodegenTarget) -> String {
+        emit(doc, target, &CodegenOptions::default()).unwrap()
+    }
+    fn em_root(doc: &SchemaDoc, target: CodegenTarget, root: &str) -> String {
+        emit(
+            doc,
+            target,
+            &CodegenOptions {
+                root_name: root.into(),
+                ..CodegenOptions::default()
+            },
         )
         .unwrap()
+    }
+    fn assert_has(hay: &str, needles: &[&str]) {
+        for n in needles {
+            assert!(hay.contains(n), "missing `{n}` in:\n{hay}");
+        }
     }
 
     #[test]
     fn recursive_cycle_marks_box_in_rust_and_roundtrips_json_schema() {
         let doc = load(
-            r##"{
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "title": "TreeNode",
-                "type": "object",
-                "required": ["val"],
-                "properties": {
-                    "val": {"type": "integer"},
-                    "next": {"$ref": "#"},
-                    "children": {"type": "array", "items": {"$ref": "#"}}
-                }
-            }"##,
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"TreeNode","type":"object","required":["val"],"properties":{"val":{"type":"integer"},"next":{"$ref":"#"},"children":{"type":"array","items":{"$ref":"#"}}}}"##,
         );
-        let opts = CodegenOptions {
-            root_name: String::from("TreeNode"),
-            ..CodegenOptions::default()
-        };
-        let rust = emit(&doc, CodegenTarget::Rust, &opts).unwrap();
-        assert!(rust.contains("pub next: Option<Box<TreeNode>>,"), "{rust}");
-        assert!(
-            rust.contains("pub children: Option<Vec<TreeNode>>,"),
-            "{rust}"
+        assert_has(
+            &em_root(&doc, CodegenTarget::Rust, "TreeNode"),
+            &[
+                "pub next: Option<Box<TreeNode>>,",
+                "pub children: Option<Vec<TreeNode>>,",
+            ],
         );
-        let js = emit(&doc, CodegenTarget::JsonSchema202012, &opts).unwrap();
-        assert!(js.contains("\"$defs\"") && js.contains("\"$ref\""), "{js}");
+        let js = em_root(&doc, CodegenTarget::JsonSchema202012, "TreeNode");
+        assert_has(&js, &["\"$defs\"", "\"$ref\""]);
         assert!(load(&js).compiled);
     }
 
     #[test]
     fn keyword_escaping_and_all_five_targets() {
         let doc = load(
-            r#"{
-                "type": "object",
-                "required": ["type", "match", "from", "select", "score", "tags"],
-                "properties": {
-                    "type": {"type": "string", "enum": ["alpha", "beta"]},
-                    "match": {"type": "string", "minLength": 1, "maxLength": 64},
-                    "from": {"type": "string", "format": "date-time"},
-                    "select": {"type": "integer", "minimum": 0, "maximum": 100},
-                    "score": {"type": "number"},
-                    "tags": {"type": "array", "items": {"type": "string"}},
-                    "pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "items": false},
-                    "meta": {"type": "object", "additionalProperties": {"type": "boolean"}}
-                }
-            }"#,
+            r#"{"type":"object","required":["type","match","from","select","score","tags"],"properties":{"type":{"type":"string","enum":["alpha","beta"]},"match":{"type":"string","minLength":1,"maxLength":64},"from":{"type":"string","format":"date-time"},"select":{"type":"integer","minimum":0,"maximum":100},"score":{"type":"number"},"tags":{"type":"array","items":{"type":"string"}},"pair":{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}],"items":false},"meta":{"type":"object","additionalProperties":{"type":"boolean"}}}}"#,
         );
         let opts = CodegenOptions {
-            root_name: String::from("Event"),
+            root_name: "Event".into(),
             ..CodegenOptions::default()
         };
-        let rust = emit(&doc, CodegenTarget::Rust, &opts).unwrap();
-        assert!(
-            rust.contains("extern crate alloc;")
-                && rust.contains("pub r#type:")
-                && rust.contains("pub r#match: String,")
+        assert_has(
+            &emit(&doc, CodegenTarget::Rust, &opts).unwrap(),
+            &[
+                "extern crate alloc;",
+                "pub r#type:",
+                "pub r#match: String,",
+                "pub pair: Option<(String, i64)>,",
+                "BTreeMap<String, bool>",
+            ],
         );
-        assert!(
-            rust.contains("pub pair: Option<(String, i64)>,")
-                && rust.contains("BTreeMap<String, bool>")
-        );
-
-        let mut plain_rust = opts.clone();
-        plain_rust.rust_no_std = false;
-        plain_rust.rust_serde = false;
-        let pr = emit(&doc, CodegenTarget::Rust, &plain_rust).unwrap();
+        let pr = emit(
+            &doc,
+            CodegenTarget::Rust,
+            &CodegenOptions {
+                rust_no_std: false,
+                rust_serde: false,
+                ..opts.clone()
+            },
+        )
+        .unwrap();
         assert!(pr.contains("use std::collections::BTreeMap;") && !pr.contains("serde"));
-
-        let ts = emit(&doc, CodegenTarget::TypeScript, &opts).unwrap();
-        assert!(ts.contains("export interface Event") && ts.contains("readonly [string, number]"));
-        assert!(ts.contains("Record<string, boolean>") && ts.contains("\"alpha\" | \"beta\""));
-
-        let py = emit(&doc, CodegenTarget::Python, &opts).unwrap();
-        assert!(py.contains("from __future__ import annotations") && py.contains("@dataclass"));
-        assert!(
-            py.contains("from_: str") && py.contains("type_:") && py.contains("dict[str, bool]")
+        assert_has(
+            &emit(&doc, CodegenTarget::TypeScript, &opts).unwrap(),
+            &[
+                "export interface Event",
+                "readonly [string, number]",
+                "Record<string, boolean>",
+                "\"alpha\" | \"beta\"",
+            ],
         );
-
-        let mut td_opts = opts.clone();
-        td_opts.python_style = PythonStyle::TypedDict;
-        let td = emit(&doc, CodegenTarget::Python, &td_opts).unwrap();
-        assert!(td.contains("TypedDict") && td.contains("total=False"));
-
+        assert_has(
+            &emit(&doc, CodegenTarget::Python, &opts).unwrap(),
+            &[
+                "from __future__ import annotations",
+                "@dataclass",
+                "from_: str",
+                "type_:",
+                "dict[str, bool]",
+            ],
+        );
+        assert_has(
+            &emit(
+                &doc,
+                CodegenTarget::Python,
+                &CodegenOptions {
+                    python_style: PythonStyle::TypedDict,
+                    ..opts.clone()
+                },
+            )
+            .unwrap(),
+            &["TypedDict", "total=False"],
+        );
         let sql = emit(&doc, CodegenTarget::SqlDdl, &opts).unwrap();
-        assert!(sql.contains("CREATE TABLE event") && sql.contains("\"select\" BIGINT NOT NULL"));
-        assert!(
-            sql.contains("CHECK (\"select\" >= 0)")
-                && sql.contains("CHECK (\"type\" IN ('alpha', 'beta'))")
+        assert_has(
+            &sql,
+            &[
+                "CREATE TABLE event",
+                "\"select\" BIGINT NOT NULL",
+                "CHECK (\"select\" >= 0)",
+                "CHECK (\"type\" IN ('alpha', 'beta'))",
+            ],
         );
-        assert!(load_ddl_schema(&sql).unwrap().compiled);
-
+        assert!(tu::ddl_doc(&sql).compiled);
         let js = emit(&doc, CodegenTarget::JsonSchema202012, &opts).unwrap();
-        assert!(js.contains("\"$schema\": \"https://json-schema.org/draft/2020-12/schema\""));
+        assert_has(
+            &js,
+            &["\"$schema\": \"https://json-schema.org/draft/2020-12/schema\""],
+        );
         assert!(load(&js).compiled);
     }
 
     #[test]
     fn discriminated_tagged_union_and_structural_dedup() {
         let doc = load(
-            r#"{
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "required": ["kind", "radius"],
-                        "properties": {
-                            "kind": {"const": "circle"},
-                            "radius": {"type": "number"}
-                        }
-                    },
-                    {
-                        "type": "object",
-                        "required": ["kind", "width", "height"],
-                        "properties": {
-                            "kind": {"const": "rect"},
-                            "width": {"type": "number"},
-                            "height": {"type": "number"}
-                        }
-                    }
-                ]
-            }"#,
+            r#"{"oneOf":[{"type":"object","required":["kind","radius"],"properties":{"kind":{"const":"circle"},"radius":{"type":"number"}}},{"type":"object","required":["kind","width","height"],"properties":{"kind":{"const":"rect"},"width":{"type":"number"},"height":{"type":"number"}}}]}"#,
         );
-        let opts = CodegenOptions {
-            root_name: String::from("Shape"),
-            ..CodegenOptions::default()
-        };
-        let rust = emit(&doc, CodegenTarget::Rust, &opts).unwrap();
-        assert!(rust.contains("#[serde(tag = \"kind\")]") && rust.contains("Circle(ShapeCircle)"));
-        let ts = emit(&doc, CodegenTarget::TypeScript, &opts).unwrap();
-        assert!(ts.contains("readonly kind: \"circle\"") && ts.contains("readonly kind: \"rect\""));
-        let py = emit(&doc, CodegenTarget::Python, &opts).unwrap();
-        assert!(
-            py.contains("Shape = Union[Shape_Circle, Shape_Rect]")
-                && py.contains("kind: Literal[\"circle\"]")
+        assert_has(
+            &em_root(&doc, CodegenTarget::Rust, "Shape"),
+            &["#[serde(tag = \"kind\")]", "Circle(ShapeCircle)"],
         );
-
+        assert_has(
+            &em_root(&doc, CodegenTarget::TypeScript, "Shape"),
+            &["readonly kind: \"circle\"", "readonly kind: \"rect\""],
+        );
+        assert_has(
+            &em_root(&doc, CodegenTarget::Python, "Shape"),
+            &[
+                "Shape = Union[Shape_Circle, Shape_Rect]",
+                "kind: Literal[\"circle\"]",
+            ],
+        );
         let dedup_doc = load(
-            r#"{
-                "type": "object",
-                "properties": {
-                    "billing": {"type": "object", "required": ["zip"], "properties": {"zip": {"type": "string"}}},
-                    "shipping": {"type": "object", "required": ["zip"], "properties": {"zip": {"type": "string"}}}
-                }
-            }"#,
+            r#"{"type":"object","properties":{"billing":{"type":"object","required":["zip"],"properties":{"zip":{"type":"string"}}},"shipping":{"type":"object","required":["zip"],"properties":{"zip":{"type":"string"}}}}}"#,
         );
-        let ir = lower(&dedup_doc, &CodegenOptions::default()).unwrap();
         assert_eq!(
-            ir.decls.len(),
-            2,
-            "identical anonymous structs should deduplicate"
+            lower(&dedup_doc, &CodegenOptions::default())
+                .unwrap()
+                .decls
+                .len(),
+            2
         );
     }
 
     #[test]
     fn sql_ddl_emits_numeric_precision_scale_and_mutual_cycle_boxes() {
-        let ddl = "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount NUMERIC(12, 2) NOT NULL);";
-        let doc = load_ddl_schema(ddl).unwrap();
+        let doc = tu::ddl_doc(
+            "CREATE TABLE ledger (id BIGINT PRIMARY KEY, amount NUMERIC(12, 2) NOT NULL);",
+        );
         let opts = CodegenOptions {
-            sql_table_name: Some(String::from("ledger")),
+            sql_table_name: Some("ledger".into()),
             ..CodegenOptions::default()
         };
         assert!(
@@ -3255,492 +3127,294 @@ mod tests {
                 .unwrap()
                 .contains("NUMERIC(12, 2) NOT NULL")
         );
-
         let mut_doc = load(
-            r##"{
-                "$defs": {
-                    "A": {"type": "object", "properties": {"b": {"$ref": "#/$defs/B"}}},
-                    "B": {"type": "object", "properties": {"a": {"$ref": "#/$defs/A"}}}
-                },
-                "$ref": "#/$defs/A"
-            }"##,
+            r##"{"$defs":{"A":{"type":"object","properties":{"b":{"$ref":"#/$defs/B"}}},"B":{"type":"object","properties":{"a":{"$ref":"#/$defs/A"}}}},"$ref":"#/$defs/A"}"##,
         );
-        let rust = emit(&mut_doc, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
-        assert!(
-            rust.contains("Option<Box<B>>") && rust.contains("Option<Box<A>>"),
-            "{rust}"
+        assert_has(
+            &em(&mut_doc, CodegenTarget::Rust),
+            &["Option<Box<B>>", "Option<Box<A>>"],
         );
     }
 
     #[test]
     fn cyclic_containers_and_diamond_dag_do_not_blow_up() {
-        let arr_doc = load(r##"{"type": "array", "items": {"$ref": "#"}}"##);
-        let arr_rs = emit(&arr_doc, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
-        assert!(
-            arr_rs.contains("#[serde(transparent)]\npub struct Root(pub Vec<Root>);"),
-            "{arr_rs}"
+        let arr_doc = load(r##"{"type":"array","items":{"$ref":"#"}}"##);
+        assert_has(
+            &em(&arr_doc, CodegenTarget::Rust),
+            &["#[serde(transparent)]\npub struct Root(pub Vec<Root>);"],
         );
-        let arr_ts = emit(
-            &arr_doc,
+        assert_has(
+            &em(&arr_doc, CodegenTarget::TypeScript),
+            &["export type Root = Root[];"],
+        );
+        assert_has(&em(&arr_doc, CodegenTarget::Python), &["Root = list[Root]"]);
+        assert_has(
+            &em(
+                &load(r##"{"type":"object","additionalProperties":{"$ref":"#"}}"##),
+                CodegenTarget::Rust,
+            ),
+            &["pub struct Root(pub BTreeMap<String, Root>);"],
+        );
+        assert_has(
+            &em(
+                &load(r##"{"anyOf":[{"type":"null"},{"$ref":"#"}]}"##),
+                CodegenTarget::Rust,
+            ),
+            &["pub struct Root(pub Option<Box<Root>>);"],
+        );
+        assert!(em(&load(r##"{"allOf":[{"$ref":"#"}]}"##), CodegenTarget::Rust).len() < 512);
+        let ite_ts = em(
+            &load(r##"{"if":{"type":"string"},"then":{"$ref":"#"},"else":{"type":"integer"}}"##),
             CodegenTarget::TypeScript,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
-        assert!(arr_ts.contains("export type Root = Root[];"), "{arr_ts}");
-        let arr_py = emit(&arr_doc, CodegenTarget::Python, &CodegenOptions::default()).unwrap();
-        assert!(arr_py.contains("Root = list[Root]"), "{arr_py}");
-
-        let map_doc = load(r##"{"type": "object", "additionalProperties": {"$ref": "#"}}"##);
-        let map_rs = emit(&map_doc, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
-        assert!(
-            map_rs.contains("pub struct Root(pub BTreeMap<String, Root>);"),
-            "{map_rs}"
         );
-
-        let null_doc = load(r##"{"anyOf": [{"type": "null"}, {"$ref": "#"}]}"##);
-        let null_rs = emit(&null_doc, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
-        assert!(
-            null_rs.contains("pub struct Root(pub Option<Box<Root>>);"),
-            "{null_rs}"
-        );
-
-        let allof_doc = load(r##"{"allOf": [{"$ref": "#"}]}"##);
-        let allof_rs = emit(&allof_doc, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
-        assert!(allof_rs.len() < 512, "{allof_rs}");
-
-        let ite_doc = load(
-            r##"{"if": {"type": "string"}, "then": {"$ref": "#"}, "else": {"type": "integer"}}"##,
-        );
-        let ite_ts = emit(
-            &ite_doc,
-            CodegenTarget::TypeScript,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
         assert!(
             ite_ts.contains("Root | number") && ite_ts.len() < 512,
             "{ite_ts}"
         );
 
-        let mut defs = String::from(r##"{"$defs": {"D0": {"type": "integer"}"##);
+        let mut defs = String::from(r##"{"$defs":{"D0":{"type":"integer"}"##);
         for i in 1..=24 {
             let p = i - 1;
             let _ = write!(
                 defs,
-                r##", "D{i}": {{"type": "array", "prefixItems": [{{"$ref": "#/$defs/D{p}"}}, {{"$ref": "#/$defs/D{p}"}}], "items": false}}"##
+                r##","D{i}":{{"type":"array","prefixItems":[{{"$ref":"#/$defs/D{p}"}},{{"$ref":"#/$defs/D{p}"}}],"items":false}}"##
             );
         }
-        defs.push_str(r##"}, "$ref": "#/$defs/D24"}"##);
+        defs.push_str(r##"},"$ref":"#/$defs/D24"}"##);
         let dag_doc = load(&defs);
-        let dag_js = emit(
-            &dag_doc,
-            CodegenTarget::JsonSchema202012,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
+        let dag_js = em(&dag_doc, CodegenTarget::JsonSchema202012);
+        assert!(dag_js.contains("\"$defs\"") && dag_js.len() < 12_000 && load(&dag_js).compiled);
         assert!(
-            dag_js.contains("\"$defs\"") && dag_js.len() < 12_000,
-            "len={}",
-            dag_js.len()
+            lower(&dag_doc, &CodegenOptions::default())
+                .unwrap()
+                .decls
+                .len()
+                <= 26
         );
-        assert!(load(&dag_js).compiled);
-        let dag_ir = lower(&dag_doc, &CodegenOptions::default()).unwrap();
-        assert!(dag_ir.decls.len() <= 26, "decls={}", dag_ir.decls.len());
     }
 
     #[test]
     fn rust_compile_safety_dedup_keywords_never_and_large_tuples() {
-        let doc = load(
-            r#"{
-                "type": "object",
-                "title": "Box",
-                "properties": {
-                    "foo-bar": {"type": "string"},
-                    "foo_bar": {"type": "string"},
-                    "self": {"type": "integer"},
-                    "self_": {"type": "integer"},
-                    "名前": {"type": "string"},
-                    "年齢": {"type": "integer"},
-                    "extra": {"type": "boolean"},
-                    "never_field": false,
-                    "big_homo": {
-                        "type": "array",
-                        "prefixItems": [
-                            {"type": "integer"},{"type": "integer"},{"type": "integer"},{"type": "integer"},
-                            {"type": "integer"},{"type": "integer"},{"type": "integer"},{"type": "integer"},
-                            {"type": "integer"},{"type": "integer"},{"type": "integer"},{"type": "integer"},
-                            {"type": "integer"}
-                        ],
-                        "items": false
-                    },
-                    "big_hetero": {
-                        "type": "array",
-                        "prefixItems": [
-                            {"type": "integer"},{"type": "string"},{"type": "integer"},{"type": "integer"},
-                            {"type": "integer"},{"type": "integer"},{"type": "integer"},{"type": "integer"},
-                            {"type": "integer"},{"type": "integer"},{"type": "integer"},{"type": "integer"},
-                            {"type": "boolean"}
-                        ],
-                        "items": false
-                    }
-                },
-                "additionalProperties": {"type": "string"}
-            }"#,
+        let int13 = [r#"{"type":"integer"}"#; 13].join(",");
+        let het13 = format!(
+            r#"{{"type":"integer"}},{{"type":"string"}},{},{{"type":"boolean"}}"#,
+            [r#"{"type":"integer"}"#; 10].join(",")
         );
-        let opts = CodegenOptions {
-            root_name: String::from("Self"),
-            ..CodegenOptions::default()
-        };
-        let rs = emit(&doc, CodegenTarget::Rust, &opts).unwrap();
-        assert!(!rs.contains("pub struct Box "), "{rs}");
-        assert!(!rs.contains("pub struct Self "), "{rs}");
-        assert!(rs.contains("pub struct BoxType {"), "{rs}");
-        assert!(rs.contains("pub type SelfType = BoxType;"), "{rs}");
+        let doc = load(&format!(
+            r#"{{"type":"object","title":"Box","properties":{{"foo-bar":{{"type":"string"}},"foo_bar":{{"type":"string"}},"self":{{"type":"integer"}},"self_":{{"type":"integer"}},"名前":{{"type":"string"}},"年齢":{{"type":"integer"}},"extra":{{"type":"boolean"}},"never_field":false,"big_homo":{{"type":"array","prefixItems":[{int13}],"items":false}},"big_hetero":{{"type":"array","prefixItems":[{het13}],"items":false}}}},"additionalProperties":{{"type":"string"}}}}"#
+        ));
+        let rs = em_root(&doc, CodegenTarget::Rust, "Self");
         assert!(
-            rs.contains("pub foo_bar:") && rs.contains("pub foo_bar2:"),
+            !rs.contains("pub struct Box ")
+                && !rs.contains("pub struct Self ")
+                && !rs.contains("Infallible"),
             "{rs}"
         );
-        assert!(
-            rs.contains("pub self_:") && rs.contains("pub self_2:"),
-            "{rs}"
-        );
-        assert!(
-            rs.contains("pub field:") && rs.contains("pub field2:"),
-            "{rs}"
-        );
-        assert!(
-            rs.contains("pub extra:") && rs.contains("pub extra2: BTreeMap<String, String>"),
-            "{rs}"
-        );
-        assert!(
-            rs.contains("pub enum Never {}") && rs.contains("pub never_field: Option<Never>"),
-            "{rs}"
-        );
-        assert!(!rs.contains("Infallible"), "{rs}");
-        assert!(rs.contains("pub big_homo: Option<Vec<i64>>"), "{rs}");
-        assert!(
-            rs.contains("pub big_hetero: Option<Vec<serde_json::Value>>"),
-            "{rs}"
+        assert_has(
+            &rs,
+            &[
+                "pub struct BoxType {",
+                "pub type SelfType = BoxType;",
+                "pub foo_bar:",
+                "pub foo_bar2:",
+                "pub self_:",
+                "pub self_2:",
+                "pub field:",
+                "pub field2:",
+                "pub extra:",
+                "pub extra2: BTreeMap<String, String>",
+                "pub enum Never {}",
+                "pub never_field: Option<Never>",
+                "pub big_homo: Option<Vec<i64>>",
+                "pub big_hetero: Option<Vec<serde_json::Value>>",
+            ],
         );
 
-        let tu_doc = load(
-            r#"{
-                "oneOf": [
-                    {"type": "object", "properties": {"t": {"const": "foo-bar"}, "a": {"type": "integer"}}},
-                    {"type": "object", "properties": {"t": {"const": "foo_bar"}, "b": {"type": "string"}}},
-                    {"type": "object", "properties": {"t": {"const": "self"}, "c": {"type": "boolean"}}}
-                ]
-            }"#,
+        let tu_rs = em(
+            &load(
+                r#"{"oneOf":[{"type":"object","properties":{"t":{"const":"foo-bar"},"a":{"type":"integer"}}},{"type":"object","properties":{"t":{"const":"foo_bar"},"b":{"type":"string"}}},{"type":"object","properties":{"t":{"const":"self"},"c":{"type":"boolean"}}}]}"#,
+            ),
+            CodegenTarget::Rust,
         );
-        let tu_rs = emit(&tu_doc, CodegenTarget::Rust, &CodegenOptions::default()).unwrap();
-        assert!(
-            tu_rs.contains("FooBar(")
-                && tu_rs.contains("FooBar2(")
-                && tu_rs.contains("SelfItem(")
-                && !tu_rs.contains("\n  Self("),
-            "{tu_rs}"
-        );
+        assert_has(&tu_rs, &["FooBar(", "FooBar2(", "SelfItem("]);
+        assert!(!tu_rs.contains("\n  Self("), "{tu_rs}");
     }
 
     #[test]
     fn empty_unions_empty_tuple_and_python_typeddict_fixes() {
-        let null_union = load(r#"{"oneOf": [{"type": "null"}]}"#);
-        let ts = emit(
-            &null_union,
-            CodegenTarget::TypeScript,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
-        let py = emit(
-            &null_union,
-            CodegenTarget::Python,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
-        assert!(
-            ts.contains("export type Root = null;") && !ts.contains("= ;"),
-            "{ts}"
+        let null_union = load(r#"{"oneOf":[{"type":"null"}]}"#);
+        let (ts, py) = (
+            em(&null_union, CodegenTarget::TypeScript),
+            em(&null_union, CodegenTarget::Python),
         );
-        assert!(
-            py.contains("Root = None") && !py.contains("Union[]"),
-            "{py}"
-        );
+        assert!(ts.contains("export type Root = null;") && !ts.contains("= ;"));
+        assert!(py.contains("Root = None") && !py.contains("Union[]"));
         assert_eq!(py_type(&T::Tuple(Vec::new())), "tuple[()]");
 
         let tu_doc = load(
-            r#"{
-                "oneOf": [
-                    {"type": "object", "required": ["kind", "x"], "properties": {"kind": {"const": "foo-bar"}, "x": {"type": "integer"}, "opt": {"type": "string"}}},
-                    {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "foo_bar"}, "from": {"type": "string"}, "from_": {"type": "integer"}}}
-                ]
-            }"#,
+            r#"{"oneOf":[{"type":"object","required":["kind","x"],"properties":{"kind":{"const":"foo-bar"},"x":{"type":"integer"},"opt":{"type":"string"}}},{"type":"object","required":["kind"],"properties":{"kind":{"const":"foo_bar"},"from":{"type":"string"},"from_":{"type":"integer"}}}]}"#,
         );
-        let td_opts = CodegenOptions {
-            root_name: String::from("True"),
-            python_style: PythonStyle::TypedDict,
-            ..CodegenOptions::default()
-        };
-        let td = emit(&tu_doc, CodegenTarget::Python, &td_opts).unwrap();
+        let td = emit(
+            &tu_doc,
+            CodegenTarget::Python,
+            &CodegenOptions {
+                root_name: "True".into(),
+                python_style: PythonStyle::TypedDict,
+                ..CodegenOptions::default()
+            },
+        )
+        .unwrap();
         assert!(
-            !td.contains("class True(") && !td.contains("class True:"),
+            !td.contains("class True(")
+                && !td.contains("class True:")
+                && !td.contains("= \"foo-bar\""),
             "{td}"
         );
-        assert!(
-            td.contains("TrueType = Union[TrueType_FooBar, TrueType_FooBar2]"),
-            "{td}"
-        );
-        assert!(td.contains("kind: Literal[\"foo-bar\"]\n"), "{td}");
-        assert!(!td.contains("= \"foo-bar\""), "{td}");
-        assert!(
-            td.contains("class _TrueTypeFooBarRequired(TypedDict):"),
-            "{td}"
-        );
-        assert!(
-            td.contains("class TrueTypeFooBar(_TrueTypeFooBarRequired, total=False):"),
-            "{td}"
-        );
-        assert!(
-            td.contains("from_: str") && td.contains("from_2: int"),
-            "{td}"
+        assert_has(
+            &td,
+            &[
+                "TrueType = Union[TrueType_FooBar, TrueType_FooBar2]",
+                "kind: Literal[\"foo-bar\"]\n",
+                "class _TrueTypeFooBarRequired(TypedDict):",
+                "class TrueTypeFooBar(_TrueTypeFooBarRequired, total=False):",
+                "from_: str",
+                "from_2: int",
+            ],
         );
     }
 
     #[test]
     fn sql_ddl_allof_root_null_checks_quoting_and_uuid() {
-        let allof_doc = load(
-            r#"{
-                "allOf": [
-                    {"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}, "child": {"type": "object", "properties": {"nested": {"type": "string"}}}}},
-                    {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}}
-                ]
-            }"#,
-        );
-        let allof_sql = emit(
-            &allof_doc,
+        let allof_sql = em(
+            &load(
+                r#"{"allOf":[{"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"child":{"type":"object","properties":{"nested":{"type":"string"}}}}},{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}]}"#,
+            ),
             CodegenTarget::SqlDdl,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
+        );
         assert!(
             allof_sql.contains("id BIGINT NOT NULL")
                 && allof_sql.contains("name TEXT NOT NULL")
-                && !allof_sql.contains("nested"),
-            "{allof_sql}"
+                && !allof_sql.contains("nested")
         );
 
-        let doc = load(
-            r#"{
-                "type": "object",
-                "required": ["c_null", "c_enull", "c_mixed", "c_obj", "c_uuid", "c_nn_union", "c_null_union"],
-                "properties": {
-                    "c_null": {"const": null},
-                    "c_enull": {"enum": ["a", null]},
-                    "c_mixed": {"enum": [1, "a"]},
-                    "c_obj": {"const": {"k": 1}},
-                    "c_uuid": {"type": "string", "format": "uuid", "minLength": 36},
-                    "c_nn_union": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
-                    "c_null_union": {"oneOf": [{"type": "string"}, {"type": "null"}]},
-                    "foo-bar": {"type": "integer"},
-                    "foo_bar": {"type": "integer"},
-                    "---": {"type": "string"},
-                    "+++": {"type": "string"}
-                }
-            }"#,
+        let sql = em(
+            &load(
+                r#"{"type":"object","required":["c_null","c_enull","c_mixed","c_obj","c_uuid","c_nn_union","c_null_union"],"properties":{"c_null":{"const":null},"c_enull":{"enum":["a",null]},"c_mixed":{"enum":[1,"a"]},"c_obj":{"const":{"k":1}},"c_uuid":{"type":"string","format":"uuid","minLength":36},"c_nn_union":{"oneOf":[{"type":"string"},{"type":"integer"}]},"c_null_union":{"oneOf":[{"type":"string"},{"type":"null"}]},"foo-bar":{"type":"integer"},"foo_bar":{"type":"integer"},"---":{"type":"string"},"+++":{"type":"string"}}}"#,
+            ),
+            CodegenTarget::SqlDdl,
         );
-        let sql = emit(&doc, CodegenTarget::SqlDdl, &CodegenOptions::default()).unwrap();
-        assert!(sql.contains("c_null TEXT CHECK (c_null IS NULL)"), "{sql}");
-        assert!(!sql.contains("= NULL"), "{sql}");
-        assert!(
-            sql.contains("CHECK ((c_enull IN ('a') OR c_enull IS NULL))"),
-            "{sql}"
+        assert_has(
+            &sql,
+            &[
+                "c_null TEXT CHECK (c_null IS NULL)",
+                "CHECK ((c_enull IN ('a') OR c_enull IS NULL))",
+                "c_mixed JSON NOT NULL",
+                "CHECK (c_obj = '{\"k\": 1}')",
+                "c_uuid UUID NOT NULL",
+                "c_nn_union JSON NOT NULL",
+                "\"foo-bar\" BIGINT",
+                "foo_bar BIGINT",
+                "\"---\" TEXT",
+                "\"+++\" TEXT",
+            ],
         );
         assert!(
-            sql.contains("c_mixed JSON NOT NULL") && !sql.contains("IN (1, 'a')"),
-            "{sql}"
-        );
-        assert!(sql.contains("CHECK (c_obj = '{\"k\": 1}')"), "{sql}");
-        assert!(
-            sql.contains("c_uuid UUID NOT NULL") && !sql.contains("LENGTH(c_uuid)"),
-            "{sql}"
-        );
-        assert!(sql.contains("c_nn_union JSON NOT NULL"), "{sql}");
-        assert!(!sql.contains("c_null_union JSON NOT NULL"), "{sql}");
-        assert!(
-            sql.contains("\"foo-bar\" BIGINT")
-                && sql.contains("foo_bar BIGINT")
-                && sql.contains("\"---\" TEXT")
-                && sql.contains("\"+++\" TEXT"),
-            "{sql}"
+            !sql.contains("= NULL")
+                && !sql.contains("IN (1, 'a')")
+                && !sql.contains("LENGTH(c_uuid)")
+                && !sql.contains("c_null_union JSON NOT NULL")
         );
     }
 
     #[test]
     fn json_schema_binary_literals_nullability_and_bounds() {
         use super::super::SchemaDialect;
-        use super::super::ir::{BinSpec, NodeMeta, SchemaNode};
-        let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
-        let lit_idx = doc.literals.len() as u32;
-        doc.literals
-            .push(SchemaLiteral::Binary(vec![0xde, 0xad, 0xbe, 0xef]));
-        let hex_spec = doc.bin_specs.len() as u32;
-        doc.bin_specs.push(BinSpec {
-            min_bytes: 2,
-            max_bytes: Some(4),
-            encoding: BinaryEncoding::Hex,
-        });
-        let hex_node = doc
-            .push_node(SchemaNode::new(
-                NodeKind::Binary,
-                ST::BINARY.union(ST::NULL),
-                hex_spec,
-                0,
-            ))
-            .unwrap();
-        doc.meta.insert(
-            hex_node,
-            NodeMeta {
-                default_literal: Some(lit_idx),
-                ..NodeMeta::default()
-            },
-        );
-        doc.root = hex_node;
-        doc.compile().unwrap();
-        let js_hex = emit(
-            &doc,
-            CodegenTarget::JsonSchema202012,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
-        assert!(
-            js_hex.contains("\"contentEncoding\": \"base16\""),
-            "{js_hex}"
-        );
-        assert!(js_hex.contains("\"default\": \"deadbeef\""), "{js_hex}");
-        assert!(
-            js_hex.contains("\"null\"") && js_hex.contains("\"string\""),
-            "{js_hex}"
-        );
-        assert!(
-            js_hex.contains("\"minLength\": 4") && js_hex.contains("\"maxLength\": 8"),
-            "{js_hex}"
+        use super::super::ir::{BinSpec, NodeMeta};
+        let mk_bin = |ty, min_bytes, encoding| {
+            let mut doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
+            let lit = doc.literals.len() as u32;
+            doc.literals
+                .push(SchemaLiteral::Binary(vec![0xde, 0xad, 0xbe, 0xef]));
+            let n = doc
+                .push_bin(
+                    ty,
+                    BinSpec {
+                        min_bytes,
+                        max_bytes: Some(4),
+                        encoding,
+                    },
+                )
+                .unwrap();
+            doc.meta.insert(
+                n,
+                NodeMeta {
+                    default_literal: Some(lit),
+                    ..NodeMeta::default()
+                },
+            );
+            doc.root = n;
+            doc.compile().unwrap();
+            em(&doc, CodegenTarget::JsonSchema202012)
+        };
+        let js_hex = mk_bin(ST::BINARY.union(ST::NULL), 2, BinaryEncoding::Hex);
+        assert_has(
+            &js_hex,
+            &[
+                "\"contentEncoding\": \"base16\"",
+                "\"default\": \"deadbeef\"",
+                "\"null\"",
+                "\"string\"",
+                "\"minLength\": 4",
+                "\"maxLength\": 8",
+            ],
         );
         assert!(load(&js_hex).compiled);
-
-        let mut b64_doc = SchemaDoc::new(SchemaDialect::JsonDraft202012);
-        let b64_lit = b64_doc.literals.len() as u32;
-        b64_doc
-            .literals
-            .push(SchemaLiteral::Binary(vec![0xde, 0xad, 0xbe, 0xef]));
-        let b64_spec = b64_doc.bin_specs.len() as u32;
-        b64_doc.bin_specs.push(BinSpec {
-            min_bytes: 1,
-            max_bytes: Some(4),
-            encoding: BinaryEncoding::Base64,
-        });
-        let b64_node = b64_doc
-            .push_node(SchemaNode::new(NodeKind::Binary, ST::BINARY, b64_spec, 0))
-            .unwrap();
-        b64_doc.meta.insert(
-            b64_node,
-            NodeMeta {
-                default_literal: Some(b64_lit),
-                ..NodeMeta::default()
-            },
-        );
-        b64_doc.root = b64_node;
-        b64_doc.compile().unwrap();
-        let js_b64 = emit(
-            &b64_doc,
-            CodegenTarget::JsonSchema202012,
-            &CodegenOptions::default(),
-        )
-        .unwrap();
-        assert!(js_b64.contains("\"default\": \"3q2+7w==\""), "{js_b64}");
-        assert!(
-            js_b64.contains("\"minLength\": 4") && js_b64.contains("\"maxLength\": 8"),
-            "{js_b64}"
+        let js_b64 = mk_bin(ST::BINARY, 1, BinaryEncoding::Base64);
+        assert_has(
+            &js_b64,
+            &[
+                "\"default\": \"3q2+7w==\"",
+                "\"minLength\": 4",
+                "\"maxLength\": 8",
+            ],
         );
         assert!(load(&js_b64).compiled);
     }
 
     #[test]
     fn lowering_prefix_items_allof_dedup_and_open_object() {
-        let open_pref =
-            load(r#"{"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}]}"#);
+        let lo = |s: &str| lower(&load(s), &CodegenOptions::default()).unwrap();
         assert_eq!(
-            lower(&open_pref, &CodegenOptions::default()).unwrap().root,
+            lo(r#"{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}]}"#).root,
             T::Array(Box::new(T::Any))
         );
-        let typed_pref = load(
-            r#"{"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "integer"}}"#,
+        assert!(
+            matches!(lo(r#"{"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}"#).root, T::Array(b) if matches!(*b, T::Union(ref u) if u.len() == 2))
         );
-        assert!(matches!(
-            lower(&typed_pref, &CodegenOptions::default()).unwrap().root,
-            T::Array(b) if matches!(*b, T::Union(ref u) if u.len() == 2)
-        ));
 
-        let allof = load(
-            r##"{
-                "$defs": {"Base": {"type": "object", "properties": {"id": {"type": "string"}}}},
-                "allOf": [
-                    {"$ref": "#/$defs/Base"},
-                    {"required": ["id"]},
-                    {"additionalProperties": {"type": "number"}}
-                ]
-            }"##,
+        let allof_ir = lo(
+            r##"{"$defs":{"Base":{"type":"object","properties":{"id":{"type":"string"}}}},"allOf":[{"$ref":"#/$defs/Base"},{"required":["id"]},{"additionalProperties":{"type":"number"}}]}"##,
         );
-        let allof_ir = lower(&allof, &CodegenOptions::default()).unwrap();
         let D::Struct {
             fields, additional, ..
         } = allof_ir.decls.iter().find(|d| d.name() == "Root").unwrap()
         else {
-            panic!("expected struct");
+            panic!();
         };
-        assert!(fields.iter().any(|f| f.wire_name == "id" && f.required));
-        assert_eq!(*additional, Some(T::Float));
-
-        let trans_doc = load(
-            r#"{
-                "type": "object",
-                "properties": {
-                    "a": {"type": "object", "properties": {"x": {"type": "object", "properties": {"v": {"type": "integer"}}}}},
-                    "b": {"type": "object", "properties": {"x": {"type": "object", "properties": {"v": {"type": "integer"}}}}}
-                }
-            }"#,
-        );
-        let trans_ir = lower(&trans_doc, &CodegenOptions::default()).unwrap();
-        assert_eq!(
-            trans_ir.decls.len(),
-            3,
-            "Root + 1 outer + 1 inner: {:?}",
-            trans_ir.decls
+        assert!(
+            fields.iter().any(|f| f.wire_name == "id" && f.required)
+                && *additional == Some(T::Float)
         );
 
-        let root_same_doc = load(
-            r##"{
-                "$defs": {"Node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}},
-                "type": "object",
-                "properties": {"next": {"$ref": "#/$defs/Node"}}
-            }"##,
-        );
-        let root_same_ir = lower(
-            &root_same_doc,
-            &CodegenOptions {
-                root_name: String::from("CustomRoot"),
-                ..CodegenOptions::default()
-            },
-        )
-        .unwrap();
+        assert_eq!(lo(r#"{"type":"object","properties":{"a":{"type":"object","properties":{"x":{"type":"object","properties":{"v":{"type":"integer"}}}}},"b":{"type":"object","properties":{"x":{"type":"object","properties":{"v":{"type":"integer"}}}}}}}"#).decls.len(), 3);
+        let root_same_ir = lower(&load(r##"{"$defs":{"Node":{"type":"object","properties":{"next":{"$ref":"#/$defs/Node"}}}},"type":"object","properties":{"next":{"$ref":"#/$defs/Node"}}}"##), &CodegenOptions { root_name: "CustomRoot".into(), ..CodegenOptions::default() }).unwrap();
         assert!(root_same_ir.decls.iter().any(|d| d.name() == "CustomRoot"));
-
-        let open_obj = load(r#"{"type": "object", "minProperties": 1}"#);
         assert_eq!(
-            lower(&open_obj, &CodegenOptions::default()).unwrap().root,
+            lo(r#"{"type":"object","minProperties":1}"#).root,
             T::Map(Box::new(T::Any))
         );
-        let closed_obj = load(r#"{"type": "object", "additionalProperties": false}"#);
         assert!(matches!(
-            lower(&closed_obj, &CodegenOptions::default()).unwrap().root,
+            lo(r#"{"type":"object","additionalProperties":false}"#).root,
             T::Named { .. }
         ));
     }
@@ -3748,265 +3422,154 @@ mod tests {
     #[test]
     fn proto_and_avro_targets_roundtrip_and_handle_recursion() {
         let doc = load(
-            r##"{
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "title": "Order",
-                "type": "object",
-                "required": ["id", "status", "created_at"],
-                "properties": {
-                    "id": {"type": "string", "format": "uuid"},
-                    "status": {"type": "string", "enum": ["PENDING", "PAID", "FAILED"]},
-                    "created_at": {"type": "string", "format": "date-time"},
-                    "total": {"type": "number"},
-                    "tags": {"type": "array", "items": {"type": "string"}},
-                    "labels": {"type": "object", "additionalProperties": {"type": "string"}},
-                    "parent": {"$ref": "#"}
-                }
-            }"##,
+            r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Order","type":"object","required":["id","status","created_at"],"properties":{"id":{"type":"string","format":"uuid"},"status":{"type":"string","enum":["PENDING","PAID","FAILED"]},"created_at":{"type":"string","format":"date-time"},"total":{"type":"number"},"tags":{"type":"array","items":{"type":"string"}},"labels":{"type":"object","additionalProperties":{"type":"string"}},"parent":{"$ref":"#"}}}"##,
         );
-        let opts = CodegenOptions {
-            root_name: String::from("Order"),
-            ..CodegenOptions::default()
-        };
-        let proto_src = emit(&doc, CodegenTarget::Proto, &opts).unwrap();
+        let proto_src = em_root(&doc, CodegenTarget::Proto, "Order");
         assert!(proto_src.starts_with("syntax = \"proto3\";"), "{proto_src}");
-        assert!(proto_src.contains("message Order {"), "{proto_src}");
-        assert!(proto_src.contains("enum OrderStatus {"), "{proto_src}");
-        assert!(proto_src.contains("PENDING = 0;"), "{proto_src}");
-        assert!(proto_src.contains("repeated string tags ="), "{proto_src}");
-        assert!(
-            proto_src.contains("map<string, string> labels ="),
-            "{proto_src}"
+        assert_has(
+            &proto_src,
+            &[
+                "message Order {",
+                "enum OrderStatus {",
+                "PENDING = 0;",
+                "repeated string tags =",
+                "map<string, string> labels =",
+                "optional Order parent =",
+            ],
         );
-        assert!(proto_src.contains("optional Order parent ="), "{proto_src}");
         #[cfg(feature = "fmt-protobuf")]
-        {
-            let reloaded = crate::ops::schema::load_proto_schema(
-                proto_src.as_bytes(),
-                &SchemaLoadOptions::default(),
-                &EmptyResolver,
-            )
-            .expect("emitted .proto must parse back cleanly");
-            assert!(reloaded.compiled);
-        }
+        assert!(tu::proto_doc(&proto_src).compiled);
 
-        let avro_src = emit(&doc, CodegenTarget::Avro, &opts).unwrap();
-        assert!(avro_src.contains("\"type\": \"record\""), "{avro_src}");
-        assert!(avro_src.contains("\"name\": \"Order\""), "{avro_src}");
-        assert!(avro_src.contains("\"logicalType\": \"uuid\""), "{avro_src}");
-        assert!(
-            avro_src.contains("\"logicalType\": \"timestamp-millis\""),
-            "{avro_src}"
+        let avro_src = em_root(&doc, CodegenTarget::Avro, "Order");
+        assert_has(
+            &avro_src,
+            &[
+                "\"type\": \"record\"",
+                "\"name\": \"Order\"",
+                "\"logicalType\": \"uuid\"",
+                "\"logicalType\": \"timestamp-millis\"",
+                "\"type\": \"enum\"",
+                "\"Order\"",
+            ],
         );
-        assert!(avro_src.contains("\"type\": \"enum\""), "{avro_src}");
-        assert!(avro_src.contains("\"Order\""), "{avro_src}");
         #[cfg(feature = "fmt-avro")]
-        {
-            let reloaded = crate::ops::schema::load_avro_schema(
-                avro_src.as_bytes(),
-                &SchemaLoadOptions::default(),
-            )
-            .expect("emitted .avsc must parse back cleanly");
-            assert!(reloaded.compiled);
-        }
+        assert!(tu::avro_doc(avro_src.as_bytes()).compiled);
     }
 
     #[test]
     fn avro_union_duplicate_key_drop_does_not_suppress_later_named_definition() {
         let doc = load(
-            r##"{
-                "$defs": {
-                    "Item": {
-                        "type": "object",
-                        "required": ["id"],
-                        "properties": { "id": { "type": "integer" } }
-                    }
-                },
-                "type": "object",
-                "required": ["mixed", "item"],
-                "properties": {
-                    "mixed": {
-                        "anyOf": [
-                            { "type": "array", "items": { "type": "string" } },
-                            { "type": "array", "items": { "$ref": "#/$defs/Item" } }
-                        ]
-                    },
-                    "item": { "$ref": "#/$defs/Item" }
-                }
-            }"##,
+            r##"{"$defs":{"Item":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}},"type":"object","required":["mixed","item"],"properties":{"mixed":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"array","items":{"$ref":"#/$defs/Item"}}]},"item":{"$ref":"#/$defs/Item"}}}"##,
         );
-        let avro_src = emit(
-            &doc,
-            CodegenTarget::Avro,
-            &CodegenOptions {
-                root_name: String::from("Container"),
-                ..CodegenOptions::default()
-            },
-        )
-        .unwrap();
-        assert!(avro_src.contains("\"name\": \"Item\""), "{avro_src}");
+        let avro_src = em_root(&doc, CodegenTarget::Avro, "Container");
+        assert_has(&avro_src, &["\"name\": \"Item\""]);
         #[cfg(feature = "fmt-avro")]
-        {
-            let reloaded = crate::ops::schema::load_avro_schema(
-                avro_src.as_bytes(),
-                &SchemaLoadOptions::default(),
-            )
-            .expect("emitted .avsc with dropped duplicate union branch must parse cleanly");
-            assert!(reloaded.compiled);
-        }
+        assert!(tu::avro_doc(avro_src.as_bytes()).compiled);
     }
 
     #[test]
     fn proto_sibling_enums_and_empty_enums_have_file_unique_value_names() {
-        let doc = load(
-            r#"{
-                "type": "object",
-                "properties": {
-                    "account_status": { "type": "string", "enum": ["active", "suspended"] },
-                    "billing_status": { "type": "string", "enum": ["active", "past_due"] }
-                }
-            }"#,
-        );
-        let proto_src = emit(
-            &doc,
+        let proto_src = em_root(
+            &load(
+                r#"{"type":"object","properties":{"account_status":{"type":"string","enum":["active","suspended"]},"billing_status":{"type":"string","enum":["active","past_due"]}}}"#,
+            ),
             CodegenTarget::Proto,
-            &CodegenOptions {
-                root_name: String::from("Account"),
-                ..CodegenOptions::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            proto_src.contains("active = 0;") && proto_src.contains("active2 = 0;"),
-            "{proto_src}"
+            "Account",
         );
+        assert_has(&proto_src, &["active = 0;", "active2 = 0;"]);
         #[cfg(feature = "fmt-protobuf")]
-        {
-            let reloaded = crate::ops::schema::load_proto_schema(
-                proto_src.as_bytes(),
-                &SchemaLoadOptions::default(),
-                &EmptyResolver,
-            )
-            .expect("sibling enums sharing value must parse cleanly");
-            assert!(reloaded.compiled);
-        }
+        assert!(tu::proto_doc(&proto_src).compiled);
 
-        // Also test two empty enums + two sibling enums directly via CodegenIr.
+        let mk_field = |wire: &str, ty| CodegenField {
+            wire_name: wire.into(),
+            ty,
+            required: true,
+            description: None,
+        };
         let ir = CodegenIr {
-            root: T::Named {
-                name: String::from("Holder"),
-                boxed: false,
-            },
+            root: named("Holder".into()),
             decls: vec![
                 D::Struct {
-                    name: String::from("Holder"),
+                    name: "Holder".into(),
                     description: None,
                     fields: ["EmptyOne", "EmptyTwo", "StatusOne", "StatusTwo"]
                         .into_iter()
                         .enumerate()
-                        .map(|(i, n)| CodegenField {
-                            wire_name: format!("f{i}"),
-                            ty: T::Named {
-                                name: String::from(n),
-                                boxed: false,
-                            },
-                            required: true,
-                            description: None,
-                        })
+                        .map(|(i, n)| mk_field(&format!("f{i}"), named(n.into())))
                         .collect(),
                     additional: None,
                 },
                 D::StringEnum {
-                    name: String::from("EmptyOne"),
+                    name: "EmptyOne".into(),
                     description: None,
                     values: Vec::new(),
                 },
                 D::StringEnum {
-                    name: String::from("EmptyTwo"),
+                    name: "EmptyTwo".into(),
                     description: None,
                     values: Vec::new(),
                 },
                 D::StringEnum {
-                    name: String::from("StatusOne"),
+                    name: "StatusOne".into(),
                     description: None,
-                    values: vec![String::from("active")],
+                    values: vec!["active".into()],
                 },
                 D::StringEnum {
-                    name: String::from("StatusTwo"),
+                    name: "StatusTwo".into(),
                     description: None,
-                    values: vec![String::from("active")],
+                    values: vec!["active".into()],
                 },
             ],
         };
         let ir_proto = emit_proto(&ir, &CodegenOptions::default());
-        assert!(
-            ir_proto.contains("UNSPECIFIED = 0;") && ir_proto.contains("UNSPECIFIED2 = 0;"),
-            "{ir_proto}"
-        );
-        assert!(
-            ir_proto.contains("active = 0;") && ir_proto.contains("active2 = 0;"),
-            "{ir_proto}"
+        assert_has(
+            &ir_proto,
+            &[
+                "UNSPECIFIED = 0;",
+                "UNSPECIFIED2 = 0;",
+                "active = 0;",
+                "active2 = 0;",
+            ],
         );
         #[cfg(feature = "fmt-protobuf")]
-        {
-            let reloaded = crate::ops::schema::load_proto_schema(
-                ir_proto.as_bytes(),
-                &SchemaLoadOptions::default(),
-                &EmptyResolver,
-            )
-            .expect("empty and colliding sibling enums must parse cleanly");
-            assert!(reloaded.compiled);
-        }
+        assert!(tu::proto_doc(&ir_proto).compiled);
 
-        // Non-Named roots (Array & Tuple) synthesize root wrapper message ahead of all reachable sibling decls.
         let tuple_ir = CodegenIr {
-            root: T::Tuple(vec![
-                T::Named {
-                    name: String::from("Alpha"),
-                    boxed: false,
-                },
-                T::Named {
-                    name: String::from("Beta"),
-                    boxed: false,
-                },
-            ]),
+            root: T::Tuple(vec![named("Alpha".into()), named("Beta".into())]),
             decls: vec![
                 D::Struct {
-                    name: String::from("Alpha"),
+                    name: "Alpha".into(),
                     description: None,
-                    fields: vec![CodegenField {
-                        wire_name: String::from("a"),
-                        ty: T::Bool,
-                        required: true,
-                        description: None,
-                    }],
+                    fields: vec![mk_field("a", T::Bool)],
                     additional: None,
                 },
                 D::Struct {
-                    name: String::from("Beta"),
+                    name: "Beta".into(),
                     description: None,
-                    fields: vec![CodegenField {
-                        wire_name: String::from("b"),
-                        ty: T::String {
+                    fields: vec![mk_field(
+                        "b",
+                        T::String {
                             format: None,
                             min_len: None,
                             max_len: None,
                         },
-                        required: true,
-                        description: None,
-                    }],
+                    )],
                     additional: None,
                 },
             ],
         };
-        let popts = CodegenOptions {
-            root_name: String::from("PairRoot"),
-            ..CodegenOptions::default()
-        };
-        let proto_tuple = emit_proto(&tuple_ir, &popts);
-        let p_root = proto_tuple.find("message PairRoot {").expect(&proto_tuple);
-        let p_alpha = proto_tuple.find("message Alpha {").expect(&proto_tuple);
-        let p_beta = proto_tuple.find("message Beta {").expect(&proto_tuple);
+        let proto_tuple = emit_proto(
+            &tuple_ir,
+            &CodegenOptions {
+                root_name: "PairRoot".into(),
+                ..CodegenOptions::default()
+            },
+        );
+        let (p_root, p_alpha, p_beta) = (
+            proto_tuple.find("message PairRoot {").unwrap(),
+            proto_tuple.find("message Alpha {").unwrap(),
+            proto_tuple.find("message Beta {").unwrap(),
+        );
         assert!(p_root < p_alpha && p_root < p_beta, "{proto_tuple}");
     }
 }

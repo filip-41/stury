@@ -87,13 +87,22 @@ pub(crate) fn write_options_from_flags(flags: u32) -> WriteOptions {
     wo
 }
 
-pub(crate) fn resolve_format(bytes: &[u8], fmt: u32) -> Result<FormatId, FfiError> {
+pub(crate) fn resolve_opt_format(fmt: u32) -> Result<Option<FormatId>, FfiError> {
     if fmt == STURY_FORMAT_UNKNOWN {
-        stury::sniff(bytes)
-            .format
-            .ok_or_else(|| FfiError::unsupported("could not detect input format"))
+        Ok(None)
     } else {
-        format_from_c(fmt).ok_or_else(|| FfiError::invalid_arg(format!("unknown format id {fmt}")))
+        format_from_c(fmt)
+            .map(Some)
+            .ok_or_else(|| FfiError::invalid_arg(format!("unknown format id {fmt}")))
+    }
+}
+
+pub(crate) fn resolve_format(bytes: &[u8], fmt: u32) -> Result<FormatId, FfiError> {
+    match resolve_opt_format(fmt)? {
+        Some(f) => Ok(f),
+        None => stury::sniff(bytes)
+            .format
+            .ok_or_else(|| FfiError::unsupported("could not detect input format")),
     }
 }
 
@@ -188,6 +197,20 @@ fn eval_nav_plan(
     )
 }
 
+fn compile_nav_plan(
+    lang: SturyLang,
+    expr: &str,
+    on_err: fn(String) -> FfiError,
+) -> Result<NavPlan, FfiError> {
+    match lang {
+        STURY_LANG_JSONPATH => jsonpath::compile(expr),
+        STURY_LANG_XPATH => xpath::compile(expr),
+        STURY_LANG_CSS => css::compile(expr),
+        _ => return Err(FfiError::invalid_arg("not a navigation language")),
+    }
+    .map_err(|e| on_err(e.to_string()))
+}
+
 /// Evaluates JSONPath, XPath, or CSS selectors against `bytes` in `fmt`.
 pub fn eval_nav_scalars(
     bytes: &[u8],
@@ -195,13 +218,7 @@ pub fn eval_nav_scalars(
     lang: SturyLang,
     expr: &str,
 ) -> Result<Vec<ScalarValue>, FfiError> {
-    let plan = match lang {
-        STURY_LANG_JSONPATH => jsonpath::compile(expr),
-        STURY_LANG_XPATH => xpath::compile(expr),
-        STURY_LANG_CSS => css::compile(expr),
-        _ => return Err(FfiError::invalid_arg("not a navigation language")),
-    }
-    .map_err(|e| FfiError::query(e.to_string()))?;
+    let plan = compile_nav_plan(lang, expr, FfiError::query)?;
     eval_nav_plan(bytes, fmt, &plan)
 }
 
@@ -264,6 +281,30 @@ fn eval_jq_json_compiled(
     Ok(values)
 }
 
+fn eval_jq_table_cancel(
+    eng: QueryEngine,
+    compiled: &CompiledJq,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<ScalarValue>, FfiError> {
+    let res = eng
+        .query_jq_table(
+            compiled,
+            Default::default(),
+            &InlineExecutor,
+            cancel,
+            &NoopClock,
+        )
+        .map_err(|e| FfiError::query(e.to_string()))?;
+    if let Some(err) = res.error {
+        return Err(if matches!(err.kind, JqEvalErrorKind::Cancelled) {
+            FfiError::new(STURY_ERR_CANCELLED, err.to_string())
+        } else {
+            FfiError::query(err.to_string())
+        });
+    }
+    Ok(res.values)
+}
+
 fn eval_compiled_jq_cancel(
     compiled: &CompiledJq,
     bytes: &[u8],
@@ -275,30 +316,80 @@ fn eval_compiled_jq_cancel(
         eval_jq_json_compiled(&eng, compiled, bytes, cancel)
     } else if is_tabular_format(format) {
         let src = table_source_from_bytes(bytes, format)?;
-        let res = eng
-            .with_primary(src)
-            .query_jq_table(
-                compiled,
-                Default::default(),
-                &InlineExecutor,
-                cancel,
-                &NoopClock,
-            )
-            .map_err(|e| FfiError::query(e.to_string()))?;
-        if let Some(err) = res.error {
-            return Err(if matches!(err.kind, JqEvalErrorKind::Cancelled) {
-                FfiError::new(STURY_ERR_CANCELLED, err.to_string())
-            } else {
-                FfiError::query(err.to_string())
-            });
-        }
-        Ok(res.values)
+        eval_jq_table_cancel(eng.with_primary(src), compiled, cancel)
     } else {
         let mut wo = WriteOptions::default();
         wo.compact = true;
         let json = stury::convert(bytes, format, FormatId::Json, &wo)?;
         eval_jq_json_compiled(&eng, compiled, &json, cancel)
     }
+}
+
+fn eval_sq_scalars_cancel(
+    bytes: &[u8],
+    fmt: FormatId,
+    compiled: Option<&CompiledSq>,
+    query_str: &str,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<ScalarValue>, FfiError> {
+    let eng = QueryEngine::new();
+    let opts = SqRunOptions {
+        cancel: Some(cancel),
+        ..SqRunOptions::default()
+    };
+    let sq_res = if is_tabular_format(fmt) {
+        let src = table_source_from_bytes(bytes, fmt)?;
+        eng.with_primary(src)
+            .query_sq_with_options(query_str, &opts)
+    } else {
+        let owned = OwnedTape::parse(bytes, fmt)?;
+        let root = owned.tape().to_scalar(0);
+        match compiled {
+            Some(c) => eng.eval_compiled_sq_value(c, root, &opts),
+            None => eng.query_sq_value(query_str, root, &opts),
+        }
+    }
+    .map_err(|e| FfiError::query(e.to_string()))?;
+    Ok(sq_res.values)
+}
+
+fn stream_sql_query(
+    eng: QueryEngine,
+    sql: &str,
+    tz_table: TimezoneTable,
+) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
+    let plan = eng
+        .compile_sql(sql)
+        .map_err(|e| FfiError::query(e.to_string()))?;
+    let cancel = Arc::new(AtomicCancelToken::new());
+    let stream =
+        stream_from_query_plan_with_cancel_with_tz(eng, plan, Arc::clone(&cancel), tz_table)?;
+    Ok((stream, Some(cancel)))
+}
+
+fn stream_sq_query(
+    eng: QueryEngine,
+    query_str: &str,
+    tz_table: TimezoneTable,
+) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
+    let query_owned = query_str.to_owned();
+    let cancel = Arc::new(AtomicCancelToken::new());
+    let stream = stream_from_sink_producer_with_cancel_with_tz(
+        Vec::new(),
+        Vec::new(),
+        Arc::clone(&cancel),
+        tz_table,
+        move |sink, tok| {
+            let opts = SqRunOptions {
+                cancel: Some(tok),
+                ..SqRunOptions::default()
+            };
+            eng.query_sq_into_sink(&query_owned, &opts, sink)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    Ok((stream, Some(cancel)))
 }
 
 /// Evaluates a jq filter against `bytes` in `format` with cooperative cancellation.
@@ -389,25 +480,7 @@ pub fn query_scalars_cancel(
                 .collect())
         }
         STURY_LANG_JQ => eval_jq_scalars_cancel(bytes, fmt()?, query_str, cancel),
-        STURY_LANG_SQ => {
-            let f = fmt()?;
-            let eng = QueryEngine::new();
-            let opts = SqRunOptions {
-                cancel: Some(cancel),
-                ..SqRunOptions::default()
-            };
-            let sq_res = if is_tabular_format(f) {
-                let src = table_source_from_bytes(bytes, f)?;
-                eng.with_primary(src)
-                    .query_sq_with_options(query_str, &opts)
-                    .map_err(|e| FfiError::query(e.to_string()))?
-            } else {
-                let owned = OwnedTape::parse(bytes, f)?;
-                eng.query_sq_value(query_str, owned.tape().to_scalar(0), &opts)
-                    .map_err(|e| FfiError::query(e.to_string()))?
-            };
-            Ok(sq_res.values)
-        }
+        STURY_LANG_SQ => eval_sq_scalars_cancel(bytes, fmt()?, None, query_str, cancel),
         STURY_LANG_JSONPATH | STURY_LANG_XPATH | STURY_LANG_CSS => {
             eval_nav_scalars(bytes, fmt()?, lang, query_str)
         }
@@ -438,60 +511,28 @@ pub fn query_stream_with_cancel(
     match lang {
         STURY_LANG_SQL => {
             let src = table_source_from_bytes(bytes, fmt()?)?;
-            let eng = QueryEngine::new().with_primary(src);
-            let plan = eng
-                .compile_sql(query_str)
-                .map_err(|e| FfiError::query(e.to_string()))?;
-            let cancel = Arc::new(AtomicCancelToken::new());
-            let stream = stream_from_query_plan_with_cancel_with_tz(
-                eng,
-                plan,
-                Arc::clone(&cancel),
+            stream_sql_query(
+                QueryEngine::new().with_primary(src),
+                query_str,
                 TimezoneTable::new(),
-            )?;
-            Ok((stream, Some(cancel)))
+            )
         }
         STURY_LANG_SQ => {
             let f = fmt()?;
             if is_tabular_format(f) {
                 let src = table_source_from_bytes(bytes, f)?;
-                let eng = QueryEngine::new().with_primary(src);
-                let query_owned = query_str.to_owned();
-                let cancel = Arc::new(AtomicCancelToken::new());
-                let stream = stream_from_sink_producer_with_cancel_with_tz(
-                    Vec::new(),
-                    Vec::new(),
-                    Arc::clone(&cancel),
+                stream_sq_query(
+                    QueryEngine::new().with_primary(src),
+                    query_str,
                     TimezoneTable::new(),
-                    move |sink, tok| {
-                        let opts = SqRunOptions {
-                            cancel: Some(tok),
-                            ..SqRunOptions::default()
-                        };
-                        eng.query_sq_into_sink(&query_owned, &opts, sink)
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    },
-                )?;
-                Ok((stream, Some(cancel)))
+                )
             } else {
-                let owned = OwnedTape::parse(bytes, f)?;
-                let sq_res = QueryEngine::new()
-                    .query_sq_value(
-                        query_str,
-                        owned.tape().to_scalar(0),
-                        &SqRunOptions::default(),
-                    )
-                    .map_err(|e| FfiError::query(e.to_string()))?;
-                Ok((scalars_to_single_col_stream("value", sq_res.values)?, None))
+                let vals = eval_sq_scalars_cancel(bytes, f, None, query_str, &NeverCancel)?;
+                Ok((scalars_to_single_col_stream("value", vals)?, None))
             }
         }
-        STURY_LANG_JQ => {
-            let vals = eval_jq_scalars_cancel(bytes, fmt()?, query_str, &NeverCancel)?;
-            Ok((scalars_to_single_col_stream("value", vals)?, None))
-        }
-        STURY_LANG_JSONPATH | STURY_LANG_XPATH | STURY_LANG_CSS => {
-            let vals = eval_nav_scalars(bytes, fmt()?, lang, query_str)?;
+        STURY_LANG_JQ | STURY_LANG_JSONPATH | STURY_LANG_XPATH | STURY_LANG_CSS => {
+            let vals = query_scalars_cancel(bytes, format, lang, query_str, &NeverCancel)?;
             Ok((scalars_to_single_col_stream("value", vals)?, None))
         }
         STURY_LANG_PEG => {
@@ -543,72 +584,19 @@ pub fn query_table_batches_stream_with_tz(
     ));
     let eng = QueryEngine::new().with_primary(src);
     match lang.to_ascii_lowercase().as_str() {
-        "sql" => {
-            let plan = eng
-                .compile_sql(expr)
-                .map_err(|e| FfiError::query(e.to_string()))?;
-            let cancel = Arc::new(AtomicCancelToken::new());
-            let stream = stream_from_query_plan_with_cancel_with_tz(
-                eng,
-                plan,
-                Arc::clone(&cancel),
-                tz_table,
-            )?;
-            Ok((stream, Some(cancel)))
-        }
-        "sq" => {
-            let cancel = Arc::new(AtomicCancelToken::new());
-            let q = expr.to_owned();
-            let stream = stream_from_sink_producer_with_cancel_with_tz(
-                Vec::new(),
-                Vec::new(),
-                Arc::clone(&cancel),
-                tz_table,
-                move |sink, tok| {
-                    let opts = SqRunOptions {
-                        cancel: Some(tok),
-                        ..SqRunOptions::default()
-                    };
-                    eng.query_sq_into_sink(&q, &opts, sink)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                },
-            )?;
-            Ok((stream, Some(cancel)))
-        }
+        "sql" => stream_sql_query(eng, expr, tz_table),
+        "sq" => stream_sq_query(eng, expr, tz_table),
         "jq" => {
             let compiled = eng
                 .compile_jq(expr)
                 .map_err(|e| FfiError::query(e.to_string()))?;
-            let res = eng
-                .query_jq_table(
-                    &compiled,
-                    Default::default(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                    &NoopClock,
-                )
-                .map_err(|e| FfiError::query(e.to_string()))?;
-            if let Some(err) = res.error {
-                return Err(FfiError::query(err.to_string()));
-            }
-            Ok((scalars_to_single_col_stream("value", res.values)?, None))
+            let vals = eval_jq_table_cancel(eng, &compiled, &NeverCancel)?;
+            Ok((scalars_to_single_col_stream("value", vals)?, None))
         }
         other => Err(FfiError::invalid_arg(format!(
             "table query supports `sql`, `sq`, or `jq`, got `{other}`"
         ))),
     }
-}
-
-/// Evaluates `sql`, `sq`, or `jq` over an in-memory batch table into an [`ArrowArrayStream`].
-pub fn query_table_batches_stream(
-    names: &[String],
-    schema: &[LogicalType],
-    batches: &[OwnedBatch],
-    expr: &str,
-    lang: &str,
-) -> Result<(ArrowArrayStream, Option<Arc<AtomicCancelToken>>), FfiError> {
-    query_table_batches_stream_with_tz(names, schema, batches, expr, lang, TimezoneTable::new())
 }
 
 /// Serializes `(names, schema, batches)` into any supported stury output format.
@@ -775,14 +763,7 @@ pub unsafe extern "C" fn stury_query(
         // SAFETY: Caller guarantees `data` is readable for `len` bytes.
         let bytes = unsafe { req_bytes(data, len, "data")? };
 
-        let format = if fmt == STURY_FORMAT_UNKNOWN {
-            None
-        } else {
-            Some(
-                format_from_c(fmt)
-                    .ok_or_else(|| FfiError::invalid_arg(format!("unknown format id {fmt}")))?,
-            )
-        };
+        let format = resolve_opt_format(fmt)?;
         let values = query_scalars_cancel(bytes, format, lang, query_str, &NeverCancel)?;
         let json_bytes = scalar_to_json_bytes(&ScalarValue::List(values))?;
         // SAFETY: `out_json` was validated non-NULL above.
@@ -812,14 +793,7 @@ pub unsafe extern "C" fn stury_query_stream(
         // SAFETY: Caller guarantees `data` is readable for `len` bytes.
         let bytes = unsafe { req_bytes(data, len, "data")? };
 
-        let format = if fmt == STURY_FORMAT_UNKNOWN {
-            None
-        } else {
-            Some(
-                format_from_c(fmt)
-                    .ok_or_else(|| FfiError::invalid_arg(format!("unknown format id {fmt}")))?,
-            )
-        };
+        let format = resolve_opt_format(fmt)?;
         let (stream, _cancel) = query_stream_with_cancel(bytes, format, lang, query_str)?;
         // SAFETY: `out_stream` was validated non-NULL above.
         unsafe { write_out(out_stream, stream, "out_stream") }
@@ -924,9 +898,9 @@ query_handle_fns! {
                 if let Err(e) = compile_sql(src, &SqlCatalog::new()) && matches!(e.kind, CompileErrorKind::Syntax | CompileErrorKind::Depth) { return Err(se(&e)); }
                 CompiledQuery::Sql(src.to_owned())
             }
-            STURY_LANG_JSONPATH => CompiledQuery::Nav(jsonpath::compile(src).map_err(|e| se(&e))?),
-            STURY_LANG_XPATH => CompiledQuery::Nav(xpath::compile(src).map_err(|e| se(&e))?),
-            STURY_LANG_CSS => CompiledQuery::Nav(css::compile(src).map_err(|e| se(&e))?),
+            STURY_LANG_JSONPATH | STURY_LANG_XPATH | STURY_LANG_CSS => {
+                CompiledQuery::Nav(compile_nav_plan(lang, src, FfiError::syntax)?)
+            }
             STURY_LANG_PEG => CompiledQuery::Peg(Box::new(PegEngine::new(peg::compile(src).map_err(|e| se(&e))?).map_err(|e| se(&e))?)),
             o => return Err(FfiError::invalid_arg(format!("unknown query lang {o}"))),
         };
@@ -942,17 +916,10 @@ query_handle_fns! {
         let values = match &q.inner {
             CompiledQuery::Jq(c) => eval_compiled_jq_cancel(c, bytes, resolve_format(bytes, fmt)?, &NeverCancel)?,
             CompiledQuery::Sq(c, s) => {
-                let (f, eng) = (resolve_format(bytes, fmt)?, QueryEngine::new());
-                if is_tabular_format(f) {
-                    eng.with_primary(table_source_from_bytes(bytes, f)?).query_sq_with_options(s, &SqRunOptions::default()).map_err(|e| qe(&e))?.values
-                } else {
-                    let owned = OwnedTape::parse(bytes, f)?;
-                    eng.eval_compiled_sq_value(c, owned.tape().to_scalar(0), &SqRunOptions::default()).map_err(|e| qe(&e))?.values
-                }
+                eval_sq_scalars_cancel(bytes, resolve_format(bytes, fmt)?, Some(c), s, &NeverCancel)?
             }
             CompiledQuery::Sql(sql) => {
-                let f = (fmt != STURY_FORMAT_UNKNOWN).then(|| format_from_c(fmt).ok_or_else(|| FfiError::invalid_arg(format!("unknown format {fmt}")))).transpose()?;
-                query_scalars_cancel(bytes, f, STURY_LANG_SQL, sql, &NeverCancel)?
+                query_scalars_cancel(bytes, resolve_opt_format(fmt)?, STURY_LANG_SQL, sql, &NeverCancel)?
             }
             CompiledQuery::Nav(plan) => eval_nav_plan(bytes, resolve_format(bytes, fmt)?, plan)?,
             CompiledQuery::Peg(eng) => {

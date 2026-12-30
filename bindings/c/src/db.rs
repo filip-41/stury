@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use stury::engine::vm::JqRunConfig;
 use stury::host::OsStoreVfs;
 use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
-use stury::ops::query::{QueryEngine, SqRunOptions};
+use stury::ops::query::{QueryEngine, QueryPlan, SqRunOptions};
 use stury::ops::store::{
     ColumnSpec, DbEngine, DbOptions, IndexDef, IndexKind, ReadTx, SearchOptions, TableDef, TxError,
     WriteTx, attach_db_tables, decode_key_scalar,
@@ -60,10 +60,6 @@ fn parse_json_scalar(bytes: &[u8]) -> Result<ScalarValue, FfiError> {
     let tape = stury::formats::json::build(bytes)
         .map_err(|e| FfiError::new(STURY_ERR_SYNTAX, format!("invalid JSON argument: {e}")))?;
     Ok(tape.to_scalar(0))
-}
-
-pub fn coerce_scalar_to_col(val: ScalarValue, col: &ColumnSpec) -> Result<ScalarValue, FfiError> {
-    stury::ops::store::coerce_scalar_to_col(val, col, true).map_err(FfiError::from)
 }
 
 pub fn decode_pk_scalar(def: &TableDef, raw: ScalarValue) -> Result<Vec<ScalarValue>, FfiError> {
@@ -125,6 +121,134 @@ pub fn parse_logical_type_name(name: &str) -> Result<LogicalType, FfiError> {
             )))
         }
     }
+}
+
+fn require_table(def: Option<TableDef>, name: &str) -> Result<TableDef, FfiError> {
+    def.ok_or_else(|| FfiError::not_found(format!("table `{name}` not found")))
+}
+
+/// Parses a JSON/structured column specification array into `(Vec<ColumnSpec>, pk_cols)`.
+pub fn parse_columns_spec_scalar(
+    parsed: ScalarValue,
+) -> Result<(Vec<ColumnSpec>, Vec<usize>), FfiError> {
+    let ScalarValue::List(items) = parsed else {
+        return Err(FfiError::invalid_arg(
+            "cols_json must be a JSON array of column objects",
+        ));
+    };
+    let mut cols = Vec::with_capacity(items.len());
+    let mut pk_cols = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let ScalarValue::Struct(fields) = item else {
+            return Err(FfiError::invalid_arg("each column spec must be an object"));
+        };
+        let (mut cname, mut ctype, mut nullable, mut is_pk) = (None, None, true, false);
+        for (k, v) in fields {
+            match k.as_ref() {
+                "name" => match v {
+                    ScalarValue::Utf8(s) => cname = Some(s),
+                    _ => return Err(FfiError::invalid_arg("column `name` must be a string")),
+                },
+                "type" => match v {
+                    ScalarValue::Utf8(s) => ctype = Some(s),
+                    _ => return Err(FfiError::invalid_arg("column `type` must be a string")),
+                },
+                "nullable" => match v {
+                    ScalarValue::Bool(b) => nullable = b,
+                    _ => return Err(FfiError::invalid_arg("column `nullable` must be a bool")),
+                },
+                "pk" => match v {
+                    ScalarValue::Bool(b) => is_pk = b,
+                    _ => return Err(FfiError::invalid_arg("column `pk` must be a bool")),
+                },
+                _ => {}
+            }
+        }
+        let name = cname.ok_or_else(|| FfiError::invalid_arg("column missing `name`"))?;
+        let ty_str = ctype.ok_or_else(|| FfiError::invalid_arg("column missing `type`"))?;
+        let logical_type = parse_logical_type_name(&ty_str)?;
+        if is_pk {
+            nullable = false;
+            pk_cols.push(idx);
+        }
+        cols.push(ColumnSpec {
+            name,
+            logical_type,
+            nullable,
+        });
+    }
+    if pk_cols.is_empty() && !cols.is_empty() {
+        cols[0].nullable = false;
+        pk_cols.push(0);
+    }
+    Ok((cols, pk_cols))
+}
+
+/// Parses a human-readable `.dbsty/` index kind name (`unique`, `secondary`, `search`).
+pub fn parse_index_kind(kind: &str) -> Result<IndexKind, FfiError> {
+    match kind.to_ascii_lowercase().as_str() {
+        "unique" => Ok(IndexKind::Unique),
+        "secondary" => Ok(IndexKind::Secondary),
+        "search" => Ok(IndexKind::Search),
+        other => Err(FfiError::invalid_arg(format!(
+            "unsupported index kind `{other}` (expected 'unique', 'secondary', or 'search')"
+        ))),
+    }
+}
+
+/// Resolves column names (exact match first, then ASCII case-insensitive) into unique column indices.
+pub fn resolve_index_cols(def: &TableDef, cols: &[&str]) -> Result<Vec<usize>, FfiError> {
+    if cols.is_empty() {
+        return Err(FfiError::invalid_arg("cols must list at least 1 column"));
+    }
+    let mut out = Vec::with_capacity(cols.len());
+    for &name in cols {
+        let pos = def
+            .columns
+            .iter()
+            .position(|c| c.name == name)
+            .or_else(|| {
+                def.columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+            })
+            .ok_or_else(|| {
+                FfiError::not_found(format!("column `{name}` not found in table `{}`", def.name))
+            })?;
+        if out.contains(&pos) {
+            return Err(FfiError::invalid_arg(format!(
+                "duplicate index column `{name}`"
+            )));
+        }
+        out.push(pos);
+    }
+    Ok(out)
+}
+
+/// Binds SQL query parameters onto `eng`, compiles `sql`, and verifies every referenced `$param`
+/// has a binding.
+pub fn compile_sql_with_params(
+    mut eng: QueryEngine,
+    sql: &str,
+    params: Vec<(String, ScalarValue)>,
+) -> Result<(QueryEngine, QueryPlan), FfiError> {
+    let bound_names: Vec<String> = params.iter().map(|(k, _)| k.clone()).collect();
+    for (name, val) in params {
+        eng = eng.with_param(&name, val);
+    }
+    let plan = eng
+        .compile_sql(sql)
+        .map_err(|e| FfiError::query(e.to_string()))?;
+    if let Some(missing) = plan
+        .param_names
+        .iter()
+        .find(|n| !bound_names.iter().any(|b| b == *n))
+    {
+        return Err(FfiError::query(format!(
+            "missing query parameter binding: '${missing}'"
+        )));
+    }
+    Ok((eng, plan))
 }
 
 /// Opens (or creates if `STURY_DB_CREATE` is set) a `.dbsty/` directory database at `path`.
@@ -230,22 +354,13 @@ pub unsafe extern "C" fn stury_db_read_get(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let pk_bytes = unsafe { req_bytes(pk_json, pk_json_len, "pk_json")? };
-        let def =
-            r.tx.table_def(table_name)
-                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
+        let def = require_table(r.tx.table_def(table_name), table_name)?;
         let pk = decode_pk_values(&def, pk_bytes)?;
         match r.tx.get(table_name, &pk)? {
             Some(row) => {
                 // Serialize row JSON before writing any out-param so errors leave outputs untouched.
                 let json = if !out_row_json.is_null() {
-                    let obj = ScalarValue::Struct(
-                        def.columns
-                            .iter()
-                            .zip(row)
-                            .map(|(c, v)| (c.name.as_str().into(), v))
-                            .collect(),
-                    );
-                    Some(scalar_to_json_bytes(&obj)?)
+                    Some(scalar_to_json_bytes(&row_to_struct(&def, row))?)
                 } else {
                     None
                 };
@@ -340,47 +455,7 @@ pub unsafe extern "C" fn stury_db_write_create_table(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let spec_bytes = unsafe { req_bytes(cols_json, cols_json_len, "cols_json")? };
-        let parsed = parse_json_scalar(spec_bytes)?;
-        let ScalarValue::List(items) = parsed else {
-            return Err(FfiError::invalid_arg(
-                "cols_json must be a JSON array of column objects",
-            ));
-        };
-        let mut cols = Vec::with_capacity(items.len());
-        let mut pk_cols = Vec::new();
-        for (idx, item) in items.into_iter().enumerate() {
-            let ScalarValue::Struct(fields) = item else {
-                return Err(FfiError::invalid_arg("each column spec must be an object"));
-            };
-            let mut cname: Option<String> = None;
-            let mut ctype: Option<String> = None;
-            let mut nullable = true;
-            let mut is_pk = false;
-            for (k, v) in fields {
-                match (k.as_ref(), v) {
-                    ("name", ScalarValue::Utf8(s)) => cname = Some(s),
-                    ("type", ScalarValue::Utf8(s)) => ctype = Some(s),
-                    ("nullable", ScalarValue::Bool(b)) => nullable = b,
-                    ("pk", ScalarValue::Bool(b)) => is_pk = b,
-                    _ => {}
-                }
-            }
-            let name = cname.ok_or_else(|| FfiError::invalid_arg("column missing `name`"))?;
-            let ty_str = ctype.ok_or_else(|| FfiError::invalid_arg("column missing `type`"))?;
-            let logical_type = parse_logical_type_name(&ty_str)?;
-            if is_pk {
-                nullable = false;
-                pk_cols.push(idx);
-            }
-            cols.push(ColumnSpec {
-                name,
-                logical_type,
-                nullable,
-            });
-        }
-        if pk_cols.is_empty() && !cols.is_empty() {
-            pk_cols.push(0);
-        }
+        let (cols, pk_cols) = parse_columns_spec_scalar(parse_json_scalar(spec_bytes)?)?;
         let _table_id = w.tx.create_table(table_name, cols, pk_cols)?;
         Ok(())
     })
@@ -403,9 +478,7 @@ pub unsafe extern "C" fn stury_db_write_put(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let row_bytes = unsafe { req_bytes(row_json, row_json_len, "row_json")? };
-        let def =
-            w.tx.table_def(table_name)
-                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
+        let def = require_table(w.tx.table_def(table_name), table_name)?;
         let row = decode_row_values(&def, row_bytes)?;
         w.tx.put(table_name, row)?;
         Ok(())
@@ -429,9 +502,7 @@ pub unsafe extern "C" fn stury_db_write_delete(
         let table_name = unsafe { req_str(table, table_len, "table")? };
         // SAFETY: Same as above.
         let pk_bytes = unsafe { req_bytes(pk_json, pk_json_len, "pk_json")? };
-        let def =
-            w.tx.table_def(table_name)
-                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
+        let def = require_table(w.tx.table_def(table_name), table_name)?;
         let pk = decode_pk_values(&def, pk_bytes)?;
         w.tx.delete(table_name, &pk)?;
         Ok(())
@@ -525,32 +596,21 @@ pub unsafe extern "C" fn stury_db_query_stream_params(
         let sql_str = unsafe { req_str(sql, sql_len, "sql")? };
         // SAFETY: Caller guarantees `params_json` is readable for `params_json_len` bytes (or NULL, 0).
         let params_bytes = unsafe { opt_bytes(params_json, params_json_len, "params_json")? };
-        let mut eng = attach_db_tables(QueryEngine::new(), Arc::clone(&d.engine))?;
-        let mut bound_names = Vec::new();
-        if !params_bytes.is_empty() {
+        let eng = attach_db_tables(QueryEngine::new(), Arc::clone(&d.engine))?;
+        let params = if params_bytes.is_empty() {
+            Vec::new()
+        } else {
             let ScalarValue::Struct(fields) = parse_json_scalar(params_bytes)? else {
                 return Err(FfiError::invalid_arg(
                     "params_json must be a JSON object mapping parameter names to values",
                 ));
             };
-            bound_names.reserve(fields.len());
-            for (k, v) in fields {
-                eng = eng.with_param(&k, v);
-                bound_names.push(k);
-            }
-        }
-        let plan = eng
-            .compile_sql(sql_str)
-            .map_err(|e| FfiError::query(e.to_string()))?;
-        if let Some(missing) = plan
-            .param_names
-            .iter()
-            .find(|n| !bound_names.iter().any(|b| b.as_ref() == n.as_str()))
-        {
-            return Err(FfiError::query(format!(
-                "missing query parameter binding: '${missing}'"
-            )));
-        }
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.into_string(), v))
+                .collect()
+        };
+        let (eng, plan) = compile_sql_with_params(eng, sql_str, params)?;
         let stream = stream_from_query_plan(eng, plan)?;
         // SAFETY: `out_stream` was validated non-NULL above.
         unsafe { write_out(out_stream, stream, "out_stream") }
@@ -584,9 +644,7 @@ pub unsafe extern "C" fn stury_db_read_get_by_index(
                 req_bytes(key_json, key_json_len, "key_json")?,
             )
         };
-        let def =
-            r.tx.table_def(table_name)
-                .ok_or_else(|| FfiError::not_found(format!("table `{table_name}` not found")))?;
+        let def = require_table(r.tx.table_def(table_name), table_name)?;
         let idx =
             r.tx.table_indexes(def.table_id)
                 .into_iter()
@@ -663,7 +721,7 @@ db_ref_fns! {
     stury_db_edit(table: *const c_char, tlen: usize, pk_json: *const u8, plen: usize, lang: SturyLang, expr: *const c_char, elen: usize) => |d| {
         // SAFETY: Caller guarantees slices are readable for their declared lengths.
         let (tname, pkb, esrc) = unsafe { (req_str(table, tlen, "table")?, req_bytes(pk_json, plen, "pk_json")?, req_str(expr, elen, "expr")?) };
-        let def = d.engine.table_def(tname).ok_or_else(|| FfiError::not_found(format!("table `{tname}` not found")))?;
+        let def = require_table(d.engine.table_def(tname), tname)?;
         let pk = decode_pk_values(&def, pkb)?;
         let mut w = d.engine.begin_write()?;
         let cur = w.get(tname, &pk)?.ok_or_else(|| FfiError::not_found("row not found"))?;
@@ -693,12 +751,9 @@ db_ref_fns! {
             STURY_DB_INDEX_SEARCH => IndexKind::Search,
             o => return Err(FfiError::invalid_arg(format!("unknown db index kind {o}"))),
         };
-        let def = d.engine.table_def(tname).ok_or_else(|| FfiError::not_found(format!("table `{tname}` not found")))?;
-        let cids: Vec<usize> = cols.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|c| {
-            def.columns.iter().position(|x| x.name == c || x.name.eq_ignore_ascii_case(c))
-                .ok_or_else(|| FfiError::not_found(format!("column `{c}` not found")))
-        }).collect::<Result<_, _>>()?;
-        if cids.is_empty() { return Err(FfiError::invalid_arg("cols_csv must list >= 1 column")); }
+        let def = require_table(d.engine.table_def(tname), tname)?;
+        let col_names: Vec<&str> = cols.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let cids = resolve_index_cols(&def, &col_names)?;
         d.engine.create_index(&def.name, iname, cids, ikind)?;
         Ok(())
     };
@@ -726,7 +781,7 @@ db_ref_fns! {
         // SAFETY: Caller guarantees slices are readable for their declared lengths.
         let (tbl, idx, q) = unsafe { (req_str(table, tlen, "table")?, req_str(idx_name, ilen, "index_name")?, req_str(query, qlen, "query")?) };
         let rtx = d.engine.begin_read()?;
-        let def = rtx.table_def(tbl).ok_or_else(|| FfiError::not_found(format!("table `{tbl}` not found")))?;
+        let def = require_table(rtx.table_def(tbl), tbl)?;
         let lim = if limit == 0 { 20 } else { (limit as usize).min(10_000) };
         #[allow(clippy::field_reassign_with_default)]
         let opts = {

@@ -203,10 +203,6 @@ impl_sv!(
     &str => |v: &str| SV::Utf8(v.to_owned()), String => SV::Utf8, Vec<SV> => SV::List,
 );
 
-pub(crate) fn push_u64s(fs: &mut Vec<(Box<str>, SV)>, pairs: &[(&str, u64)]) {
-    fs.extend(pairs.iter().map(|&(k, v)| (Box::from(k), SV::UInt64(v))));
-}
-
 #[macro_export]
 macro_rules! sv_obj {
     ($($k:expr => $v:expr),* $(,)?) => {

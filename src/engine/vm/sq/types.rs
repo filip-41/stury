@@ -6,6 +6,7 @@ use alloc::{vec, vec::Vec};
 
 use crate::engine::stdlib::{
     extract_date_part, extract_date_part_from_parts, parse_iso_date32, parse_iso_timestamp_us,
+    ticks_to_us,
 };
 use crate::ir::{Op, SqPrimType, SqSpecs, SqTypeSpec};
 use crate::model::columnar::TimeUnit;
@@ -118,13 +119,7 @@ pub(super) fn eval_cast_time(
                 VT::Timestamp64 => {
                     let (t, _, unit_t) =
                         u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-                    let us = match unit_t {
-                        TimeUnit::Second => t.saturating_mul(1_000_000),
-                        TimeUnit::Millisecond => t.saturating_mul(1_000),
-                        TimeUnit::Microsecond => t,
-                        TimeUnit::Nanosecond => t.div_euclid(1_000),
-                    };
-                    extract_date_part(us, &unit)
+                    extract_date_part(ticks_to_us(t, unit_t), &unit)
                 }
                 VT::Date32 => {
                     extract_date_part_from_parts(u.as_date32().unwrap_or(0), 0, 0, 0, 0, &unit)

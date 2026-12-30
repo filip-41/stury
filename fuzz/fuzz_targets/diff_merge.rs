@@ -14,6 +14,7 @@ use stury::ops::diff::{
     diff_tapes, diff_to_json_patch, diff_values, merge_cst, merge_values, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession};
+use stury_fuzz::truncate_utf8;
 
 const MAX_FUZZ_INPUT: usize = 16_384;
 const MAX_VALUE_DEPTH: usize = 5;
@@ -32,16 +33,6 @@ const ALL_CST_FORMATS: [FormatId; 11] = [
     FormatId::Properties,
     FormatId::Lua,
 ];
-
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
-    if s.len() > max_bytes {
-        let mut end = max_bytes;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-}
 
 fn build_diff_value(
     u: &mut Unstructured<'_>,

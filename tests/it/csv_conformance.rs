@@ -6,9 +6,12 @@
 //! - Differential test against the `duckdb` CLI when installed.
 
 use std::fs;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+
+use crate::common::mocks::{
+    CountingReadAt, NonSliceReadAt, TrackBudget, duckdb_bin as find_duckdb,
+};
 
 use stury::formats::csv::{
     CsvOptions, CsvReadAtSource, CsvSource, read_csv_batches, read_csv_read_at_batches, sniff_csv,
@@ -276,25 +279,6 @@ fn large_file_parallel_quote_free_quoted_filter_and_batch_reuse() {
     assert_eq!(collect_rows(&q_4t), collect_rows(&q_1t));
 }
 
-fn find_duckdb() -> Option<PathBuf> {
-    let brew = PathBuf::from("/opt/homebrew/bin/duckdb");
-    if brew.is_file() {
-        return Some(brew);
-    }
-    let ok = Command::new("duckdb")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success());
-    if ok {
-        return Some(PathBuf::from("duckdb"));
-    }
-    assert!(
-        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
-        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
-    );
-    None
-}
-
 #[test]
 fn differential_against_duckdb_cli() {
     let Some(duckdb) = find_duckdb() else {
@@ -392,23 +376,6 @@ id,name,score,active,dt\n\
     }
 }
 
-/// Non-slice `ReadAt` wrapper to force true streaming/chunked `ReadAt` execution on any buffer.
-struct StreamingReadAt(Vec<u8>);
-
-impl ReadAt for StreamingReadAt {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
-        Ok(())
-    }
-}
-
 #[test]
 fn read_at_exhaustive_chunk_boundary_sweep_1t_and_4t() {
     let pool1 = ThreadPoolExecutor::new(1);
@@ -434,7 +401,7 @@ fn read_at_exhaustive_chunk_boundary_sweep_1t_and_4t() {
         )
         .expect("baseline read");
         let want = collect_rows(&ref_batches);
-        let reader: Arc<dyn ReadAt> = Arc::new(StreamingReadAt(bytes.to_vec()));
+        let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(bytes.to_vec()));
         assert_eq!(
             sniff_csv_read_at(reader.as_ref(), &CsvOptions::default()).unwrap(),
             schema_ref
@@ -485,7 +452,7 @@ fn read_at_exhaustive_chunk_boundary_sweep_1t_and_4t() {
     )
     .unwrap();
     let want = collect_rows(&want_b);
-    let reader: Arc<dyn ReadAt> = Arc::new(StreamingReadAt(bytes.to_vec()));
+    let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(bytes.to_vec()));
     for chunk_size in [64usize, 128, 256] {
         let (_, b4) = read_csv_read_at_batches(
             Arc::clone(&reader),
@@ -662,26 +629,6 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
 fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct CountingReadAt {
-        data: Vec<u8>,
-        bytes_read: AtomicUsize,
-    }
-
-    impl ReadAt for CountingReadAt {
-        fn len(&self) -> u64 {
-            self.data.len() as u64
-        }
-
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
-            let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-            let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-            let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
-            buf.copy_from_slice(slice);
-            Ok(())
-        }
-    }
-
     // Build a ~1.1 MiB clean multi-chunk CSV (25,000 rows).
     let mut csv = String::with_capacity(1_200_000);
     csv.push_str("id,tag,note,score\n");
@@ -695,10 +642,7 @@ fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
     let file_len = csv.len();
     assert!(file_len > 900_000);
 
-    let counter = Arc::new(CountingReadAt {
-        data: csv.as_bytes().to_vec(),
-        bytes_read: AtomicUsize::new(0),
-    });
+    let counter = Arc::new(CountingReadAt::new(csv.as_bytes().to_vec()));
     let reader: Arc<dyn ReadAt> = Arc::clone(&counter) as Arc<dyn ReadAt>;
     let opts = CsvOptions {
         chunk_size: 128 * 1024,
@@ -752,10 +696,7 @@ fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
 
     // Out-of-order single-thread draining (morsel N-1 before morsel 0) must stay deadlock-free
     // and produce exact parity with ~1x I/O.
-    let counter_ooo = Arc::new(CountingReadAt {
-        data: csv.as_bytes().to_vec(),
-        bytes_read: AtomicUsize::new(0),
-    });
+    let counter_ooo = Arc::new(CountingReadAt::new(csv.as_bytes().to_vec()));
     let src_ooo = CsvReadAtSource::new(
         Arc::clone(&counter_ooo) as Arc<dyn ReadAt>,
         schema,
@@ -791,21 +732,7 @@ fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
 
     // Concurrent reverse-order draining exercises `resolve_entry_in_quote` vs `load_raw_chunk`
     // CAS contention with budgeted slabs and must release exact budget on drop.
-    struct AtomicBudget {
-        used: AtomicUsize,
-    }
-    impl stury::model::columnar::BudgetAccount for AtomicBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            self.used.fetch_add(bytes, Ordering::AcqRel);
-            true
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
-        }
-    }
-    let race_budget = Arc::new(AtomicBudget {
-        used: AtomicUsize::new(0),
-    });
+    let race_budget = Arc::new(TrackBudget::unlimited());
     {
         let src_race =
             Arc::new(
@@ -926,7 +853,7 @@ fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
 
 #[test]
 fn read_at_never_spins_on_stalled_worker_and_bounds_out_of_order_slabs() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Condvar, Mutex};
     use std::time::Duration;
     use stury::model::columnar::BudgetAccount;
@@ -1044,59 +971,11 @@ fn read_at_never_spins_on_stalled_worker_and_bounds_out_of_order_slabs() {
 
     // 2. Bounded slab memory on reverse-order draining across many chunks (`num_chunks >> 2W + 2`)
     //    with a tight `BudgetAccount` that only allows 2 chunk slabs + tiny tail slack!
-    struct CappedBudget {
-        limit: usize,
-        used: AtomicUsize,
-        peak: AtomicUsize,
-    }
-    impl BudgetAccount for CappedBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            let mut cur = self.used.load(Ordering::Relaxed);
-            loop {
-                let next = cur.saturating_add(bytes);
-                if next > self.limit {
-                    return false;
-                }
-                match self.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        self.peak.fetch_max(next, Ordering::Relaxed);
-                        return true;
-                    }
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
-        }
-    }
-    struct PlainReadAt(Vec<u8>);
-    impl ReadAt for PlainReadAt {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
-            Ok(())
-        }
-    }
-
     // 2048 B chunks across ~30 KiB => ~15 chunks, while budget only allows 2 slabs (4096 B).
-    let tight_budget = Arc::new(CappedBudget {
-        limit: 4096,
-        used: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-    });
+    let tight_budget = Arc::new(TrackBudget::capped(4096));
     {
         let src_bounded = CsvReadAtSource::new(
-            Arc::new(PlainReadAt(bytes.clone())) as Arc<dyn ReadAt>,
+            Arc::new(NonSliceReadAt(bytes.clone())) as Arc<dyn ReadAt>,
             schema,
             opts,
             Some(&[0]), // numeric-only so slabs stay strictly bounded to chunk slabs
@@ -1135,19 +1014,6 @@ fn read_at_never_spins_on_stalled_worker_and_bounds_out_of_order_slabs() {
 fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings() {
     use stury::model::columnar::BufferBacking;
 
-    struct PlainReadAt(Vec<u8>);
-    impl ReadAt for PlainReadAt {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
-            Ok(())
-        }
-    }
-
     // Build 5,000 rows (> 2 batches of 2,048 rows inside one chunk) with >12 B unescaped strings
     // plus occasional escaped `""` strings so both zero-copy slab sharing and unescape paths run.
     let mut csv = String::with_capacity(512 * 1024);
@@ -1178,7 +1044,7 @@ fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings() {
         ..CsvOptions::default()
     };
     let schema = sniff_csv(&bytes, &opts).unwrap();
-    let reader: Arc<dyn ReadAt> = Arc::new(PlainReadAt(bytes.clone()));
+    let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(bytes.clone()));
 
     let src = CsvReadAtSource::new(
         Arc::clone(&reader),
@@ -1246,53 +1112,8 @@ fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings() {
 
 #[test]
 fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use stury::formats::csv::CsvError;
     use stury::model::columnar::BudgetAccount;
-
-    struct VecReadAt(Vec<u8>);
-    impl ReadAt for VecReadAt {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            let start = offset as usize;
-            let end = start + buf.len();
-            if end > self.0.len() {
-                return Err(IoError::UnexpectedEof);
-            }
-            buf.copy_from_slice(&self.0[start..end]);
-            Ok(())
-        }
-    }
-
-    struct TightBudget {
-        limit: usize,
-        used: AtomicUsize,
-    }
-    impl BudgetAccount for TightBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            let mut cur = self.used.load(Ordering::Acquire);
-            loop {
-                let next = cur.saturating_add(bytes);
-                if next > self.limit {
-                    return false;
-                }
-                match self.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return true,
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
-        }
-    }
 
     // 1. >32 KiB Row 0 header & delimiter classification (CSV + TSV, slice + ReadAt).
     for delim in *b",\t" {
@@ -1315,8 +1136,11 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
         assert!(data.find('\n').unwrap() > 32 * 1024);
 
         let s_slice = sniff_csv(data.as_bytes(), &CsvOptions::default()).unwrap();
-        let s_ra = sniff_csv_read_at(&VecReadAt(data.as_bytes().to_vec()), &CsvOptions::default())
-            .unwrap();
+        let s_ra = sniff_csv_read_at(
+            &NonSliceReadAt(data.as_bytes().to_vec()),
+            &CsvOptions::default(),
+        )
+        .unwrap();
         for s in [&s_slice, &s_ra] {
             assert_eq!(s.delimiter, delim);
             assert!(s.has_header);
@@ -1360,12 +1184,9 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
     let eff_chunk = 128usize;
 
     // Speculative mode with tight budget = 1 * eff_chunk + small headroom (no 2x slab overlap).
-    let budget_spec = Arc::new(TightBudget {
-        limit: eff_chunk + 64,
-        used: AtomicUsize::new(0),
-    });
+    let budget_spec = Arc::new(TrackBudget::capped(eff_chunk + 64));
     let src_spec = CsvReadAtSource::new(
-        Arc::new(VecReadAt(multi_bytes)),
+        Arc::new(NonSliceReadAt(multi_bytes)),
         multi_schema,
         CsvOptions {
             chunk_size: eff_chunk,
@@ -1401,12 +1222,9 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
     assert!(big_bytes.len() > 256 * 1024);
     let big_schema = sniff_csv(&big_bytes, &CsvOptions::default()).unwrap();
     let stream_chunk = 256 * 1024usize;
-    let budget_stream = Arc::new(TightBudget {
-        limit: stream_chunk + 4096,
-        used: AtomicUsize::new(0),
-    });
+    let budget_stream = Arc::new(TrackBudget::capped(stream_chunk + 4096));
     let src_stream = CsvReadAtSource::new(
-        Arc::new(VecReadAt(big_bytes)),
+        Arc::new(NonSliceReadAt(big_bytes)),
         big_schema,
         CsvOptions {
             chunk_size: stream_chunk,
@@ -1436,8 +1254,11 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
     let mut blank_prefixed = vec![b'\n'; 33_000];
     blank_prefixed.extend_from_slice(b"a,b\n1,2\n3,4\n");
     let bs_slice = sniff_csv(&blank_prefixed, &CsvOptions::default()).unwrap();
-    let bs_ra =
-        sniff_csv_read_at(&VecReadAt(blank_prefixed.clone()), &CsvOptions::default()).unwrap();
+    let bs_ra = sniff_csv_read_at(
+        &NonSliceReadAt(blank_prefixed.clone()),
+        &CsvOptions::default(),
+    )
+    .unwrap();
     assert_eq!(bs_ra.columns.len(), 2);
     assert_eq!(bs_ra.data_start, bs_slice.data_start);
     assert_eq!(bs_ra.columns[0].name, "a");
@@ -1577,19 +1398,6 @@ fn speculative_chunking_boundary_refutation_late_quote_and_fused_predicates() {
 
 #[test]
 fn multi_offset_sniffing_catches_late_schema_drift_without_quote_corruption() {
-    struct NonSliceReadAt(Vec<u8>);
-    impl ReadAt for NonSliceReadAt {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-            let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-            buf.copy_from_slice(self.0.get(start..end).ok_or(IoError::UnexpectedEof)?);
-            Ok(())
-        }
-    }
-
     // 1. Late-file schema drift (> 80 KiB): first 32 KiB looks like (Int64, Int64, Date32),
     //    middle drifts col 1 to Float64 (`12.75`), tail drifts col 2 to Utf8 (`not_a_date`).
     let mut drift = String::with_capacity(112 * 1024);
@@ -1741,7 +1549,7 @@ fn speculative_slice_chunking_sound_on_multiline_quoted_field_with_fake_rows() {
 
 #[test]
 fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::Ordering;
     use stury::formats::csv::write::CsvBatchWriter;
     use stury::formats::csv::{CsvColumn, CsvError, CsvSchema};
     use stury::model::columnar::{
@@ -1749,38 +1557,6 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
     };
     use stury::model::format::FormatId;
     use stury::model::write::{FormatBatchWriter, WriteOptions};
-
-    struct VecReadAt(Vec<u8>);
-    impl ReadAt for VecReadAt {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
-            Ok(())
-        }
-    }
-
-    struct TightBudget {
-        limit: usize,
-        used: AtomicUsize,
-    }
-    impl BudgetAccount for TightBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
-            if prev.saturating_add(bytes) > self.limit {
-                self.used.fetch_sub(bytes, Ordering::SeqCst);
-                false
-            } else {
-                true
-            }
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::SeqCst);
-        }
-    }
 
     // 1. Column count cap rejects >16,384 columns in sniffer and explicit CsvSource.
     let mut wide_row = vec![b','; 16_384];
@@ -1790,7 +1566,7 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
         Err(CsvError::Io(IoError::InvalidInput))
     );
     assert_eq!(
-        sniff_csv_read_at(&VecReadAt(wide_row), &CsvOptions::default()),
+        sniff_csv_read_at(&NonSliceReadAt(wide_row), &CsvOptions::default()),
         Err(CsvError::Io(IoError::InvalidInput))
     );
     let huge_schema = CsvSchema {
@@ -1838,7 +1614,7 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
             Err(CsvError::Io(IoError::InvalidInput))
         );
         assert_eq!(
-            sniff_csv_read_at(&VecReadAt(b"a,b\n1,2\n".to_vec()), &opts),
+            sniff_csv_read_at(&NonSliceReadAt(b"a,b\n1,2\n".to_vec()), &opts),
             Err(CsvError::Io(IoError::InvalidInput))
         );
     }
@@ -1889,12 +1665,9 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
             op: PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Utf8(String::from("nope"))),
         }],
     ] {
-        let budget = Arc::new(TightBudget {
-            limit: 1024,
-            used: AtomicUsize::new(0),
-        });
+        let budget = Arc::new(TrackBudget::capped(1024));
         let src = CsvReadAtSource::new(
-            Arc::new(VecReadAt(esc_bytes.clone())),
+            Arc::new(NonSliceReadAt(esc_bytes.clone())),
             esc_schema.clone(),
             CsvOptions::default(),
             None,
@@ -1924,7 +1697,7 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
     let big_schema = sniff_csv(&big_bytes, &CsvOptions::default()).unwrap();
     let pool2 = ThreadPoolExecutor::new(2);
     let (_, spec_batches) = read_csv_read_at_batches(
-        Arc::new(VecReadAt(big_bytes.clone())),
+        Arc::new(NonSliceReadAt(big_bytes.clone())),
         CsvOptions {
             chunk_size: usize::MAX,
             ..CsvOptions::default()
@@ -1938,12 +1711,9 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
     let total_spec: usize = spec_batches.iter().map(VectorBatch::len).sum();
     assert_eq!(total_spec, 10_000);
 
-    let tiny_budget = Arc::new(TightBudget {
-        limit: 4096,
-        used: AtomicUsize::new(0),
-    });
+    let tiny_budget = Arc::new(TrackBudget::capped(4096));
     let stream_src = CsvReadAtSource::new(
-        Arc::new(VecReadAt(big_bytes)),
+        Arc::new(NonSliceReadAt(big_bytes)),
         big_schema,
         CsvOptions {
             chunk_size: 256 * 1024,
@@ -1987,15 +1757,7 @@ fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
             },
         ));
     }
-    let nested_batch = VectorBatch {
-        columns: vec![(*col).clone()],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let nested_batch = VectorBatch::dense(vec![(*col).clone()], 1, 0);
     let mut out = Vec::new();
     let mut writer = CsvBatchWriter::new(FormatId::Csv, {
         let mut __o = WriteOptions::default();

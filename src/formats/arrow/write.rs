@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::host::ByteWrite;
 use crate::model::columnar::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, TimezoneTable,
-    VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta, VectorBatch, decode_variant_framed,
+    VARIANT_EMPTY_METADATA, VariantMeta, VectorBatch, decode_variant_framed,
 };
 use crate::model::facts::FactMask;
 use crate::model::format::{FormatId, RecordFraming};
@@ -846,19 +846,36 @@ impl BatchBufs {
         Ok(())
     }
 
+    #[inline]
+    fn push_sv_words(vb: &mut Vec<u8>, sv: StringView) {
+        let (lo, hi) = sv.words_u64();
+        vb.extend_from_slice(&lo.to_le_bytes());
+        vb.extend_from_slice(&hi.to_le_bytes());
+    }
+
+    fn push_view_child(
+        &mut self,
+        rows: usize,
+        vb: Vec<u8>,
+        data_bufs: impl ExactSizeIterator<Item = Vec<u8>>,
+    ) {
+        self.push_node(rows, 0);
+        self.bufs.push(Vec::new());
+        self.bufs.push(vb);
+        self.var.push(data_bufs.len() as i64);
+        self.bufs.extend(data_bufs);
+    }
+
     fn push_views_child(&mut self, views: &[StringView], buffers: &[BufferBacking<'_>]) {
         let mut vb = Vec::with_capacity(views.len() * 16);
         for &sv in views {
-            let (lo, hi) = sv.words_u64();
-            vb.extend_from_slice(&lo.to_le_bytes());
-            vb.extend_from_slice(&hi.to_le_bytes());
+            Self::push_sv_words(&mut vb, sv);
         }
-        self.push_node(views.len(), 0);
-        self.bufs.push(Vec::new());
-        self.bufs.push(vb);
-        self.var.push(buffers.len() as i64);
-        self.bufs
-            .extend(buffers.iter().map(|b| b.as_slice().to_vec()));
+        self.push_view_child(
+            views.len(),
+            vb,
+            buffers.iter().map(|b| b.as_slice().to_vec()),
+        );
     }
 
     fn push_shared_view_child(&mut self, bytes: &[u8], rows: usize) {
@@ -874,15 +891,7 @@ impl BatchBufs {
             vb.extend_from_slice(&lo_b);
             vb.extend_from_slice(&hi_b);
         }
-        self.push_node(rows, 0);
-        self.bufs.push(Vec::new());
-        self.bufs.push(vb);
-        if let Some(buf) = extra {
-            self.var.push(1);
-            self.bufs.push(buf);
-        } else {
-            self.var.push(0);
-        }
+        self.push_view_child(rows, vb, extra.into_iter());
     }
 
     fn push_offset_bytes_child<'a>(
@@ -913,96 +922,72 @@ impl BatchBufs {
         col: &ColumnVector<'_>,
         rows: usize,
     ) -> Result<(), ArrowError> {
-        let emit_from_vc =
-            |this: &mut Self, cf: &ArrowField, vc: &VariantColumn<'_>| -> Result<(), ArrowError> {
-                let is_meta = cf.name == "metadata";
-                match &cf.data_type {
-                    ArrowType::BinaryView => {
-                        if is_meta {
-                            match &vc.metadata {
-                                VariantMeta::Shared(arc) => {
-                                    this.push_shared_view_child(arc.as_ref(), rows);
-                                }
-                                VariantMeta::PerRow { views, buffers } => {
-                                    this.push_views_child(views, buffers.as_slice());
-                                }
-                            }
-                        } else {
-                            this.push_views_child(&vc.values, vc.buffers.as_slice());
-                        }
-                        Ok(())
+        let vc_opt = match &col.data {
+            ColumnData::Variant(vc) => Some(vc.as_ref()),
+            _ => None,
+        };
+        let owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = if vc_opt.is_none() {
+            const NULL_VAL: [u8; 1] = [0];
+            (0..rows)
+                .map(|i| {
+                    if col.is_valid(i)
+                        && let ScalarValue::Variant(framed) = col.slice_row_scalar(i)
+                        && let Some((m, v)) = decode_variant_framed(&framed)
+                    {
+                        (m.to_vec(), v.to_vec())
+                    } else {
+                        (VARIANT_EMPTY_METADATA.to_vec(), NULL_VAL.to_vec())
                     }
-                    ArrowType::Binary | ArrowType::LargeBinary => {
-                        let lg = matches!(cf.data_type, ArrowType::LargeBinary);
-                        let get_row = |i: usize| -> &[u8] {
-                            if is_meta {
-                                vc.meta_for_row(i)
-                            } else {
-                                vc.raw_value(i)
-                            }
-                        };
-                        this.push_offset_bytes_child(lg, rows, &get_row)
-                    }
-                    _ => Err(ArrowError::InvalidArgument("variant child must be binary")),
-                }
-            };
-
-        if let ColumnData::Variant(vc) = &col.data {
-            for cf in cfs {
-                emit_from_vc(self, cf, vc)?;
-            }
-            return Ok(());
-        }
-
-        // Constant or fallback column: materialize split `(meta, value)` bytes.
-        const NULL_VAL: [u8; 1] = [0];
-        let mut owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rows);
-        for i in 0..rows {
-            if !col.is_valid(i) {
-                owned_pairs.push((VARIANT_EMPTY_METADATA.to_vec(), NULL_VAL.to_vec()));
-            } else if let ScalarValue::Variant(framed) = col.slice_row_scalar(i)
-                && let Some((m, v)) = decode_variant_framed(&framed)
-            {
-                owned_pairs.push((m.to_vec(), v.to_vec()));
-            } else {
-                owned_pairs.push((VARIANT_EMPTY_METADATA.to_vec(), NULL_VAL.to_vec()));
-            }
-        }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for cf in cfs {
             let is_meta = cf.name == "metadata";
             match &cf.data_type {
-                ArrowType::BinaryView => {
-                    let (mut vb, mut db) = (Vec::with_capacity(rows * 16), Vec::new());
-                    for (m, v) in &owned_pairs {
-                        let b = if is_meta { m.as_slice() } else { v.as_slice() };
-                        let sv = if b.len() <= 12 {
-                            StringView::new_inline(b)
-                        } else {
-                            let o = db.len() as u32;
-                            db.extend_from_slice(b);
-                            StringView::new_outline(b, 0, o)
-                        };
-                        let (lo, hi) = sv.words_u64();
-                        vb.extend_from_slice(&lo.to_le_bytes());
-                        vb.extend_from_slice(&hi.to_le_bytes());
+                ArrowType::BinaryView => match vc_opt {
+                    Some(vc) if is_meta => match &vc.metadata {
+                        VariantMeta::Shared(arc) => self.push_shared_view_child(arc.as_ref(), rows),
+                        VariantMeta::PerRow { views, buffers } => {
+                            self.push_views_child(views, buffers.as_slice());
+                        }
+                    },
+                    Some(vc) => self.push_views_child(&vc.values, vc.buffers.as_slice()),
+                    None => {
+                        let (mut vb, mut db) = (Vec::with_capacity(rows * 16), Vec::new());
+                        for (m, v) in &owned_pairs {
+                            let b = if is_meta { m.as_slice() } else { v.as_slice() };
+                            let sv = if b.len() <= 12 {
+                                StringView::new_inline(b)
+                            } else {
+                                let o = db.len() as u32;
+                                db.extend_from_slice(b);
+                                StringView::new_outline(b, 0, o)
+                            };
+                            Self::push_sv_words(&mut vb, sv);
+                        }
+                        self.push_view_child(rows, vb, (!db.is_empty()).then_some(db).into_iter());
                     }
-                    self.push_node(rows, 0);
-                    self.bufs.push(Vec::new());
-                    self.bufs.push(vb);
-                    if db.is_empty() {
-                        self.var.push(0);
-                    } else {
-                        self.var.push(1);
-                        self.bufs.push(db);
-                    }
-                }
+                },
                 ArrowType::Binary | ArrowType::LargeBinary => {
                     let lg = matches!(cf.data_type, ArrowType::LargeBinary);
                     let get_row = |i: usize| -> &[u8] {
-                        if is_meta {
-                            owned_pairs[i].0.as_slice()
-                        } else {
-                            owned_pairs[i].1.as_slice()
+                        match vc_opt {
+                            Some(vc) => {
+                                if is_meta {
+                                    vc.meta_for_row(i)
+                                } else {
+                                    vc.raw_value(i)
+                                }
+                            }
+                            None => {
+                                if is_meta {
+                                    owned_pairs[i].0.as_slice()
+                                } else {
+                                    owned_pairs[i].1.as_slice()
+                                }
+                            }
                         }
                     };
                     self.push_offset_bytes_child(lg, rows, &get_row)?;
@@ -1088,7 +1073,11 @@ mod tests {
         let v1 = StringView::new_inline(&[0]);
         let bi2 = bufs.push(BufferBacking::from_vec(str_val.clone()));
         let v2 = StringView::new_outline(&str_val, bi2, 0);
-        let vc = VariantColumn::from_parts(meta.clone(), alloc::vec![v0, v1, v2], bufs);
+        let vc = crate::model::columnar::VariantColumn::from_parts(
+            meta.clone(),
+            alloc::vec![v0, v1, v2],
+            bufs,
+        );
         let mut bm = ValidityBitmap::all_valid(3);
         bm.set_null(1);
         let col = ColumnVector::with_validity(

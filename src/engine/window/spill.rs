@@ -370,29 +370,67 @@ impl SpillCtx<'_, '_> {
 mod tests {
     use super::*;
     use crate::engine::pipeline::CollectBatchSink;
+    use crate::engine::test_util::CancelAfterN;
     use crate::host::{MemSpillIo, NeverCancel, SpillIo};
     use crate::ir::{FrameBound, FrameKind, SortKey, WindowFrame, WindowOp};
     use crate::model::columnar::{ColumnData, ColumnVector, VectorBatch};
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
-    struct CountingCancel {
-        calls: AtomicUsize,
-        cancel_at: usize,
+    const SCHEMA_2I64: [LogicalType; 2] = [LogicalType::Int64, LogicalType::Int64];
+
+    fn rn_spec() -> WindowSpec {
+        WindowSpec::new(
+            vec![0],
+            vec![SortKey::asc(1)],
+            WindowFrame {
+                kind: FrameKind::Rows,
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
+            },
+            vec![WindowOp::RowNumber],
+        )
     }
 
-    impl CountingCancel {
-        const fn new(cancel_at: usize) -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                cancel_at,
-            }
-        }
+    fn i64_pair_batch(pkeys: Vec<i64>, ords: Vec<i64>) -> OwnedBatch {
+        let len = pkeys.len();
+        VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
+            ],
+            len,
+            0,
+        )
     }
 
-    impl CancelToken for CountingCancel {
-        fn is_cancelled(&self) -> bool {
-            self.calls.fetch_add(1, AtomicOrdering::Relaxed) >= self.cancel_at
+    fn mk_mod_batch(offset: i64, len: usize, modulus: i64) -> OwnedBatch {
+        i64_pair_batch(
+            (0..len as i64).map(|i| (i + offset) % modulus).collect(),
+            (0..len as i64).map(|i| i + offset).collect(),
+        )
+    }
+
+    fn mk_sctx<'a, 's>(
+        spec: &'a WindowSpec,
+        budget: &'a BudgetPool,
+        in_w: usize,
+        out_w: usize,
+        spilled_counter: Option<&'a AtomicU64>,
+        cancel: &'a dyn CancelToken,
+        sink: &'a SyncLock<LockedSeqSink<'s>>,
+    ) -> SpillCtx<'a, 's> {
+        SpillCtx {
+            schema: &SCHEMA_2I64,
+            in_w,
+            out_w,
+            spec,
+            cmp_mode: CmpMode::Sql3vl,
+            budget,
+            spilled_counter,
+            cancel,
+            sink,
         }
     }
 
@@ -403,37 +441,14 @@ mod tests {
         }
         let seed = 0x517c_c1b7_2722_0a95u64;
         let total_rows = 3 * BATCH_SIZE;
-        let mut pkeys = Vec::with_capacity(total_rows);
-        let mut ords = Vec::with_capacity(total_rows);
-        for i in 0..total_rows {
-            pkeys.push((i % 4) as i64);
-            ords.push((total_rows - i) as i64);
-        }
-        let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ],
-            total_rows,
-            0,
+        let spec = rn_spec();
+        let batch = i64_pair_batch(
+            (0..total_rows).map(|i| (i % 4) as i64).collect(),
+            (0..total_rows).map(|i| (total_rows - i) as i64).collect(),
         );
         let (in_w, out_w) = (16usize, 24usize);
         let bb = estimate_batch_untracked_bytes(&batch);
         let max_out_est = partition_out_est(bb, total_rows / 4, total_rows, in_w, out_w);
-        // Fits `bb` with 16 KiB headroom (< `max_out_est` and < one 32 KiB `BATCH_SIZE` slice) so
-        // `eval_checked` enters repartitioning and spills slice 1 before slice 2 sees cancel.
         let limit = bb + 16 * 1024;
         assert!(bb + max_out_est > limit);
 
@@ -443,20 +458,18 @@ mod tests {
         let mut res = budget.register_reservation(0);
         res.set_usage(bb).unwrap();
 
-        let cancel = CountingCancel::new(1);
+        let cancel = CancelAfterN::new(1);
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
+        let sctx = mk_sctx(
+            &spec,
+            &budget,
             in_w,
             out_w,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: Some(&spilled),
-            cancel: &cancel,
-            sink: &locked_sink,
-        };
+            Some(&spilled),
+            &cancel,
+            &locked_sink,
+        );
         let mut sc = BucketScratch::default();
         let err = sctx
             .eval_checked(batch, res, seed, 0, true, None, &mut sc)
@@ -475,46 +488,16 @@ mod tests {
 
     #[test]
     fn eval_checked_empty_batch_and_drain_mem_to_repart_cancel() {
-        let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
-
+        let spec = rn_spec();
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let budget = BudgetPool::new(128 * 1024, Some(Arc::clone(&spill) as _));
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 16,
-            out_w: 24,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
+        let sctx = mk_sctx(&spec, &budget, 16, 24, None, &NeverCancel, &locked_sink);
 
-        let empty = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(Vec::new())),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(Vec::new())),
-            ],
-            0,
-            0,
-        );
         let mut sc = BucketScratch::default();
         sctx.eval_checked(
-            empty,
+            i64_pair_batch(Vec::new(), Vec::new()),
             budget.register_reservation(0),
             0x1234,
             0,
@@ -525,27 +508,15 @@ mod tests {
         .unwrap();
         assert_eq!(budget.used(), 0);
 
-        let mk_batch = |offset: i64| {
-            VectorBatch::dense(
-                vec![
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64((0..64).map(|i| (i + offset) % 4).collect()),
-                    ),
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64((0..64).map(|i| i + offset).collect()),
-                    ),
-                ],
-                64,
-                0,
-            )
-        };
-        let batches = vec![mk_batch(0), mk_batch(64), mk_batch(128)];
+        let batches = vec![
+            mk_mod_batch(0, 64, 4),
+            mk_mod_batch(64, 64, 4),
+            mk_mod_batch(128, 64, 4),
+        ];
         let mut res = budget.register_reservation(0);
         let total_b: usize = batches.iter().map(estimate_batch_untracked_bytes).sum();
         res.set_usage(total_b).unwrap();
-        let cancel = CountingCancel::new(1);
+        let cancel = CancelAfterN::new(1);
         let cancel_ctx = SpillCtx {
             cancel: &cancel,
             ..sctx
@@ -565,135 +536,66 @@ mod tests {
 
     #[test]
     fn eval_batches_held_res_non_transferable_distinct_pool_and_pinned() {
-        let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
-        let mk_batches = || {
-            let mk = |offset: i64| {
-                VectorBatch::dense(
-                    vec![
-                        ColumnVector::new(
-                            LogicalType::Int64,
-                            ColumnData::FlatI64((0..32).map(|i| (i + offset) % 4).collect()),
-                        ),
-                        ColumnVector::new(
-                            LogicalType::Int64,
-                            ColumnData::FlatI64((0..32).map(|i| i + offset).collect()),
-                        ),
-                    ],
-                    32,
-                    0,
-                )
-            };
-            vec![mk(0), mk(32)]
+        let spec = rn_spec();
+        let mk_batches = || vec![mk_mod_batch(0, 32, 4), mk_mod_batch(32, 32, 4)];
+        let run_eval = |budget: &BudgetPool,
+                        in_w: usize,
+                        out_w: usize,
+                        batches: Vec<OwnedBatch>,
+                        held: MemoryReservation,
+                        total: usize,
+                        seed: u64,
+                        can_repart: bool| {
+            let mut sink = CollectBatchSink::new();
+            let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
+            let sctx = mk_sctx(&spec, budget, in_w, out_w, None, &NeverCancel, &locked_sink);
+            let mut sc = BucketScratch::default();
+            sctx.eval_batches(
+                batches,
+                Some(held),
+                total,
+                seed,
+                0,
+                can_repart,
+                None,
+                &mut sc,
+            )
+            .unwrap();
+            let _ = locked_sink.into_inner();
+            sink.batches().iter().map(VectorBatch::len).sum::<usize>()
         };
 
         // Case 1: `held_res` registered on a distinct `BudgetPool`.
-        let pool_src = BudgetPool::new(1 << 20, None);
-        let pool_dst = BudgetPool::new(1 << 20, None);
+        let (pool_src, pool_dst) = (
+            BudgetPool::new(1 << 20, None),
+            BudgetPool::new(1 << 20, None),
+        );
         let batches = mk_batches();
         let total_b: usize = batches.iter().map(estimate_batch_untracked_bytes).sum();
         let mut held_distinct = pool_src.register_default_reservation();
         held_distinct.set_usage(total_b).unwrap();
         assert!(pool_src.used() >= total_b);
-
-        let mut sink = CollectBatchSink::new();
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 16,
-            out_w: 24,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &pool_dst,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        let mut sc = BucketScratch::default();
-        sctx.eval_batches(
-            batches,
-            Some(held_distinct),
-            64,
-            0x1234,
-            0,
-            true,
-            None,
-            &mut sc,
-        )
-        .unwrap();
-        let _ = locked_sink.into_inner();
         assert_eq!(
-            sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+            run_eval(&pool_dst, 16, 24, batches, held_distinct, 64, 0x1234, true),
             64
         );
-        assert_eq!(pool_src.used(), 0);
-        assert_eq!(pool_dst.used(), 0);
+        assert_eq!((pool_src.used(), pool_dst.used()), (0, 0));
 
         // Case 2: pinned (non-spillable) `held_res` on the same `BudgetPool`.
         let budget = BudgetPool::new(1 << 20, None);
-        let batches = mk_batches();
         let mut held_pinned = budget.register_pinned_reservation();
         held_pinned.set_usage(total_b).unwrap();
         assert!(budget.used() >= total_b);
-
-        let mut sink = CollectBatchSink::new();
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 16,
-            out_w: 24,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        sctx.eval_batches(
-            batches,
-            Some(held_pinned),
-            64,
-            0x5678,
-            0,
-            true,
-            None,
-            &mut sc,
-        )
-        .unwrap();
-        let _ = locked_sink.into_inner();
         assert_eq!(
-            sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+            run_eval(&budget, 16, 24, mk_batches(), held_pinned, 64, 0x5678, true),
             64
         );
         assert_eq!(budget.used(), 0);
 
-        // Case 3: tight budget with same-pool pinned `held_res` must release `held_res` before
-        // reserving into `res` so `eval_batches` does not OOM on a transient `held_used + xb`
-        // spike (`limit < 2 * bb`).
-        let tight_batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64((0..256).map(|i| i % 8).collect()),
-                ),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((0..256).collect())),
-            ],
-            256,
-            0,
-        );
+        // Case 3: tight budget with same-pool pinned `held_res` releases `held_res` before reserving.
+        let tight_batch = mk_mod_batch(0, 256, 8);
         let bb = estimate_batch_untracked_bytes(&tight_batch);
-        let max_out_est = partition_out_est(bb, 32, 256, 16, 24);
-        let tight_limit = bb.saturating_add(max_out_est);
+        let tight_limit = bb.saturating_add(partition_out_est(bb, 32, 256, 16, 24));
         assert!(
             tight_limit < bb.saturating_mul(2),
             "tight_limit ({tight_limit}) must sit below 2*bb ({}) to catch a double-count spike",
@@ -702,57 +604,28 @@ mod tests {
         let tight_budget = BudgetPool::new(tight_limit, None);
         let mut tight_held = tight_budget.register_pinned_reservation();
         tight_held.set_usage(bb).unwrap();
-        let mut sink = CollectBatchSink::new();
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 16,
-            out_w: 24,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &tight_budget,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        sctx.eval_batches(
-            vec![tight_batch],
-            Some(tight_held),
-            256,
-            0x9abc,
-            0,
-            false,
-            None,
-            &mut sc,
-        )
-        .unwrap();
-        let _ = locked_sink.into_inner();
         assert_eq!(
-            sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+            run_eval(
+                &tight_budget,
+                16,
+                24,
+                vec![tight_batch],
+                tight_held,
+                256,
+                0x9abc,
+                false,
+            ),
             256
         );
         assert!(tight_budget.peak() <= tight_limit);
         assert_eq!(tight_budget.used(), 0);
 
-        // Case 4: non-transferable `held_res` transitioning `Mode::Mem -> Mode::Rp` mid-stream
-        // must release each batch's bytes from `held_res` exactly once (never double-releasing).
-        let mk3 = |offset: i64| {
-            VectorBatch::dense(
-                vec![
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64((0..64).map(|i| (i + offset) % 8).collect()),
-                    ),
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64((0..64).map(|i| i + offset).collect()),
-                    ),
-                ],
-                64,
-                0,
-            )
-        };
-        let spill_batches = vec![mk3(0), mk3(64), mk3(128)];
+        // Case 4: non-transferable `held_res` transitioning `Mode::Mem -> Mode::Rp` mid-stream.
+        let spill_batches = vec![
+            mk_mod_batch(0, 64, 8),
+            mk_mod_batch(64, 64, 8),
+            mk_mod_batch(128, 64, 8),
+        ];
         let b0_bytes = estimate_batch_untracked_bytes(&spill_batches[0]);
         let total3: usize = spill_batches
             .iter()
@@ -762,41 +635,14 @@ mod tests {
         let mut held3 = src_pool.register_default_reservation();
         held3.set_usage(total3).unwrap();
         let spill = Arc::new(MemSpillIo::new(4 << 20));
-        // Fits 1 batch (`b0_bytes`) in `Mode::Mem`, fails on batch 2 (`2 * b0_bytes`) to trigger
-        // `Mode::Mem -> Mode::Rp`, then streams batch 3 in `Mode::Rp`.
-        let dst_limit = b0_bytes + b0_bytes / 2;
-        let dst_pool = BudgetPool::new(dst_limit, Some(Arc::clone(&spill) as _));
-        let mut sink = CollectBatchSink::new();
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 1,
-            out_w: 1,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &dst_pool,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        sctx.eval_batches(
-            spill_batches,
-            Some(held3),
-            192,
-            0xdef0,
-            0,
-            true,
-            None,
-            &mut sc,
-        )
-        .unwrap();
-        let _ = locked_sink.into_inner();
+        let dst_pool = BudgetPool::new(b0_bytes + b0_bytes / 2, Some(Arc::clone(&spill) as _));
         assert_eq!(
-            sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+            run_eval(&dst_pool, 1, 1, spill_batches, held3, 192, 0xdef0, true),
             192
         );
-        assert_eq!(src_pool.used(), 0);
-        assert_eq!(dst_pool.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
+        assert_eq!(
+            (src_pool.used(), dst_pool.used(), spill.spill_bytes()),
+            (0, 0, 0)
+        );
     }
 }

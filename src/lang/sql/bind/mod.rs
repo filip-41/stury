@@ -1052,39 +1052,15 @@ impl<'a> Binder<'a> {
         let expanded_all = expand_order_by_all(order_by_all, visible_count);
         let eff_order_by = expanded_all.as_deref().unwrap_or(order_by);
         let mut work = scope.clone();
-        let mut need_limit = limit.is_some() || offset > 0;
-        if !eff_order_by.is_empty() {
+        let keys = if !eff_order_by.is_empty() {
             let (keys, extra_exprs, extra_cols) =
                 self.resolve_order_keys(scope, eff_order_by, hidden_order_cols, visible_count)?;
             (cur, work) = self.append_extra_proj(cur, scope, extra_exprs, extra_cols);
-            let op = match limit {
-                Some(lim) if offset == 0 || lim == 0 => {
-                    need_limit = false;
-                    PlanOp::TopK {
-                        input: cur,
-                        keys,
-                        limit: lim,
-                    }
-                }
-                Some(lim) if lim.checked_add(offset).is_some_and(|t| t <= 65_536) => PlanOp::TopK {
-                    input: cur,
-                    keys,
-                    limit: lim + offset,
-                },
-                _ => PlanOp::Sort { input: cur, keys },
-            };
-            cur = self.add(op, &work);
-        }
-        if need_limit {
-            cur = self.add(
-                PlanOp::Limit {
-                    input: cur,
-                    limit,
-                    offset,
-                },
-                &work,
-            );
-        }
+            keys
+        } else {
+            Vec::new()
+        };
+        cur = crate::lang::emit_order_limit(cur, keys, limit, offset, |op| self.add(op, &work));
         if work.cols.len() > scope.cols.len() {
             cur = self.add_col_project(cur, 0..scope.cols.len(), scope);
         }

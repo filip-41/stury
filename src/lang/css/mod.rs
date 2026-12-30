@@ -16,7 +16,7 @@ use crate::ir::nav::{
     NavPlan, NavPred, NodeTest,
 };
 use crate::lang::{
-    CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, hex_nib, looks_like_embed_start,
+    CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, looks_like_embed_start,
     scan_trailing_embeds,
 };
 
@@ -878,9 +878,14 @@ impl<'a> Parser<'a> {
             return Ok(self.next_char());
         }
         let (mut val, mut cnt) = (0u32, 0);
-        while cnt < 6
-            && let Some(d) = self.peek().and_then(hex_nib)
-        {
+        while cnt < 6 {
+            let Some(d) = self
+                .peek()
+                .map(crate::model::hex_nibble)
+                .filter(|&d| d < 16)
+            else {
+                break;
+            };
             self.pos += 1;
             val = (val << 4) | u32::from(d);
             cnt += 1;

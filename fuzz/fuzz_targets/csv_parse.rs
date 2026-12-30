@@ -1,85 +1,17 @@
 #![no_main]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::csv::{
     CsvOptions, CsvReadAtSource, CsvSource, read_csv_batches, read_csv_read_at_batches, sniff_csv,
     sniff_csv_read_at,
 };
-use stury::host::{InlineExecutor, IoError, NeverCancel, ReadAt, ThreadPoolExecutor};
+use stury::host::{InlineExecutor, NeverCancel, ReadAt};
 use stury::model::columnar::{
     BudgetAccount, CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
 };
-
-fn shared_pool() -> &'static ThreadPoolExecutor {
-    static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
-    POOL.get_or_init(|| ThreadPoolExecutor::new(2))
-}
-
-struct NonSliceReadAt(Vec<u8>);
-
-impl ReadAt for NonSliceReadAt {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
-        Ok(())
-    }
-}
-
-struct TrackingBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl TrackingBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-
-    fn net_reserved(&self) -> usize {
-        self.used.load(Ordering::SeqCst)
-    }
-}
-
-impl BudgetAccount for TrackingBudget {
-    fn try_reserve(&self, bytes: usize) -> bool {
-        let mut cur = self.used.load(Ordering::SeqCst);
-        loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.limit {
-                return false;
-            }
-            match self
-                .used
-                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    fn release(&self, bytes: usize) {
-        let prev = self.used.fetch_sub(bytes, Ordering::SeqCst);
-        assert!(
-            prev >= bytes,
-            "BudgetAccount::release underflow: prev={prev}, bytes={bytes}"
-        );
-    }
-}
+use stury_fuzz::{NonSliceReadAt, TrackingBudget, shared_pool};
 
 fn scalar_bits_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
     match (a, b) {

@@ -12,6 +12,7 @@ on:
       - "crates/**"
       - "playground/**"
       - "!playground/README.md"
+      - "tools/ci/opt_wasi.sh"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -45,22 +46,7 @@ jobs:
       - name: Install Binaryen (wasm-opt)
         run: bash tools/install_binaryen.sh
       - name: Build and optimize stury.wasm (wasm32-wasip1 + SIMD128)
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
-        run: |
-          set -euo pipefail
-          cargo build --locked --target wasm32-wasip1 --bin stury --profile release-wasm
-          mkdir -p build/wasm
-          wasm-opt -Oz \
-            --skip-pass=memory-packing \
-            --enable-simd \
-            --enable-bulk-memory \
-            --enable-nontrapping-float-to-int \
-            --enable-sign-ext \
-            --enable-mutable-globals \
-            target/wasm32-wasip1/release-wasm/stury.wasm \
-            -o build/wasm/stury.wasm
-          ls -lh target/wasm32-wasip1/release-wasm/stury.wasm build/wasm/stury.wasm
+        run: bash tools/ci/opt_wasi.sh build/wasm/stury.wasm
       - name: Assemble versioned playground bundle
         run: |
           set -euo pipefail

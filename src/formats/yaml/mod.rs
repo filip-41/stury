@@ -50,9 +50,8 @@ impl YamlSchema {
 }
 
 pub use cst::{
-    YamlReadOptions, parse_yaml_to_tape, parse_yaml_to_tape_with_limits,
-    parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_opts,
-    parse_yaml_to_tape_with_schema, validate_yaml_with_limits, validate_yaml_with_opts,
+    YamlReadOptions, parse_yaml_to_tape, parse_yaml_to_tape_with_opts,
+    parse_yaml_to_tape_with_schema, validate_yaml_with_opts,
 };
 #[cfg(feature = "cst")]
 pub use cst::{parse_yaml_cst, project_yaml_tape};

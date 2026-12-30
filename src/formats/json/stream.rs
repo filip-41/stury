@@ -177,11 +177,10 @@ const fn is_num_byte(b: u8) -> bool {
 enum PullExpect {
     ValueOrEndArr,
     Value,
-    CommaOrEndArr,
+    CommaOrEnd,
     KeyOrEndObj,
     Key,
     Colon,
-    CommaOrEndObj,
 }
 
 struct PullFrame {
@@ -400,11 +399,38 @@ impl<R: ByteRead> JsonStreamPull<R> {
         }
     }
 
-    fn fmt_parse_err(&self, base: u64, off: usize, kind: ParseErrorKind) -> String {
+    fn fmt_parse_err(base: u64, off: usize, kind: ParseErrorKind) -> String {
         alloc::format!(
             "parse error at byte {}: {kind:?}",
             base.saturating_add(off as u64)
         )
+    }
+
+    fn fail_here(&mut self, kind: ParseErrorKind) -> Result<Option<StreamEvent>, String> {
+        let off = self.abs_offset();
+        self.err_event_or_fail(Self::fmt_parse_err(off, 0, kind))
+    }
+
+    fn close_top_frame(&mut self) -> Result<Option<StreamEvent>, String> {
+        self.pos += 1;
+        let frame = self.stack.pop().unwrap();
+        self.emit_close(frame)
+    }
+
+    fn decode_scanned_string(
+        unesc_buf: &mut Vec<u8>,
+        raw: &[u8],
+        end_pos: usize,
+        unescaped: Option<&str>,
+        start: u64,
+    ) -> Result<String, String> {
+        match unescaped {
+            Some(s) => Ok(String::from(s)),
+            None => match unescape_json_string(&raw[1..end_pos], unesc_buf) {
+                Ok(()) => Ok(String::from(core::str::from_utf8(unesc_buf).unwrap_or(""))),
+                Err(k) => Err(Self::fmt_parse_err(start, 1, k)),
+            },
+        }
     }
 
     fn read_string_spilled(&mut self, start: u64) -> Result<Result<String, String>, String> {
@@ -413,7 +439,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
         // Allow opening quote + MAX_SCALAR_LEN bytes + closing quote.
         let max_tok = MAX_SCALAR_LEN.saturating_add(2);
         if slice.len() > max_tok {
-            return Ok(Err(self.fmt_parse_err(
+            return Ok(Err(Self::fmt_parse_err(
                 start,
                 0,
                 ParseErrorKind::NodeLimitExceeded,
@@ -421,63 +447,44 @@ impl<R: ByteRead> JsonStreamPull<R> {
         }
         self.tok_buf.extend_from_slice(slice);
         self.pos = self.filled;
-        let mut scan_from = 1usize;
         let mut esc = false;
-        'fill: loop {
-            while scan_from < self.tok_buf.len() {
-                let b = self.tok_buf[scan_from];
-                scan_from += 1;
+        let mut scan_end = |bytes: &[u8]| -> Option<usize> {
+            for (i, &b) in bytes.iter().enumerate() {
                 if esc {
                     esc = false;
                 } else if b == b'\\' {
                     esc = true;
                 } else if b == b'"' || b < 0x20 {
-                    break 'fill;
+                    return Some(i + 1);
                 }
             }
-            if !self.refill()? {
-                break;
-            }
-            let avail = &self.buf[self.pos..self.filled];
-            let mut take = avail.len();
-            let mut found = false;
-            for (i, &b) in avail.iter().enumerate() {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' || b < 0x20 {
-                    take = i + 1;
-                    found = true;
+            None
+        };
+        if scan_end(&self.tok_buf[1..]).is_none() {
+            while self.refill()? {
+                let avail = &self.buf[self.pos..self.filled];
+                let hit = scan_end(avail);
+                let take = hit.unwrap_or(avail.len());
+                if self.tok_buf.len().saturating_add(take) > max_tok {
+                    self.shrink_scratch();
+                    return Ok(Err(Self::fmt_parse_err(
+                        start,
+                        0,
+                        ParseErrorKind::NodeLimitExceeded,
+                    )));
+                }
+                self.tok_buf.extend_from_slice(&avail[..take]);
+                self.pos += take;
+                if hit.is_some() {
                     break;
                 }
             }
-            if self.tok_buf.len().saturating_add(take) > max_tok {
-                self.shrink_scratch();
-                return Ok(Err(self.fmt_parse_err(
-                    start,
-                    0,
-                    ParseErrorKind::NodeLimitExceeded,
-                )));
-            }
-            self.tok_buf.extend_from_slice(&avail[..take]);
-            self.pos += take;
-            scan_from = self.tok_buf.len();
-            if found {
-                break;
-            }
         }
         let res = match cursor_scan_string(&self.tok_buf, 1, self.tier) {
-            Ok((_, Some(s))) => Ok(String::from(s)),
-            Ok((end_pos, None)) => {
-                match unescape_json_string(&self.tok_buf[1..end_pos], &mut self.unesc_buf) {
-                    Ok(()) => Ok(String::from(
-                        core::str::from_utf8(&self.unesc_buf).unwrap_or(""),
-                    )),
-                    Err(k) => Err(self.fmt_parse_err(start, 1, k)),
-                }
+            Ok((end_pos, s)) => {
+                Self::decode_scanned_string(&mut self.unesc_buf, &self.tok_buf, end_pos, s, start)
             }
-            Err(e) => Err(self.fmt_parse_err(start, e.offset as usize, e.kind)),
+            Err(e) => Err(Self::fmt_parse_err(start, e.offset as usize, e.kind)),
         };
         self.shrink_scratch();
         Ok(res)
@@ -491,21 +498,14 @@ impl<R: ByteRead> JsonStreamPull<R> {
         let slice = &self.buf[self.pos..self.filled];
         if slice.len() >= 2 {
             match cursor_scan_string(slice, 1, self.tier) {
-                Ok((end_pos, Some(s))) => {
-                    let out = String::from(s);
+                Ok((end_pos, s)) => {
+                    let needs_shrink = s.is_none();
+                    let res =
+                        Self::decode_scanned_string(&mut self.unesc_buf, slice, end_pos, s, start);
                     self.pos += end_pos + 1;
-                    return Ok(Ok(out));
-                }
-                Ok((end_pos, None)) => {
-                    let raw = &slice[1..end_pos];
-                    let res = match unescape_json_string(raw, &mut self.unesc_buf) {
-                        Ok(()) => Ok(String::from(
-                            core::str::from_utf8(&self.unesc_buf).unwrap_or(""),
-                        )),
-                        Err(k) => Err(self.fmt_parse_err(start, 1, k)),
-                    };
-                    self.pos += end_pos + 1;
-                    self.shrink_scratch();
+                    if needs_shrink {
+                        self.shrink_scratch();
+                    }
                     return Ok(res);
                 }
                 Err(e) => {
@@ -519,7 +519,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
                                     | ParseErrorKind::InvalidUnicodeEscape
                             ) && off.saturating_add(6) >= slice.len()));
                     if !maybe_split {
-                        return Ok(Err(self.fmt_parse_err(start, off, e.kind)));
+                        return Ok(Err(Self::fmt_parse_err(start, off, e.kind)));
                     }
                 }
             }
@@ -531,7 +531,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
         self.tok_buf.clear();
         let slice = &self.buf[self.pos..self.filled];
         if slice.len() > MAX_SCALAR_LEN {
-            return Ok(Err(self.fmt_parse_err(
+            return Ok(Err(Self::fmt_parse_err(
                 start,
                 0,
                 ParseErrorKind::NodeLimitExceeded,
@@ -547,7 +547,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
                 .unwrap_or(avail.len());
             if self.tok_buf.len().saturating_add(take) > MAX_SCALAR_LEN {
                 self.shrink_scratch();
-                return Ok(Err(self.fmt_parse_err(
+                return Ok(Err(Self::fmt_parse_err(
                     start,
                     0,
                     ParseErrorKind::NodeLimitExceeded,
@@ -563,10 +563,12 @@ impl<R: ByteRead> JsonStreamPull<R> {
             Ok((end_pos, num_str, flags)) if end_pos == self.tok_buf.len() => {
                 Ok(decode_scalar_number(num_str.as_bytes(), flags))
             }
-            Ok((end_pos, _, _)) => {
-                Err(self.fmt_parse_err(start, end_pos, ParseErrorKind::InvalidNumber))
-            }
-            Err(e) => Err(self.fmt_parse_err(start, e.offset as usize, e.kind)),
+            Ok((end_pos, _, _)) => Err(Self::fmt_parse_err(
+                start,
+                end_pos,
+                ParseErrorKind::InvalidNumber,
+            )),
+            Err(e) => Err(Self::fmt_parse_err(start, e.offset as usize, e.kind)),
         };
         self.shrink_scratch();
         Ok(res)
@@ -594,7 +596,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
                 if maybe_split {
                     return self.read_number_spilled(start);
                 }
-                Ok(Err(self.fmt_parse_err(start, e.offset as usize, e.kind)))
+                Ok(Err(Self::fmt_parse_err(start, e.offset as usize, e.kind)))
             }
         }
     }
@@ -616,7 +618,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
                     _ => ScalarValue::Null,
                 }))
             }
-            Err(e) => Ok(Err(self.fmt_parse_err(start, e.offset as usize, e.kind))),
+            Err(e) => Ok(Err(Self::fmt_parse_err(start, e.offset as usize, e.kind))),
         }
     }
 
@@ -627,7 +629,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
         if let Some(nb) = self.peek_byte()?
             && !common::is_valid_value_follow(nb, 0, true, false)
         {
-            return Ok(Some(self.fmt_parse_err(
+            return Ok(Some(Self::fmt_parse_err(
                 self.abs_offset(),
                 0,
                 ParseErrorKind::TrailingBytes,
@@ -643,10 +645,8 @@ impl<R: ByteRead> JsonStreamPull<R> {
                 let step = StreamPathStep::Index(parent.next_idx);
                 parent.next_idx += 1;
                 self.path.push(step);
-                parent.expect = PullExpect::CommaOrEndArr;
-            } else {
-                parent.expect = PullExpect::CommaOrEndObj;
             }
+            parent.expect = PullExpect::CommaOrEnd;
         }
     }
 
@@ -661,74 +661,39 @@ impl<R: ByteRead> JsonStreamPull<R> {
                 return if self.stack.is_empty() {
                     Ok(None)
                 } else {
-                    let off = self.abs_offset();
-                    self.err_event_or_fail(self.fmt_parse_err(
-                        off,
-                        0,
-                        ParseErrorKind::UnexpectedEof,
-                    ))
+                    self.fail_here(ParseErrorKind::UnexpectedEof)
                 };
             };
-            if let Some(expect) = self.stack.last().map(|f| f.expect) {
+            if let Some((is_array, expect)) = self.stack.last().map(|f| (f.is_array, f.expect)) {
                 match expect {
-                    PullExpect::CommaOrEndArr => {
+                    PullExpect::CommaOrEnd => {
+                        let close = if is_array { b']' } else { b'}' };
                         if b == b',' {
                             self.pos += 1;
-                            self.stack.last_mut().unwrap().expect = PullExpect::Value;
+                            self.stack.last_mut().unwrap().expect = if is_array {
+                                PullExpect::Value
+                            } else {
+                                PullExpect::Key
+                            };
                             continue;
                         }
-                        if b == b']' {
-                            self.pos += 1;
-                            let frame = self.stack.pop().unwrap();
-                            if let Some(ev) = self.emit_close(frame)? {
+                        if b == close {
+                            if let Some(ev) = self.close_top_frame()? {
                                 return Ok(Some(ev));
                             }
                             continue;
                         }
-                        let off = self.abs_offset();
-                        return self.err_event_or_fail(self.fmt_parse_err(
-                            off,
-                            0,
-                            ParseErrorKind::UnexpectedByte,
-                        ));
-                    }
-                    PullExpect::CommaOrEndObj => {
-                        if b == b',' {
-                            self.pos += 1;
-                            self.stack.last_mut().unwrap().expect = PullExpect::Key;
-                            continue;
-                        }
-                        if b == b'}' {
-                            self.pos += 1;
-                            let frame = self.stack.pop().unwrap();
-                            if let Some(ev) = self.emit_close(frame)? {
-                                return Ok(Some(ev));
-                            }
-                            continue;
-                        }
-                        let off = self.abs_offset();
-                        return self.err_event_or_fail(self.fmt_parse_err(
-                            off,
-                            0,
-                            ParseErrorKind::UnexpectedByte,
-                        ));
+                        return self.fail_here(ParseErrorKind::UnexpectedByte);
                     }
                     PullExpect::KeyOrEndObj if b == b'}' => {
-                        self.pos += 1;
-                        let frame = self.stack.pop().unwrap();
-                        if let Some(ev) = self.emit_close(frame)? {
+                        if let Some(ev) = self.close_top_frame()? {
                             return Ok(Some(ev));
                         }
                         continue;
                     }
                     PullExpect::KeyOrEndObj | PullExpect::Key => {
                         if b != b'"' {
-                            let off = self.abs_offset();
-                            return self.err_event_or_fail(self.fmt_parse_err(
-                                off,
-                                0,
-                                ParseErrorKind::UnexpectedByte,
-                            ));
+                            return self.fail_here(ParseErrorKind::UnexpectedByte);
                         }
                         match self.read_json_string()? {
                             Ok(key) => {
@@ -741,21 +706,14 @@ impl<R: ByteRead> JsonStreamPull<R> {
                     }
                     PullExpect::Colon => {
                         if b != b':' {
-                            let off = self.abs_offset();
-                            return self.err_event_or_fail(self.fmt_parse_err(
-                                off,
-                                0,
-                                ParseErrorKind::UnexpectedByte,
-                            ));
+                            return self.fail_here(ParseErrorKind::UnexpectedByte);
                         }
                         self.pos += 1;
                         self.stack.last_mut().unwrap().expect = PullExpect::Value;
                         continue;
                     }
                     PullExpect::ValueOrEndArr if b == b']' => {
-                        self.pos += 1;
-                        let frame = self.stack.pop().unwrap();
-                        if let Some(ev) = self.emit_close(frame)? {
+                        if let Some(ev) = self.close_top_frame()? {
                             return Ok(Some(ev));
                         }
                         continue;
@@ -768,12 +726,7 @@ impl<R: ByteRead> JsonStreamPull<R> {
             match b {
                 b'{' | b'[' => {
                     if self.stack.len() >= self.cfg.max_depth {
-                        let off = self.abs_offset();
-                        return self.err_event_or_fail(self.fmt_parse_err(
-                            off,
-                            0,
-                            ParseErrorKind::DepthExceeded,
-                        ));
+                        return self.fail_here(ParseErrorKind::DepthExceeded);
                     }
                     self.pos += 1;
                     self.begin_child();
@@ -799,8 +752,14 @@ impl<R: ByteRead> JsonStreamPull<R> {
                     self.maybe_compact();
                     return self.emit_leaf(ScalarValue::Utf8(s));
                 }
-                b't' | b'f' | b'n' => {
-                    let val = match self.read_json_literal()? {
+                b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
+                    let is_num = matches!(b, b'-' | b'0'..=b'9');
+                    let parsed = if is_num {
+                        self.read_json_number()?
+                    } else {
+                        self.read_json_literal()?
+                    };
+                    let val = match parsed {
                         Ok(v) => v,
                         Err(msg) => return self.err_event_or_fail(msg),
                     };
@@ -808,28 +767,12 @@ impl<R: ByteRead> JsonStreamPull<R> {
                         return self.err_event_or_fail(err);
                     }
                     self.begin_child();
-                    return self.emit_leaf(val);
-                }
-                b'-' | b'0'..=b'9' => {
-                    let val = match self.read_json_number()? {
-                        Ok(v) => v,
-                        Err(msg) => return self.err_event_or_fail(msg),
-                    };
-                    if let Some(err) = self.check_root_follow()? {
-                        return self.err_event_or_fail(err);
+                    if is_num {
+                        self.maybe_compact();
                     }
-                    self.begin_child();
-                    self.maybe_compact();
                     return self.emit_leaf(val);
                 }
-                _ => {
-                    let off = self.abs_offset();
-                    return self.err_event_or_fail(self.fmt_parse_err(
-                        off,
-                        0,
-                        ParseErrorKind::UnexpectedByte,
-                    ));
-                }
+                _ => return self.fail_here(ParseErrorKind::UnexpectedByte),
             }
         }
     }

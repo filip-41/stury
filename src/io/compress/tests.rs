@@ -503,226 +503,211 @@ fn zstd_single_segment_window_exceeding_32_mib_is_rejected() {
 }
 
 #[cfg(feature = "io-zstd")]
-#[test]
-fn zstd_per_frame_fcs_mismatch_returns_corrupt_before_max_bytes() {
-    // FCS = 5 while a single last RLE block emits 100 bytes;
-    // with max_bytes = 50 this must report Corrupt (length mismatch), not OutOfMemory.
+fn make_zstd_frame(
+    fhd: u8,
+    wd: Option<u8>,
+    fcs: &[u8],
+    blocks: &[(u8, u32, bool, &[u8])],
+    trailer: &[u8],
+) -> Vec<u8> {
     let mut frame = Vec::new();
-    frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes()); // Zstd magic
-    frame.push(0x80); // FHD: fcs_flag = 2 (4-byte FCS), single_segment = 0
-    frame.push(0x00); // WD: 1 KiB window
-    frame.extend_from_slice(&5u32.to_le_bytes()); // FCS = 5
-    let rle_hdr: u32 = (100u32 << 3) | (1u32 << 1) | 1; // bt = 1 (RLE), bsz = 100, last = 1
-    frame.extend_from_slice(&rle_hdr.to_le_bytes()[..3]);
-    frame.push(b'A');
+    frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    frame.push(fhd);
+    if let Some(w) = wd {
+        frame.push(w);
+    }
+    frame.extend_from_slice(fcs);
+    for &(bt, bsz, last, data) in blocks {
+        let hdr: u32 = (bsz << 3) | (u32::from(bt) << 1) | u32::from(last);
+        frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(data);
+    }
+    frame.extend_from_slice(trailer);
+    frame
+}
 
+#[cfg(feature = "io-zstd")]
+fn make_skippable_frame(magic: u32, claimed_len: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(8 + payload.len());
+    f.extend_from_slice(&magic.to_le_bytes());
+    f.extend_from_slice(&claimed_len.to_le_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+#[cfg(feature = "io-zstd")]
+fn assert_all_zstd_backends_err(
+    stream: &[u8],
+    validate_err: CompressError,
+    ruzstd_err: CompressError,
+    exact_modes: &[bool],
+) {
     assert_eq!(
-        validate_zstd_frames_inner(&frame, DEFAULT_ZSTD_WINDOW_LOG_MAX, ZstdOutBound::Max(50)),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
+        validate_zstd_frames(stream, DEFAULT_ZSTD_WINDOW_LOG_MAX, 0),
+        Err(validate_err)
     );
     let mut out = Vec::new();
-    assert!(matches!(
-        decompress_with(Compression::Zstd, &frame, &mut out, 50),
-        Err(CompressError::Corrupt(_))
-    ));
-
-    // Complementary mismatch: FCS = 100 (> max_bytes = 50) but non-compressed RLE block
-    // produces only 5 bytes -> still Corrupt, not OutOfMemory.
-    let mut under_frame = Vec::new();
-    under_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    under_frame.push(0x80);
-    under_frame.push(0x00);
-    under_frame.extend_from_slice(&100u32.to_le_bytes());
-    let short_rle: u32 = (5u32 << 3) | (1u32 << 1) | 1;
-    under_frame.extend_from_slice(&short_rle.to_le_bytes()[..3]);
-    under_frame.push(b'A');
     assert_eq!(
-        validate_zstd_frames_inner(
-            &under_frame,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(50)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
-
-    // Mixed compressed + RLE frame whose raw/RLE bytes alone already exceed FCS -> Corrupt.
-    let mut mixed_frame = Vec::new();
-    mixed_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    mixed_frame.push(0x80);
-    mixed_frame.push(0x00);
-    mixed_frame.extend_from_slice(&5u32.to_le_bytes());
-    let comp_hdr: u32 = (1u32 << 3) | (2u32 << 1); // bt = 2 (compressed), bsz = 1, last = 0
-    mixed_frame.extend_from_slice(&comp_hdr.to_le_bytes()[..3]);
-    mixed_frame.push(0x00);
-    mixed_frame.extend_from_slice(&rle_hdr.to_le_bytes()[..3]);
-    mixed_frame.push(b'A');
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &mixed_frame,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(50)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
-
-    // FCS = 2000 exceeds single compressed block upper bound (wd = 0x00 => blk_max = 1024);
-    // with max_bytes = 1500 this must return Corrupt (not OutOfMemory).
-    let comp_last: u32 = (1u32 << 3) | (2u32 << 1) | 1; // bt = 2 (compressed), bsz = 1, last = 1
-    let mut over_blk_max = Vec::new();
-    over_blk_max.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    over_blk_max.push(0x80); // 4-byte FCS, single_segment = 0
-    over_blk_max.push(0x00); // 1 KiB window => blk_max = 1024
-    over_blk_max.extend_from_slice(&2000u32.to_le_bytes());
-    over_blk_max.extend_from_slice(&comp_last.to_le_bytes()[..3]);
-    over_blk_max.push(0x00);
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &over_blk_max,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(1500)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
-    assert!(matches!(
-        decompress_with(Compression::Zstd, &over_blk_max, &mut out, 1500),
-        Err(CompressError::Corrupt(_))
-    ));
-
-    // FCS = u64::MAX with a single compressed block exceeds frame_max -> Corrupt (never OOM).
-    let mut max_fcs = Vec::new();
-    max_fcs.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    max_fcs.push(0xC0); // 8-byte FCS, single_segment = 0
-    max_fcs.push(0x00); // 1 KiB window => blk_max = 1024
-    max_fcs.extend_from_slice(&u64::MAX.to_le_bytes());
-    max_fcs.extend_from_slice(&comp_last.to_le_bytes()[..3]);
-    max_fcs.push(0x00);
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &max_fcs,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(1500)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
+        decompress_with(Compression::Zstd, stream, &mut out, 1024),
+        Err(validate_err)
     );
     assert_eq!(
-        validate_zstd_frames_inner(
-            &max_fcs,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(usize::MAX)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
+        decompress_zstd(stream, 0, &mut out, 1024),
+        Err(validate_err)
+    );
+    for &exact_len in exact_modes {
+        let limit = if exact_len { 0 } else { 1024 };
+        out = alloc::vec![0xAA; 8];
+        assert_eq!(
+            decompress_zstd_ruzstd_incremental(stream, &mut out, limit, exact_len),
+            Err(ruzstd_err)
+        );
+        if stream.is_empty() {
+            assert!(out.is_empty());
+        }
+        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
+        {
+            out = alloc::vec![0xAA; 8];
+            let res = decompress_zstd_c_incremental(
+                stream,
+                &mut out,
+                limit,
+                exact_len,
+                DEFAULT_ZSTD_WINDOW_LOG_MAX,
+            );
+            if stream.is_empty() {
+                assert_eq!(res, Err(validate_err));
+                assert!(out.is_empty());
+            } else {
+                assert!(matches!(res, Err(CompressError::Corrupt(_))));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "io-zstd")]
+#[test]
+fn zstd_per_frame_fcs_mismatch_returns_corrupt_before_max_bytes() {
+    const MISMATCH: CompressError = CompressError::Corrupt("Zstd decompressed length mismatch");
+    let mut out = Vec::new();
+
+    // Over/under/mixed/over-blk-max/u64::MAX/ss>128k FCS mismatches must all report Corrupt.
+    let fcs5_rle100 = make_zstd_frame(
+        0x80,
+        Some(0),
+        &5u32.to_le_bytes(),
+        &[(1, 100, true, b"A")],
+        &[],
+    );
+    let fcs100_rle5 = make_zstd_frame(
+        0x80,
+        Some(0),
+        &100u32.to_le_bytes(),
+        &[(1, 5, true, b"A")],
+        &[],
+    );
+    let mixed = make_zstd_frame(
+        0x80,
+        Some(0),
+        &5u32.to_le_bytes(),
+        &[(2, 1, false, &[0]), (1, 100, true, b"A")],
+        &[],
+    );
+    let over_blk_max = make_zstd_frame(
+        0x80,
+        Some(0),
+        &2000u32.to_le_bytes(),
+        &[(2, 1, true, &[0])],
+        &[],
+    );
+    let max_fcs = make_zstd_frame(
+        0xC0,
+        Some(0),
+        &u64::MAX.to_le_bytes(),
+        &[(2, 1, true, &[0])],
+        &[],
+    );
+    let ss_over_128k = make_zstd_frame(
+        0xA0,
+        None,
+        &200_000u32.to_le_bytes(),
+        &[(2, 1, true, &[0])],
+        &[],
     );
 
-    // Single-segment frame with FCS > 128 KiB and only 1 compressed block -> Corrupt.
-    let mut ss_over_128k = Vec::new();
-    ss_over_128k.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    ss_over_128k.push(0xA0); // 4-byte FCS, single_segment = 1
-    ss_over_128k.extend_from_slice(&200_000u32.to_le_bytes());
-    ss_over_128k.extend_from_slice(&comp_last.to_le_bytes()[..3]);
-    ss_over_128k.push(0x00);
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &ss_over_128k,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(150_000)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
+    for (frame, cap, check_decomp) in [
+        (&fcs5_rle100, 50, true),
+        (&fcs100_rle5, 50, false),
+        (&mixed, 50, false),
+        (&over_blk_max, 1500, true),
+        (&max_fcs, 1500, false),
+        (&max_fcs, usize::MAX, false),
+        (&ss_over_128k, 150_000, false),
+    ] {
+        assert_eq!(
+            validate_zstd_frames_inner(frame, DEFAULT_ZSTD_WINDOW_LOG_MAX, ZstdOutBound::Max(cap)),
+            Err(MISMATCH)
+        );
+        if check_decomp {
+            assert!(matches!(
+                decompress_with(Compression::Zstd, frame, &mut out, cap),
+                Err(CompressError::Corrupt(_))
+            ));
+        }
+    }
 
     // Empty single-segment frame (fcs = 0, single 0-byte raw last block) validates with exact 0 bounds.
-    let mut empty_frame = Vec::new();
-    empty_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    empty_frame.push(0x20); // 1-byte FCS, single_segment = 1
-    empty_frame.push(0); // FCS = 0
-    empty_frame.extend_from_slice(&1u32.to_le_bytes()[..3]); // bt = 0 (raw), bsz = 0, last = 1
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &empty_frame,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Exact(0)
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &empty_frame,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Max(0)
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &empty_frame,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Exact(1)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
+    let empty_frame = make_zstd_frame(0x20, None, &[0], &[(0, 0, true, &[])], &[]);
+    for (bound, expected) in [
+        (ZstdOutBound::Exact(0), Ok(())),
+        (ZstdOutBound::Max(0), Ok(())),
+        (ZstdOutBound::Exact(1), Err(MISMATCH)),
+    ] {
+        assert_eq!(
+            validate_zstd_frames_inner(&empty_frame, DEFAULT_ZSTD_WINDOW_LOG_MAX, bound),
+            expected
+        );
+    }
 
     // Mixed multi-frame: Frame 1 (FCS = 100 + compressed block) + Frame 2 (no FCS + 100-byte RLE).
     // Exact interval is [200, 200], so max_bytes = 150 -> OutOfMemory and expected_len = 150 -> Corrupt.
-    let mut multi = Vec::new();
-    // Frame 1: FCS = 100, 1 compressed block
-    multi.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    multi.push(0x80); // 4-byte FCS, single_segment = 0
-    multi.push(0x00); // 1 KiB window
-    multi.extend_from_slice(&100u32.to_le_bytes());
-    multi.extend_from_slice(&comp_last.to_le_bytes()[..3]);
-    multi.push(0x00);
-    // Frame 2: no FCS, 100-byte RLE last block
-    multi.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    multi.push(0x00); // no FCS, single_segment = 0
-    multi.push(0x00); // 1 KiB window
-    multi.extend_from_slice(&rle_hdr.to_le_bytes()[..3]);
-    multi.push(b'A');
-
-    assert_eq!(
-        validate_zstd_frames_inner(&multi, DEFAULT_ZSTD_WINDOW_LOG_MAX, ZstdOutBound::Max(150)),
-        Err(CompressError::OutOfMemory)
+    let mut multi = make_zstd_frame(
+        0x80,
+        Some(0),
+        &100u32.to_le_bytes(),
+        &[(2, 1, true, &[0])],
+        &[],
     );
+    multi.extend_from_slice(&make_zstd_frame(
+        0x00,
+        Some(0),
+        &[],
+        &[(1, 100, true, b"A")],
+        &[],
+    ));
+
     assert_eq!(
         decompress_with(Compression::Zstd, &multi, &mut out, 150),
         Err(CompressError::OutOfMemory)
     );
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &multi,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Exact(150)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &multi,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Exact(250)
-        ),
-        Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
-    );
-    assert_eq!(
-        validate_zstd_frames_inner(
-            &multi,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            ZstdOutBound::Exact(200)
-        ),
-        Ok(())
-    );
+    for (bound, expected) in [
+        (ZstdOutBound::Max(150), Err(CompressError::OutOfMemory)),
+        (ZstdOutBound::Exact(150), Err(MISMATCH)),
+        (ZstdOutBound::Exact(250), Err(MISMATCH)),
+        (ZstdOutBound::Exact(200), Ok(())),
+    ] {
+        assert_eq!(
+            validate_zstd_frames_inner(&multi, DEFAULT_ZSTD_WINDOW_LOG_MAX, bound),
+            expected
+        );
+    }
 }
 
 #[cfg(feature = "io-zstd")]
 #[test]
 fn zstd_skippable_only_and_empty_streams() {
-    let mut skippable = Vec::new();
-    skippable.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
-    skippable.extend_from_slice(&4u32.to_le_bytes());
-    skippable.extend_from_slice(b"SKIP");
-
-    let mut skippable_empty = Vec::new();
-    skippable_empty.extend_from_slice(&0x184D_2A5Fu32.to_le_bytes());
-    skippable_empty.extend_from_slice(&0u32.to_le_bytes());
-
+    let skippable = make_skippable_frame(0x184D_2A50, 4, b"SKIP");
+    let skippable_empty = make_skippable_frame(0x184D_2A5F, 0, b"");
     let mut skippable_multi = skippable.clone();
     skippable_multi.extend_from_slice(&skippable_empty);
     skippable_multi.extend_from_slice(&skippable);
@@ -736,165 +721,63 @@ fn zstd_skippable_only_and_empty_streams() {
             validate_zstd_frames(stream, DEFAULT_ZSTD_WINDOW_LOG_MAX, 1),
             Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
         );
-
-        let mut out = alloc::vec![0xAA; 8];
-        decompress_with(Compression::Zstd, stream, &mut out, 1024).unwrap();
-        assert!(out.is_empty());
-
-        out = alloc::vec![0xAA; 8];
-        decompress_with(Compression::Zstd, stream, &mut out, 0).unwrap();
-        assert!(out.is_empty());
-
-        out = alloc::vec![0xAA; 8];
-        decompress_zstd(stream, 0, &mut out, 1024).unwrap();
-        assert!(out.is_empty());
+        let check_empty = |f: fn(&[u8], &mut Vec<u8>) -> Result<(), CompressError>| {
+            let mut out = alloc::vec![0xAA; 8];
+            f(stream, &mut out).unwrap();
+            assert!(out.is_empty());
+        };
+        check_empty(|s, o| decompress_with(Compression::Zstd, s, o, 1024));
+        check_empty(|s, o| decompress_with(Compression::Zstd, s, o, 0));
+        check_empty(|s, o| decompress_zstd(s, 0, o, 1024));
+        check_empty(|s, o| decompress_zstd_ruzstd_incremental(s, o, 1024, false));
+        check_empty(|s, o| decompress_zstd_ruzstd_incremental(s, o, 0, true));
+        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
+        {
+            check_empty(|s, o| {
+                decompress_zstd_c_incremental(s, o, 1024, false, DEFAULT_ZSTD_WINDOW_LOG_MAX)
+            });
+            check_empty(|s, o| {
+                decompress_zstd_c_incremental(s, o, 0, true, DEFAULT_ZSTD_WINDOW_LOG_MAX)
+            });
+        }
         assert_eq!(
-            decompress_zstd(stream, 1, &mut out, 1024),
+            decompress_zstd(stream, 1, &mut Vec::new(), 1024),
             Err(CompressError::Corrupt("Zstd decompressed length mismatch"))
         );
-
-        out = alloc::vec![0xAA; 8];
-        decompress_zstd_ruzstd_incremental(stream, &mut out, 1024, false).unwrap();
-        assert!(out.is_empty());
-
-        out = alloc::vec![0xAA; 8];
-        decompress_zstd_ruzstd_incremental(stream, &mut out, 0, true).unwrap();
-        assert!(out.is_empty());
-
-        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-        {
-            out = alloc::vec![0xAA; 8];
-            decompress_zstd_c_incremental(
-                stream,
-                &mut out,
-                1024,
-                false,
-                DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            )
-            .unwrap();
-            assert!(out.is_empty());
-
-            out = alloc::vec![0xAA; 8];
-            decompress_zstd_c_incremental(stream, &mut out, 0, true, DEFAULT_ZSTD_WINDOW_LOG_MAX)
-                .unwrap();
-            assert!(out.is_empty());
-        }
     }
 
-    // Empty input must still be rejected as truncated.
-    assert_eq!(
-        validate_zstd_frames(b"", DEFAULT_ZSTD_WINDOW_LOG_MAX, 0),
-        Err(CompressError::Corrupt("truncated Zstd frame"))
+    // Empty input, truncated skippable frame, and skippable + trailing garbage.
+    assert_all_zstd_backends_err(
+        b"",
+        CompressError::Corrupt("truncated Zstd frame"),
+        CompressError::Corrupt("truncated Zstd frame"),
+        &[false, true],
     );
-    let mut out = Vec::new();
-    assert_eq!(
-        decompress_with(Compression::Zstd, b"", &mut out, 1024),
-        Err(CompressError::Corrupt("truncated Zstd frame"))
+    let trunc_skip = make_skippable_frame(0x184D_2A50, 4, b"SK");
+    assert_all_zstd_backends_err(
+        &trunc_skip,
+        CompressError::Corrupt("truncated Zstd skippable frame"),
+        CompressError::Corrupt("ruzstd skip frame failed"),
+        &[false],
     );
-    assert_eq!(
-        decompress_zstd(b"", 0, &mut out, 1024),
-        Err(CompressError::Corrupt("truncated Zstd frame"))
-    );
-    for exact_len in [false, true] {
-        out = alloc::vec![0xAA; 8];
-        assert_eq!(
-            decompress_zstd_ruzstd_incremental(b"", &mut out, 0, exact_len),
-            Err(CompressError::Corrupt("truncated Zstd frame"))
-        );
-        assert!(out.is_empty());
-        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-        {
-            out = alloc::vec![0xAA; 8];
-            assert_eq!(
-                decompress_zstd_c_incremental(
-                    b"",
-                    &mut out,
-                    0,
-                    exact_len,
-                    DEFAULT_ZSTD_WINDOW_LOG_MAX,
-                ),
-                Err(CompressError::Corrupt("truncated Zstd frame"))
-            );
-            assert!(out.is_empty());
-        }
-    }
-
-    // Truncated skippable frame (header claims 4 bytes, only 2 present).
-    let mut trunc_skip = Vec::new();
-    trunc_skip.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
-    trunc_skip.extend_from_slice(&4u32.to_le_bytes());
-    trunc_skip.extend_from_slice(b"SK");
-    assert_eq!(
-        validate_zstd_frames(&trunc_skip, DEFAULT_ZSTD_WINDOW_LOG_MAX, 0),
-        Err(CompressError::Corrupt("truncated Zstd skippable frame"))
-    );
-    assert_eq!(
-        decompress_with(Compression::Zstd, &trunc_skip, &mut out, 1024),
-        Err(CompressError::Corrupt("truncated Zstd skippable frame"))
-    );
-    assert_eq!(
-        decompress_zstd(&trunc_skip, 0, &mut out, 1024),
-        Err(CompressError::Corrupt("truncated Zstd skippable frame"))
-    );
-    assert_eq!(
-        decompress_zstd_ruzstd_incremental(&trunc_skip, &mut out, 1024, false),
-        Err(CompressError::Corrupt("ruzstd skip frame failed"))
-    );
-    #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-    assert!(matches!(
-        decompress_zstd_c_incremental(
-            &trunc_skip,
-            &mut out,
-            1024,
-            false,
-            DEFAULT_ZSTD_WINDOW_LOG_MAX
-        ),
-        Err(CompressError::Corrupt(_))
-    ));
-
-    // Valid skippable frame followed by invalid trailing garbage bytes (4-byte bad magic and
-    // 2-byte truncated trailer).
-    let mut trailing_bad_magic = skippable.clone();
-    trailing_bad_magic.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-    let mut trailing_short = skippable.clone();
-    trailing_short.extend_from_slice(&[0xDE, 0xAD]);
-    for (bad_stream, expected_validate_err) in [
+    for (trailer, expected_validate_err) in [
         (
-            &trailing_bad_magic,
+            &[0xDE, 0xAD, 0xBE, 0xEF][..],
             CompressError::Corrupt("invalid Zstd frame magic"),
         ),
         (
-            &trailing_short,
+            &[0xDE, 0xAD][..],
             CompressError::Corrupt("truncated Zstd frame"),
         ),
     ] {
-        assert_eq!(
-            validate_zstd_frames(bad_stream, DEFAULT_ZSTD_WINDOW_LOG_MAX, 0),
-            Err(expected_validate_err)
+        let mut bad_stream = skippable.clone();
+        bad_stream.extend_from_slice(trailer);
+        assert_all_zstd_backends_err(
+            &bad_stream,
+            expected_validate_err,
+            CompressError::Corrupt("ruzstd decompression failed"),
+            &[false],
         );
-        assert_eq!(
-            decompress_with(Compression::Zstd, bad_stream, &mut out, 1024),
-            Err(expected_validate_err)
-        );
-        assert_eq!(
-            decompress_zstd(bad_stream, 0, &mut out, 1024),
-            Err(expected_validate_err)
-        );
-        assert_eq!(
-            decompress_zstd_ruzstd_incremental(bad_stream, &mut out, 1024, false),
-            Err(CompressError::Corrupt("ruzstd decompression failed"))
-        );
-        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
-        assert!(matches!(
-            decompress_zstd_c_incremental(
-                bad_stream,
-                &mut out,
-                1024,
-                false,
-                DEFAULT_ZSTD_WINDOW_LOG_MAX
-            ),
-            Err(CompressError::Corrupt(_))
-        ));
     }
 }
 
@@ -1891,6 +1774,47 @@ fn lz4_frame_streaming_block_max_and_content_size_boundaries() {
 }
 
 #[cfg(any(feature = "io-gzip", feature = "io-zstd"))]
+fn assert_no_realloc_ok(
+    out: &mut Vec<u8>,
+    ptr: *const u8,
+    cap: usize,
+    expected: &[u8],
+    f: impl FnOnce(&mut Vec<u8>) -> Result<(), CompressError>,
+) {
+    f(out).unwrap();
+    assert_eq!(out.as_slice(), expected);
+    assert_eq!((out.capacity(), out.as_ptr()), (cap, ptr));
+}
+
+#[cfg(any(feature = "io-gzip", feature = "io-zstd"))]
+fn assert_no_realloc_err(
+    out: &mut Vec<u8>,
+    ptr: *const u8,
+    cap: usize,
+    max_len: usize,
+    expected: CompressError,
+    f: impl FnOnce(&mut Vec<u8>) -> Result<(), CompressError>,
+) {
+    assert_eq!(f(out), Err(expected));
+    assert!(out.len() <= max_len);
+    assert_eq!((out.capacity(), out.as_ptr()), (cap, ptr));
+}
+
+#[cfg(any(feature = "io-gzip", feature = "io-zstd"))]
+fn assert_zero_cap_boundary(
+    out: &mut Vec<u8>,
+    empty: &[u8],
+    one: &[u8],
+    expected_err: CompressError,
+    mut run: impl FnMut(&[u8], &mut Vec<u8>) -> Result<(), CompressError>,
+) {
+    run(empty, out).unwrap();
+    assert!(out.is_empty());
+    assert_eq!(run(one, out), Err(expected_err));
+    assert!(out.is_empty());
+}
+
+#[cfg(any(feature = "io-gzip", feature = "io-zstd"))]
 #[test]
 fn grow_inc_out_reused_capacity_and_error_truncation() {
     // Fresh empty Vec grows incrementally (8 KiB), never eagerly to `limit`.
@@ -1899,26 +1823,24 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
     assert_eq!(fresh.len(), 8192);
 
     // Large pre-sized Vec reuses its existing allocation without reallocating AND only
-    // zeroes incrementally (8 KiB on the first step, never O(capacity)) while strictly
-    // clamping to `limit` when `limit < 8 KiB`.
+    // zeroes incrementally while strictly clamping to `limit` when `limit < 8 KiB`.
     let large_cap = if cfg!(miri) { 64 * 1024 } else { 1 << 20 };
     let mut reused = Vec::with_capacity(large_cap);
     let orig_ptr = reused.as_ptr();
-    grow_inc_out(&mut reused, 1, 4096, large_cap).unwrap();
-    assert_eq!(reused.len(), 8192);
-    assert_eq!(reused.capacity(), large_cap);
-    assert_eq!(reused.as_ptr(), orig_ptr);
-
-    grow_inc_out(&mut reused, 8193, 4096, large_cap).unwrap();
-    assert_eq!(reused.len(), 16_384);
-    assert_eq!(reused.capacity(), large_cap);
-    assert_eq!(reused.as_ptr(), orig_ptr);
-
-    reused.clear();
-    grow_inc_out(&mut reused, 1, 4096, 5000).unwrap();
-    assert_eq!(reused.len(), 5000);
-    assert_eq!(reused.capacity(), large_cap);
-    assert_eq!(reused.as_ptr(), orig_ptr);
+    for (clear, need, limit, exp_len) in [
+        (false, 1, large_cap, 8192),
+        (false, 8193, large_cap, 16_384),
+        (true, 1, 5000, 5000),
+    ] {
+        if clear {
+            reused.clear();
+        }
+        grow_inc_out(&mut reused, need, 4096, limit).unwrap();
+        assert_eq!(
+            (reused.len(), reused.capacity(), reused.as_ptr()),
+            (exp_len, large_cap, orig_ptr)
+        );
+    }
 
     #[cfg(feature = "io-gzip")]
     {
@@ -1928,163 +1850,115 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
             (48 * 1024, 64 * 1024, 24 * 1024, 6)
         };
         let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
-        let mut raw_comp = Vec::new();
+        let (mut raw_comp, mut gz_comp) = (Vec::new(), Vec::new());
         compress_deflate_raw(&payload, level, &mut raw_comp).unwrap();
-        let mut gz_comp = Vec::new();
         compress_bytes(OutputCodec::Gzip, Some(level), &payload, &mut gz_comp).unwrap();
 
         let mut out = Vec::with_capacity(cap);
         let out_ptr = out.as_ptr();
-        decompress_deflate_raw(&raw_comp, &mut out, 1 << 20).unwrap();
-        assert_eq!(out, payload);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        decompress_deflate_raw_portable(&raw_comp, &mut out, 1 << 20).unwrap();
-        assert_eq!(out, payload);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        decompress_with(Compression::Gzip, &gz_comp, &mut out, 1 << 20).unwrap();
-        assert_eq!(out, payload);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        decompress_gzip_portable(&gz_comp, &mut out, payload.len(), true).unwrap();
-        assert_eq!(out, payload);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
+        assert_no_realloc_ok(&mut out, out_ptr, cap, &payload, |o| {
+            decompress_deflate_raw(&raw_comp, o, 1 << 20)
+        });
+        assert_no_realloc_ok(&mut out, out_ptr, cap, &payload, |o| {
+            decompress_deflate_raw_portable(&raw_comp, o, 1 << 20)
+        });
+        assert_no_realloc_ok(&mut out, out_ptr, cap, &payload, |o| {
+            decompress_with(Compression::Gzip, &gz_comp, o, 1 << 20)
+        });
+        assert_no_realloc_ok(&mut out, out_ptr, cap, &payload, |o| {
+            decompress_gzip_portable(&gz_comp, o, payload.len(), true)
+        });
 
         // Enforce max_bytes < out.capacity() without exceeding max_bytes or reallocating.
-        assert_eq!(
-            decompress_deflate_raw(&raw_comp, &mut out, tight),
-            Err(OutOfMemory)
+        assert_no_realloc_err(&mut out, out_ptr, cap, tight, OutOfMemory, |o| {
+            decompress_deflate_raw(&raw_comp, o, tight)
+        });
+        assert_no_realloc_err(&mut out, out_ptr, cap, tight, OutOfMemory, |o| {
+            decompress_deflate_raw_portable(&raw_comp, o, tight)
+        });
+        assert_no_realloc_err(
+            &mut out,
+            out_ptr,
+            cap,
+            tight,
+            Corrupt("DEFLATE exceeded declared size"),
+            |o| decompress_deflate_raw_portable_exact(&raw_comp, o, tight),
         );
-        assert!(out.len() <= tight);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        assert_eq!(
-            decompress_deflate_raw_portable(&raw_comp, &mut out, tight),
-            Err(OutOfMemory)
+        assert_no_realloc_err(&mut out, out_ptr, cap, tight, OutOfMemory, |o| {
+            decompress_with(Compression::Gzip, &gz_comp, o, tight)
+        });
+        assert_no_realloc_err(&mut out, out_ptr, cap, tight, OutOfMemory, |o| {
+            decompress_gzip_portable(&gz_comp, o, tight, false)
+        });
+        assert_no_realloc_err(
+            &mut out,
+            out_ptr,
+            cap,
+            tight,
+            Corrupt("Gzip decompressed length mismatch"),
+            |o| decompress_gzip_portable(&gz_comp, o, tight, true),
         );
-        assert!(out.len() <= tight);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        assert_eq!(
-            decompress_deflate_raw_portable_exact(&raw_comp, &mut out, tight),
-            Err(Corrupt("DEFLATE exceeded declared size"))
-        );
-        assert!(out.len() <= tight);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        assert_eq!(
-            decompress_with(Compression::Gzip, &gz_comp, &mut out, tight),
-            Err(OutOfMemory)
-        );
-        assert!(out.len() <= tight);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        assert_eq!(
-            decompress_gzip_portable(&gz_comp, &mut out, tight, false),
-            Err(OutOfMemory)
-        );
-        assert!(out.len() <= tight);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
-
-        assert_eq!(
-            decompress_gzip_portable(&gz_comp, &mut out, tight, true),
-            Err(Corrupt("Gzip decompressed length mismatch"))
-        );
-        assert!(out.len() <= tight);
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
 
         // max_bytes == 0 boundary: valid empty streams succeed and 1-byte streams fail cleanly.
-        let mut empty_raw = Vec::new();
+        let (mut empty_raw, mut one_raw, mut empty_gz, mut one_gz) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         compress_deflate_raw(b"", level, &mut empty_raw).unwrap();
-        let mut one_raw = Vec::new();
         compress_deflate_raw(b"a", level, &mut one_raw).unwrap();
-        let mut empty_gz = Vec::new();
         compress_bytes(OutputCodec::Gzip, Some(level), b"", &mut empty_gz).unwrap();
-        let mut one_gz = Vec::new();
         compress_bytes(OutputCodec::Gzip, Some(level), b"a", &mut one_gz).unwrap();
 
-        decompress_deflate_raw(&empty_raw, &mut out, 0).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_deflate_raw(&one_raw, &mut out, 0),
-            Err(OutOfMemory)
+        assert_zero_cap_boundary(&mut out, &empty_raw, &one_raw, OutOfMemory, |s, o| {
+            decompress_deflate_raw(s, o, 0)
+        });
+        assert_zero_cap_boundary(&mut out, &empty_gz, &one_gz, OutOfMemory, |s, o| {
+            decompress_with(Compression::Gzip, s, o, 0)
+        });
+        assert_zero_cap_boundary(
+            &mut out,
+            &empty_gz,
+            &one_gz,
+            Corrupt("Gzip decompressed length mismatch"),
+            |s, o| decompress_gzip(s, 0, o, 0),
         );
-        assert!(out.is_empty());
-
-        decompress_with(Compression::Gzip, &empty_gz, &mut out, 0).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_with(Compression::Gzip, &one_gz, &mut out, 0),
-            Err(OutOfMemory)
+        assert_zero_cap_boundary(&mut out, &empty_raw, &one_raw, OutOfMemory, |s, o| {
+            decompress_deflate_raw_portable(s, o, 0)
+        });
+        assert_zero_cap_boundary(
+            &mut out,
+            &empty_raw,
+            &one_raw,
+            Corrupt("DEFLATE exceeded declared size"),
+            |s, o| decompress_deflate_raw_portable_exact(s, o, 0),
         );
-        assert!(out.is_empty());
-
-        decompress_gzip(&empty_gz, 0, &mut out, 0).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_gzip(&one_gz, 0, &mut out, 0),
-            Err(Corrupt("Gzip decompressed length mismatch"))
+        assert_zero_cap_boundary(&mut out, &empty_gz, &one_gz, OutOfMemory, |s, o| {
+            decompress_gzip_portable(s, o, 0, false)
+        });
+        assert_zero_cap_boundary(
+            &mut out,
+            &empty_gz,
+            &one_gz,
+            Corrupt("Gzip decompressed length mismatch"),
+            |s, o| decompress_gzip_portable(s, o, 0, true),
         );
-        assert!(out.is_empty());
-
-        decompress_deflate_raw_portable(&empty_raw, &mut out, 0).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_deflate_raw_portable(&one_raw, &mut out, 0),
-            Err(OutOfMemory)
-        );
-        assert!(out.is_empty());
-
-        decompress_deflate_raw_portable_exact(&empty_raw, &mut out, 0).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_deflate_raw_portable_exact(&one_raw, &mut out, 0),
-            Err(Corrupt("DEFLATE exceeded declared size"))
-        );
-        assert!(out.is_empty());
-
-        decompress_gzip_portable(&empty_gz, &mut out, 0, false).unwrap();
-        assert!(out.is_empty());
-        decompress_gzip_portable(&empty_gz, &mut out, 0, true).unwrap();
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_gzip_portable(&one_gz, &mut out, 0, false),
-            Err(OutOfMemory)
-        );
-        assert!(out.is_empty());
-        assert_eq!(
-            decompress_gzip_portable(&one_gz, &mut out, 0, true),
-            Err(Corrupt("Gzip decompressed length mismatch"))
-        );
-        assert!(out.is_empty());
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
+        assert_eq!((out.capacity(), out.as_ptr()), (cap, out_ptr));
 
         // Empty input must clear any pre-populated `out` on both native and portable paths.
-        out.extend_from_slice(b"stale");
-        assert_eq!(
-            decompress_with(Compression::Gzip, b"", &mut out, 1 << 20),
-            Err(Corrupt("empty Gzip stream"))
-        );
-        assert!(out.is_empty());
-
-        out.extend_from_slice(b"stale");
-        assert_eq!(
-            decompress_deflate_raw(b"", &mut out, 1 << 20),
-            Err(Corrupt("empty deflate stream"))
-        );
-        assert!(out.is_empty());
+        for (err, f) in [
+            (
+                Corrupt("empty Gzip stream"),
+                (|o: &mut Vec<u8>| decompress_with(Compression::Gzip, b"", o, 1 << 20))
+                    as fn(&mut Vec<u8>) -> Result<(), CompressError>,
+            ),
+            (
+                Corrupt("empty deflate stream"),
+                (|o: &mut Vec<u8>| decompress_deflate_raw(b"", o, 1 << 20))
+                    as fn(&mut Vec<u8>) -> Result<(), CompressError>,
+            ),
+        ] {
+            out.extend_from_slice(b"stale");
+            assert_eq!(f(&mut out), Err(err));
+            assert!(out.is_empty());
+        }
 
         // Error exit paths must truncate `out` to decoded bytes (not padded capacity).
         let mut prefix_gz = Vec::new();
@@ -2094,8 +1968,7 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
             decompress_with(Compression::Gzip, &prefix_gz, &mut out, 1 << 20),
             Err(Corrupt(_))
         ));
-        assert_eq!(out.len(), 100);
-        assert!(out.iter().all(|&b| b == b'p'));
+        assert_eq!(out, &[b'p'; 100]);
 
         assert!(matches!(
             decompress_deflate_raw(&[0xFF, 0xFF], &mut out, 1 << 20),
@@ -2111,124 +1984,79 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
         } else {
             (48 * 1024, 64 * 1024, 24 * 1024)
         };
-        let mut zstd_rle = Vec::new();
-        zstd_rle.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-        zstd_rle.push(0x00); // no FCS, single_segment = 0
-        zstd_rle.push(7u8 << 3); // 128 KiB window
-        let hdr: u32 = ((zstd_len as u32) << 3) | (1u32 << 1) | 1; // RLE last block
-        zstd_rle.extend_from_slice(&hdr.to_le_bytes()[..3]);
-        zstd_rle.push(b'Z');
+        let zstd_rle = make_zstd_frame(
+            0x00,
+            Some(7u8 << 3),
+            &[],
+            &[(1, zstd_len as u32, true, b"Z")],
+            &[],
+        );
+        let expected_z = alloc::vec![b'Z'; zstd_len];
 
         let mut out = Vec::with_capacity(cap);
         let out_ptr = out.as_ptr();
-        decompress_with(Compression::Zstd, &zstd_rle, &mut out, 1 << 20).unwrap();
-        assert_eq!(out.len(), zstd_len);
-        assert!(out.iter().all(|&b| b == b'Z'));
-        assert_eq!(out.capacity(), cap);
-        assert_eq!(out.as_ptr(), out_ptr);
+        assert_no_realloc_ok(&mut out, out_ptr, cap, &expected_z, |o| {
+            decompress_with(Compression::Zstd, &zstd_rle, o, 1 << 20)
+        });
 
-        // ruzstd uses min_step = 4096 (8 KiB initial base) and sizes larger blocks in one
-        // shot via `need = next_total`, completing within `cap` without reallocating.
+        // ruzstd sizes larger blocks via `need = next_total`, completing within `cap` without reallocating.
         let mut out_ruzstd = Vec::with_capacity(cap);
         let ruzstd_ptr = out_ruzstd.as_ptr();
-        decompress_zstd_ruzstd_incremental(&zstd_rle, &mut out_ruzstd, 1 << 20, false).unwrap();
-        assert_eq!(out_ruzstd.len(), zstd_len);
-        assert!(out_ruzstd.iter().all(|&b| b == b'Z'));
-        assert_eq!(out_ruzstd.capacity(), cap);
-        assert_eq!(out_ruzstd.as_ptr(), ruzstd_ptr);
+        assert_no_realloc_ok(&mut out_ruzstd, ruzstd_ptr, cap, &expected_z, |o| {
+            decompress_zstd_ruzstd_incremental(&zstd_rle, o, 1 << 20, false)
+        });
 
         // Enforce max_bytes < out.capacity() without exceeding max_bytes or reallocating.
         let mut out_tight = Vec::with_capacity(cap);
         let tight_ptr = out_tight.as_ptr();
-        assert_eq!(
-            decompress_zstd_ruzstd_incremental(&zstd_rle, &mut out_tight, tight, false),
-            Err(OutOfMemory)
-        );
-        assert!(out_tight.len() <= tight);
-        assert_eq!(out_tight.capacity(), cap);
-        assert_eq!(out_tight.as_ptr(), tight_ptr);
+        assert_no_realloc_err(&mut out_tight, tight_ptr, cap, tight, OutOfMemory, |o| {
+            decompress_zstd_ruzstd_incremental(&zstd_rle, o, tight, false)
+        });
 
-        // max_bytes == 0 boundary for ruzstd: valid empty frame succeeds, 1-byte frame fails.
-        let mut empty_zstd = Vec::new();
-        empty_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-        empty_zstd.extend_from_slice(&[0x20, 0x00, 0x01, 0x00, 0x00]); // single-seg, FCS=0, empty raw last block
-        let mut one_zstd = Vec::new();
-        one_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-        one_zstd.extend_from_slice(&[0x20, 0x01, 0x09, 0x00, 0x00, b'a']); // single-seg, FCS=1, 1-byte raw last block
-
-        decompress_zstd_ruzstd_incremental(&empty_zstd, &mut out_ruzstd, 0, false).unwrap();
-        assert!(out_ruzstd.is_empty());
-        decompress_zstd_ruzstd_incremental(&empty_zstd, &mut out_ruzstd, 0, true).unwrap();
-        assert!(out_ruzstd.is_empty());
-        assert_eq!(
-            decompress_zstd_ruzstd_incremental(&one_zstd, &mut out_ruzstd, 0, false),
-            Err(OutOfMemory)
+        // max_bytes == 0 boundary for ruzstd (and C zstd below): valid empty frame succeeds, 1-byte fails.
+        let empty_zstd = make_zstd_frame(0x20, None, &[0], &[(0, 0, true, &[])], &[]);
+        let one_zstd = make_zstd_frame(0x20, None, &[1], &[(0, 1, true, b"a")], &[]);
+        assert_zero_cap_boundary(
+            &mut out_ruzstd,
+            &empty_zstd,
+            &one_zstd,
+            OutOfMemory,
+            |s, o| decompress_zstd_ruzstd_incremental(s, o, 0, false),
         );
-        assert!(out_ruzstd.is_empty());
-        assert_eq!(
-            decompress_zstd_ruzstd_incremental(&one_zstd, &mut out_ruzstd, 0, true),
-            Err(Corrupt("ruzstd decompressed length mismatch"))
+        assert_zero_cap_boundary(
+            &mut out_ruzstd,
+            &empty_zstd,
+            &one_zstd,
+            Corrupt("ruzstd decompressed length mismatch"),
+            |s, o| decompress_zstd_ruzstd_incremental(s, o, 0, true),
         );
-        assert!(out_ruzstd.is_empty());
 
         #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
-            assert_eq!(
+            assert_no_realloc_err(&mut out_tight, tight_ptr, cap, tight, OutOfMemory, |o| {
                 decompress_zstd_c_incremental(
                     &zstd_rle,
-                    &mut out_tight,
+                    o,
                     tight,
                     false,
                     DEFAULT_ZSTD_WINDOW_LOG_MAX,
-                ),
-                Err(OutOfMemory)
-            );
-            assert!(out_tight.len() <= tight);
-            assert_eq!(out_tight.capacity(), cap);
-            assert_eq!(out_tight.as_ptr(), tight_ptr);
-
-            decompress_zstd_c_incremental(
-                &empty_zstd,
+                )
+            });
+            assert_zero_cap_boundary(
                 &mut out_tight,
-                0,
-                false,
-                DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            )
-            .unwrap();
-            assert!(out_tight.is_empty());
-            decompress_zstd_c_incremental(
                 &empty_zstd,
+                &one_zstd,
+                OutOfMemory,
+                |s, o| decompress_zstd_c_incremental(s, o, 0, false, DEFAULT_ZSTD_WINDOW_LOG_MAX),
+            );
+            assert_zero_cap_boundary(
                 &mut out_tight,
-                0,
-                true,
-                DEFAULT_ZSTD_WINDOW_LOG_MAX,
-            )
-            .unwrap();
-            assert!(out_tight.is_empty());
-            assert_eq!(
-                decompress_zstd_c_incremental(
-                    &one_zstd,
-                    &mut out_tight,
-                    0,
-                    false,
-                    DEFAULT_ZSTD_WINDOW_LOG_MAX,
-                ),
-                Err(OutOfMemory)
+                &empty_zstd,
+                &one_zstd,
+                Corrupt("Zstd decompressed length mismatch"),
+                |s, o| decompress_zstd_c_incremental(s, o, 0, true, DEFAULT_ZSTD_WINDOW_LOG_MAX),
             );
-            assert!(out_tight.is_empty());
-            assert_eq!(
-                decompress_zstd_c_incremental(
-                    &one_zstd,
-                    &mut out_tight,
-                    0,
-                    true,
-                    DEFAULT_ZSTD_WINDOW_LOG_MAX,
-                ),
-                Err(Corrupt("Zstd decompressed length mismatch"))
-            );
-            assert!(out_tight.is_empty());
-            assert_eq!(out_tight.capacity(), cap);
-            assert_eq!(out_tight.as_ptr(), tight_ptr);
+            assert_eq!((out_tight.capacity(), out_tight.as_ptr()), (cap, tight_ptr));
 
             let mut bd = BlockDecompressor::new();
             assert_eq!(
@@ -2236,7 +2064,6 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
                 Err(OutOfMemory)
             );
             assert!(bd.zstd_ctx.is_none());
-
             // Invalid frame rejected by `validate_zstd_frames` before allocating ZSTD_DCtx.
             assert_eq!(
                 bd.decompress_zstd(b"not zstd", 10, &mut out_tight, 1024),
@@ -2248,16 +2075,10 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
             // decoder without allocating the bulk `ZSTD_DCtx`.
             let stream_blocks = 9usize;
             let stream_expected = stream_blocks * (128 * 1024);
-            let mut stream_rle = Vec::with_capacity(6 + stream_blocks * 4);
-            stream_rle.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-            stream_rle.push(0x00); // no FCS, single_segment = 0
-            stream_rle.push(7u8 << 3); // 128 KiB window
-            for i in 0..stream_blocks {
-                let last = u32::from(i + 1 == stream_blocks);
-                let bh = ((128 * 1024u32) << 3) | (1u32 << 1) | last;
-                stream_rle.extend_from_slice(&bh.to_le_bytes()[..3]);
-                stream_rle.push(b'S');
-            }
+            let rle_specs: Vec<_> = (0..stream_blocks)
+                .map(|i| (1u8, 128 * 1024u32, i + 1 == stream_blocks, b"S".as_slice()))
+                .collect();
+            let stream_rle = make_zstd_frame(0x00, Some(7u8 << 3), &[], &rle_specs, &[]);
             let mut stream_out = Vec::new();
             bd.decompress_zstd(
                 &stream_rle,
@@ -2278,37 +2099,31 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
         }
 
         // Empty and early-error Zstd stream inputs must clear pre-populated `out`.
-        out.extend_from_slice(b"stale");
-        assert_eq!(
-            decompress_with(Compression::Zstd, b"", &mut out, 1 << 20),
-            Err(Corrupt("truncated Zstd frame"))
+        for (inp, err) in [
+            (b"".as_slice(), Corrupt("truncated Zstd frame")),
+            (b"not zstd".as_slice(), Corrupt("invalid Zstd frame magic")),
+        ] {
+            out.extend_from_slice(b"stale");
+            assert_eq!(
+                decompress_with(Compression::Zstd, inp, &mut out, 1 << 20),
+                Err(err)
+            );
+            assert!(out.is_empty());
+        }
+
+        // Mid-stream corruption after a 100-byte frame truncates `out` to 100 bytes.
+        let partial_zstd = make_zstd_frame(
+            0x20,
+            None,
+            &[100],
+            &[(1, 100, true, b"X")],
+            &[0xDE, 0xAD, 0xBE, 0xEF],
         );
-        assert!(out.is_empty());
-
-        out.extend_from_slice(b"stale");
-        assert_eq!(
-            decompress_with(Compression::Zstd, b"not zstd", &mut out, 1 << 20),
-            Err(Corrupt("invalid Zstd frame magic"))
-        );
-        assert!(out.is_empty());
-
-        // Mid-stream corruption after a 100-byte frame truncates `out` to 100 bytes
-        // (not the pre-sized growth target).
-        let mut partial_zstd = Vec::new();
-        partial_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-        partial_zstd.push(0x20); // single_segment = 1, 1-byte FCS
-        partial_zstd.push(100);
-        let bh: u32 = (100u32 << 3) | (1u32 << 1) | 1; // RLE last block
-        partial_zstd.extend_from_slice(&bh.to_le_bytes()[..3]);
-        partial_zstd.push(b'X');
-        partial_zstd.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-
         assert_eq!(
             decompress_zstd_ruzstd_incremental(&partial_zstd, &mut out_ruzstd, 1 << 20, false),
             Err(Corrupt("ruzstd decompression failed"))
         );
-        assert_eq!(out_ruzstd.len(), 100);
-        assert!(out_ruzstd.iter().all(|&b| b == b'X'));
+        assert_eq!(out_ruzstd, &[b'X'; 100]);
 
         #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
@@ -2318,39 +2133,34 @@ fn grow_inc_out_reused_capacity_and_error_truncation() {
                     &mut out,
                     1 << 20,
                     false,
-                    DEFAULT_ZSTD_WINDOW_LOG_MAX,
+                    DEFAULT_ZSTD_WINDOW_LOG_MAX
                 ),
                 Err(Corrupt(_))
             ));
-            assert_eq!(out.len(), 100);
-            assert!(out.iter().all(|&b| b == b'X'));
+            assert_eq!(out, &[b'X'; 100]);
 
-            // Bulk path (`decompress_zstd` -> `decompress_zstd_c_with`): corrupt frame
-            // passing `validate_zstd_frames` (bad content checksum) clears `out` on error.
-            let mut bad_checksum_zstd = Vec::new();
-            bad_checksum_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-            bad_checksum_zstd.push(0x24); // single_segment = 1, 1-byte FCS, checksum = 1
-            bad_checksum_zstd.push(100);
-            bad_checksum_zstd.extend_from_slice(&bh.to_le_bytes()[..3]);
-            bad_checksum_zstd.push(b'X');
-            bad_checksum_zstd.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+            // Bulk path (`decompress_zstd` -> `decompress_zstd_c_with`): bad content checksum clears `out`.
+            let bad_checksum_zstd = make_zstd_frame(
+                0x24,
+                None,
+                &[100],
+                &[(1, 100, true, b"X")],
+                &[0xDE, 0xAD, 0xBE, 0xEF],
+            );
             assert_eq!(
                 decompress_zstd(&bad_checksum_zstd, 100, &mut out, 1 << 20),
                 Err(Corrupt("Zstd decompression failed"))
             );
             assert!(out.is_empty());
 
-            // Bulk path: decoded length mismatch truncates `out` to `written` (not padded
-            // `expected_len`). Compressed last block with 10 raw literals and 0 sequences.
-            let mut short_zstd = Vec::new();
-            short_zstd.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-            short_zstd.push(0x00); // no FCS, single_segment = 0
-            short_zstd.push(0x00); // 1 KiB window
-            let cbh: u32 = (12u32 << 3) | (2u32 << 1) | 1; // compressed last block, 12 B
-            short_zstd.extend_from_slice(&cbh.to_le_bytes()[..3]);
-            short_zstd.push(10u8 << 3); // Raw_Literals_Block, 1-byte header, len = 10
-            short_zstd.extend_from_slice(b"0123456789");
-            short_zstd.push(0x00); // 0 sequences
+            // Bulk path: decoded length mismatch truncates `out` to `written` (not padded `expected_len`).
+            let short_zstd = make_zstd_frame(
+                0x00,
+                Some(0),
+                &[],
+                &[(2, 12, true, b"\x500123456789\x00")],
+                &[],
+            );
             assert_eq!(
                 decompress_zstd(&short_zstd, 64, &mut out, 1 << 20),
                 Err(Corrupt("Zstd decompressed length mismatch"))

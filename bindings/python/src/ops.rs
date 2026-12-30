@@ -3,7 +3,7 @@
 //! `PartialJsonParser`, `query`, `query_arrow`, `sql`, and `write`.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -221,6 +221,14 @@ fn map_partial_err(e: PartialError) -> PyErr {
     }
 }
 
+impl PartialJsonParser {
+    fn lock(&self) -> PyResult<MutexGuard<'_, CorePartialJsonParser>> {
+        self.inner
+            .lock()
+            .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))
+    }
+}
+
 #[pymethods]
 impl PartialJsonParser {
     #[new]
@@ -239,62 +247,32 @@ impl PartialJsonParser {
     fn feed(&self, py: Python<'_>, chunk: &Bound<'_, PyAny>) -> PyResult<()> {
         let input = extract_input_bytes(chunk)?;
         let slice = input.as_slice();
-        py.detach(|| {
-            let mut p = self
-                .inner
-                .lock()
-                .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))?;
-            p.feed(slice).map_err(map_partial_err)
-        })
+        py.detach(|| self.lock()?.feed(slice).map_err(map_partial_err))
     }
 
     fn finish(&self) -> PyResult<()> {
-        let mut p = self
-            .inner
-            .lock()
-            .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))?;
-        p.finish().map_err(map_partial_err)
+        self.lock()?.finish().map_err(map_partial_err)
     }
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let json_bytes = py.detach(|| {
-            let p = self
-                .inner
-                .lock()
-                .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))?;
-            p.snapshot_json().map_err(map_partial_err)
-        })?;
+        let json_bytes = py.detach(|| self.lock()?.snapshot_json().map_err(map_partial_err))?;
         let s = std::str::from_utf8(&json_bytes).map_err(|e| SturyError::new_err(e.to_string()))?;
         Ok(py.import("json")?.getattr("loads")?.call1((s,))?.unbind())
     }
 
     fn snapshot_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let json_bytes = py.detach(|| {
-            let p = self
-                .inner
-                .lock()
-                .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))?;
-            p.snapshot_json().map_err(map_partial_err)
-        })?;
+        let json_bytes = py.detach(|| self.lock()?.snapshot_json().map_err(map_partial_err))?;
         Ok(PyBytes::new(py, &json_bytes))
     }
 
     #[getter]
     fn consumed_bytes(&self) -> PyResult<usize> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))?
-            .consumed_bytes())
+        Ok(self.lock()?.consumed_bytes())
     }
 
     #[getter]
     fn is_complete(&self) -> PyResult<bool> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| SturyError::new_err("PartialJsonParser lock poisoned"))?
-            .is_complete())
+        Ok(self.lock()?.is_complete())
     }
 }
 
@@ -347,6 +325,39 @@ pub fn validate(
     .map_err(|e| stury_err(py, e))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn convert_bytes_impl(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    to_fmt: Option<FormatId>,
+    from_format: Option<&str>,
+    mut ro: ReadOptions,
+    opts: stury::model::write::WriteOptions,
+    executor: Option<&ThreadPool>,
+) -> PyResult<Vec<u8>> {
+    let input = extract_input_bytes(data)?;
+    let from_opt = from_format.map(str::to_owned);
+    let exec = opt_executor(executor);
+    run_detach_or_cancellable(py, input.len(), move |cancel| {
+        let bytes = input.as_slice();
+        let from_fmt = resolve_format(bytes, from_opt.as_deref())?;
+        let target = to_fmt.unwrap_or(from_fmt);
+        ro.preserve_facts = !from_fmt.caps().native_facts.is_empty()
+            && (opts.facts_policy == stury::FactsPolicy::Refuse
+                || !target.caps().native_facts.is_empty());
+        Ok(stury::convert_with_exec_and_cancel(
+            bytes,
+            from_fmt,
+            target,
+            &ro,
+            &opts,
+            as_executor(exec.as_ref()),
+            &*cancel,
+        ))
+    })?
+    .map_err(|e| stury_err(py, e))
+}
+
 /// Converts `data` from `from_format` (auto-detected when `None`) into target format `to`.
 #[pyfunction]
 #[pyo3(signature = (data, to, from_format=None, *, compact=false, sort_keys=false, ascii=false, tab=false, refuse_facts=false, options=None, executor=None))]
@@ -364,29 +375,15 @@ pub fn convert<'py>(
     options: Option<&Bound<'_, PyDict>>,
     executor: Option<&ThreadPool>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let input = extract_input_bytes(data)?;
-    let to_fmt = parse_format(to)?;
-    let from_opt = from_format.map(str::to_owned);
-    let mut ro = parse_read_options(options)?;
-    let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
-    let exec = opt_executor(executor);
-    let out = run_detach_or_cancellable(py, input.len(), move |cancel| {
-        let bytes = input.as_slice();
-        let from_fmt = resolve_format(bytes, from_opt.as_deref())?;
-        ro.preserve_facts = !from_fmt.caps().native_facts.is_empty()
-            && (opts.facts_policy == stury::FactsPolicy::Refuse
-                || !to_fmt.caps().native_facts.is_empty());
-        Ok(stury::convert_with_exec_and_cancel(
-            bytes,
-            from_fmt,
-            to_fmt,
-            &ro,
-            &opts,
-            as_executor(exec.as_ref()),
-            &*cancel,
-        ))
-    })?
-    .map_err(|e| stury_err(py, e))?;
+    let out = convert_bytes_impl(
+        py,
+        data,
+        Some(parse_format(to)?),
+        from_format,
+        parse_read_options(options)?,
+        make_write_options(compact, sort_keys, ascii, tab, refuse_facts),
+        executor,
+    )?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -406,26 +403,15 @@ pub fn format<'py>(
     options: Option<&Bound<'_, PyDict>>,
     executor: Option<&ThreadPool>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let input = extract_input_bytes(data)?;
-    let fmt_opt = format.map(str::to_owned);
-    let mut ro = parse_read_options(options)?;
-    let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
-    let exec = opt_executor(executor);
-    let out = run_detach_or_cancellable(py, input.len(), move |cancel| {
-        let bytes = input.as_slice();
-        let fmt = resolve_format(bytes, fmt_opt.as_deref())?;
-        ro.preserve_facts = !fmt.caps().native_facts.is_empty();
-        Ok(stury::convert_with_exec_and_cancel(
-            bytes,
-            fmt,
-            fmt,
-            &ro,
-            &opts,
-            as_executor(exec.as_ref()),
-            &*cancel,
-        ))
-    })?
-    .map_err(|e| stury_err(py, e))?;
+    let out = convert_bytes_impl(
+        py,
+        data,
+        None,
+        format,
+        parse_read_options(options)?,
+        make_write_options(compact, sort_keys, ascii, tab, refuse_facts),
+        executor,
+    )?;
     Ok(PyBytes::new(py, &out))
 }
 
@@ -1043,30 +1029,11 @@ pub fn sql(
         eng = eng.with_primary(src);
     }
 
-    let mut bound_names = Vec::new();
-    if let Some(pdict) = params {
-        for (k, v) in pdict.iter() {
-            let name: String = k.extract()?;
-            let val = crate::convert::py_to_scalar(&v)?;
-            bound_names.push(name.clone());
-            eng = eng.with_param(&name, val);
-        }
-    }
-
+    let bound_params = crate::db::extract_params(params)?;
     let sql_owned = query.to_owned();
-    let plan = py.detach(|| {
-        eng.compile_sql(&sql_owned)
-            .map_err(|e| SturyQueryError::new_err(e.to_string()))
+    let (eng, plan) = py.detach(move || {
+        stury_c::db::compile_sql_with_params(eng, &sql_owned, bound_params).map_err(ffi_err)
     })?;
-    if let Some(missing) = plan
-        .param_names
-        .iter()
-        .find(|n| !bound_names.iter().any(|b| b == *n))
-    {
-        return Err(SturyQueryError::new_err(format!(
-            "missing query parameter binding: '${missing}'"
-        )));
-    }
     RecordBatchStream::from_query_plan_with_tz(eng, plan, tz)
 }
 
@@ -1090,7 +1057,7 @@ pub fn write<'py>(
 ) -> PyResult<Option<Bound<'py, PyBytes>>> {
     let to_fmt = parse_format(to)?;
     let opts = make_write_options(compact, sort_keys, ascii, tab, refuse_facts);
-    let mut ro = parse_read_options(options)?;
+    let ro = parse_read_options(options)?;
 
     let out_bytes: Vec<u8> = if let Some(parts) = try_extract_table_parts(py, source)? {
         py.detach(|| {
@@ -1105,25 +1072,7 @@ pub fn write<'py>(
             .map_err(ffi_err)
         })?
     } else {
-        let input = extract_input_bytes(source)?;
-        let fmt_opt = format.map(str::to_owned);
-        run_detach_or_cancellable(py, input.len(), move |cancel| {
-            let bytes = input.as_slice();
-            let from_fmt = resolve_format(bytes, fmt_opt.as_deref())?;
-            ro.preserve_facts = !from_fmt.caps().native_facts.is_empty()
-                && (opts.facts_policy == stury::FactsPolicy::Refuse
-                    || !to_fmt.caps().native_facts.is_empty());
-            Ok(stury::convert_with_exec_and_cancel(
-                bytes,
-                from_fmt,
-                to_fmt,
-                &ro,
-                &opts,
-                as_executor(None),
-                &*cancel,
-            ))
-        })?
-        .map_err(|e| stury_err(py, e))?
+        convert_bytes_impl(py, source, Some(to_fmt), format, ro, opts, None)?
     };
 
     if let Some(p) = path {

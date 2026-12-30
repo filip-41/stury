@@ -42,9 +42,9 @@ use crate::model::{
 use super::ir::{
     BinSpec, BinaryEncoding, Constraint, Decimal128, ExecTier, NodeKind, NormalizedPattern,
     NumSpec, POW10_U128, RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId,
-    SchemaType, StrSpec, StringFormat, SymbolId, WhiteSpaceMode, hash_decimal_parts, node_flags,
-    normalize_pattern, push_json_pointer_seg, splitmix64, splitmix64_bytes, tape_children,
-    tape_obj_entries,
+    SchemaType, StrSpec, StringFormat, SymbolId, WhiteSpaceMode, hash_decimal_parts,
+    json_object_string, node_flags, normalize_pattern, push_json_pointer_seg, splitmix64,
+    splitmix64_bytes, tape_children, tape_obj_entries,
 };
 
 #[cfg(feature = "__columnar")]
@@ -53,12 +53,13 @@ use super::ir::ObjectSpec;
 #[cfg(feature = "fmt-xml")]
 use super::ir::{
     CounterOp, CountingAutomaton, GlushkovMatch, XsdAttrUseKind, XsdComplexSpec, XsdContentModel,
-    XsdProcessContents, XsdSimpleVariety,
+    XsdProcessContents, XsdSimpleVariety, tape_str, xml_elem_bounds, xml_for_each_attr,
+    xml_resolve_qname,
 };
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
-    ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue, ValidityBitmap, VectorBatch,
+    ColumnData, ColumnVector, LogicalType, ScalarValue, ValidityBitmap, VectorBatch,
     cmp_decimal_vs_f64,
 };
 #[cfg(feature = "__columnar")]
@@ -211,29 +212,23 @@ impl ValidationReport {
     /// Serializes this validation report to canonical JSON (`{valid, truncated, errors}`).
     #[must_use]
     pub fn to_json_string(&self) -> String {
-        use crate::model::write::write_json_escaped_str_sink;
-        let mut out = String::from("{\"valid\":");
-        out.push_str(if self.valid { "true" } else { "false" });
-        out.push_str(",\"truncated\":");
-        out.push_str(if self.truncated { "true" } else { "false" });
-        out.push_str(",\"errors\":[");
-        for (i, d) in self.details.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let msg = self
-                .result
-                .findings
-                .get(i)
-                .map_or(d.rule_id, |f| f.message.as_str());
-            out.push_str("{\"pointer\":");
-            write_json_escaped_str_sink(d.instance_path.as_bytes(), false, &mut out);
-            out.push_str(",\"message\":");
-            write_json_escaped_str_sink(msg.as_bytes(), false, &mut out);
-            out.push('}');
-        }
-        out.push_str("]}");
-        out
+        json_object_string(|w| {
+            w.bool_field("valid", self.valid);
+            w.bool_field("truncated", self.truncated);
+            w.array_field("errors", |w| {
+                for (i, d) in self.details.iter().enumerate() {
+                    let msg = self
+                        .result
+                        .findings
+                        .get(i)
+                        .map_or(d.rule_id, |f| f.message.as_str());
+                    w.elem_obj(|w| {
+                        w.str_field("pointer", &d.instance_path);
+                        w.str_field("message", msg);
+                    });
+                }
+            });
+        })
     }
 }
 
@@ -342,6 +337,10 @@ impl Diag {
         out
     }
     #[cold]
+    fn trunc_err(&mut self, rule: &'static str, nid: SchemaNodeId, span: Span, msg: &str) {
+        self.truncated = true;
+        self.err(rule, nid, span, msg);
+    }
     fn err(&mut self, rule: &'static str, nid: SchemaNodeId, span: Span, msg: &str) {
         if self.silent {
             self.silent_failed = true;
@@ -447,17 +446,6 @@ pub fn validate_json_bytes_with_cancel(
     validate_json_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
 }
 
-#[cfg(feature = "schema-tools")]
-pub(crate) fn validate_json_node(
-    doc: &SchemaDoc,
-    root: SchemaNodeId,
-    src: &[u8],
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_json_node_with_cancel(doc, root, src, opts, scratch, None)
-}
-
 pub(crate) fn cancelled_report(max_tier_used: ExecTier) -> Rep {
     ValidationReport {
         valid: false,
@@ -486,20 +474,23 @@ fn validate_json_tape_bytes(
     match json::build_with_options_capped(src, po, opts.max_nodes) {
         Ok(tape) => validate_tape_node(doc, root, &tape, 0, opts, scratch, 0, "", cancel),
         Err(e) if opts.max_nodes.is_some() && e.kind == ParseErrorKind::NodeLimitExceeded => {
-            max_nodes_err(
+            trunc_err(
                 opts,
                 "json",
+                "max-nodes",
                 usize::try_from(e.offset).unwrap_or(usize::MAX),
+                "node count exceeds max_nodes limit",
                 ExecTier::Tier2TapeVec,
             )
         }
-        Err(e) if e.kind == ParseErrorKind::DepthExceeded => {
-            let mut d = Diag::new(opts, "json");
-            d.truncated = true;
-            let off = usize::try_from(e.offset).unwrap_or(usize::MAX);
-            d.err("max-depth", Id::NONE, Some((off, 1)), "max depth exceeded");
-            d.finish(ExecTier::Tier2TapeVec, ValidationStats::default())
-        }
+        Err(e) if e.kind == ParseErrorKind::DepthExceeded => trunc_err(
+            opts,
+            "json",
+            "max-depth",
+            usize::try_from(e.offset).unwrap_or(usize::MAX),
+            "max depth exceeded",
+            ExecTier::Tier2TapeVec,
+        ),
         Err(e) => syntax_err(
             opts,
             "json",
@@ -567,7 +558,14 @@ pub fn validate_tape_with_cancel(
     if let Some(max_n) = opts.max_nodes
         && tape.nodes().len() > max_n
     {
-        return max_nodes_err(opts, "tape", 0, ExecTier::Tier2TapeVec);
+        return trunc_err(
+            opts,
+            "tape",
+            "max-nodes",
+            0,
+            "node count exceeds max_nodes limit",
+            ExecTier::Tier2TapeVec,
+        );
     }
     validate_tape_node(doc, doc.root, tape, 0, opts, scratch, 0, "", cancel)
 }
@@ -595,17 +593,6 @@ pub fn validate_xml_bytes_with_cancel(
     cancel: Option<&dyn CancelToken>,
 ) -> ValidationReport {
     validate_xml_node_with_cancel(doc, doc.root, src, opts, scratch, cancel)
-}
-
-#[cfg(all(feature = "schema-tools", feature = "fmt-xml"))]
-pub(crate) fn validate_xml_node(
-    doc: &SchemaDoc,
-    root: SchemaNodeId,
-    src: &[u8],
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_xml_node_with_cancel(doc, root, src, opts, scratch, None)
 }
 
 #[cfg(feature = "fmt-xml")]
@@ -637,32 +624,29 @@ pub(crate) fn validate_xml_node_with_cancel(
         Err((
             crate::model::diag::EditError::Limit(crate::model::diag::CstLimitError::DepthExceeded),
             off,
-        )) => {
-            let mut d = Diag::new(opts, "xml");
-            d.truncated = true;
-            d.err("max-depth", Id::NONE, Some((off, 1)), "max depth exceeded");
-            d.finish(ExecTier::Tier2TapeVec, ValidationStats::default())
-        }
+        )) => trunc_err(
+            opts,
+            "xml",
+            "max-depth",
+            off,
+            "max depth exceeded",
+            ExecTier::Tier2TapeVec,
+        ),
         Err((
             crate::model::diag::EditError::Limit(
                 crate::model::diag::CstLimitError::NodeLimitExceeded,
             ),
             off,
-        )) if opts.max_nodes.is_some() => max_nodes_err(opts, "xml", off, ExecTier::Tier2TapeVec),
+        )) if opts.max_nodes.is_some() => trunc_err(
+            opts,
+            "xml",
+            "max-nodes",
+            off,
+            "node count exceeds max_nodes limit",
+            ExecTier::Tier2TapeVec,
+        ),
         Err((e, off)) => syntax_err(opts, "xml", off, &format!("XML syntax error: {e:?}")),
     }
-}
-
-/// Validates a columnar [`VectorBatch`] against a compiled [`SchemaDoc`].
-#[cfg(feature = "__columnar")]
-#[must_use]
-pub fn validate_batch(
-    doc: &SchemaDoc,
-    batch: &VectorBatch<'_>,
-    opts: &ValidateOptions,
-    scratch: &mut ValidateScratch,
-) -> ValidationReport {
-    validate_batch_impl(doc, batch, None, opts, scratch, None)
 }
 
 /// Validates a columnar [`VectorBatch`] with explicit column names mapped onto `doc`'s object schema.
@@ -698,15 +682,16 @@ fn syntax_err(opts: &Opts, fmt: &'static str, off: usize, msg: &str) -> Rep {
     d.finish(ExecTier::Tier1Stream, ValidationStats::default())
 }
 
-fn max_nodes_err(opts: &Opts, fmt: &'static str, off: usize, tier: ExecTier) -> Rep {
+fn trunc_err(
+    opts: &Opts,
+    fmt: &'static str,
+    rule: &'static str,
+    off: usize,
+    msg: &str,
+    tier: ExecTier,
+) -> Rep {
     let mut d = Diag::new(opts, fmt);
-    d.truncated = true;
-    d.err(
-        "max-nodes",
-        Id::NONE,
-        Some((off, 1)),
-        "node count exceeds max_nodes limit",
-    );
+    d.trunc_err(rule, Id::NONE, Some((off, 1)), msg);
     d.finish(tier, ValidationStats::default())
 }
 
@@ -963,9 +948,8 @@ impl T1Sink<'_> {
             self.diag.truncated = true;
             return false;
         }
-        self.diag.truncated = true;
         let prev = self.diag.details.len();
-        self.diag.err(
+        self.diag.trunc_err(
             "max-nodes",
             SchemaNodeId::NONE,
             Some((off, 1)),
@@ -976,10 +960,9 @@ impl T1Sink<'_> {
     }
     #[cold]
     fn step_overflow(&mut self) -> bool {
-        self.diag.truncated = true;
         let prev = self.diag.details.len();
         self.diag
-            .err("max-steps", SchemaNodeId::NONE, None, "step limit exceeded");
+            .trunc_err("max-steps", SchemaNodeId::NONE, None, "step limit exceeded");
         self.patch_paths(prev);
         false
     }
@@ -1041,19 +1024,17 @@ impl T1Sink<'_> {
                 return;
             }
             Err(e) if e.kind == ParseErrorKind::DepthExceeded => {
-                self.diag.truncated = true;
                 let off = s0.saturating_add(usize::try_from(e.offset).unwrap_or(0));
                 let prev = self.diag.details.len();
                 self.diag
-                    .err("max-depth", sid, Some((off, 1)), "max depth exceeded");
+                    .trunc_err("max-depth", sid, Some((off, 1)), "max depth exceeded");
                 self.patch_paths(prev);
                 return;
             }
             Err(e) => {
-                self.diag.truncated = true;
                 let off = s0.saturating_add(usize::try_from(e.offset).unwrap_or(0));
                 let prev = self.diag.details.len();
-                self.diag.err(
+                self.diag.trunc_err(
                     "syntax",
                     sid,
                     Some((off, 1)),
@@ -1991,8 +1972,7 @@ fn validate_json_tier1(
     {
         let off = usize::try_from(e.offset).unwrap_or(usize::MAX);
         if e.kind == ParseErrorKind::DepthExceeded {
-            sink.diag.truncated = true;
-            sink.diag.err(
+            sink.diag.trunc_err(
                 "max-depth",
                 SchemaNodeId::NONE,
                 Some((off, 1)),
@@ -2803,13 +2783,25 @@ pub(crate) fn validate_format(fmt: StringFormat, s: &str, xsd: bool) -> bool {
         }),
         F::HexBinary => s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit()),
         F::Base64Binary => decoded_b64_len(s.as_bytes()).is_some(),
-        F::QName => s.split_once(':').map_or_else(
-            || valid_xml_name(s, false),
-            |(p, l)| valid_xml_name(p, false) && valid_xml_name(l, false),
-        ),
-        F::XmlName => valid_xml_name(s, true),
-        F::XmlNCName => valid_xml_name(s, false),
-        F::XmlNMToken => !s.is_empty() && s.chars().all(xml_name_ch),
+        #[cfg(feature = "fmt-xml")]
+        F::QName => crate::formats::xml::cst::is_valid_qname(s),
+        #[cfg(feature = "fmt-xml")]
+        F::XmlName => {
+            let mut ch = s.chars();
+            ch.next()
+                .is_some_and(|c| c == ':' || crate::formats::xml::cst::is_ncname_start_char(c))
+                && ch.all(|c| c == ':' || crate::formats::xml::cst::is_ncname_char(c))
+        }
+        #[cfg(feature = "fmt-xml")]
+        F::XmlNCName => crate::formats::xml::cst::is_valid_ncname(s),
+        #[cfg(feature = "fmt-xml")]
+        F::XmlNMToken => {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c == ':' || crate::formats::xml::cst::is_ncname_char(c))
+        }
+        #[cfg(not(feature = "fmt-xml"))]
+        F::QName | F::XmlName | F::XmlNCName | F::XmlNMToken => false,
         F::Language => {
             let mut it = s.split('-');
             it.next().is_some_and(|p| {
@@ -2838,27 +2830,6 @@ pub(crate) fn validate_format(fmt: StringFormat, s: &str, xsd: bool) -> bool {
             .and_then(|b| b.strip_prefix("--"))
             .is_some_and(|b| p2(b.as_bytes(), 1, 12)),
     }
-}
-#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
-pub(crate) fn xml_name_start(c: char, col: bool) -> bool {
-    (col && c == ':')
-        || c == '_'
-        || c.is_ascii_alphabetic()
-        || matches!(c as u32,
-        0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0x2FF | 0x370..=0x37D | 0x37F..=0x1FFF | 0x200C..=0x200D
-        | 0x2070..=0x218F | 0x2C00..=0x2FEF | 0x3001..=0xD7FF | 0xF900..=0xFDCF | 0xFDF0..=0xFFFD | 0x10000..=0xEFFFF)
-}
-#[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
-pub(crate) fn xml_name_ch(c: char) -> bool {
-    xml_name_start(c, true)
-        || c.is_ascii_digit()
-        || matches!(c, '-' | '.' | '\u{00B7}')
-        || matches!(c as u32, 0x0300..=0x036F | 0x203F..=0x2040)
-}
-fn valid_xml_name(s: &str, col: bool) -> bool {
-    let mut ch = s.chars();
-    ch.next().is_some_and(|c| xml_name_start(c, col))
-        && ch.all(|c| (col || c != ':') && xml_name_ch(c))
 }
 // Shared XSD 1.0 CountingAutomaton Stepper (used by validate & subsumption)
 
@@ -3004,8 +2975,8 @@ impl TapeVal<'_, '_> {
             return false;
         }
         if d > self.opts.max_depth {
-            self.diag.truncated = true;
-            self.diag.err("max-depth", sid, sp, "max depth exceeded");
+            self.diag
+                .trunc_err("max-depth", sid, sp, "max depth exceeded");
             return false;
         }
         self.charge_step()
@@ -3056,7 +3027,12 @@ impl TapeVal<'_, '_> {
         });
         self.diag.result.error_count == pe && self.diag.silent_failed == pf
     }
-    fn eval_silent(&mut self, sid: Id, idx: usize, d: usize, a: &mut Ann) -> Result<bool, ()> {
+    fn eval_silent_with(
+        &mut self,
+        sid: Id,
+        sp: Span,
+        f: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<bool, ()> {
         if self.diag.cancelled || self.diag.truncated {
             if self.diag.silent {
                 self.diag.silent_failed = true;
@@ -3065,7 +3041,7 @@ impl TapeVal<'_, '_> {
         }
         let (ps, pf) = (self.diag.silent, self.diag.silent_failed);
         (self.diag.silent, self.diag.silent_failed) = (true, false);
-        let ok = self.eval(sid, idx, d, a, false);
+        let ok = f(self);
         (self.diag.silent, self.diag.silent_failed) = (ps, pf);
         if self.diag.cancelled {
             self.diag.truncated = true;
@@ -3085,12 +3061,15 @@ impl TapeVal<'_, '_> {
             if ps {
                 self.diag.silent_failed = true;
             } else {
-                self.diag
-                    .err("max-depth", sid, self.span(idx), "max depth exceeded");
+                self.diag.err("max-depth", sid, sp, "max depth exceeded");
             }
             return Err(());
         }
         Ok(ok)
+    }
+    fn eval_silent(&mut self, sid: Id, idx: usize, d: usize, a: &mut Ann) -> Result<bool, ()> {
+        let sp = self.span(idx);
+        self.eval_silent_with(sid, sp, |s| s.eval(sid, idx, d, a, false))
     }
     fn eval0(&mut self, sid: Id, idx: usize, d: usize) -> bool {
         self.eval(sid, idx, d, &mut Ann::default(), false)
@@ -3271,18 +3250,14 @@ impl TapeVal<'_, '_> {
                     .is_some_and(|x| x.kind == NodeKind::XsdElement)
             })
         {
-            let qn = self.xqn(idx, self.xs(idx + 1), false);
-            for &cid in ch {
-                let cn = self.doc.nodes[cid.0 as usize];
-                if self
-                    .doc
-                    .qname(self.doc.xsd_elems[cn.payload_a as usize].qname)
-                    == Some(qn)
-                {
-                    return self.eval_xsd_elem(cid, cn.payload_a, idx, d + 1);
+            let (ens, eloc) =
+                xml_resolve_qname(self.tape, idx, tape_str(self.tape, idx + 1), false);
+            return match self.find_xsd_elem_in(ch, ens, eloc) {
+                Some(cid) => {
+                    self.eval_xsd_elem(cid, self.doc.nodes[cid.0 as usize].payload_a, idx, d + 1)
                 }
-            }
-            return self.fail("xsd-root-element", sid, idx, "unexpected root XML element");
+                None => self.fail("xsd-root-element", sid, idx, "unexpected root XML element"),
+            };
         }
         let (mut any, mut merged) = (false, Ann::default());
         for &cid in ch {
@@ -3636,71 +3611,18 @@ impl TapeVal<'_, '_> {
 }
 
 #[cfg(feature = "fmt-xml")]
-impl<'a> TapeVal<'a, '_> {
-    fn xbounds(&self, idx: usize) -> (usize, usize) {
-        let ns = self.tape.nodes();
-        (
-            (idx + (ns[idx].n() as usize).max(1)).min(ns.len()),
-            self.tape
-                .first_content(u32::try_from(idx).unwrap_or(u32::MAX)),
-        )
-    }
-    fn xs(&self, i: usize) -> &'a str {
-        self.tape
-            .nodes()
-            .get(i)
-            .and_then(|&n| self.tape.raw_bytes(n))
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .unwrap_or("")
-    }
-    fn xqn(&self, ei: usize, raw: &'a str, attr: bool) -> (&'a str, &'a str) {
-        let find = |want: &str| -> &'a str {
-            let (Ok(e32), Some(sc)) = (u32::try_from(ei), self.tape.ns_scopes()) else {
-                return "";
-            };
-            let mut hit = "";
-            for (pid, uid) in sc.in_scope_namespaces(e32) {
-                if sc
-                    .prefix_bytes(pid)
-                    .and_then(|b| core::str::from_utf8(b).ok())
-                    == Some(want)
-                {
-                    hit = sc
-                        .uri_bytes(uid)
-                        .and_then(|b| core::str::from_utf8(b).ok())
-                        .unwrap_or("");
-                }
-            }
-            hit
-        };
-        match raw.split_once(':') {
-            Some(("xml", l)) => ("http://www.w3.org/XML/1998/namespace", l),
-            Some((p, l)) => (find(p), l),
-            None => (if attr { "" } else { find("") }, raw),
-        }
-    }
+impl TapeVal<'_, '_> {
     fn xtext(&self, i: usize) -> String {
         let ns = self.tape.nodes();
         if ns.get(i).and_then(|n| n.kind()) != Some(TapeKind::Element) {
-            return String::from(self.xs(i));
+            return String::from(tape_str(self.tape, i));
         }
-        let ((end, mut c), mut out) = (self.xbounds(i), String::new());
+        let ((end, mut c), mut out) = (xml_elem_bounds(self.tape, i), String::new());
         while c < end {
             if ns[c].kind() == Some(TapeKind::Text) {
-                out.push_str(self.xs(c));
+                out.push_str(tape_str(self.tape, c));
             }
             c = self.tape.next_sibling(c);
-        }
-        out
-    }
-    fn xattrs(&self, ei: usize, b: (usize, usize)) -> Vec<usize> {
-        let (ns, lim, mut out, mut c) = (self.tape.nodes(), b.1.min(b.0), Vec::new(), ei + 2);
-        while c + 1 < lim
-            && ns[c].role() == Some(TapeRole::Key)
-            && ns[c + 1].kind() == Some(TapeKind::Attr)
-        {
-            out.push(c);
-            c += 2;
         }
         out
     }
@@ -3710,17 +3632,22 @@ impl<'a> TapeVal<'a, '_> {
             return self.fail("xsd-element", sid, idx, "expected XML element");
         }
         let sp = &self.doc.xsd_elems[ei as usize];
-        let (ens, eloc) = self.xqn(idx, self.xs(idx + 1), false);
+        let (ens, eloc) = xml_resolve_qname(self.tape, idx, tape_str(self.tape, idx + 1), false);
         if self.doc.qname(sp.qname) != Some((ens, eloc)) {
             return self.fail("xsd-qname", sid, idx, "unexpected element QName");
         }
         if sp.abstract_elem {
             return self.fail("xsd-abstract", sid, idx, "abstract element");
         }
-        let b @ (end, first) = self.xbounds(idx);
-        let nil = self.xattrs(idx, b).into_iter().any(|c| {
-            self.xqn(idx, self.xs(c), true) == ("http://www.w3.org/2001/XMLSchema-instance", "nil")
-                && matches!(self.xs(c + 1).trim(), "true" | "1")
+        let b @ (end, first) = xml_elem_bounds(self.tape, idx);
+        let mut nil = false;
+        xml_for_each_attr(self.tape, idx, end, first, |ki, vi| {
+            if xml_resolve_qname(self.tape, idx, tape_str(self.tape, ki), true)
+                == ("http://www.w3.org/2001/XMLSchema-instance", "nil")
+                && matches!(tape_str(self.tape, vi).trim(), "true" | "1")
+            {
+                nil = true;
+            }
         });
         let mut ok = true;
         self.diag.push_k(eloc);
@@ -3733,7 +3660,7 @@ impl<'a> TapeVal<'a, '_> {
             let mut c = first;
             while c < end {
                 if ns[c].kind() == Some(TapeKind::Element)
-                    || (ns[c].kind() == Some(TapeKind::Text) && !self.xs(c).is_empty())
+                    || (ns[c].kind() == Some(TapeKind::Text) && !tape_str(self.tape, c).is_empty())
                 {
                     ok &= self.fail("xsd-nil-content", sid, c, "nilled element must be empty");
                     break;
@@ -3775,19 +3702,21 @@ impl<'a> TapeVal<'a, '_> {
     ) -> bool {
         let empty = self.doc.symbols.lookup("").unwrap_or(SymbolId::NONE);
         let (mut seen, mut ok) = (vec![false; cx.attrs.len()], true);
-        for cur in self.xattrs(ei, b) {
+        let mut attrs = Vec::new();
+        xml_for_each_attr(self.tape, ei, b.0, b.1, |ki, _| attrs.push(ki));
+        for cur in attrs {
             if self.diag.at_limit() {
                 return false;
             }
-            let ar = self.xs(cur);
+            let ar = tape_str(self.tape, cur);
             if ar == "xmlns" || ar.starts_with("xmlns:") {
                 continue;
             }
-            let (ans, al) = self.xqn(ei, ar, true);
+            let (ans, al) = xml_resolve_qname(self.tape, ei, ar, true);
             if ans == "http://www.w3.org/2001/XMLSchema-instance" {
                 continue;
             }
-            let av = self.xs(cur + 1);
+            let av = tape_str(self.tape, cur + 1);
             if let Some(p) = cx
                 .attrs
                 .iter()
@@ -3836,7 +3765,7 @@ impl<'a> TapeVal<'a, '_> {
     }
     fn eval_xsd_cx(&mut self, sid: Id, cxi: u32, idx: usize, d: usize) -> bool {
         let cx = &self.doc.xsd_complex[cxi as usize];
-        let (ns, b @ (end, first)) = (self.tape.nodes(), self.xbounds(idx));
+        let (ns, b @ (end, first)) = (self.tape.nodes(), xml_elem_bounds(self.tape, idx));
         let mut ok = self.eval_xsd_attrs(sid, cx, idx, b, d);
         if self.diag.at_limit() {
             return false;
@@ -3853,7 +3782,9 @@ impl<'a> TapeVal<'a, '_> {
                 (XsdContentModel::Simple, Some(TapeKind::Element)) => {
                     ok &= self.fail("xsd-simple-content", sid, c, "element in simpleContent")
                 }
-                (XsdContentModel::Simple, Some(TapeKind::Text)) => txt.push_str(self.xs(c)),
+                (XsdContentModel::Simple, Some(TapeKind::Text)) => {
+                    txt.push_str(tape_str(self.tape, c))
+                }
                 (
                     XsdContentModel::ElementOnly | XsdContentModel::Mixed,
                     Some(TapeKind::Element),
@@ -3898,7 +3829,7 @@ impl<'a> TapeVal<'a, '_> {
                 if self.diag.at_limit() {
                     return false;
                 }
-                let qn = self.xqn(ci, self.xs(ci + 1), false);
+                let qn = xml_resolve_qname(self.tape, ci, tape_str(self.tape, ci + 1), false);
                 let Some(p) = a
                     .all_items
                     .iter()
@@ -3934,7 +3865,7 @@ impl<'a> TapeVal<'a, '_> {
             if self.diag.at_limit() {
                 return false;
             }
-            let (cns, cl) = self.xqn(ci, self.xs(ci + 1), false);
+            let (cns, cl) = xml_resolve_qname(self.tape, ci, tape_str(self.tape, ci + 1), false);
             let Some((np, m)) =
                 xsd_auto_step(self.doc, a, pos, &mut cnts, &mut act, cns, cl, false)
             else {
@@ -3967,21 +3898,23 @@ impl<'a> TapeVal<'a, '_> {
         ok & (xsd_auto_accepts(a, pos, &cnts, act)
             || self.fail("xsd-content-model", sid, pidx, "incomplete content model"))
     }
+    fn find_xsd_elem_in(&self, list: &[Id], ns: &str, local: &str) -> Option<Id> {
+        list.iter().copied().find(|&eid| {
+            self.doc.node(self.doc.deref_static(eid)).is_some_and(|n| {
+                n.kind == NodeKind::XsdElement
+                    && self
+                        .doc
+                        .qname(self.doc.xsd_elems[n.payload_a as usize].qname)
+                        == Some((ns, local))
+            })
+        })
+    }
     fn find_global_xsd_elem(&self, ns: &str, local: &str) -> Option<Id> {
         let rid = self.doc.deref_static(self.doc.root);
         let rn = self.doc.node(rid)?;
-        let check = |eid: Id| {
-            let n = self.doc.node(self.doc.deref_static(eid))?;
-            (n.kind == NodeKind::XsdElement
-                && self
-                    .doc
-                    .qname(self.doc.xsd_elems[n.payload_a as usize].qname)
-                    == Some((ns, local)))
-            .then_some(eid)
-        };
         match rn.kind {
-            NodeKind::XsdElement => check(rid),
-            NodeKind::AnyOf => self.doc.node_list(*rn).iter().find_map(|&cid| check(cid)),
+            NodeKind::XsdElement => self.find_xsd_elem_in(&[rid], ns, local),
+            NodeKind::AnyOf => self.find_xsd_elem_in(self.doc.node_list(*rn), ns, local),
             _ => None,
         }
     }
@@ -4045,44 +3978,13 @@ impl<'a> TapeVal<'a, '_> {
                     (ok, SchemaType::STRING)
                 }
                 XsdSimpleVariety::Union => {
-                    if self.diag.cancelled || self.diag.truncated {
-                        if self.diag.silent {
-                            self.diag.silent_failed = true;
-                        }
-                        return false;
-                    }
-                    let (ps, pf) = (self.diag.silent, self.diag.silent_failed);
                     let mut ok = spec.member_types.is_empty();
                     for &m in &spec.member_types {
-                        (self.diag.silent, self.diag.silent_failed) = (true, false);
-                        let matched = self.eval_xsd_simple(m, s, sp, d + 1);
-                        (self.diag.silent, self.diag.silent_failed) = (ps, pf);
-                        if self.diag.cancelled {
-                            self.diag.truncated = true;
+                        let Ok(matched) =
+                            self.eval_silent_with(m, sp, |v| v.eval_xsd_simple(m, s, sp, d + 1))
+                        else {
                             return false;
-                        }
-                        if self.stats.steps > self.opts.max_steps {
-                            self.diag.truncated = true;
-                            if ps {
-                                self.diag.silent_failed = true;
-                            } else {
-                                self.diag.err(
-                                    "max-steps",
-                                    SchemaNodeId::NONE,
-                                    None,
-                                    "step limit exceeded",
-                                );
-                            }
-                            return false;
-                        }
-                        if self.diag.truncated {
-                            if ps {
-                                self.diag.silent_failed = true;
-                            } else {
-                                self.diag.err("max-depth", m, sp, "max depth exceeded");
-                            }
-                            return false;
-                        }
+                        };
                         if matched {
                             ok = true;
                             break;
@@ -4519,6 +4421,48 @@ fn classify_cell_rep(rep: Rep) -> CellEval {
 }
 
 #[cfg(feature = "__columnar")]
+#[derive(Clone, Copy)]
+enum CellKind {
+    Absent,
+    Null,
+    Value(usize),
+}
+
+#[cfg(feature = "__columnar")]
+#[inline(always)]
+fn cell_kind(col: &Col<'_>, r: usize) -> CellKind {
+    if col.is_absent(r) {
+        return CellKind::Absent;
+    }
+    if !col.is_valid(r) {
+        return CellKind::Null;
+    }
+    if let ColumnData::Dictionary { keys, values } = &col.data {
+        let c = keys.get(r);
+        if c >= values.len() || values.is_absent(c) {
+            CellKind::Absent
+        } else if values.is_null(c) {
+            CellKind::Null
+        } else {
+            CellKind::Value(c)
+        }
+    } else {
+        CellKind::Value(r)
+    }
+}
+
+#[cfg(feature = "__columnar")]
+#[derive(Clone, Copy)]
+struct ColCheck<'a> {
+    psid: Id,
+    sid: Id,
+    cn: &'a str,
+    is_simple_leaf: bool,
+    leaf_null_ok: bool,
+    leaf_null_rule: &'static str,
+}
+
+#[cfg(feature = "__columnar")]
 impl BatchCtx<'_> {
     #[inline]
     fn check_cancel(&mut self) -> bool {
@@ -4559,6 +4503,24 @@ impl BatchCtx<'_> {
         self.stats.steps = self.stats.steps.saturating_add(1);
         true
     }
+    #[inline(always)]
+    fn active_row(&self, i: usize) -> Option<usize> {
+        let r = self.sel.map_or(i, |s| s[i] as usize);
+        (r < self.raw_len && !self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r)))
+            .then_some(r)
+    }
+    #[inline(always)]
+    fn account_rep(&mut self, rep: &Rep) {
+        self.tier = self.tier.max(rep.max_tier_used);
+        self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
+    }
+    #[inline]
+    fn fail_fast_opts(&self) -> Opts {
+        let mut ff = self.opts.clone();
+        ff.fail_fast = true;
+        ff.max_errors = 1;
+        ff
+    }
     fn for_rows_indexed(
         &mut self,
         max_idx: Option<usize>,
@@ -4570,8 +4532,7 @@ impl BatchCtx<'_> {
             if self.check_cancel() || self.diag.at_limit() {
                 break;
             }
-            let r = self.sel.map_or(i, |s| s[i] as usize);
-            if r < self.raw_len && !self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r)) {
+            if let Some(r) = self.active_row(i) {
                 f(self, i, r);
                 if self.diag.at_limit() {
                     break;
@@ -4638,8 +4599,7 @@ impl BatchCtx<'_> {
         }
         let so = self.diag.sub_opts(self.opts, Some(self.stats.steps));
         let rep = validate_json_bytes_with_cancel(self.doc, raw, &so, sc, self.cancel);
-        self.tier = self.tier.max(rep.max_tier_used);
-        self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
+        self.account_rep(&rep);
         self.diag.merge(rep, Some((row, None)));
     }
     fn row_json(col: &Col<'_>, row: usize, out: &mut Vec<u8>) {
@@ -4668,29 +4628,24 @@ impl BatchCtx<'_> {
             }
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    fn eval_cell(
+    fn eval_cell_src(
         d: &Doc,
         s: Id,
-        c: &Col<'_>,
-        r: usize,
+        src: Option<(&Col<'_>, usize)>,
         o: &Opts,
         sc: &mut Sc,
         b: &mut Vec<u8>,
         cancel: Option<&dyn CancelToken>,
     ) -> Rep {
-        b.clear();
-        Self::row_json(c, r, b);
-        validate_json_tape_bytes(d, s, b, o, sc, cancel, "")
-    }
-    fn eval_null_cell(
-        d: &Doc,
-        s: Id,
-        o: &Opts,
-        sc: &mut Sc,
-        cancel: Option<&dyn CancelToken>,
-    ) -> Rep {
-        validate_json_tape_bytes(d, s, b"null", o, sc, cancel, "")
+        let bytes: &[u8] = match src {
+            None => b"null",
+            Some((c, r)) => {
+                b.clear();
+                Self::row_json(c, r, b);
+                b
+            }
+        };
+        validate_json_tape_bytes(d, s, bytes, o, sc, cancel, "")
     }
     fn eval_cell_classified(
         &mut self,
@@ -4701,12 +4656,8 @@ impl BatchCtx<'_> {
         buf: &mut Vec<u8>,
     ) -> CellEval {
         ff.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
-        let rep = match src {
-            None => Self::eval_null_cell(self.doc, psid, ff, sc, self.cancel),
-            Some((c, r)) => Self::eval_cell(self.doc, psid, c, r, ff, sc, buf, self.cancel),
-        };
-        self.tier = self.tier.max(rep.max_tier_used);
-        self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
+        let rep = Self::eval_cell_src(self.doc, psid, src, ff, sc, buf, self.cancel);
+        self.account_rep(&rep);
         classify_cell_rep(rep)
     }
     fn fast_obj(
@@ -4771,32 +4722,91 @@ impl BatchCtx<'_> {
             });
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    fn validate_col_distinct(
-        &mut self,
-        psid: Id,
-        sid: Id,
-        cn: &str,
-        col: &Col<'_>,
-        dict: Option<(&DictKeys, &Col<'_>)>,
-        items: &[(Option<usize>, usize, usize)],
-        is_simple_leaf: bool,
-        leaf_null_ok: bool,
-        leaf_null_rule: &'static str,
-        sc: &mut Sc,
-    ) {
+    fn validate_col_distinct(&mut self, ck: ColCheck<'_>, col: &Col<'_>, sc: &mut Sc) -> bool {
+        #[allow(clippy::type_complexity)]
+        let (is_dict, val_col, items): (
+            bool,
+            &Col<'_>,
+            Vec<(Option<usize>, usize, usize)>,
+        ) = match &col.data {
+            ColumnData::Constant { value, .. } => {
+                if matches!(value, ScalarValue::Absent) {
+                    return true;
+                }
+                let n = self.sel.map_or(self.raw_len, <[u32]>::len);
+                let is_const_null = matches!(value, ScalarValue::Null);
+                let check_null = is_const_null
+                    || col.validity().is_some_and(|v| {
+                        v.count_nulls() > col.absent().map_or(0, ValidityBitmap::count_valid)
+                    });
+                let (mut first_val, mut first_null) = (None, None);
+                for i in 0..n {
+                    if self.check_cancel() {
+                        return true;
+                    }
+                    let Some(r) = self.active_row(i) else {
+                        continue;
+                    };
+                    match cell_kind(col, r) {
+                        CellKind::Absent => continue,
+                        CellKind::Value(_) => {
+                            first_val.get_or_insert((i, r));
+                        }
+                        CellKind::Null => {
+                            first_null.get_or_insert((i, r));
+                        }
+                    }
+                    if (is_const_null || first_val.is_some())
+                        && (!check_null || first_null.is_some())
+                    {
+                        break;
+                    }
+                }
+                let mut items = Vec::with_capacity(2);
+                if let Some((pv, rv)) = first_val {
+                    items.push((Some(rv), rv, pv));
+                }
+                if let Some((pn, rn)) = first_null {
+                    items.push((None, rn, pn));
+                }
+                items.sort_unstable_by_key(|&(_, _, pos)| pos);
+                (false, col, items)
+            }
+            ColumnData::Dictionary { values, .. } if values.len() <= MAX_DICT_PUSH => {
+                let mut seen = vec![0u64; values.len().div_ceil(64)];
+                let mut seen_null = false;
+                let mut used = Vec::new();
+                self.for_rows_indexed(None, |_, pos, r| match cell_kind(col, r) {
+                    CellKind::Absent => {}
+                    CellKind::Null => {
+                        if !seen_null {
+                            seen_null = true;
+                            used.push((None, r, pos));
+                        }
+                    }
+                    CellKind::Value(c) => {
+                        let (word, bit) = (&mut seen[c >> 6], 1u64 << (c & 63));
+                        if (*word & bit) == 0 {
+                            *word |= bit;
+                            used.push((Some(c), r, pos));
+                        }
+                    }
+                });
+                (true, values.as_ref(), used)
+            }
+            _ => return false,
+        };
         if self.diag.cancelled || items.is_empty() {
-            return;
+            return true;
         }
-        let val_col = dict.map_or(col, |(_, v)| v);
-        let mut ff = self.opts.clone();
-        ff.fail_fast = true;
-        ff.max_errors = 1;
-        let mut b = Vec::new();
-        let mut null_err: Option<&'static str> = None;
-        let mut val_err = false;
-        let mut code_err: Vec<u8> = Vec::new();
-        let mut has_err = false;
+        let mut ff = self.fail_fast_opts();
+        let (mut b, mut null_err, mut val_err, mut code_err, mut has_err) = (
+            Vec::new(),
+            None::<&'static str>,
+            false,
+            Vec::<u8>::new(),
+            false,
+        );
         let stop_on_first = self.opts.fail_fast
             || self
                 .diag
@@ -4808,38 +4818,31 @@ impl BatchCtx<'_> {
                            null_err: Option<&'static str>,
                            val_err: bool,
                            code_err: &[u8]| {
-            s.for_rows_indexed(max_idx, |s, _, r| {
-                if col.is_absent(r) {
-                    return;
-                }
-                if !col.is_valid(r) {
+            s.for_rows_indexed(max_idx, |s, _, r| match cell_kind(col, r) {
+                CellKind::Absent => {}
+                CellKind::Null => {
                     if let Some(rule) = null_err {
-                        s.diag.err_row(r, Some(cn), rule, sid);
+                        s.diag.err_row(r, Some(ck.cn), rule, ck.sid);
                     }
-                    return;
                 }
-                if let Some((keys, values)) = dict {
-                    let c = keys.get(r);
-                    if c < values.len() && !values.is_absent(c) {
-                        if values.is_null(c) {
-                            if let Some(rule) = null_err {
-                                s.diag.err_row(r, Some(cn), rule, sid);
-                            }
-                        } else if code_err.get(c).copied().unwrap_or(0) != 0 {
-                            s.diag.err_row(r, Some(cn), "constraint", sid);
-                        }
+                CellKind::Value(idx) => {
+                    let bad = if is_dict {
+                        code_err.get(idx).copied().unwrap_or(0) != 0
+                    } else {
+                        val_err
+                    };
+                    if bad {
+                        s.diag.err_row(r, Some(ck.cn), "constraint", ck.sid);
                     }
-                } else if val_err {
-                    s.diag.err_row(r, Some(cn), "constraint", sid);
                 }
             });
         };
-        for &(item, r0, pos0) in items {
+        for &(item, r0, pos0) in &items {
             if stop_on_first && has_err {
                 break;
             }
             if self.check_cancel() {
-                return;
+                return true;
             }
             if self.stats.steps >= self.opts.max_steps {
                 if has_err {
@@ -4847,41 +4850,47 @@ impl BatchCtx<'_> {
                 }
                 if !self.diag.at_limit() {
                     self.stats.steps = self.stats.steps.saturating_add(1);
-                    self.emit_max_steps(r0, Some(cn));
+                    self.emit_max_steps(r0, Some(ck.cn));
                 }
                 self.diag.truncated = true;
-                return;
+                return true;
             }
-            if item.is_none() && is_simple_leaf {
+            if item.is_none() && ck.is_simple_leaf {
                 self.stats.steps = self.stats.steps.saturating_add(1);
-                if !leaf_null_ok {
-                    null_err = Some(leaf_null_rule);
+                if !ck.leaf_null_ok {
+                    null_err = Some(ck.leaf_null_rule);
                     has_err = true;
                 }
                 continue;
             }
-            match self.eval_cell_classified(psid, item.map(|i| (val_col, i)), &mut ff, sc, &mut b) {
+            match self.eval_cell_classified(
+                ck.psid,
+                item.map(|i| (val_col, i)),
+                &mut ff,
+                sc,
+                &mut b,
+            ) {
                 CellEval::Cancelled => {
                     self.diag.cancelled = true;
                     self.diag.truncated = true;
-                    return;
+                    return true;
                 }
                 CellEval::Limit(rep) => {
                     if has_err {
                         emit_errors(self, Some(pos0), null_err, val_err, &code_err);
                     }
                     if !self.diag.at_limit() {
-                        self.diag.merge(rep, Some((r0, Some(cn))));
+                        self.diag.merge(rep, Some((r0, Some(ck.cn))));
                     }
                     self.diag.truncated = true;
-                    return;
+                    return true;
                 }
                 CellEval::Ok => {}
                 CellEval::Fail(rule) => {
                     has_err = true;
                     match item {
                         None => null_err = Some(rule),
-                        Some(c) if dict.is_some() => {
+                        Some(c) if is_dict => {
                             if code_err.is_empty() {
                                 code_err.resize(val_col.len(), 0);
                             }
@@ -4895,128 +4904,7 @@ impl BatchCtx<'_> {
         if has_err {
             emit_errors(self, None, null_err, val_err, &code_err);
         }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn validate_col_constant(
-        &mut self,
-        psid: Id,
-        sid: Id,
-        cn: &str,
-        col: &Col<'_>,
-        value: &ScalarValue,
-        is_simple_leaf: bool,
-        leaf_null_ok: bool,
-        leaf_null_rule: &'static str,
-        sc: &mut Sc,
-    ) {
-        if matches!(value, ScalarValue::Absent) {
-            return;
-        }
-        let n = self.sel.map_or(self.raw_len, <[u32]>::len);
-        let is_const_null = matches!(value, ScalarValue::Null);
-        let check_null = is_const_null
-            || col.validity().is_some_and(|v| {
-                v.count_nulls() > col.absent().map_or(0, ValidityBitmap::count_valid)
-            });
-        let (mut first_val, mut first_null) = (None, None);
-        for i in 0..n {
-            if self.check_cancel() {
-                return;
-            }
-            let r = self.sel.map_or(i, |s| s[i] as usize);
-            if r >= self.raw_len
-                || self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r))
-                || col.is_absent(r)
-            {
-                continue;
-            }
-            if col.is_valid(r) {
-                first_val.get_or_insert((i, r));
-            } else {
-                first_null.get_or_insert((i, r));
-            }
-            if (is_const_null || first_val.is_some()) && (!check_null || first_null.is_some()) {
-                break;
-            }
-        }
-        let mut items = Vec::with_capacity(2);
-        if let Some((pv, rv)) = first_val {
-            items.push((Some(rv), rv, pv));
-        }
-        if let Some((pn, rn)) = first_null {
-            items.push((None, rn, pn));
-        }
-        items.sort_unstable_by_key(|&(_, _, pos)| pos);
-        self.validate_col_distinct(
-            psid,
-            sid,
-            cn,
-            col,
-            None,
-            &items,
-            is_simple_leaf,
-            leaf_null_ok,
-            leaf_null_rule,
-            sc,
-        );
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn validate_col_dict_push(
-        &mut self,
-        psid: Id,
-        sid: Id,
-        cn: &str,
-        col: &Col<'_>,
-        keys: &DictKeys,
-        values: &Col<'_>,
-        is_simple_leaf: bool,
-        leaf_null_ok: bool,
-        leaf_null_rule: &'static str,
-        sc: &mut Sc,
-    ) {
-        let mut seen = vec![0u64; values.len().div_ceil(64)];
-        let mut seen_null = false;
-        let mut used: Vec<(Option<usize>, usize, usize)> = Vec::new();
-        self.for_rows_indexed(None, |_, pos, r| {
-            if col.is_absent(r) {
-                return;
-            }
-            if !col.is_valid(r) {
-                if !seen_null {
-                    seen_null = true;
-                    used.push((None, r, pos));
-                }
-                return;
-            }
-            let c = keys.get(r);
-            if c < values.len() && !values.is_absent(c) {
-                if values.is_null(c) {
-                    if !seen_null {
-                        seen_null = true;
-                        used.push((None, r, pos));
-                    }
-                    return;
-                }
-                let word = &mut seen[c >> 6];
-                let bit = 1u64 << (c & 63);
-                if (*word & bit) == 0 {
-                    *word |= bit;
-                    used.push((Some(c), r, pos));
-                }
-            }
-        });
-        self.validate_col_distinct(
-            psid,
-            sid,
-            cn,
-            col,
-            Some((keys, values)),
-            &used,
-            is_simple_leaf,
-            leaf_null_ok,
-            leaf_null_rule,
-            sc,
-        );
+        true
     }
     fn validate_col(&mut self, psid: Id, cn: &str, col: &Col<'_>, sc: &mut Sc) {
         let sid = self.doc.deref_static(psid);
@@ -5028,21 +4916,9 @@ impl BatchCtx<'_> {
         }
         if node.kind == NodeKind::False {
             return self.for_rows(|s, r| {
-                if col.is_absent(r) {
-                    return;
+                if !matches!(cell_kind(col, r), CellKind::Absent) && s.charge_step(r, Some(cn)) {
+                    s.diag.err_row(r, Some(cn), "false", sid);
                 }
-                if col.is_valid(r)
-                    && let ColumnData::Dictionary { keys, values } = &col.data
-                {
-                    let c = keys.get(r);
-                    if c >= values.len() || values.is_absent(c) {
-                        return;
-                    }
-                }
-                if !s.charge_step(r, Some(cn)) {
-                    return;
-                }
-                s.diag.err_row(r, Some(cn), "false", sid);
             });
         }
         let is_simple_leaf = matches!(
@@ -5070,35 +4946,15 @@ impl BatchCtx<'_> {
         } else {
             "enum"
         };
-        if let ColumnData::Constant { value, .. } = &col.data {
-            self.validate_col_constant(
-                psid,
-                sid,
-                cn,
-                col,
-                value,
-                is_simple_leaf,
-                leaf_null_ok,
-                leaf_null_rule,
-                sc,
-            );
-            return;
-        }
-        if let ColumnData::Dictionary { keys, values } = &col.data
-            && values.len() <= MAX_DICT_PUSH
-        {
-            self.validate_col_dict_push(
-                psid,
-                sid,
-                cn,
-                col,
-                keys,
-                values,
-                is_simple_leaf,
-                leaf_null_ok,
-                leaf_null_rule,
-                sc,
-            );
+        let ck = ColCheck {
+            psid,
+            sid,
+            cn,
+            is_simple_leaf,
+            leaf_null_ok,
+            leaf_null_rule,
+        };
+        if self.validate_col_distinct(ck, col, sc) {
             return;
         }
         if is_simple_leaf && !leaf_null_ok {
@@ -5120,14 +4976,14 @@ impl BatchCtx<'_> {
                 && !values.is_fast_all_valid()
             {
                 self.for_rows(|s, r| {
-                    if is_active_cell(col, r) {
-                        let c = keys.get(r);
-                        if c < values.len() && values.is_null(c) {
-                            if !s.charge_step(r, Some(cn)) {
-                                return;
-                            }
-                            s.diag.err_row(r, Some(cn), leaf_null_rule, sid);
+                    if is_active_cell(col, r)
+                        && {
+                            let c = keys.get(r);
+                            c < values.len() && values.is_null(c)
                         }
+                        && s.charge_step(r, Some(cn))
+                    {
+                        s.diag.err_row(r, Some(cn), leaf_null_rule, sid);
                     }
                 });
                 if self.diag.at_limit() {
@@ -5152,10 +5008,7 @@ impl BatchCtx<'_> {
         {
             let bufs = buffers.as_slice();
             self.for_rows(|s, r| {
-                if !is_active_cell(col, r) {
-                    return;
-                }
-                if !s.charge_step(r, Some(cn)) {
+                if !is_active_cell(col, r) || !s.charge_step(r, Some(cn)) {
                     return;
                 }
                 let Ok(val) = core::str::from_utf8(views[r].as_bytes(bufs)) else {
@@ -5193,76 +5046,36 @@ impl BatchCtx<'_> {
             };
             if !want.is_empty() && node.types.contains(want) {
                 let n = self.sel.map_or(self.raw_len, <[u32]>::len);
-                let mut r0 = None;
-                for i in 0..n {
-                    let r = self.sel.map_or(i, |s| s[i] as usize);
-                    if r >= self.raw_len
-                        || self.outliers.is_some_and(|o| r < o.len() && o.is_valid(r))
-                        || col.is_absent(r)
-                        || (!leaf_null_ok && !col.is_valid(r))
-                    {
-                        continue;
-                    }
-                    if col.is_valid(r)
-                        && let ColumnData::Dictionary { keys, values } = &col.data
-                    {
-                        let c = keys.get(r);
-                        if c >= values.len()
-                            || values.is_absent(c)
-                            || (!leaf_null_ok && values.is_null(c))
-                        {
-                            continue;
-                        }
-                    }
-                    r0 = Some(r);
-                    break;
-                }
-                if let Some(r0) = r0 {
+                if let Some(r0) = (0..n).filter_map(|i| self.active_row(i)).find(|&r| {
+                    matches!(cell_kind(col, r), CellKind::Value(_))
+                        || (leaf_null_ok && matches!(cell_kind(col, r), CellKind::Null))
+                }) {
                     let _ = self.charge_step(r0, Some(cn));
                 }
                 return;
             }
         }
-        let mut ff = self.opts.clone();
-        ff.fail_fast = true;
-        ff.max_errors = 1;
-        let mut b = Vec::new();
-        let mut null_cache: Option<Option<&'static str>> = None;
-        self.for_rows(|s, r| {
-            if col.is_absent(r) {
-                return;
-            }
-            let is_null_row = if !col.is_valid(r) {
-                true
-            } else if let ColumnData::Dictionary { keys, values } = &col.data {
-                let c = keys.get(r);
-                if c >= values.len() || values.is_absent(c) {
-                    return;
-                }
-                values.is_null(c)
-            } else {
-                false
-            };
-            if is_null_row {
+        let (mut ff, mut b, mut null_cache) = (
+            self.fail_fast_opts(),
+            Vec::new(),
+            None::<Option<&'static str>>,
+        );
+        self.for_rows(|s, r| match cell_kind(col, r) {
+            CellKind::Absent => {}
+            CellKind::Null => {
                 if is_simple_leaf {
                     return;
                 }
                 match null_cache {
                     Some(None) => {
                         let _ = s.charge_step(r, Some(cn));
-                        return;
                     }
                     Some(Some(rule)) => {
-                        if !s.charge_step(r, Some(cn)) {
-                            return;
+                        if s.charge_step(r, Some(cn)) {
+                            s.diag.err_row(r, Some(cn), rule, sid);
                         }
-                        s.diag.err_row(r, Some(cn), rule, sid);
-                        return;
                     }
-                    None => {
-                        if !s.has_step_budget(r, Some(cn)) {
-                            return;
-                        }
+                    None if s.has_step_budget(r, Some(cn)) => {
                         match s.eval_cell_classified(psid, None, &mut ff, sc, &mut b) {
                             CellEval::Cancelled => {
                                 s.diag.cancelled = true;
@@ -5272,28 +5085,26 @@ impl BatchCtx<'_> {
                                 s.diag.merge(rep, Some((r, Some(cn))));
                                 s.diag.truncated = true;
                             }
-                            CellEval::Ok => {
-                                null_cache = Some(None);
-                            }
+                            CellEval::Ok => null_cache = Some(None),
                             CellEval::Fail(rule) => {
                                 null_cache = Some(Some(rule));
                                 s.diag.err_row(r, Some(cn), rule, sid);
                             }
                         }
-                        return;
                     }
+                    None => {}
                 }
             }
-            if !s.has_step_budget(r, Some(cn)) {
-                return;
+            CellKind::Value(_) if s.has_step_budget(r, Some(cn)) => {
+                let so = s.diag.sub_opts(s.opts, Some(s.stats.steps));
+                let rep =
+                    Self::eval_cell_src(s.doc, psid, Some((col, r)), &so, sc, &mut b, s.cancel);
+                s.account_rep(&rep);
+                if !rep.valid {
+                    s.diag.merge(rep, Some((r, Some(cn))));
+                }
             }
-            let so = s.diag.sub_opts(s.opts, Some(s.stats.steps));
-            let rep = Self::eval_cell(s.doc, psid, col, r, &so, sc, &mut b, s.cancel);
-            s.tier = s.tier.max(rep.max_tier_used);
-            s.stats.steps = s.stats.steps.saturating_add(rep.stats.steps.max(1));
-            if !rep.valid {
-                s.diag.merge(rep, Some((r, Some(cn))));
-            }
+            CellKind::Value(_) => {}
         });
     }
     fn pushdown_num(&mut self, s: Id, cn: &str, c: &Col<'_>, ty: SchemaType, sp: &NumSpec) -> bool {
@@ -5434,28 +5245,12 @@ fn validate_batch_impl(
         return cancelled_report(ExecTier::Tier2TapeVec);
     }
     let root_id = doc.deref_static(doc.root);
-    let Some(&rnode) = (!batch.is_empty()).then(|| doc.node(root_id)).flatten() else {
+    if batch.is_empty() || doc.node(root_id).is_none() {
         return ok_report(ExecTier::Tier2TapeVec, stats);
-    };
-    let eff_obj = match rnode.kind {
-        NodeKind::Object if rnode.types.contains(SchemaType::OBJECT) => {
-            Some((root_id, rnode.payload_a))
-        }
-        NodeKind::AllOf => match doc.node_list(rnode) {
-            [f, rest @ ..]
-                if doc.node(*f).is_some_and(|n| {
-                    n.kind == NodeKind::Object && n.types.contains(SchemaType::OBJECT)
-                }) && rest
-                    .iter()
-                    .all(|&c| doc.node(c).is_some_and(|n| n.kind == NodeKind::OpaqueCheck)) =>
-            {
-                Some((*f, doc.nodes[f.0 as usize].payload_a))
-            }
-            _ => None,
-        },
-        _ => None,
-    };
-    let eff_obj = eff_obj.filter(|&(osid, _)| doc.dyn_refs.is_empty() || osid == doc.root);
+    }
+    let eff_obj = doc
+        .root_object_node(true)
+        .filter(|&(osid, _)| doc.dyn_refs.is_empty() || osid == doc.root);
     let raw_len = batch.raw_len();
     let sel_mask = batch.sel.as_deref().map(|sel| {
         let mut words = vec![0u64; raw_len.div_ceil(64)];

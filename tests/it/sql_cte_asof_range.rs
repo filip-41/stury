@@ -11,6 +11,32 @@ use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryOptions};
 
+#[inline]
+const fn int(v: i64) -> ScalarValue {
+    ScalarValue::Int64(v)
+}
+#[inline]
+const fn fval(v: f64) -> ScalarValue {
+    ScalarValue::Float64(v)
+}
+#[inline]
+const fn bval(v: bool) -> ScalarValue {
+    ScalarValue::Bool(v)
+}
+#[inline]
+fn txt(v: impl Into<String>) -> ScalarValue {
+    ScalarValue::Utf8(v.into())
+}
+#[inline]
+const fn nil() -> ScalarValue {
+    ScalarValue::Null
+}
+#[track_caller]
+fn assert_rows(eng: &QueryEngine, sql: &str, expected: &[Vec<ScalarValue>]) {
+    let res = eng.query_sql_serial(sql).unwrap();
+    assert_eq!(res.rows(), expected, "SQL: {sql}");
+}
+
 fn engine_with(tables: Vec<(&str, TableSchema, Vec<Vec<ScalarValue>>)>) -> QueryEngine {
     let mut eng = QueryEngine::new();
     for (name, schema, rows) in tables {
@@ -50,34 +76,10 @@ fn shared_cte_single_scan_isolated_consumer_filters_and_union_pruning() {
         ("b_only", LogicalType::Int64),
     ]);
     let rows = vec![
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(5),
-            ScalarValue::Int64(999),
-            ScalarValue::Int64(11),
-            ScalarValue::Int64(111),
-        ],
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Int64(50),
-            ScalarValue::Int64(999),
-            ScalarValue::Int64(22),
-            ScalarValue::Int64(222),
-        ],
-        vec![
-            ScalarValue::Int64(3),
-            ScalarValue::Int64(150),
-            ScalarValue::Int64(999),
-            ScalarValue::Int64(33),
-            ScalarValue::Int64(333),
-        ],
-        vec![
-            ScalarValue::Int64(4),
-            ScalarValue::Int64(200),
-            ScalarValue::Int64(999),
-            ScalarValue::Int64(44),
-            ScalarValue::Int64(444),
-        ],
+        vec![int(1), int(5), int(999), int(11), int(111)],
+        vec![int(2), int(50), int(999), int(22), int(222)],
+        vec![int(3), int(150), int(999), int(33), int(333)],
+        vec![int(4), int(200), int(999), int(44), int(444)],
     ];
     let eng = engine_with(vec![("t", t_schema, rows)]);
 
@@ -108,23 +110,13 @@ fn shared_cte_single_scan_isolated_consumer_filters_and_union_pruning() {
         "expected unused_col to be pruned from Scan[t] in shared CTE def:\n{plan_txt}"
     );
 
-    let res = eng.query_sql_serial(sql).unwrap();
-    assert_eq!(
-        res.rows(),
-        vec![
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(11),
-                ScalarValue::Int64(3),
-                ScalarValue::Int64(333),
-            ],
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(11),
-                ScalarValue::Int64(4),
-                ScalarValue::Int64(444),
-            ],
-        ]
+    assert_rows(
+        &eng,
+        sql,
+        &[
+            vec![int(1), int(11), int(3), int(333)],
+            vec![int(1), int(11), int(4), int(444)],
+        ],
     );
 }
 
@@ -133,10 +125,10 @@ fn shared_cte_nested_chained_single_ref_and_recursive_cte() {
     let schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("parent", LogicalType::Int64)]);
     let rows = vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Null],
-        vec![ScalarValue::Int64(2), ScalarValue::Int64(1)],
-        vec![ScalarValue::Int64(3), ScalarValue::Int64(2)],
-        vec![ScalarValue::Int64(4), ScalarValue::Int64(1)],
+        vec![int(1), nil()],
+        vec![int(2), int(1)],
+        vec![int(3), int(2)],
+        vec![int(4), int(1)],
     ];
     let eng = engine_with(vec![("nodes", schema, rows)]);
 
@@ -150,15 +142,10 @@ fn shared_cte_nested_chained_single_ref_and_recursive_cte() {
         !chain_plan.contains("WithCte[") && !chain_plan.contains("SharedCteScan["),
         "single-ref chain should inline:\n{chain_plan}"
     );
-    let chain_res = eng.query_sql_serial(chain_sql).unwrap();
-    assert_eq!(
-        chain_res.rows(),
-        vec![
-            vec![ScalarValue::Int64(1)],
-            vec![ScalarValue::Int64(2)],
-            vec![ScalarValue::Int64(3)],
-            vec![ScalarValue::Int64(4)],
-        ]
+    assert_rows(
+        &eng,
+        chain_sql,
+        &[vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]],
     );
 
     // Nested shared CTEs: c1 used twice in c2, c2 used twice in final join.
@@ -195,24 +182,17 @@ fn shared_cte_nested_chained_single_ref_and_recursive_cte() {
         with_pos < rec_pos,
         "WithCte must be hoisted outside RecursiveCte:\n{rec_plan}"
     );
-    let rec_res = eng.query_sql_serial(rec_sql).unwrap();
-    assert_eq!(
-        rec_res.rows(),
-        vec![
-            vec![ScalarValue::Int64(1)],
-            vec![ScalarValue::Int64(2)],
-            vec![ScalarValue::Int64(3)],
-            vec![ScalarValue::Int64(4)],
-        ]
+    assert_rows(
+        &eng,
+        rec_sql,
+        &[vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]],
     );
 }
 
 #[test]
 fn shared_cte_tight_memory_spill_to_disk() {
     let schema = TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
-    let rows: Vec<Vec<ScalarValue>> = (0..5_000i64)
-        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 3)])
-        .collect();
+    let rows: Vec<Vec<ScalarValue>> = (0..5_000i64).map(|i| vec![int(i), int(i * 3)]).collect();
     let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
     let spill_io = Arc::new(MemSpillIo::new(16 << 20));
     let mut opts = QueryOptions::default();
@@ -224,7 +204,7 @@ fn shared_cte_tight_memory_spill_to_disk() {
                SELECT COUNT(*) FROM (SELECT id FROM c WHERE id < 2000) a \
                JOIN (SELECT id FROM c WHERE id >= 1500) b ON a.id = b.id";
     let res = eng.query_sql_serial(sql).unwrap();
-    assert_eq!(res.rows(), vec![vec![ScalarValue::Int64(500)]]);
+    assert_eq!(res.rows(), vec![vec![int(500)]]);
     assert!(
         res.profile.ops.iter().any(|op| op.spilled_bytes > 0),
         "expected spilled_bytes > 0 under tight memory limit: {:?}",
@@ -245,43 +225,15 @@ fn asof_inner_and_left_all_four_comparators_and_keyed() {
         ("px", LogicalType::Int64),
     ]);
     let l_rows = vec![
-        vec![
-            ScalarValue::Utf8("A".into()),
-            ScalarValue::Int64(5),
-            ScalarValue::Int64(1),
-        ],
-        vec![
-            ScalarValue::Utf8("A".into()),
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(2),
-        ],
-        vec![
-            ScalarValue::Utf8("A".into()),
-            ScalarValue::Int64(15),
-            ScalarValue::Int64(3),
-        ],
-        vec![
-            ScalarValue::Utf8("A".into()),
-            ScalarValue::Int64(25),
-            ScalarValue::Int64(4),
-        ],
-        vec![
-            ScalarValue::Utf8("Z".into()),
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(5),
-        ],
+        vec![txt("A"), int(5), int(1)],
+        vec![txt("A"), int(10), int(2)],
+        vec![txt("A"), int(15), int(3)],
+        vec![txt("A"), int(25), int(4)],
+        vec![txt("Z"), int(10), int(5)],
     ];
     let r_rows = vec![
-        vec![
-            ScalarValue::Utf8("A".into()),
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(100),
-        ],
-        vec![
-            ScalarValue::Utf8("A".into()),
-            ScalarValue::Int64(20),
-            ScalarValue::Int64(200),
-        ],
+        vec![txt("A"), int(10), int(100)],
+        vec![txt("A"), int(20), int(200)],
     ];
     let eng = engine_with(vec![("l", l_schema, l_rows), ("r", r_schema, r_rows)]);
 
@@ -373,44 +325,37 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
     let f_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("ts", LogicalType::Float64)]);
     let l_f = vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Float64(f64::NAN)],
-        vec![ScalarValue::Int64(2), ScalarValue::Null],
-        vec![ScalarValue::Int64(3), ScalarValue::Float64(10.0)],
-        vec![ScalarValue::Int64(4), ScalarValue::Float64(100.0)],
+        vec![int(1), fval(f64::NAN)],
+        vec![int(2), nil()],
+        vec![int(3), fval(10.0)],
+        vec![int(4), fval(100.0)],
     ];
     let r_f = vec![
-        vec![ScalarValue::Int64(10), ScalarValue::Float64(f64::NAN)],
-        vec![ScalarValue::Int64(20), ScalarValue::Null],
-        vec![ScalarValue::Int64(30), ScalarValue::Float64(8.0)],
-        vec![ScalarValue::Int64(40), ScalarValue::Float64(50.0)],
+        vec![int(10), fval(f64::NAN)],
+        vec![int(20), nil()],
+        vec![int(30), fval(8.0)],
+        vec![int(40), fval(50.0)],
     ];
     let eng_f = engine_with(vec![("l", f_schema.clone(), l_f), ("r", f_schema, r_f)]);
-    let f_res = eng_f
-        .query_sql_serial(
-            "SELECT l.id, r.id FROM l ASOF LEFT JOIN r ON l.ts >= r.ts TOLERANCE 5.0 ORDER BY l.id",
-        )
-        .unwrap();
-    assert_eq!(
-        f_res.rows(),
-        vec![
-            vec![ScalarValue::Int64(1), ScalarValue::Null],
-            vec![ScalarValue::Int64(2), ScalarValue::Null],
-            vec![ScalarValue::Int64(3), ScalarValue::Int64(30)],
-            vec![ScalarValue::Int64(4), ScalarValue::Null],
-        ]
+    assert_rows(
+        &eng_f,
+        "SELECT l.id, r.id FROM l ASOF LEFT JOIN r ON l.ts >= r.ts TOLERANCE 5.0 ORDER BY l.id",
+        &[
+            vec![int(1), nil()],
+            vec![int(2), nil()],
+            vec![int(3), int(30)],
+            vec![int(4), nil()],
+        ],
     );
 
     // 2. Duplicate right timestamps: deterministic tie-breaking with 1t == Nt parity.
     let d_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("ts", LogicalType::Int64)]);
-    let l_d = vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
-        vec![ScalarValue::Int64(2), ScalarValue::Int64(15)],
-    ];
+    let l_d = vec![vec![int(1), int(10)], vec![int(2), int(15)]];
     let r_d = vec![
-        vec![ScalarValue::Int64(100), ScalarValue::Int64(10)],
-        vec![ScalarValue::Int64(101), ScalarValue::Int64(10)],
-        vec![ScalarValue::Int64(102), ScalarValue::Int64(10)],
+        vec![int(100), int(10)],
+        vec![int(101), int(10)],
+        vec![int(102), int(10)],
     ];
     let eng_d = engine_with(vec![("l", d_schema.clone(), l_d), ("r", d_schema, r_d)]);
     let sql_d = "SELECT l.id, r.id FROM l ASOF JOIN r ON l.ts >= r.ts ORDER BY l.id";
@@ -450,7 +395,7 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
             ts_s,
             vec![
                 vec![
-                    ScalarValue::Int64(1),
+                    int(1),
                     ScalarValue::Timestamp64 {
                         ticks: 100,
                         unit: TimeUnit::Second,
@@ -458,7 +403,7 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
                     },
                 ],
                 vec![
-                    ScalarValue::Int64(2),
+                    int(2),
                     ScalarValue::Timestamp64 {
                         ticks: 200,
                         unit: TimeUnit::Second,
@@ -471,7 +416,7 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
             "r",
             ts_ms,
             vec![vec![
-                ScalarValue::Int64(99),
+                int(99),
                 ScalarValue::Timestamp64 {
                     ticks: 95_000,
                     unit: TimeUnit::Millisecond,
@@ -480,17 +425,10 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
             ]],
         ),
     ]);
-    let ts_res = eng_ts
-        .query_sql_serial(
-            "SELECT l.id, r.id FROM l ASOF LEFT JOIN r ON l.ts >= r.ts TOLERANCE INTERVAL '10 seconds' ORDER BY l.id",
-        )
-        .unwrap();
-    assert_eq!(
-        ts_res.rows(),
-        vec![
-            vec![ScalarValue::Int64(1), ScalarValue::Int64(99)],
-            vec![ScalarValue::Int64(2), ScalarValue::Null],
-        ]
+    assert_rows(
+        &eng_ts,
+        "SELECT l.id, r.id FROM l ASOF LEFT JOIN r ON l.ts >= r.ts TOLERANCE INTERVAL '10 seconds' ORDER BY l.id",
+        &[vec![int(1), int(99)], vec![int(2), nil()]],
     );
 
     // 4. Rejections: USING, NATURAL, arbitrary cross-side residual, negative/NaN tolerance, tz mismatch.
@@ -536,11 +474,10 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
         cmp: AsofCmp::Ge,
         tolerance: Some(AsofTolerance::Float(f64::NAN)),
     });
-    let l_b = stury::ops::query::BatchTableSource::from_rows(
-        TableSchema::from_pairs([("id", LogicalType::Int64), ("ts", LogicalType::Float64)]),
-        &[vec![ScalarValue::Int64(1), ScalarValue::Float64(1.0)]],
-    )
-    .unwrap();
+    let l_b = crate::sql_conformance::mk_table(
+        [("id", LogicalType::Int64), ("ts", LogicalType::Float64)],
+        &[vec![int(1), fval(1.0)]],
+    );
     let eng_nan = QueryEngine::new().with_table("l", Arc::new(l_b));
     let mut p_nan = PlanArena::new();
     let sc_l = p_nan.add_named_node(
@@ -584,12 +521,9 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
             "SELECT l.id, r.id FROM l ASOF LEFT JOIN r ON l.ts >= r.ts AND l.ts - r.ts <= 4 ORDER BY l.id",
         )
         .unwrap();
-    assert_eq!(diff_res.rows()[0][0], ScalarValue::Int64(1));
+    assert_eq!(diff_res.rows()[0][0], int(1));
     assert!(matches!(diff_res.rows()[0][1], ScalarValue::Int64(102)));
-    assert_eq!(
-        diff_res.rows()[1],
-        vec![ScalarValue::Int64(2), ScalarValue::Null]
-    );
+    assert_eq!(diff_res.rows()[1], vec![int(2), nil()]);
 
     let d_only = TableSchema::from_pairs([("id", LogicalType::Int64), ("ts", LogicalType::Date32)]);
     let ts_only = TableSchema::from_pairs([
@@ -603,17 +537,13 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
         ),
     ]);
     let eng_dt = engine_with(vec![
-        (
-            "l",
-            d_only,
-            vec![vec![ScalarValue::Int64(1), ScalarValue::Date32(2)]],
-        ),
+        ("l", d_only, vec![vec![int(1), ScalarValue::Date32(2)]]),
         (
             "r",
             ts_only,
             vec![
                 vec![
-                    ScalarValue::Int64(10),
+                    int(10),
                     ScalarValue::Timestamp64 {
                         ticks: 86_400,
                         unit: TimeUnit::Second,
@@ -621,7 +551,7 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
                     },
                 ],
                 vec![
-                    ScalarValue::Int64(20),
+                    int(20),
                     ScalarValue::Timestamp64 {
                         ticks: 3 * 86_400,
                         unit: TimeUnit::Second,
@@ -631,12 +561,10 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
             ],
         ),
     ]);
-    let dt_res = eng_dt
-        .query_sql_serial("SELECT l.id, r.id FROM l ASOF JOIN r ON l.ts >= r.ts")
-        .unwrap();
-    assert_eq!(
-        dt_res.rows(),
-        vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(10)]]
+    assert_rows(
+        &eng_dt,
+        "SELECT l.id, r.id FROM l ASOF JOIN r ON l.ts >= r.ts",
+        &[vec![int(1), int(10)]],
     );
 }
 
@@ -654,36 +582,13 @@ fn asof_on_predicates_and_where_non_pushdown_regression() {
         ("val", LogicalType::Int64),
     ]);
     let l_rows = vec![
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(10),
-            ScalarValue::Bool(true),
-        ],
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Int64(10),
-            ScalarValue::Bool(false),
-        ],
+        vec![int(1), int(10), bval(true)],
+        vec![int(2), int(10), bval(false)],
     ];
     let r_rows = vec![
-        vec![
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(5),
-            ScalarValue::Bool(true),
-            ScalarValue::Int64(100),
-        ],
-        vec![
-            ScalarValue::Int64(11),
-            ScalarValue::Int64(8),
-            ScalarValue::Bool(true),
-            ScalarValue::Int64(1),
-        ],
-        vec![
-            ScalarValue::Int64(12),
-            ScalarValue::Int64(9),
-            ScalarValue::Bool(false),
-            ScalarValue::Int64(500),
-        ],
+        vec![int(10), int(5), bval(true), int(100)],
+        vec![int(11), int(8), bval(true), int(1)],
+        vec![int(12), int(9), bval(false), int(500)],
     ];
     let eng = engine_with(vec![("l", l_schema, l_rows), ("r", r_schema, r_rows)]);
 
@@ -705,14 +610,7 @@ fn asof_on_predicates_and_where_non_pushdown_regression() {
 
     // Same with ASOF LEFT JOIN + single-side left ON predicate (`l.active = true`).
     let sql_l = "SELECT l.id, r.rid FROM l ASOF LEFT JOIN r ON l.ts >= r.ts AND l.active = true AND r.valid = true ORDER BY l.id";
-    let res_l = eng.query_sql_serial(sql_l).unwrap();
-    assert_eq!(
-        res_l.rows(),
-        vec![
-            vec![ScalarValue::Int64(1), ScalarValue::Int64(11)],
-            vec![ScalarValue::Int64(2), ScalarValue::Null],
-        ]
-    );
+    assert_rows(&eng, sql_l, &[vec![int(1), int(11)], vec![int(2), nil()]]);
 }
 
 #[test]
@@ -727,42 +625,22 @@ fn between_range_merge_join_wide_overlapping_intervals_and_bnl_fallback() {
     let mut l_rows = Vec::new();
     for k in [0i64, 1, 2] {
         for x in [-5i64, 0, 1, 2, 5, 10, 500, 1_000_000, 1_000_001] {
-            l_rows.push(vec![ScalarValue::Int64(k), ScalarValue::Float64(x as f64)]);
+            l_rows.push(vec![int(k), fval(x as f64)]);
         }
-        l_rows.push(vec![ScalarValue::Int64(k), ScalarValue::Float64(f64::NAN)]);
-        l_rows.push(vec![ScalarValue::Int64(k), ScalarValue::Null]);
+        l_rows.push(vec![int(k), fval(f64::NAN)]);
+        l_rows.push(vec![int(k), nil()]);
     }
     // Wide overlapping interval `[0, 1_000_000]` plus many short intervals `[i, i+1]`.
     let mut r_rows = Vec::new();
     for k in [0i64, 1] {
-        r_rows.push(vec![
-            ScalarValue::Int64(k),
-            ScalarValue::Float64(0.0),
-            ScalarValue::Float64(1_000_000.0),
-        ]);
+        r_rows.push(vec![int(k), fval(0.0), fval(1_000_000.0)]);
         for i in 0..20i64 {
-            r_rows.push(vec![
-                ScalarValue::Int64(k),
-                ScalarValue::Float64(i as f64),
-                ScalarValue::Float64((i + 1) as f64),
-            ]);
+            r_rows.push(vec![int(k), fval(i as f64), fval((i + 1) as f64)]);
         }
         // Empty reversed interval + NaN + NULL bounds.
-        r_rows.push(vec![
-            ScalarValue::Int64(k),
-            ScalarValue::Float64(50.0),
-            ScalarValue::Float64(10.0),
-        ]);
-        r_rows.push(vec![
-            ScalarValue::Int64(k),
-            ScalarValue::Float64(f64::NAN),
-            ScalarValue::Float64(10.0),
-        ]);
-        r_rows.push(vec![
-            ScalarValue::Int64(k),
-            ScalarValue::Null,
-            ScalarValue::Float64(10.0),
-        ]);
+        r_rows.push(vec![int(k), fval(50.0), fval(10.0)]);
+        r_rows.push(vec![int(k), fval(f64::NAN), fval(10.0)]);
+        r_rows.push(vec![int(k), nil(), fval(10.0)]);
     }
 
     // Brute-force oracle.
@@ -851,7 +729,7 @@ fn between_range_merge_join_wide_overlapping_intervals_and_bnl_fallback() {
     let left_out = eng
         .query_sql_serial("SELECT COUNT(*) FROM l LEFT JOIN r ON l.k = r.k AND l.x BETWEEN r.lo AND r.hi WHERE r.lo IS NULL")
         .unwrap();
-    assert_eq!(left_out.rows()[0][0], ScalarValue::Int64(*ac));
+    assert_eq!(left_out.rows()[0][0], int(*ac));
 
     // Tight BudgetPool triggers chunked-BNL fallback without losing correctness.
     let mut bnl_opts = QueryOptions::default();
@@ -876,14 +754,11 @@ fn between_range_merge_join_wide_overlapping_intervals_and_bnl_fallback() {
     let mut bnl_l = Vec::new();
     let mut bnl_r = Vec::new();
     for i in 0..400i64 {
-        bnl_l.push(vec![
-            ScalarValue::Int64(0),
-            ScalarValue::Float64((i % 20) as f64),
-        ]);
+        bnl_l.push(vec![int(0), fval((i % 20) as f64)]);
         bnl_r.push(vec![
-            ScalarValue::Int64(0),
-            ScalarValue::Float64((i % 15) as f64),
-            ScalarValue::Float64((i % 15 + 3) as f64),
+            int(0),
+            fval((i % 15) as f64),
+            fval((i % 15 + 3) as f64),
         ]);
     }
     let mut mid_opts = QueryOptions::default();
@@ -920,7 +795,7 @@ fn between_range_merge_join_wide_overlapping_intervals_and_bnl_fallback() {
             }
         }
     }
-    assert_eq!(got_cnt.rows()[0][0], ScalarValue::Int64(oracle_cnt));
+    assert_eq!(got_cnt.rows()[0][0], int(oracle_cnt));
 }
 
 #[test]
@@ -933,16 +808,8 @@ fn shared_cte_drop_col0_and_empty_demand_count_star_pruning() {
         ("unused_tail", LogicalType::Float64),
     ]);
     let rows = vec![
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("alpha".into()),
-            ScalarValue::Float64(1.5),
-        ],
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8("beta".into()),
-            ScalarValue::Float64(2.5),
-        ],
+        vec![int(1), txt("alpha"), fval(1.5)],
+        vec![int(2), txt("beta"), fval(2.5)],
     ];
     let eng = engine_with(vec![("t", schema, rows)]);
 
@@ -957,14 +824,8 @@ fn shared_cte_drop_col0_and_empty_demand_count_star_pruning() {
     assert_eq!(
         join_res.rows(),
         vec![
-            vec![
-                ScalarValue::Utf8("alpha".into()),
-                ScalarValue::Utf8("alpha".into()),
-            ],
-            vec![
-                ScalarValue::Utf8("beta".into()),
-                ScalarValue::Utf8("beta".into()),
-            ],
+            vec![txt("alpha"), txt("alpha"),],
+            vec![txt("beta"), txt("beta"),],
         ]
     );
 
@@ -978,13 +839,10 @@ fn shared_cte_drop_col0_and_empty_demand_count_star_pruning() {
         mix_plan.contains("Scan[t] proj=[tag]"),
         "expected col 0 pruned when paired with COUNT(*) consumer:\n{mix_plan}"
     );
-    let mix_res = eng.query_sql_serial(mix_sql).unwrap();
-    assert_eq!(
-        mix_res.rows(),
-        vec![
-            vec![ScalarValue::Utf8("alpha".into()), ScalarValue::Int64(2)],
-            vec![ScalarValue::Utf8("beta".into()), ScalarValue::Int64(2)],
-        ]
+    assert_rows(
+        &eng,
+        mix_sql,
+        &[vec![txt("alpha"), int(2)], vec![txt("beta"), int(2)]],
     );
 
     // Project-backed CTE where col 0 is replaced by LogicalType::Null (def_map = None).
@@ -997,7 +855,7 @@ fn shared_cte_drop_col0_and_empty_demand_count_star_pruning() {
 #[test]
 fn shared_cte_32_step_diamond_chain_and_dead_cte_elimination() {
     let schema = TableSchema::from_pairs([("id", LogicalType::Int64)]);
-    let rows = vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]];
+    let rows = vec![vec![int(1)], vec![int(2)]];
     let eng = engine_with(vec![("t", schema, rows)]);
 
     // 32-step diamond CTE chain (`c0..c31`, each self-joining `c_{k-1}` on `id`).
@@ -1014,11 +872,7 @@ fn shared_cte_32_step_diamond_chain_and_dead_cte_elimination() {
         "WITH {} SELECT a.id FROM c31 a JOIN c31 b ON a.id = b.id ORDER BY a.id",
         parts.join(", ")
     );
-    let res = eng.query_sql_serial(&diamond_sql).unwrap();
-    assert_eq!(
-        res.rows(),
-        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
-    );
+    assert_rows(&eng, &diamond_sql, &[vec![int(1)], vec![int(2)]]);
 
     // Dead CTEs referencing an earlier CTE multiple times must NOT emit dead WithCte
     // wrappers or prevent single-live-ref inlining of earlier CTEs.
@@ -1032,27 +886,15 @@ fn shared_cte_32_step_diamond_chain_and_dead_cte_elimination() {
         !dead_plan.contains("WithCte[") && !dead_plan.contains("SharedCteScan["),
         "dead CTEs must not emit WithCte or block single-live-ref inlining:\n{dead_plan}"
     );
-    let dead_res = eng.query_sql_serial(dead_sql).unwrap();
-    assert_eq!(
-        dead_res.rows(),
-        vec![vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(2)]]
-    );
+    assert_rows(&eng, dead_sql, &[vec![int(1)], vec![int(2)]]);
 }
 
 #[test]
 fn correlated_subquery_with_multi_ref_cte_decorrelates_cleanly() {
     let t_schema = TableSchema::from_pairs([("id", LogicalType::Int64)]);
     let u_schema = TableSchema::from_pairs([("id", LogicalType::Int64)]);
-    let t_rows = vec![
-        vec![ScalarValue::Int64(1)],
-        vec![ScalarValue::Int64(2)],
-        vec![ScalarValue::Int64(3)],
-    ];
-    let u_rows = vec![
-        vec![ScalarValue::Int64(2)],
-        vec![ScalarValue::Int64(3)],
-        vec![ScalarValue::Int64(4)],
-    ];
+    let t_rows = vec![vec![int(1)], vec![int(2)], vec![int(3)]];
+    let u_rows = vec![vec![int(2)], vec![int(3)], vec![int(4)]];
     let eng = engine_with(vec![("t", t_schema, t_rows), ("u", u_schema, u_rows)]);
 
     // Uncorrelated def, correlated body:
@@ -1061,11 +903,7 @@ fn correlated_subquery_with_multi_ref_cte_decorrelates_cleanly() {
                     WITH c AS (SELECT id FROM u) \
                     SELECT 1 FROM c a JOIN c b ON a.id = b.id WHERE a.id = t.id \
                 ) ORDER BY t.id";
-    let res1 = eng.query_sql_serial(sql1).unwrap();
-    assert_eq!(
-        res1.rows(),
-        vec![vec![ScalarValue::Int64(2)], vec![ScalarValue::Int64(3)]]
-    );
+    assert_rows(&eng, sql1, &[vec![int(2)], vec![int(3)]]);
 
     // Correlated def referencing outer `t.id` itself:
     let sql2 = "SELECT t.id FROM t \
@@ -1073,11 +911,7 @@ fn correlated_subquery_with_multi_ref_cte_decorrelates_cleanly() {
                     WITH c AS (SELECT id FROM u WHERE u.id = t.id) \
                     SELECT 1 FROM c a JOIN c b ON a.id = b.id \
                 ) ORDER BY t.id";
-    let res2 = eng.query_sql_serial(sql2).unwrap();
-    assert_eq!(
-        res2.rows(),
-        vec![vec![ScalarValue::Int64(2)], vec![ScalarValue::Int64(3)]]
-    );
+    assert_rows(&eng, sql2, &[vec![int(2)], vec![int(3)]]);
 }
 
 #[test]
@@ -1125,24 +959,15 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
         .with_table(
             "ti",
             Arc::new(
-                BatchTableSource::from_rows(
-                    s_int.clone(),
-                    &[vec![ScalarValue::Int64(10)], vec![ScalarValue::Int64(20)]],
-                )
-                .unwrap(),
+                BatchTableSource::from_rows(s_int.clone(), &[vec![int(10)], vec![int(20)]])
+                    .unwrap(),
             ),
         )
         .with_table(
             "ts",
             Arc::new(
-                BatchTableSource::from_rows(
-                    s_str.clone(),
-                    &[
-                        vec![ScalarValue::Utf8("a".into())],
-                        vec![ScalarValue::Utf8("c".into())],
-                    ],
-                )
-                .unwrap(),
+                BatchTableSource::from_rows(s_str.clone(), &[vec![txt("a")], vec![txt("c")]])
+                    .unwrap(),
             ),
         )
         .with_table(
@@ -1183,24 +1008,13 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
         .with_table(
             "tv_mix",
             Arc::new(
-                BatchTableSource::from_rows(
-                    s_var,
-                    &[
-                        vec![ScalarValue::Int64(1)],
-                        vec![ScalarValue::Utf8("oops".into())],
-                    ],
-                )
-                .unwrap(),
+                BatchTableSource::from_rows(s_var, &[vec![int(1)], vec![txt("oops")]]).unwrap(),
             ),
         )
         .with_table(
             "ri",
             Arc::new(
-                BatchTableSource::from_rows(
-                    s_rng_i.clone(),
-                    &[vec![ScalarValue::Int64(0), ScalarValue::Int64(100)]],
-                )
-                .unwrap(),
+                BatchTableSource::from_rows(s_rng_i.clone(), &[vec![int(0), int(100)]]).unwrap(),
             ),
         )
         .with_table(
@@ -1455,57 +1269,17 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
         ("rtag", LogicalType::Int64),
     ]);
     let l_rows = vec![
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(1),
-        ],
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Int64(15),
-            ScalarValue::Int64(2),
-        ],
-        vec![
-            ScalarValue::Int64(3),
-            ScalarValue::Int64(20),
-            ScalarValue::Int64(1),
-        ],
-        vec![
-            ScalarValue::Int64(4),
-            ScalarValue::Int64(25),
-            ScalarValue::Int64(3),
-        ],
-        vec![
-            ScalarValue::Int64(5),
-            ScalarValue::Null,
-            ScalarValue::Int64(1),
-        ],
+        vec![int(1), int(10), int(1)],
+        vec![int(2), int(15), int(2)],
+        vec![int(3), int(20), int(1)],
+        vec![int(4), int(25), int(3)],
+        vec![int(5), nil(), int(1)],
     ];
     let r_rows = vec![
-        vec![
-            ScalarValue::Int64(100),
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(20),
-            ScalarValue::Int64(1),
-        ],
-        vec![
-            ScalarValue::Int64(101),
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(20),
-            ScalarValue::Int64(2),
-        ],
-        vec![
-            ScalarValue::Int64(102),
-            ScalarValue::Int64(15),
-            ScalarValue::Int64(15),
-            ScalarValue::Int64(2),
-        ],
-        vec![
-            ScalarValue::Int64(103),
-            ScalarValue::Int64(50),
-            ScalarValue::Int64(60),
-            ScalarValue::Int64(1),
-        ],
+        vec![int(100), int(10), int(20), int(1)],
+        vec![int(101), int(10), int(20), int(2)],
+        vec![int(102), int(15), int(15), int(2)],
+        vec![int(103), int(50), int(60), int(1)],
     ];
     let eng = engine_with(vec![
         ("l", l_schema.clone(), l_rows.clone()),
@@ -1519,10 +1293,7 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
     assert!(explain(&eng, strict_sql).contains("range="));
     assert_eq!(
         eng.query_sql_serial(strict_sql).unwrap().rows(),
-        vec![
-            vec![ScalarValue::Int64(2), ScalarValue::Int64(100)],
-            vec![ScalarValue::Int64(2), ScalarValue::Int64(101)],
-        ]
+        vec![vec![int(2), int(100)], vec![int(2), int(101)],]
     );
 
     // 2. RIGHT and FULL outer range joins with cross-side residual (`l.tag = r.rtag`):
@@ -1537,10 +1308,10 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
     assert_eq!(
         eng.query_sql_serial(right_sql).unwrap().rows(),
         vec![
-            vec![ScalarValue::Null, ScalarValue::Int64(100)],
-            vec![ScalarValue::Int64(2), ScalarValue::Int64(101)],
-            vec![ScalarValue::Null, ScalarValue::Int64(102)],
-            vec![ScalarValue::Null, ScalarValue::Int64(103)],
+            vec![nil(), int(100)],
+            vec![int(2), int(101)],
+            vec![nil(), int(102)],
+            vec![nil(), int(103)],
         ]
     );
 
@@ -1553,14 +1324,14 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
     assert_eq!(
         eng.query_sql_serial(full_sql).unwrap().rows(),
         vec![
-            vec![ScalarValue::Int64(1), ScalarValue::Null],
-            vec![ScalarValue::Int64(2), ScalarValue::Int64(101)],
-            vec![ScalarValue::Int64(3), ScalarValue::Null],
-            vec![ScalarValue::Int64(4), ScalarValue::Null],
-            vec![ScalarValue::Int64(5), ScalarValue::Null],
-            vec![ScalarValue::Null, ScalarValue::Int64(100)],
-            vec![ScalarValue::Null, ScalarValue::Int64(102)],
-            vec![ScalarValue::Null, ScalarValue::Int64(103)],
+            vec![int(1), nil()],
+            vec![int(2), int(101)],
+            vec![int(3), nil()],
+            vec![int(4), nil()],
+            vec![int(5), nil()],
+            vec![nil(), int(100)],
+            vec![nil(), int(102)],
+            vec![nil(), int(103)],
         ]
     );
 
@@ -1575,25 +1346,10 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
         ("hi", LogicalType::Int64),
     ]);
     let bnl_l: Vec<Vec<ScalarValue>> = (0..250i64)
-        .map(|i| {
-            vec![
-                ScalarValue::Int64(i),
-                if i % 25 == 0 {
-                    ScalarValue::Null
-                } else {
-                    ScalarValue::Int64(i % 40)
-                },
-            ]
-        })
+        .map(|i| vec![int(i), if i % 25 == 0 { nil() } else { int(i % 40) }])
         .collect();
     let bnl_r: Vec<Vec<ScalarValue>> = (0..250i64)
-        .map(|i| {
-            vec![
-                ScalarValue::Int64(i),
-                ScalarValue::Int64((i % 35) + 5),
-                ScalarValue::Int64((i % 35) + 7),
-            ]
-        })
+        .map(|i| vec![int(i), int((i % 35) + 5), int((i % 35) + 7)])
         .collect();
     let full_eng = engine_with(vec![
         ("l", bnl_l_schema.clone(), bnl_l.clone()),
@@ -1636,11 +1392,10 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
     let mut ineq_bnl_opts = QueryOptions::default();
     ineq_bnl_opts.engine.spill_io = Some(Arc::new(MemSpillIo::new(16 << 20)));
     ineq_bnl_opts.engine.memory_limit = 148 * 1024;
-    let ineq_bnl_l: Vec<Vec<ScalarValue>> = (0..250i64)
-        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i % 20)])
-        .collect();
+    let ineq_bnl_l: Vec<Vec<ScalarValue>> =
+        (0..250i64).map(|i| vec![int(i), int(i % 20)]).collect();
     let ineq_bnl_r: Vec<Vec<ScalarValue>> = (0..250i64)
-        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64((i % 20) + 10)])
+        .map(|i| vec![int(i), int((i % 20) + 10)])
         .collect();
     let ineq_bnl_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
@@ -1741,16 +1496,16 @@ fn range_join_strict_bounds_outer_residual_bnl_parity_and_inequality() {
     let ineq_r_schema =
         TableSchema::from_pairs([("rid", LogicalType::Int64), ("v", LogicalType::Int64)]);
     let ineq_l = vec![
-        vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
-        vec![ScalarValue::Int64(2), ScalarValue::Int64(20)],
-        vec![ScalarValue::Int64(3), ScalarValue::Int64(30)],
-        vec![ScalarValue::Int64(4), ScalarValue::Null],
+        vec![int(1), int(10)],
+        vec![int(2), int(20)],
+        vec![int(3), int(30)],
+        vec![int(4), nil()],
     ];
     let ineq_r = vec![
-        vec![ScalarValue::Int64(10), ScalarValue::Int64(15)],
-        vec![ScalarValue::Int64(20), ScalarValue::Int64(20)],
-        vec![ScalarValue::Int64(30), ScalarValue::Int64(35)],
-        vec![ScalarValue::Int64(40), ScalarValue::Null],
+        vec![int(10), int(15)],
+        vec![int(20), int(20)],
+        vec![int(30), int(35)],
+        vec![int(40), nil()],
     ];
     let ineq_eng = engine_with(vec![
         ("l", ineq_l_schema.clone(), ineq_l.clone()),
@@ -1974,10 +1729,8 @@ fn shared_cte_scan_under_limit_does_not_trigger_inlj_unbound_cte() {
     let small_schema = TableSchema::from_pairs([("k", LogicalType::Int64)]);
     let big_schema =
         TableSchema::from_pairs([("k", LogicalType::Int64), ("v", LogicalType::Int64)]);
-    let small_rows = vec![vec![ScalarValue::Int64(7)], vec![ScalarValue::Int64(8)]];
-    let big_rows: Vec<Vec<ScalarValue>> = (0..100i64)
-        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)])
-        .collect();
+    let small_rows = vec![vec![int(7)], vec![int(8)]];
+    let big_rows: Vec<Vec<ScalarValue>> = (0..100i64).map(|i| vec![int(i), int(i * 10)]).collect();
     let big_src = Arc::new(IndexedTable {
         inner: BatchTableSource::from_rows(big_schema, &big_rows).unwrap(),
         rows: big_rows.len(),
@@ -1994,14 +1747,7 @@ fn shared_cte_scan_under_limit_does_not_trigger_inlj_unbound_cte() {
                UNION ALL \
                SELECT a.k, b.v FROM (SELECT k FROM c ORDER BY k DESC LIMIT 1) a JOIN big b ON a.k = b.k \
                ORDER BY k";
-    let res = eng.query_sql_serial(sql).unwrap();
-    assert_eq!(
-        res.rows(),
-        vec![
-            vec![ScalarValue::Int64(7), ScalarValue::Int64(70)],
-            vec![ScalarValue::Int64(8), ScalarValue::Int64(80)],
-        ]
-    );
+    assert_rows(&eng, sql, &[vec![int(7), int(70)], vec![int(8), int(80)]]);
 }
 
 #[test]
@@ -2011,16 +1757,10 @@ fn asof_inner_right_variant_where_no_path_predicate_pushdown() {
         ("ts", LogicalType::Int64),
         ("payload", LogicalType::Variant),
     ]);
-    let l_rows = vec![vec![ScalarValue::Int64(10)]];
+    let l_rows = vec![vec![int(10)]];
     let r_rows = vec![
-        vec![
-            ScalarValue::Int64(5),
-            ScalarValue::Struct(vec![("x".into(), ScalarValue::Int64(1))]),
-        ],
-        vec![
-            ScalarValue::Int64(9),
-            ScalarValue::Struct(vec![("x".into(), ScalarValue::Int64(2))]),
-        ],
+        vec![int(5), ScalarValue::Struct(vec![("x".into(), int(1))])],
+        vec![int(9), ScalarValue::Struct(vec![("x".into(), int(2))])],
     ];
     let eng = engine_with(vec![("l", l_schema, l_rows), ("r", r_schema, r_rows)]);
 
@@ -2056,7 +1796,7 @@ fn asof_inner_right_variant_where_no_path_predicate_pushdown() {
     );
     assert_eq!(
         eng.query_sql_serial(sql_hit).unwrap().rows(),
-        vec![vec![ScalarValue::Int64(10), ScalarValue::Int64(2)]]
+        vec![vec![int(10), int(2)]]
     );
 
     // Same invariant for ASOF LEFT JOIN.
@@ -2081,11 +1821,11 @@ fn asof_join_rejects_lateral_subquery_and_correlated_unnest() {
     let b_schema =
         TableSchema::from_pairs([("id", LogicalType::Int64), ("ts", LogicalType::Int64)]);
     let a_rows = vec![vec![
-        ScalarValue::Int64(1),
-        ScalarValue::Int64(10),
-        ScalarValue::List(vec![ScalarValue::Int64(5), ScalarValue::Int64(8)]),
+        int(1),
+        int(10),
+        ScalarValue::List(vec![int(5), int(8)]),
     ]];
-    let b_rows = vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(8)]];
+    let b_rows = vec![vec![int(1), int(8)]];
     let eng = engine_with(vec![("a", a_schema, a_rows), ("b", b_schema, b_rows)]);
 
     for q in [

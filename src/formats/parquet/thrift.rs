@@ -3,6 +3,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::model::columnar::encoding::{write_uleb128, write_zigzag_i64};
+
 use super::ParquetError;
 
 const MAX_THRIFT_DEPTH: usize = 64;
@@ -348,19 +350,79 @@ thrift_struct! {
     fn read_page_location(&mut r) [depth = 1, ft = ft]
 }
 
-const CT_BOOL_TRUE: u8 = 1;
-const CT_BOOL_FALSE: u8 = 2;
-const CT_BYTE: u8 = 3;
-const CT_I16: u8 = 4;
-const CT_I32: u8 = 5;
-const CT_I64: u8 = 6;
+pub(crate) const CT_BOOL_TRUE: u8 = 1;
+pub(crate) const CT_BOOL_FALSE: u8 = 2;
+pub(crate) const CT_BYTE: u8 = 3;
+pub(crate) const CT_I16: u8 = 4;
+pub(crate) const CT_I32: u8 = 5;
+pub(crate) const CT_I64: u8 = 6;
 const CT_DOUBLE: u8 = 7;
-const CT_BINARY: u8 = 8;
-const CT_LIST: u8 = 9;
+pub(crate) const CT_BINARY: u8 = 8;
+pub(crate) const CT_LIST: u8 = 9;
 const CT_SET: u8 = 10;
 const CT_MAP: u8 = 11;
-const CT_STRUCT: u8 = 12;
+pub(crate) const CT_STRUCT: u8 = 12;
 const CT_UUID: u8 = 13;
+
+/// Minimal Thrift Compact Protocol (`TCompactProtocol`) encoder tracking `last_field_id`.
+#[derive(Default)]
+pub(crate) struct Cw(pub(crate) Vec<u8>, i16);
+
+impl Cw {
+    pub(crate) fn zz(&mut self, v: i64) {
+        write_zigzag_i64(v, &mut self.0);
+    }
+    pub(crate) fn hdr(&mut self, fid: i16, ct: u8) {
+        let d = fid - self.1;
+        if (1..=15).contains(&d) {
+            self.0.push(((d as u8) << 4) | ct);
+        } else {
+            self.0.push(ct);
+            self.zz(i64::from(fid));
+        }
+        self.1 = fid;
+    }
+    pub(crate) fn fi(&mut self, fid: i16, ct: u8, v: i64) {
+        self.hdr(fid, ct);
+        self.zz(v);
+    }
+    pub(crate) fn f32(&mut self, fid: i16, v: i32) {
+        self.fi(fid, CT_I32, i64::from(v));
+    }
+    pub(crate) fn f64(&mut self, fid: i16, v: i64) {
+        self.fi(fid, CT_I64, v);
+    }
+    pub(crate) fn bin(&mut self, b: &[u8]) {
+        write_uleb128(b.len() as u64, &mut self.0);
+        self.0.extend_from_slice(b);
+    }
+    pub(crate) fn fbin(&mut self, fid: i16, b: &[u8]) {
+        self.hdr(fid, CT_BINARY);
+        self.bin(b);
+    }
+    pub(crate) fn flist(&mut self, fid: i16, ct: u8, n: usize) {
+        self.hdr(fid, CT_LIST);
+        self.0
+            .push((if n < 15 { (n as u8) << 4 } else { 0xF0 }) | ct);
+        if n >= 15 {
+            write_uleb128(n as u64, &mut self.0);
+        }
+    }
+    pub(crate) fn elem(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = core::mem::replace(&mut self.1, 0);
+        f(self);
+        self.0.push(0);
+        self.1 = saved;
+    }
+    pub(crate) fn fstruct(&mut self, fid: i16, f: impl FnOnce(&mut Self)) {
+        self.hdr(fid, CT_STRUCT);
+        self.elem(f);
+    }
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        self.0.push(0);
+        self.0
+    }
+}
 
 pub(crate) struct CompactReader<'a> {
     buf: &'a [u8],
@@ -794,27 +856,89 @@ impl CompactReader<'_> {
 }
 
 #[cfg(test)]
+pub(crate) struct TestColChunk<'a> {
+    pub(crate) physical: PhysicalType,
+    pub(crate) path: &'a [&'a str],
+    pub(crate) num_values: i64,
+    pub(crate) payload: &'a [u8],
+}
+
+#[cfg(test)]
+pub(crate) fn encode_test_v1_page(num_values: i32, payload: &[u8]) -> Vec<u8> {
+    let mut w = Cw::default();
+    w.f32(1, PageType::DataPage as i32);
+    w.f32(2, payload.len() as i32);
+    w.f32(3, payload.len() as i32);
+    w.fstruct(5, |d| {
+        d.f32(1, num_values);
+        d.f32(2, Encoding::Plain as i32);
+        d.f32(3, Encoding::Rle as i32);
+        d.f32(4, Encoding::Rle as i32);
+    });
+    let mut out = w.finish();
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_parquet(
+    num_rows: i64,
+    schema_elems: usize,
+    write_schema: impl FnOnce(&mut Cw),
+    cols: &[TestColChunk<'_>],
+) -> Vec<u8> {
+    let mut file = Vec::from(&b"PAR1"[..]);
+    let mut chunks = Vec::with_capacity(cols.len());
+    let mut total_bytes = 0i64;
+    for c in cols {
+        let off = file.len() as i64;
+        let page = encode_test_v1_page(c.num_values as i32, c.payload);
+        let len = page.len() as i64;
+        file.extend_from_slice(&page);
+        total_bytes += len;
+        chunks.push((c, off, len));
+    }
+    let mut fw = Cw::default();
+    fw.f32(1, 1);
+    fw.flist(2, CT_STRUCT, schema_elems);
+    write_schema(&mut fw);
+    fw.f64(3, num_rows);
+    fw.flist(4, CT_STRUCT, 1);
+    fw.elem(|rg| {
+        rg.flist(1, CT_STRUCT, chunks.len());
+        for (c, off, len) in &chunks {
+            rg.elem(|cc| {
+                cc.f64(2, *off);
+                cc.fstruct(3, |m| {
+                    m.f32(1, c.physical as i32);
+                    m.flist(2, CT_I32, 1);
+                    m.zz(Encoding::Plain as i64);
+                    m.flist(3, CT_BINARY, c.path.len());
+                    for p in c.path {
+                        m.bin(p.as_bytes());
+                    }
+                    m.f32(4, CompressionCodec::Uncompressed as i32);
+                    m.f64(5, c.num_values);
+                    m.f64(6, *len);
+                    m.f64(7, *len);
+                    m.f64(9, *off);
+                });
+            });
+        }
+        rg.f64(2, total_bytes);
+        rg.f64(3, num_rows);
+    });
+    let footer = fw.finish();
+    file.extend_from_slice(&footer);
+    file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    file
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
-
-    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-        loop {
-            let mut b = (v & 0x7F) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
-
-    fn encode_zigzag_i64(v: i64, out: &mut Vec<u8>) {
-        encode_varint(((v << 1) ^ (v >> 63)) as u64, out);
-    }
 
     #[test]
     fn varint_and_zigzag_roundtrip() {
@@ -833,7 +957,7 @@ mod tests {
         ];
         let mut buf = Vec::new();
         for &v in &vals {
-            encode_zigzag_i64(v, &mut buf);
+            write_zigzag_i64(v, &mut buf);
         }
         let mut r = CompactReader::new(&buf);
         for &v in &vals {
@@ -845,7 +969,7 @@ mod tests {
     #[test]
     fn pre_allocation_bomb_rejected() {
         let mut buf = vec![(2 << 4) | CT_LIST, (0x0F << 4) | CT_STRUCT];
-        encode_varint(1_000_000_000, &mut buf);
+        write_uleb128(1_000_000_000, &mut buf);
         buf.push(0);
         assert!(matches!(
             CompactReader::new(&buf).read_file_metadata(),
@@ -853,7 +977,7 @@ mod tests {
         ));
 
         let mut sbuf = vec![(1 << 4) | CT_BINARY];
-        encode_varint(500_000_000, &mut sbuf);
+        write_uleb128(500_000_000, &mut sbuf);
         assert!(matches!(
             CompactReader::new(&sbuf).read_page_header(),
             Err(ParquetError::Corrupt(_))
@@ -871,45 +995,38 @@ mod tests {
 
     #[test]
     fn decode_offset_and_column_index() {
-        let mut buf = vec![(1 << 4) | CT_LIST, (2 << 4) | CT_STRUCT];
+        let mut ow = Cw::default();
+        ow.flist(1, CT_STRUCT, 2);
         for (off, sz, row) in [(100i64, 50i32, 0i64), (150, 60, 1000)] {
-            buf.push((1 << 4) | CT_I64);
-            encode_zigzag_i64(off, &mut buf);
-            buf.push((1 << 4) | CT_I32);
-            encode_zigzag_i64(i64::from(sz), &mut buf);
-            buf.push((1 << 4) | CT_I64);
-            encode_zigzag_i64(row, &mut buf);
-            buf.push(0);
+            ow.elem(|e| {
+                e.f64(1, off);
+                e.f32(2, sz);
+                e.f64(3, row);
+            });
         }
-        buf.push(0);
-        let oi = CompactReader::new(&buf).read_offset_index().unwrap();
+        let oi = CompactReader::new(&ow.finish())
+            .read_offset_index()
+            .unwrap();
         assert_eq!(oi.page_locations.len(), 2);
         assert_eq!(oi.page_locations[0].offset, 100);
         assert_eq!(oi.page_locations[1].first_row_index, 1000);
 
-        let mut ci_buf = vec![
-            (1 << 4) | CT_LIST,
-            (2 << 4) | CT_BOOL_FALSE,
-            CT_BOOL_FALSE,
-            CT_BOOL_TRUE,
-            (1 << 4) | CT_LIST,
-            (2 << 4) | CT_BINARY,
-            1,
-            b'a',
-            0,
-            (1 << 4) | CT_LIST,
-            (2 << 4) | CT_BINARY,
-            1,
-            b'z',
-            0,
-            (1 << 4) | CT_I32,
-        ];
-        encode_zigzag_i64(1, &mut ci_buf);
-        ci_buf.extend_from_slice(&[(1 << 4) | CT_LIST, (2 << 4) | CT_I64]);
-        encode_zigzag_i64(0, &mut ci_buf);
-        encode_zigzag_i64(50, &mut ci_buf);
-        ci_buf.push(0);
-        let ci = CompactReader::new(&ci_buf).read_column_index().unwrap();
+        let mut cw = Cw::default();
+        cw.flist(1, CT_BOOL_FALSE, 2);
+        cw.0.extend_from_slice(&[CT_BOOL_FALSE, CT_BOOL_TRUE]);
+        cw.flist(2, CT_BINARY, 2);
+        cw.bin(b"a");
+        cw.bin(b"");
+        cw.flist(3, CT_BINARY, 2);
+        cw.bin(b"z");
+        cw.bin(b"");
+        cw.f32(4, 1);
+        cw.flist(5, CT_I64, 2);
+        cw.zz(0);
+        cw.zz(50);
+        let ci = CompactReader::new(&cw.finish())
+            .read_column_index()
+            .unwrap();
         assert_eq!(ci.null_pages, vec![false, true]);
         assert_eq!(ci.min_values, vec![b"a".to_vec(), Vec::new()]);
         assert_eq!(ci.max_values, vec![b"z".to_vec(), Vec::new()]);

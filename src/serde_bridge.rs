@@ -25,7 +25,7 @@ use crate::model::write::{FormatWriter, WriteReport, format_tape_date_ts_dec};
 #[cfg(feature = "__columnar")]
 use crate::model::write::{write_date32_bytes, write_decimal128_bytes};
 use crate::model::{
-    DocElemRoots, Node, NodeKind, ParseError, ParseErrorKind, TreeTape, node_flags,
+    DocElemRoots, MarkupObject, Node, NodeKind, ParseError, ParseErrorKind, TreeTape, node_flags,
 };
 
 /// Default maximum container nesting depth for recursive [`TapeDeserializer`] calls.
@@ -522,33 +522,7 @@ impl<'de> TapeDeserializer<'de> {
         Ok((self.idx, node))
     }
     fn decode_node_str(&self, node: Node) -> Result<Cow<'de, str>, BridgeError> {
-        match node.kind() {
-            Some(NodeKind::String | NodeKind::Text | NodeKind::Attr)
-                if (node.flags() & node_flags::NEEDS_DECODE) == 0 =>
-            {
-                core::str::from_utf8(
-                    self.tape
-                        .raw_bytes(node)
-                        .ok_or_else(|| msg("bad string span"))?,
-                )
-                .map(Cow::Borrowed)
-                .map_err(|_| msg("invalid UTF-8"))
-            }
-            Some(NodeKind::String | NodeKind::Text | NodeKind::Attr) => {
-                let mut out = Vec::new();
-                self.tape
-                    .decode_string(node, &mut out)
-                    .ok_or_else(|| msg("bad string span"))?
-                    .map_err(|k| msg(k.as_str()))?;
-                String::from_utf8(out)
-                    .map(Cow::Owned)
-                    .map_err(|_| msg("invalid UTF-8"))
-            }
-            Some(NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64) => {
-                Ok(Cow::Owned(format_tape_date_ts_dec(node)))
-            }
-            _ => Err(msg("expected string node in tape")),
-        }
+        self.tape.decode_str_cow(node).map_err(msg)
     }
     fn decode_float<T: core::str::FromStr>(
         &self,
@@ -840,37 +814,31 @@ impl<'de> TapeElementMap<'de> {
     fn build_inner(de: TapeDeserializer<'de>, idx: usize, is_doc: bool) -> Result<Self, String> {
         let tape = de.tape;
         let nodes = tape.nodes();
-        let m = tape.collect_markup_entries(idx, is_doc, Some(&[]));
-        let lossy = |n| {
-            tape.raw_bytes(n)
-                .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned())
-        };
-        let (mut raw, mut non_ws) = (String::new(), String::new());
-        for ti in m.text_nodes {
-            let n = nodes[ti];
-            let s = de
-                .decode_node_str(n)
-                .map(Cow::into_owned)
-                .unwrap_or_else(|_| lossy(n));
-            if !is_doc {
-                raw.push_str(&s);
-            }
-            if !n.is_ws_only() {
-                non_ws.push_str(&s);
-            }
-        }
-        if m.attrs.is_empty() && m.children.is_empty() {
-            return Err(if is_doc { non_ws } else { raw });
-        }
+        let (attrs, text, children) =
+            match tape.resolve_markup_object(idx, is_doc, Some(&[]), false).0 {
+                MarkupObject::Text(t) => return Err(String::from_utf8_lossy(&t).into_owned()),
+                MarkupObject::Object {
+                    attrs,
+                    text,
+                    children,
+                } => (attrs, text, children),
+            };
         let mut entries =
-            Vec::with_capacity(m.attrs.len() + m.children.len() + usize::from(!non_ws.is_empty()));
-        for (ki, vi) in m.attrs {
-            entries.push((alloc::format!("@{}", lossy(nodes[ki])), ElemVal::Node(vi)));
+            Vec::with_capacity(attrs.len() + children.len() + usize::from(text.is_some()));
+        let mut buf = Vec::new();
+        for (ki, vi) in attrs {
+            entries.push((
+                alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], &mut buf)),
+                ElemVal::Node(vi),
+            ));
         }
-        if !non_ws.is_empty() {
-            entries.push((String::from("#text"), ElemVal::Text(non_ws)));
+        if let Some(t) = text {
+            entries.push((
+                String::from("#text"),
+                ElemVal::Text(String::from_utf8_lossy(&t).into_owned()),
+            ));
         }
-        entries.extend(m.children.into_iter().map(|(t, l)| {
+        entries.extend(children.into_iter().map(|(t, l)| {
             (
                 String::from_utf8_lossy(t).into_owned(),
                 if l.len() == 1 {
@@ -915,6 +883,60 @@ impl_enum_access!(TapeElemEnumAccess<'de>, |s|
     de => ElemValDe(s.de, s.val)
 );
 
+macro_rules! impl_ser_stack {
+    ($Ser:ident, $Comp:ident, $KeySer:ident, $field:ident, $key_err:literal, $kmode:ident,
+     $b_fn:ident, $i64_fn:ident, $i128_fn:ident, $u64_fn:ident, $u128_fn:ident,
+     $f32_fn:ident($f32_c:expr), $f64_fn:ident, $str_fn:ident, $bytes_fn:ident, $null_fn:ident;
+     open_var: |$ov_s:ident, $ov_v:ident| $ov_body:expr;
+     mk_comp: |$mc_s:ident, $mc_co:ident| $mc_body:expr;
+     elem: |$el_c:ident| $el_body:expr;
+     field: |$fl_c:ident, $fl_k:ident| $fl_body:expr;
+     kser: |$ks_c:ident| $ks_body:expr;
+     kstr: |$kst_k:ident, $kst_v:ident| $kst_body:expr) => {
+        impl<'a> ser::Serializer for &'a mut $Ser {
+            type Ok = (); type Error = BridgeError;
+            type SerializeSeq = $Comp<'a>; type SerializeTuple = $Comp<'a>; type SerializeTupleStruct = $Comp<'a>; type SerializeTupleVariant = $Comp<'a>; type SerializeMap = $Comp<'a>; type SerializeStruct = $Comp<'a>; type SerializeStructVariant = $Comp<'a>;
+            impl_ser_stack!(@sc $field: serialize_bool(bool) => $b_fn(|v| v), serialize_i8(i8) => $i64_fn(i64::from), serialize_i16(i16) => $i64_fn(i64::from), serialize_i32(i32) => $i64_fn(i64::from), serialize_i64(i64) => $i64_fn(|v| v), serialize_i128(i128) => $i128_fn(|v| v), serialize_u8(u8) => $u64_fn(u64::from), serialize_u16(u16) => $u64_fn(u64::from), serialize_u32(u32) => $u64_fn(u64::from), serialize_u64(u64) => $u64_fn(|v| v), serialize_u128(u128) => $u128_fn(|v| v), serialize_f32(f32) => $f32_fn($f32_c), serialize_f64(f64) => $f64_fn(|v| v), serialize_str(&str) => $str_fn(|v| v), serialize_bytes(&[u8]) => $bytes_fn(|v| v));
+            impl_ser_stack!(@null $field, $null_fn: serialize_none(), serialize_unit(), serialize_unit_struct(&'static str));
+            impl_ser_stack!(@wrap serialize_some(), serialize_newtype_struct(&'static str));
+            impl_ser_stack!(@comp 'a, $Comp, $field, |$mc_s, $mc_co| $mc_body; serialize_seq(Option<usize>) => begin_array, serialize_tuple(usize) => begin_array, serialize_tuple_struct(&'static str, usize) => begin_array, serialize_map(Option<usize>) => begin_object, serialize_struct(&'static str, usize) => begin_object);
+            impl_ser_stack!(@var 'a, $Comp, $field, |$ov_s, $ov_v| $ov_body, |$mc_s, $mc_co| $mc_body; serialize_tuple_variant => begin_array, serialize_struct_variant => begin_object);
+            #[inline] fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.$field.$str_fn(v.encode_utf8(&mut b)); Ok(()) }
+            #[inline] fn serialize_unit_variant(self, _: &'static str, _: u32, var: &'static str) -> Result<(), BridgeError> { self.$field.$str_fn(var); Ok(()) }
+            #[inline] fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, var: &'static str, v: &T) -> Result<(), BridgeError> { { let ($ov_s, $ov_v) = (&mut *self, var); $ov_body; } v.serialize(&mut *self)?; self.$field.end_object(); Ok(()) }
+        }
+        impl_ser_stack!(@arr $Comp, $field, |$el_c| $el_body; SerializeSeq::serialize_element, SerializeTuple::serialize_element, SerializeTupleStruct::serialize_field, SerializeTupleVariant::serialize_field);
+        impl_ser_stack!(@obj $Comp, $field, |$fl_c, $fl_k| $fl_body; SerializeStruct, SerializeStructVariant);
+        impl SerializeMap for $Comp<'_> {
+            type Ok = (); type Error = BridgeError;
+            #[inline] fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), BridgeError> { let $ks_c = self; key.serialize($ks_body) }
+            #[inline] fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { v.serialize(&mut *self.ser) }
+            #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.$field.end_object(); Ok(()) }
+        }
+        impl ser::Serializer for $KeySer<'_> {
+            type Ok = (); type Error = BridgeError;
+            type SerializeSeq = ser::Impossible<(), BridgeError>; type SerializeTuple = ser::Impossible<(), BridgeError>; type SerializeTupleStruct = ser::Impossible<(), BridgeError>; type SerializeTupleVariant = ser::Impossible<(), BridgeError>; type SerializeMap = ser::Impossible<(), BridgeError>; type SerializeStruct = ser::Impossible<(), BridgeError>; type SerializeStructVariant = ser::Impossible<(), BridgeError>;
+            impl_ser_stack!(@ksc $kmode: serialize_bool(bool) => write_bool(|v| v), serialize_i8(i8) => write_i64(i64::from), serialize_i16(i16) => write_i64(i64::from), serialize_i32(i32) => write_i64(i64::from), serialize_i64(i64) => write_i64(|v| v), serialize_i128(i128) => write_i128(|v| v), serialize_u8(u8) => write_u64(u64::from), serialize_u16(u16) => write_u64(u64::from), serialize_u32(u32) => write_u64(u64::from), serialize_u64(u64) => write_u64(|v| v), serialize_u128(u128) => write_u128(|v| v));
+            impl_ser_stack!(@wrap serialize_some(), serialize_newtype_struct(&'static str));
+            impl_ser_stack!(@kerr $key_err: serialize_f32(f32) -> (), serialize_f64(f64) -> (), serialize_bytes(&[u8]) -> (), serialize_none() -> (), serialize_unit() -> (), serialize_unit_struct(&'static str) -> (), serialize_seq(Option<usize>) -> Self::SerializeSeq, serialize_tuple(usize) -> Self::SerializeTuple, serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct, serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant, serialize_map(Option<usize>) -> Self::SerializeMap, serialize_struct(&'static str, usize) -> Self::SerializeStruct, serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant);
+            fn serialize_str(self, v: &str) -> Result<(), BridgeError> { let ($kst_k, $kst_v) = (self, v); $kst_body; Ok(()) }
+            fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; let ($kst_k, $kst_v) = (self, v.encode_utf8(&mut b)); $kst_body; Ok(()) }
+            fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<(), BridgeError> { let ($kst_k, $kst_v) = (self, v); $kst_body; Ok(()) }
+            fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), BridgeError> { Err(msg($key_err)) }
+        }
+    };
+    (@sc $f:ident: $($fn_n:ident($ty:ty) => $m:ident($c:expr)),+) => { $(#[inline] fn $fn_n(self, v: $ty) -> Result<(), BridgeError> { self.$f.$m($c(v)); Ok(()) })+ };
+    (@null $f:ident, $m:ident: $($fn_n:ident($($a:ty),*)),+) => { $(#[inline] fn $fn_n(self, $(_: $a),*) -> Result<(), BridgeError> { self.$f.$m(); Ok(()) })+ };
+    (@wrap $($fn_n:ident($($a:ty),*)),+) => { $(#[inline] fn $fn_n<T: serde::Serialize + ?Sized>(self, $(_: $a,)* v: &T) -> Result<(), BridgeError> { v.serialize(self) })+ };
+    (@comp $lt:lifetime, $Comp:ident, $f:ident, |$s:ident, $co:ident| $mk:expr; $($fn_n:ident($($a:ty),*) => $open:ident),+) => { $(#[inline] fn $fn_n(self, $(_: $a),*) -> Result<$Comp<$lt>, BridgeError> { self.$f.$open(); let ($s, $co) = (self, false); Ok($mk) })+ };
+    (@var $lt:lifetime, $Comp:ident, $f:ident, |$os:ident, $ov:ident| $open_v:expr, |$s:ident, $co:ident| $mk:expr; $($fn_n:ident => $open:ident),+) => { $(#[inline] fn $fn_n(self, _: &'static str, _: u32, var: &'static str, _: usize) -> Result<$Comp<$lt>, BridgeError> { { let ($os, $ov) = (&mut *self, var); $open_v; } self.$f.$open(); let ($s, $co) = (self, true); Ok($mk) })+ };
+    (@arr $Comp:ident, $f:ident, |$c:ident| $pre:expr; $($tr:ident :: $m:ident),+) => { $(impl $tr for $Comp<'_> { type Ok = (); type Error = BridgeError; #[inline] fn $m<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { { let $c = &mut *self; $pre; } v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.$f.end_array(); if self.close_outer { self.ser.$f.end_object(); } Ok(()) } })+ };
+    (@obj $Comp:ident, $f:ident, |$c:ident, $k:ident| $pre:expr; $($tr:ident),+) => { $(impl $tr for $Comp<'_> { type Ok = (); type Error = BridgeError; #[inline] fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, key: &'static str, v: &T) -> Result<(), BridgeError> { { let ($c, $k) = (&mut *self, key); $pre; } v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.$f.end_object(); if self.close_outer { self.ser.$f.end_object(); } Ok(()) } })+ };
+    (@ksc json: $($fn_n:ident($ty:ty) => $m:ident($c:expr)),+) => { $(fn $fn_n(self, v: $ty) -> Result<(), BridgeError> { self.0.object_key_raw(self.1, |e| e.$m($c(v))); Ok(()) })+ };
+    (@ksc tape: $($fn_n:ident($ty:ty) => $m:ident($c:expr)),+) => { $(fn $fn_n(self, v: $ty) -> Result<(), BridgeError> { self.0.key(&v.to_string()); Ok(()) })+ };
+    (@kerr $key_err:literal: $($e:ident($($a:ty),*) -> $r:ty),+) => { $(fn $e(self, $(_: $a),*) -> Result<$r, BridgeError> { Err(msg($key_err)) })+ };
+}
+
 // 3. Direct compact JSON Serializer backed by JsonEncoder (SIMD escaping)
 
 /// Serializes any `serde::Serialize` value into compact UTF-8 JSON bytes.
@@ -930,6 +952,17 @@ pub fn to_json_vec<T: serde::Serialize + ?Sized>(val: &T) -> Result<Vec<u8>, Bri
 pub struct JsonSerializer {
     enc: JsonEncoder,
 }
+/// Compound serializer state for sequences, tuples, maps, structs, and externally tagged variants.
+#[cfg(feature = "fmt-json")]
+#[derive(Debug)]
+pub struct JsonCompound<'a> {
+    ser: &'a mut JsonSerializer,
+    first: bool,
+    close_outer: bool,
+}
+#[cfg(feature = "fmt-json")]
+struct MapKeySerializer<'a>(&'a mut JsonEncoder, &'a mut bool);
+
 #[cfg(feature = "fmt-json")]
 impl JsonSerializer {
     /// Creates an empty [`JsonSerializer`].
@@ -946,124 +979,18 @@ impl JsonSerializer {
     pub fn into_bytes(self) -> Vec<u8> {
         self.enc.into_bytes()
     }
-    #[inline]
-    fn open_var(&mut self, var: &str) {
-        self.enc.begin_object();
-        let mut f = true;
-        self.enc.object_key(var, &mut f);
-    }
-    #[inline]
-    fn begin_var(&mut self, var: &str, is_obj: bool) -> JsonCompound<'_> {
-        self.open_var(var);
-        if is_obj {
-            self.enc.begin_object();
-        } else {
-            self.enc.begin_array();
-        }
-        JsonCompound {
-            ser: self,
-            first: true,
-            close_outer: true,
-        }
-    }
-}
-
-#[cfg(feature = "fmt-json")]
-macro_rules! json_ser_methods {
-    (scalars: $($fn_name:ident ($ty:ty) => $m:ident ($conv:expr)),*; nulls: $($nf:ident ($($na:ty),*)),*;
-     vars: $($vf:ident => $is_obj:expr),+; wraps: $($wf:ident ($($wa:ty),*)),+; fwds: $($ff:ident ($($fa:ty),*) -> $ret:ty => $body:expr),*;) => {
-        $(#[inline] fn $fn_name(self, v: $ty) -> Result<(), BridgeError> { self.enc.$m($conv(v)); Ok(()) })*
-        $(#[inline] fn $nf(self, $(_: $na),*) -> Result<(), BridgeError> { self.enc.write_null(); Ok(()) })*
-        $(#[inline] fn $vf(self, _: &'static str, _: u32, var: &'static str, _: usize) -> Result<JsonCompound<'a>, BridgeError> { Ok(self.begin_var(var, $is_obj)) })+
-        $(#[inline] fn $wf<T: serde::Serialize + ?Sized>(self, $(_: $wa,)* v: &T) -> Result<(), BridgeError> { v.serialize(self) })+
-        $(#[inline] fn $ff(self, $(_: $fa),*) -> Result<$ret, BridgeError> { $body(self) })*
-        #[inline] fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.enc.write_str(v.encode_utf8(&mut b)); Ok(()) }
-        #[inline] fn serialize_unit_variant(self, _: &'static str, _: u32, var: &'static str) -> Result<(), BridgeError> { self.enc.write_str(var); Ok(()) }
-        #[inline] fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, var: &'static str, v: &T) -> Result<(), BridgeError> {
-            self.open_var(var); v.serialize(&mut *self)?; self.enc.end_object(); Ok(())
-        }
-    };
 }
 #[cfg(feature = "fmt-json")]
-impl<'a> ser::Serializer for &'a mut JsonSerializer {
-    type Ok = ();
-    type Error = BridgeError;
-    type SerializeSeq = JsonCompound<'a>;
-    type SerializeTuple = JsonCompound<'a>;
-    type SerializeTupleStruct = JsonCompound<'a>;
-    type SerializeTupleVariant = JsonCompound<'a>;
-    type SerializeMap = JsonCompound<'a>;
-    type SerializeStruct = JsonCompound<'a>;
-    type SerializeStructVariant = JsonCompound<'a>;
-    json_ser_methods! {
-        scalars: serialize_bool(bool) => write_bool(|v| v), serialize_i8(i8) => write_i64(i64::from), serialize_i16(i16) => write_i64(i64::from), serialize_i32(i32) => write_i64(i64::from), serialize_i64(i64) => write_i64(|v| v), serialize_i128(i128) => write_i128(|v| v), serialize_u8(u8) => write_u64(u64::from), serialize_u16(u16) => write_u64(u64::from), serialize_u32(u32) => write_u64(u64::from), serialize_u64(u64) => write_u64(|v| v), serialize_u128(u128) => write_u128(|v| v), serialize_f32(f32) => write_f32(|v| v), serialize_f64(f64) => write_f64(|v| v), serialize_str(&str) => write_str(|v| v), serialize_bytes(&[u8]) => write_bytes(|v| v);
-        nulls: serialize_none(), serialize_unit(), serialize_unit_struct(&'static str);
-        vars: serialize_tuple_variant => false, serialize_struct_variant => true;
-        wraps: serialize_some(), serialize_newtype_struct(&'static str);
-        fwds:
-            serialize_seq(Option<usize>) -> JsonCompound<'a> => |s: &'a mut JsonSerializer| { s.enc.begin_array(); Ok(JsonCompound { ser: s, first: true, close_outer: false }) },
-            serialize_tuple(usize) -> JsonCompound<'a> => |s: &'a mut JsonSerializer| s.serialize_seq(None),
-            serialize_tuple_struct(&'static str, usize) -> JsonCompound<'a> => |s: &'a mut JsonSerializer| s.serialize_seq(None),
-            serialize_map(Option<usize>) -> JsonCompound<'a> => |s: &'a mut JsonSerializer| { s.enc.begin_object(); Ok(JsonCompound { ser: s, first: true, close_outer: false }) },
-            serialize_struct(&'static str, usize) -> JsonCompound<'a> => |s: &'a mut JsonSerializer| s.serialize_map(None);
-    }
-}
-
-/// Compound serializer state for sequences, tuples, maps, structs, and externally tagged variants.
-#[cfg(feature = "fmt-json")]
-#[derive(Debug)]
-pub struct JsonCompound<'a> {
-    ser: &'a mut JsonSerializer,
-    first: bool,
-    close_outer: bool,
-}
-#[cfg(feature = "fmt-json")]
-macro_rules! impl_json_compound {
-    (arr: $($tr:ident :: $m:ident),*; obj: $($otr:ident),+) => {
-        $(impl $tr for JsonCompound<'_> { type Ok = (); type Error = BridgeError; #[inline] fn $m<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { self.ser.enc.array_sep(&mut self.first); v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_array(); if self.close_outer { self.ser.enc.end_object(); } Ok(()) } })*
-        $(impl $otr for JsonCompound<'_> { type Ok = (); type Error = BridgeError; #[inline] fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, key: &'static str, v: &T) -> Result<(), BridgeError> { self.ser.enc.object_key(key, &mut self.first); v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_object(); if self.close_outer { self.ser.enc.end_object(); } Ok(()) } })+
-        impl SerializeMap for JsonCompound<'_> {
-            type Ok = (); type Error = BridgeError;
-            #[inline] fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), BridgeError> { key.serialize(MapKeySerializer(&mut self.ser.enc, &mut self.first)) }
-            #[inline] fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { v.serialize(&mut *self.ser) }
-            #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.enc.end_object(); Ok(()) }
-        }
-    };
-}
-#[cfg(feature = "fmt-json")]
-impl_json_compound! { arr: SerializeSeq::serialize_element, SerializeTuple::serialize_element, SerializeTupleStruct::serialize_field, SerializeTupleVariant::serialize_field; obj: SerializeStruct, SerializeStructVariant }
-
-#[cfg(feature = "fmt-json")]
-struct MapKeySerializer<'a>(&'a mut JsonEncoder, &'a mut bool);
-#[cfg(feature = "fmt-json")]
-macro_rules! key_ser_methods {
-    (raw: $($f:ident ($ty:ty) => $m:ident ($conv:expr)),*; err: $($e:ident ($($a:ty),*) -> $r:ty),*) => {
-        $(fn $f(self, v: $ty) -> Result<(), BridgeError> { self.0.object_key_raw(self.1, |enc| enc.$m($conv(v))); Ok(()) })*
-        $(fn $e(self, $(_: $a),*) -> Result<$r, BridgeError> { Err(msg("JSON object key must be a string")) })*
-        fn serialize_str(self, v: &str) -> Result<(), BridgeError> { self.0.object_key(v, self.1); Ok(()) }
-        fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.0.object_key(v.encode_utf8(&mut b), self.1); Ok(()) }
-        fn serialize_some<T: serde::Serialize + ?Sized>(self, v: &T) -> Result<(), BridgeError> { v.serialize(self) }
-        fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<(), BridgeError> { self.0.object_key(v, self.1); Ok(()) }
-        fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(self, _: &'static str, v: &T) -> Result<(), BridgeError> { v.serialize(self) }
-        fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), BridgeError> { Err(msg("JSON object key must be a string")) }
-    };
-}
-#[cfg(feature = "fmt-json")]
-impl ser::Serializer for MapKeySerializer<'_> {
-    type Ok = ();
-    type Error = BridgeError;
-    type SerializeSeq = ser::Impossible<(), BridgeError>;
-    type SerializeTuple = ser::Impossible<(), BridgeError>;
-    type SerializeTupleStruct = ser::Impossible<(), BridgeError>;
-    type SerializeTupleVariant = ser::Impossible<(), BridgeError>;
-    type SerializeMap = ser::Impossible<(), BridgeError>;
-    type SerializeStruct = ser::Impossible<(), BridgeError>;
-    type SerializeStructVariant = ser::Impossible<(), BridgeError>;
-    key_ser_methods! {
-        raw: serialize_bool(bool) => write_bool(|v| v), serialize_i8(i8) => write_i64(i64::from), serialize_i16(i16) => write_i64(i64::from), serialize_i32(i32) => write_i64(i64::from), serialize_i64(i64) => write_i64(|v| v), serialize_i128(i128) => write_i128(|v| v), serialize_u8(u8) => write_u64(u64::from), serialize_u16(u16) => write_u64(u64::from), serialize_u32(u32) => write_u64(u64::from), serialize_u64(u64) => write_u64(|v| v), serialize_u128(u128) => write_u128(|v| v);
-        err: serialize_f32(f32) -> (), serialize_f64(f64) -> (), serialize_bytes(&[u8]) -> (), serialize_none() -> (), serialize_unit() -> (), serialize_unit_struct(&'static str) -> (), serialize_seq(Option<usize>) -> Self::SerializeSeq, serialize_tuple(usize) -> Self::SerializeTuple, serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct, serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant, serialize_map(Option<usize>) -> Self::SerializeMap, serialize_struct(&'static str, usize) -> Self::SerializeStruct, serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant
-    }
-}
+impl_ser_stack!(
+    JsonSerializer, JsonCompound, MapKeySerializer, enc, "JSON object key must be a string", json,
+    write_bool, write_i64, write_i128, write_u64, write_u128, write_f32(|v| v), write_f64, write_str, write_bytes, write_null;
+    open_var: |s, v| { s.enc.begin_object(); let mut f = true; s.enc.object_key(v, &mut f); };
+    mk_comp: |s, co| JsonCompound { ser: s, first: true, close_outer: co };
+    elem: |c| c.ser.enc.array_sep(&mut c.first);
+    field: |c, k| c.ser.enc.object_key(k, &mut c.first);
+    kser: |c| MapKeySerializer(&mut c.ser.enc, &mut c.first);
+    kstr: |k, v| k.0.object_key(v, k.1)
+);
 
 // 3b. Cross-format TreeTape & FormatWriter Serializer (JSON, YAML, TOML, CBOR, MsgPack, etc.)
 
@@ -1104,69 +1031,37 @@ pub struct TapeCompound<'a> {
 }
 struct TapeKeySerializer<'a>(&'a mut TapeBuilder);
 
-macro_rules! impl_tape_ser {
-    (scalars: $($f:ident ($ty:ty) => $m:ident ($c:expr)),*; nulls: $($nf:ident ($($na:ty),*)),*;
-     vars: $($vf:ident => $is_obj:expr),+; wraps: $($wf:ident ($($wa:ty),*)),+;
-     fwds: $($ff:ident ($($fa:ty),*) => $body:expr),*;
-     arr: $($atr:ident :: $am:ident),*; obj: $($otr:ident),+;
-     ktos: $($kf:ident ($kty:ty)),*; kerr: $($ke:ident ($($ka:ty),*) -> $kr:ty),*) => {
-        impl Default for TapeSerializer { #[inline] fn default() -> Self { Self::new() } }
-        impl TapeSerializer {
-            /// Creates an empty [`TapeSerializer`].
-            #[inline] #[must_use] pub fn new() -> Self { Self { b: TapeBuilder::new() } }
-            /// Finalizes and returns the built [`TreeTape<'static>`].
-            #[inline] pub fn finish(self) -> Result<TreeTape<'static>, BridgeError> { self.b.finish().map_err(BridgeError::from) }
-        }
-        impl<'a> ser::Serializer for &'a mut TapeSerializer {
-            type Ok = (); type Error = BridgeError;
-            type SerializeSeq = TapeCompound<'a>; type SerializeTuple = TapeCompound<'a>; type SerializeTupleStruct = TapeCompound<'a>; type SerializeTupleVariant = TapeCompound<'a>; type SerializeMap = TapeCompound<'a>; type SerializeStruct = TapeCompound<'a>; type SerializeStructVariant = TapeCompound<'a>;
-            $(#[inline] fn $f(self, v: $ty) -> Result<(), BridgeError> { self.b.$m($c(v)); Ok(()) })*
-            $(#[inline] fn $nf(self, $(_: $na),*) -> Result<(), BridgeError> { self.b.null(); Ok(()) })*
-            $(#[inline] fn $vf(self, _: &'static str, _: u32, var: &'static str, _: usize) -> Result<TapeCompound<'a>, BridgeError> { self.b.begin_object(); self.b.key(var); if $is_obj { self.b.begin_object(); } else { self.b.begin_array(); } Ok(TapeCompound { ser: self, close_outer: true }) })+
-            $(#[inline] fn $wf<T: serde::Serialize + ?Sized>(self, $(_: $wa,)* v: &T) -> Result<(), BridgeError> { v.serialize(self) })+
-            $(#[inline] fn $ff(self, $(_: $fa),*) -> Result<TapeCompound<'a>, BridgeError> { $body(self) })*
-            #[inline] fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.b.str(v.encode_utf8(&mut b)); Ok(()) }
-            #[inline] fn serialize_unit_variant(self, _: &'static str, _: u32, var: &'static str) -> Result<(), BridgeError> { self.b.str(var); Ok(()) }
-            #[inline] fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, var: &'static str, v: &T) -> Result<(), BridgeError> { self.b.begin_object(); self.b.key(var); v.serialize(&mut *self)?; self.b.end_object(); Ok(()) }
-        }
-        $(impl $atr for TapeCompound<'_> { type Ok = (); type Error = BridgeError; #[inline] fn $am<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.b.end_array(); if self.close_outer { self.ser.b.end_object(); } Ok(()) } })*
-        $(impl $otr for TapeCompound<'_> { type Ok = (); type Error = BridgeError; #[inline] fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, key: &'static str, v: &T) -> Result<(), BridgeError> { self.ser.b.key(key); v.serialize(&mut *self.ser) } #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.b.end_object(); if self.close_outer { self.ser.b.end_object(); } Ok(()) } })+
-        impl SerializeMap for TapeCompound<'_> {
-            type Ok = (); type Error = BridgeError;
-            #[inline] fn serialize_key<T: serde::Serialize + ?Sized>(&mut self, key: &T) -> Result<(), BridgeError> { key.serialize(TapeKeySerializer(&mut self.ser.b)) }
-            #[inline] fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, v: &T) -> Result<(), BridgeError> { v.serialize(&mut *self.ser) }
-            #[inline] fn end(self) -> Result<(), BridgeError> { self.ser.b.end_object(); Ok(()) }
-        }
-        impl ser::Serializer for TapeKeySerializer<'_> {
-            type Ok = (); type Error = BridgeError;
-            type SerializeSeq = ser::Impossible<(), BridgeError>; type SerializeTuple = ser::Impossible<(), BridgeError>; type SerializeTupleStruct = ser::Impossible<(), BridgeError>; type SerializeTupleVariant = ser::Impossible<(), BridgeError>; type SerializeMap = ser::Impossible<(), BridgeError>; type SerializeStruct = ser::Impossible<(), BridgeError>; type SerializeStructVariant = ser::Impossible<(), BridgeError>;
-            $(fn $kf(self, v: $kty) -> Result<(), BridgeError> { self.0.key(&v.to_string()); Ok(()) })*
-            $(fn $ke(self, $(_: $ka),*) -> Result<$kr, BridgeError> { Err(msg("map key must be a string or scalar")) })*
-            fn serialize_str(self, v: &str) -> Result<(), BridgeError> { self.0.key(v); Ok(()) }
-            fn serialize_char(self, v: char) -> Result<(), BridgeError> { let mut b = [0u8; 4]; self.0.key(v.encode_utf8(&mut b)); Ok(()) }
-            fn serialize_some<T: serde::Serialize + ?Sized>(self, v: &T) -> Result<(), BridgeError> { v.serialize(self) }
-            fn serialize_unit_variant(self, _: &'static str, _: u32, v: &'static str) -> Result<(), BridgeError> { self.0.key(v); Ok(()) }
-            fn serialize_newtype_struct<T: serde::Serialize + ?Sized>(self, _: &'static str, v: &T) -> Result<(), BridgeError> { v.serialize(self) }
-            fn serialize_newtype_variant<T: serde::Serialize + ?Sized>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), BridgeError> { Err(msg("map key must be a string or scalar")) }
-        }
-    };
+impl Default for TapeSerializer {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
-impl_tape_ser! {
-    scalars: serialize_bool(bool) => bool(|v| v), serialize_i8(i8) => i64(i64::from), serialize_i16(i16) => i64(i64::from), serialize_i32(i32) => i64(i64::from), serialize_i64(i64) => i64(|v| v), serialize_i128(i128) => i128(|v| v), serialize_u8(u8) => u64(u64::from), serialize_u16(u16) => u64(u64::from), serialize_u32(u32) => u64(u64::from), serialize_u64(u64) => u64(|v| v), serialize_u128(u128) => u128(|v| v), serialize_f32(f32) => f64(f64::from), serialize_f64(f64) => f64(|v| v), serialize_str(&str) => str(|v| v), serialize_bytes(&[u8]) => bytes(|v| v);
-    nulls: serialize_none(), serialize_unit(), serialize_unit_struct(&'static str);
-    vars: serialize_tuple_variant => false, serialize_struct_variant => true;
-    wraps: serialize_some(), serialize_newtype_struct(&'static str);
-    fwds:
-        serialize_seq(Option<usize>) => |s: &'a mut TapeSerializer| { s.b.begin_array(); Ok(TapeCompound { ser: s, close_outer: false }) },
-        serialize_tuple(usize) => |s: &'a mut TapeSerializer| s.serialize_seq(None),
-        serialize_tuple_struct(&'static str, usize) => |s: &'a mut TapeSerializer| s.serialize_seq(None),
-        serialize_map(Option<usize>) => |s: &'a mut TapeSerializer| { s.b.begin_object(); Ok(TapeCompound { ser: s, close_outer: false }) },
-        serialize_struct(&'static str, usize) => |s: &'a mut TapeSerializer| s.serialize_map(None);
-    arr: SerializeSeq::serialize_element, SerializeTuple::serialize_element, SerializeTupleStruct::serialize_field, SerializeTupleVariant::serialize_field;
-    obj: SerializeStruct, SerializeStructVariant;
-    ktos: serialize_bool(bool), serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64), serialize_i128(i128), serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_u128(u128);
-    kerr: serialize_f32(f32) -> (), serialize_f64(f64) -> (), serialize_bytes(&[u8]) -> (), serialize_none() -> (), serialize_unit() -> (), serialize_unit_struct(&'static str) -> (), serialize_seq(Option<usize>) -> Self::SerializeSeq, serialize_tuple(usize) -> Self::SerializeTuple, serialize_tuple_struct(&'static str, usize) -> Self::SerializeTupleStruct, serialize_tuple_variant(&'static str, u32, &'static str, usize) -> Self::SerializeTupleVariant, serialize_map(Option<usize>) -> Self::SerializeMap, serialize_struct(&'static str, usize) -> Self::SerializeStruct, serialize_struct_variant(&'static str, u32, &'static str, usize) -> Self::SerializeStructVariant
+impl TapeSerializer {
+    /// Creates an empty [`TapeSerializer`].
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            b: TapeBuilder::new(),
+        }
+    }
+    /// Finalizes and returns the built [`TreeTape<'static>`].
+    #[inline]
+    pub fn finish(self) -> Result<TreeTape<'static>, BridgeError> {
+        self.b.finish().map_err(BridgeError::from)
+    }
 }
+impl_ser_stack!(
+    TapeSerializer, TapeCompound, TapeKeySerializer, b, "map key must be a string or scalar", tape,
+    bool, i64, i128, u64, u128, f64(f64::from), f64, str, bytes, null;
+    open_var: |s, v| { s.b.begin_object(); s.b.key(v); };
+    mk_comp: |s, co| TapeCompound { ser: s, close_outer: co };
+    elem: |_c| {};
+    field: |c, k| c.ser.b.key(k);
+    kser: |c| TapeKeySerializer(&mut c.ser.b);
+    kstr: |k, v| k.0.key(v)
+);
 
 // 4. serde::Serialize & serde::Deserialize for ScalarValue
 

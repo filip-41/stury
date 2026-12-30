@@ -7,99 +7,17 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use stury::formats::json as fjson;
+use crate::common::cli::{
+    cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of, json_field as field,
+    parse_json_scalar as parse_json, run_cli, stderr_str, stdout_str, stury_bin as bin,
+};
+use crate::common::mocks::TempDir;
 use stury::model::columnar::ScalarValue;
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("stury-cli-srv-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-
-    fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
-        let p = self.path(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).expect("create parent dirs");
-        }
-        fs::write(&p, data.as_ref()).expect("write fixture");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_cli(args: &[&str], stdin: Option<&[u8]>) -> Output {
-    let mut cmd = Command::new(bin());
-    cmd.args(args)
-        .env_remove("STURY_CONFIG")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if stdin.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd.spawn().expect("spawn stury");
-    if let Some(input) = stdin {
-        let mut sin = child.stdin.take().expect("stdin pipe");
-        let _ = sin.write_all(input);
-    }
-    child.wait_with_output().expect("wait stury")
-}
-
-fn stdout_str(out: &Output) -> String {
-    String::from_utf8(out.stdout.clone()).expect("utf8 stdout")
-}
-
-fn stderr_str(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn code_of(out: &Output) -> i32 {
-    out.status.code().unwrap_or(-1)
-}
-
-fn parse_json(s: &str) -> ScalarValue {
-    let tape = fjson::build_with_options(s.as_bytes(), fjson::ParseOptions::default())
-        .unwrap_or_else(|e| panic!("invalid JSON ({e:?}):\n{s}"));
-    tape.to_scalar(0)
-}
-
-fn field<'a>(v: &'a ScalarValue, key: &str) -> &'a ScalarValue {
-    let ScalarValue::Struct(fs) = v else {
-        panic!("expected JSON object, got {v:?}");
-    };
-    &fs.iter()
-        .find(|(k, _)| k.as_ref() == key)
-        .unwrap_or_else(|| panic!("missing key '{key}' in {v:?}"))
-        .1
-}
 
 // ============================================================================
 // 1. Shell Completions & Tiered --help
@@ -114,14 +32,7 @@ fn completions_all_shells_and_errors() {
         ("powershell", "Register-ArgumentCompleter"),
         ("elvish", "edit:completion:arg-completer[stury]"),
     ] {
-        let out = run_cli(&["completions", shell], None);
-        assert_eq!(
-            code_of(&out),
-            0,
-            "shell={shell} stderr={}",
-            stderr_str(&out)
-        );
-        let s = stdout_str(&out);
+        let s = cli_ok(&["completions", shell], None);
         assert!(s.contains(marker), "shell={shell} missing marker {marker}");
         for expected in [
             "validate",
@@ -202,17 +113,13 @@ fn completions_all_shells_and_errors() {
     }
 
     // Missing or unknown shell returns usage error (exit 2) with did-you-mean.
-    assert_eq!(code_of(&run_cli(&["completions"], None)), 2);
-    let bad = run_cli(&["completions", "bas"], None);
-    assert_eq!(code_of(&bad), 2);
-    assert!(stderr_str(&bad).contains("did you mean 'bash'?"));
+    cli_expect_raw(&["completions"], None, 2);
+    assert!(cli_err_code(&["completions", "bas"], None, 2).contains("did you mean 'bash'?"));
 }
 
 #[test]
 fn tiered_help_concise_and_topics() {
-    let concise = run_cli(&["--help"], None);
-    assert_eq!(code_of(&concise), 0);
-    let cs = stdout_str(&concise);
+    let cs = cli_ok(&["--help"], None);
     assert!(
         cs.lines().count() <= 55,
         "default --help should stay concise ({} lines)",
@@ -235,9 +142,7 @@ fn tiered_help_concise_and_topics() {
         assert!(cs.contains(topic), "--help missing topic '{topic}':\n{cs}");
     }
 
-    let all = run_cli(&["help", "all"], None);
-    assert_eq!(code_of(&all), 0);
-    let alls = stdout_str(&all);
+    let alls = cli_ok(&["help", "all"], None);
     assert!(alls.len() > cs.len());
     assert!(alls.contains("--follow-poll-ms") && alls.contains("--max-request-bytes"));
 
@@ -264,17 +169,11 @@ fn tiered_help_concise_and_topics() {
         (&["completions", "--help"][..], "elvish"),
         (&["--follow", "--help"][..], "--from-start"),
     ] {
-        let out = run_cli(args, None);
-        assert_eq!(
-            code_of(&out),
-            0,
-            "args={args:?} stderr={}",
-            stderr_str(&out)
-        );
+        let out = cli_ok(args, None);
         assert!(
-            stdout_str(&out).contains(needle),
+            out.as_str().contains(needle),
             "args={args:?} missing '{needle}' in:\n{}",
-            stdout_str(&out)
+            out.as_str()
         );
     }
 }
@@ -320,10 +219,10 @@ fn repl_piped_session_languages_formats_schema_and_error_recovery() {
         other = f2.to_str().unwrap()
     );
 
-    let out = run_cli(&["repl", f1.to_str().unwrap()], Some(script.as_bytes()));
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let so = stdout_str(&out);
-    let se = stderr_str(&out);
+    let (out_out, out_err) =
+        cli_expect(&["repl", f1.to_str().unwrap()], Some(script.as_bytes()), 0);
+    let so = out_out;
+    let se = out_err;
 
     assert!(
         so.contains("\"v1\""),
@@ -348,13 +247,12 @@ fn repl_piped_session_languages_formats_schema_and_error_recovery() {
     );
 
     // Also verify `stury --repl FILE` alias (default jq) and empty/null context `stury repl`.
-    let out2 = run_cli(&["--repl", f2.to_str().unwrap()], Some(b".msg\n:quit\n"));
-    assert_eq!(code_of(&out2), 0);
-    assert_eq!(stdout_str(&out2).trim(), "\"hi\"");
+    assert_eq!(
+        cli_ok(&["--repl", f2.to_str().unwrap()], Some(b".msg\n:quit\n")).trim(),
+        "\"hi\""
+    );
 
-    let out_null = run_cli(&["repl"], Some(b"1 + 2\n:quit\n"));
-    assert_eq!(code_of(&out_null), 0);
-    assert_eq!(stdout_str(&out_null).trim(), "3");
+    assert_eq!(cli_ok(&["repl"], Some(b"1 + 2\n:quit\n")).trim(), "3");
 }
 
 // ============================================================================
@@ -488,21 +386,23 @@ fn follow_enforces_max_memory_on_unterminated_line() {
     let huge = "a".repeat(2048);
     let log = tmp.write("huge.ndjson", huge.as_bytes());
 
-    let out = run_cli(
-        &[
-            "--follow",
-            "--from-start",
-            "--max-memory",
-            "256",
-            "--follow-poll-ms",
-            "10",
-            "input",
-            log.to_str().unwrap(),
-        ],
-        None,
+    assert!(
+        cli_err_code(
+            &[
+                "--follow",
+                "--from-start",
+                "--max-memory",
+                "256",
+                "--follow-poll-ms",
+                "10",
+                "input",
+                log.to_str().unwrap(),
+            ],
+            None,
+            5
+        )
+        .contains("--max-memory")
     );
-    assert_eq!(code_of(&out), 5, "stderr={}", stderr_str(&out));
-    assert!(stderr_str(&out).contains("--max-memory"));
 }
 
 // ============================================================================
@@ -543,10 +443,9 @@ fn serve_stdio_all_ops_cache_and_errors() {
         "{not json\n",
     );
 
-    let out = run_cli(&["serve", "--stdio"], Some(reqs.as_bytes()));
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let lines: Vec<ScalarValue> = stdout_str(&out).lines().map(parse_json).collect();
-    assert_eq!(lines.len(), 15, "stdout:\n{}", stdout_str(&out));
+    let out = cli_ok(&["serve", "--stdio"], Some(reqs.as_bytes()));
+    let lines: Vec<ScalarValue> = out.lines().map(parse_json).collect();
+    assert_eq!(lines.len(), 15, "stdout:\n{}", out.as_str());
 
     // 1. ping
     assert_eq!(field(&lines[0], "ok"), &ScalarValue::Bool(true));
@@ -617,12 +516,13 @@ fn serve_stdio_all_ops_cache_and_errors() {
 
     // Oversized request cap check
     let big = format!(r#"{{"id":1,"op":"ping","pad":"{}"}}"#, "x".repeat(512));
-    let cap_out = run_cli(
-        &["serve", "--stdio", "--max-request-bytes", "128"],
-        Some(big.as_bytes()),
+    let cap_j = parse_json(
+        cli_ok(
+            &["serve", "--stdio", "--max-request-bytes", "128"],
+            Some(big.as_bytes()),
+        )
+        .trim(),
     );
-    assert_eq!(code_of(&cap_out), 0);
-    let cap_j = parse_json(stdout_str(&cap_out).trim());
     assert_eq!(
         field(field(&cap_j, "error"), "code"),
         &ScalarValue::Utf8("REQUEST_TOO_LARGE".into())
@@ -716,11 +616,10 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
         "{broken_json\n",
     );
 
-    let out = run_cli(&["--mcp"], Some(msgs.as_bytes()));
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    let out = cli_ok(&["--mcp"], Some(msgs.as_bytes()));
     // 11 messages sent, 1 notification -> exactly 10 responses.
-    let resps: Vec<ScalarValue> = stdout_str(&out).lines().map(parse_json).collect();
-    assert_eq!(resps.len(), 10, "stdout:\n{}", stdout_str(&out));
+    let resps: Vec<ScalarValue> = out.lines().map(parse_json).collect();
+    assert_eq!(resps.len(), 10, "stdout:\n{}", out.as_str());
 
     // initialize
     let init_res = field(&resps[0], "result");
@@ -797,9 +696,7 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
     // Also verify Content-Length framing on `stury mcp`.
     let body = r#"{"jsonrpc":"2.0","id":99,"method":"ping"}"#;
     let framed = format!("Content-Length: {}\r\n\r\n{body}", body.len());
-    let cl_out = run_cli(&["mcp"], Some(framed.as_bytes()));
-    assert_eq!(code_of(&cl_out), 0);
-    let cl_s = stdout_str(&cl_out);
+    let cl_s = cli_ok(&["mcp"], Some(framed.as_bytes()));
     assert!(cl_s.starts_with("Content-Length: "), "{cl_s}");
     assert!(cl_s.contains("\"id\":99"), "{cl_s}");
 }
@@ -818,10 +715,9 @@ fn serve_json_string_scalar_and_raw_field_and_budgets() {
         r#"{"id":3,"op":"query","lang":"jq","filter":".a","raw":"{\"a\":7}"}"#,
         "\n",
     );
-    let out = run_cli(&["serve", "--stdio"], Some(reqs.as_bytes()));
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let lines: Vec<ScalarValue> = stdout_str(&out).lines().map(parse_json).collect();
-    assert_eq!(lines.len(), 3, "stdout:\n{}", stdout_str(&out));
+    let out = cli_ok(&["serve", "--stdio"], Some(reqs.as_bytes()));
+    let lines: Vec<ScalarValue> = out.lines().map(parse_json).collect();
+    assert_eq!(lines.len(), 3, "stdout:\n{}", out.as_str());
     assert_eq!(field(&lines[0], "ok"), &ScalarValue::Bool(true));
     assert_eq!(
         field(&lines[0], "results"),
@@ -843,19 +739,20 @@ fn serve_json_string_scalar_and_raw_field_and_budgets() {
         r#"{{"id":1,"op":"query","filter":".","data":{}"#,
         "[[[[[[[[1]]]]]]]]}"
     );
-    let out_d = run_cli(
-        &[
-            "serve",
-            "--stdio",
-            "--max-depth",
-            "4",
-            "--max-memory",
-            "4096",
-        ],
-        Some(format!("{deep}\n").as_bytes()),
+    let r = parse_json(
+        cli_ok(
+            &[
+                "serve",
+                "--stdio",
+                "--max-depth",
+                "4",
+                "--max-memory",
+                "4096",
+            ],
+            Some(format!("{deep}\n").as_bytes()),
+        )
+        .trim(),
     );
-    assert_eq!(code_of(&out_d), 0);
-    let r = parse_json(stdout_str(&out_d).trim());
     assert_eq!(field(&r, "ok"), &ScalarValue::Bool(false));
 }
 
@@ -867,9 +764,7 @@ fn mcp_header_order_jsonrpc_validation_and_version_negotiation() {
         "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let out = run_cli(&["mcp"], Some(reordered.as_bytes()));
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let s = stdout_str(&out);
+    let s = cli_ok(&["mcp"], Some(reordered.as_bytes()));
     assert!(s.starts_with("Content-Length: "), "{s}");
     assert!(
         !s.contains("-32700"),
@@ -890,10 +785,9 @@ fn mcp_header_order_jsonrpc_validation_and_version_negotiation() {
         r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"bogus-9999"}}"#,
         "\n",
     );
-    let out2 = run_cli(&["--mcp"], Some(msgs.as_bytes()));
-    assert_eq!(code_of(&out2), 0, "stderr={}", stderr_str(&out2));
-    let resps: Vec<ScalarValue> = stdout_str(&out2).lines().map(parse_json).collect();
-    assert_eq!(resps.len(), 5, "stdout:\n{}", stdout_str(&out2));
+    let out2 = cli_ok(&["--mcp"], Some(msgs.as_bytes()));
+    let resps: Vec<ScalarValue> = out2.lines().map(parse_json).collect();
+    assert_eq!(resps.len(), 5, "stdout:\n{}", out2.as_str());
     for (idx, r) in resps[0..4].iter().enumerate() {
         assert_eq!(
             field(field(r, "error"), "code"),
@@ -907,15 +801,13 @@ fn mcp_header_order_jsonrpc_validation_and_version_negotiation() {
     );
 
     // Reject non-loopback --http bind addresses with exit 2.
-    let bad_http = run_cli(&["mcp", "--http", "0.0.0.0:8080"], None);
-    assert_eq!(code_of(&bad_http), 2, "stderr={}", stderr_str(&bad_http));
+    let bad_http = cli_err_code(&["mcp", "--http", "0.0.0.0:8080"], None, 2);
     assert!(
-        stderr_str(&bad_http).contains("loopback"),
+        bad_http.as_str().contains("loopback"),
         "{}",
-        stderr_str(&bad_http)
+        bad_http.as_str()
     );
-    let combo = run_cli(&["mcp", "--stdio", "--http", "127.0.0.1:0"], None);
-    assert_eq!(code_of(&combo), 2, "stderr={}", stderr_str(&combo));
+    cli_expect_raw(&["mcp", "--stdio", "--http", "127.0.0.1:0"], None, 2);
 }
 
 #[cfg(unix)]
@@ -942,12 +834,11 @@ fn serve_unix_socket_refuses_live_hijack_and_long_path() {
     }
 
     // Launching a second server on the SAME live socket must fail and NOT hijack it.
-    let second = run_cli(&["serve", "--socket", sock.to_str().unwrap()], None);
-    assert_eq!(code_of(&second), 2, "stderr={}", stderr_str(&second));
+    let second = cli_err_code(&["serve", "--socket", sock.to_str().unwrap()], None, 2);
     assert!(
-        stderr_str(&second).contains("already in use"),
+        second.as_str().contains("already in use"),
         "expected live-socket error:\n{}",
-        stderr_str(&second)
+        second.as_str()
     );
 
     // First daemon must still be alive and serving on the original socket!
@@ -970,12 +861,11 @@ fn serve_unix_socket_refuses_live_hijack_and_long_path() {
 
     // Overlong sun_path must fail upfront with a clear usage error.
     let too_long = format!("/tmp/{}.sock", "a".repeat(120));
-    let long_out = run_cli(&["serve", "--socket", &too_long], None);
-    assert_eq!(code_of(&long_out), 2);
+    let long_out = cli_err_code(&["serve", "--socket", &too_long], None, 2);
     assert!(
-        stderr_str(&long_out).contains("sun_path"),
+        long_out.as_str().contains("sun_path"),
         "expected sun_path error:\n{}",
-        stderr_str(&long_out)
+        long_out.as_str()
     );
 }
 
@@ -1015,22 +905,23 @@ fn follow_from_start_eof_default_max_events_filter_large_chunk_and_args() {
         "filt.ndjson",
         "{\"keep\":false,\"id\":1}\n{\"keep\":false,\"id\":2}\n{\"keep\":true,\"id\":3}\n",
     );
-    let out_f = run_cli(
-        &[
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "10",
-            "--follow-max-events",
-            "1",
-            "--jq",
-            "select(.keep) | .id",
-            filt_log.to_str().unwrap(),
-        ],
-        None,
+    assert_eq!(
+        cli_ok(
+            &[
+                "--follow",
+                "--from-start",
+                "--follow-poll-ms",
+                "10",
+                "--follow-max-events",
+                "1",
+                "--jq",
+                "select(.keep) | .id",
+                filt_log.to_str().unwrap(),
+            ],
+            None
+        ),
+        "3\n"
     );
-    assert_eq!(code_of(&out_f), 0, "stderr={}", stderr_str(&out_f));
-    assert_eq!(stdout_str(&out_f), "3\n");
 
     // 3. Large multi-line chunk exercises O(N) cursor (4000 lines in one chunk).
     let mut bulk = String::with_capacity(4000 * 12);
@@ -1038,56 +929,53 @@ fn follow_from_start_eof_default_max_events_filter_large_chunk_and_args() {
         bulk.push_str(&format!("{{\"i\":{i}}}\n"));
     }
     let bulk_log = tmp.write("bulk.ndjson", bulk.as_bytes());
-    let out_b = run_cli(
-        &[
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "5",
-            "--follow-max-events",
-            "4000",
-            "--jq",
-            ".i",
-            bulk_log.to_str().unwrap(),
-        ],
-        None,
+    assert_eq!(
+        cli_ok(
+            &[
+                "--follow",
+                "--from-start",
+                "--follow-poll-ms",
+                "5",
+                "--follow-max-events",
+                "4000",
+                "--jq",
+                ".i",
+                bulk_log.to_str().unwrap(),
+            ],
+            None
+        )
+        .lines()
+        .count(),
+        4000
     );
-    assert_eq!(code_of(&out_b), 0, "stderr={}", stderr_str(&out_b));
-    assert_eq!(stdout_str(&out_b).lines().count(), 4000);
 
     // 4. Arg parsing: missing file reports ENOENT; `--follow --jq file.ndjson` works; `--follow .` rejects missing file.
     let missing = tmp.path("does_not_exist.ndjson");
-    let out_miss = run_cli(&["--follow", missing.to_str().unwrap()], None);
-    assert_eq!(code_of(&out_miss), 2);
+    let out_miss = cli_err_code(&["--follow", missing.to_str().unwrap()], None, 2);
     assert!(
-        stderr_str(&out_miss).contains("does_not_exist.ndjson"),
+        out_miss.as_str().contains("does_not_exist.ndjson"),
         "expected ENOENT for missing file:\n{}",
-        stderr_str(&out_miss)
+        out_miss.as_str()
     );
 
     let one_log = tmp.write("one.ndjson", "{\"ok\":1}\n");
-    let out_jq_only = run_cli(
-        &[
-            "--follow",
-            "--from-start",
-            "--follow-max-events",
-            "1",
-            "--jq",
-            one_log.to_str().unwrap(),
-        ],
-        None,
-    );
     assert_eq!(
-        code_of(&out_jq_only),
-        0,
-        "stderr={}",
-        stderr_str(&out_jq_only)
+        cli_ok(
+            &[
+                "--follow",
+                "--from-start",
+                "--follow-max-events",
+                "1",
+                "--jq",
+                one_log.to_str().unwrap(),
+            ],
+            None
+        )
+        .trim(),
+        "{\"ok\":1}"
     );
-    assert_eq!(stdout_str(&out_jq_only).trim(), "{\"ok\":1}");
 
-    let out_dot = run_cli(&["--follow", "."], None);
-    assert_eq!(code_of(&out_dot), 2);
-    assert!(stderr_str(&out_dot).contains("requires at least one file path"));
+    assert!(cli_err_code(&["--follow", "."], None, 2).contains("requires at least one file path"));
 }
 
 #[cfg(unix)]
@@ -1136,12 +1024,11 @@ fn repl_load_enforces_max_memory_and_max_depth() {
         deep.to_str().unwrap(),
         csv.to_str().unwrap()
     );
-    let out = run_cli(
+    let se = cli_err_code(
         &["repl", "--max-depth", "4", "--max-memory", "64"],
         Some(script.as_bytes()),
+        0,
     );
-    assert_eq!(code_of(&out), 0);
-    let se = stderr_str(&out);
     assert!(
         se.contains("error:"),
         "expected depth/memory errors on stderr:\n{se}"
@@ -1180,9 +1067,7 @@ fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
     .join("\n")
         + "\n";
 
-    let out = run_cli(&["mcp", "--baseline-root", root], Some(msgs.as_bytes()));
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let resps: Vec<ScalarValue> = stdout_str(&out)
+    let resps: Vec<ScalarValue> = cli_ok(&["mcp", "--baseline-root", root], Some(msgs.as_bytes()))
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(parse_json)
@@ -1278,9 +1163,7 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         ("peg", "--peg"),
         ("edit", "SQ UPDATE SYNTAX"),
     ] {
-        let out = run_cli(&["help", topic], None);
-        assert_eq!(code_of(&out), 0, "help {topic} stderr={}", stderr_str(&out));
-        let s = stdout_str(&out);
+        let s = cli_ok(&["help", topic], None);
         assert!(s.contains(needle), "help {topic} missing {needle:?}:\n{s}");
     }
 
@@ -1375,7 +1258,7 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
     );
 
     // 3. `-o *.ndjson` without `-c`/`--to` emits valid compact single-line NDJSON.
-    let nd_run = run_cli(
+    cli_ok_raw(
         &[
             "--sql",
             "-o",
@@ -1385,7 +1268,6 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         ],
         None,
     );
-    assert_eq!(code_of(&nd_run), 0, "stderr={}", stderr_str(&nd_run));
     let nd_lines: Vec<String> = std::fs::read_to_string(&nd_out)
         .unwrap()
         .lines()
@@ -1414,7 +1296,7 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         stderr_str(&patch_refuse)
     );
 
-    let patch_ok = run_cli(
+    let patched_yaml = cli_ok(
         &[
             "patch",
             "--edit-anchors",
@@ -1423,8 +1305,6 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         ],
         None,
     );
-    assert_eq!(code_of(&patch_ok), 0, "stderr={}", stderr_str(&patch_ok));
-    let patched_yaml = stdout_str(&patch_ok);
     assert!(
         patched_yaml.contains("timeout_s: 90")
             && patched_yaml.contains("timeout_s: 30 # shared")
@@ -1444,9 +1324,7 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
     ]
     .join("\n")
         + "\n";
-    let mcp_out = run_cli(&["mcp", "--baseline-root", root], Some(msgs.as_bytes()));
-    assert_eq!(code_of(&mcp_out), 0, "stderr={}", stderr_str(&mcp_out));
-    let resps: Vec<ScalarValue> = stdout_str(&mcp_out)
+    let resps: Vec<ScalarValue> = cli_ok(&["mcp", "--baseline-root", root], Some(msgs.as_bytes()))
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(parse_json)
@@ -1494,9 +1372,7 @@ fn mcp_jq_and_nav_and_peg_cross_language_embeds() {
     ]
     .join("\n")
         + "\n";
-    let o = run_cli(&["mcp"], Some(body.as_bytes()));
-    assert_eq!(code_of(&o), 0, "stderr: {}", stderr_str(&o));
-    let out = stdout_str(&o);
+    let out = cli_ok(&["mcp"], Some(body.as_bytes()));
     assert!(out.contains("42"), "expected jq->~sq result 42 in: {out}");
     assert!(
         out.contains("ok"),

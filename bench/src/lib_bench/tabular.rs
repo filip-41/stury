@@ -33,14 +33,15 @@ use stury::formats::parquet::{
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ThreadPoolExecutor};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
-    StringView, TimeUnit, ValidityBitmap, VectorBatch,
+    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, ValidityBitmap, VectorBatch,
 };
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{BatchTableSource, CsvTableSource, ParquetTableSource, QueryEngine};
 
+use super::{push_case, push_case_note};
+use crate::r#gen::{REGIONS, Rng, SERVICES, build_nested_stury_batch, make_utf8_col};
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 fn sum_i64_col(batches: &[VectorBatch<'_>], col: usize) -> (u64, i64) {
     let mut rows = 0u64;
@@ -113,17 +114,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "csv_scan_50k".into(),
-            description: "Typed CSV scan + score sum over 50,000 rows (stury 1t/mt vs csv crate)"
-                .into(),
-            input_bytes: csv_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "csv_scan_50k",
+            "Typed CSV scan + score sum over 50,000 rows (stury 1t/mt vs csv crate)",
+            csv_len,
             entries,
-        });
+        );
     }
 
     // 2. TSV scan & sum vs `csv` crate
@@ -188,16 +186,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "tsv_scan_50k".into(),
-            description: "Typed TSV scan + score sum over 50,000 rows".into(),
-            input_bytes: tsv_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "tsv_scan_50k",
+            "Typed TSV scan + score sum over 50,000 rows",
+            tsv_len,
             entries,
-        });
+        );
     }
 
     // 3. Parquet read & sum (1t & mt) vs Apache `parquet` crate
@@ -256,17 +252,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "parquet_read_50k".into(),
-            description: "Parquet full decode + score sum over 50,000 rows (stury vs parquet-rs)"
-                .into(),
-            input_bytes: pq_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "parquet_read_50k",
+            "Parquet full decode + score sum over 50,000 rows (stury vs parquet-rs)",
+            pq_len,
             entries,
-        });
+        );
     }
 
     // 4. Arrow IPC read & sum vs `arrow-ipc` crate
@@ -317,17 +310,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "arrow_ipc_read_50k".into(),
-            description: "Arrow IPC File decode + score sum over 50,000 rows (stury vs arrow-ipc)"
-                .into(),
-            input_bytes: arrow_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "arrow_ipc_read_50k",
+            "Arrow IPC File decode + score sum over 50,000 rows (stury vs arrow-ipc)",
+            arrow_len,
             entries,
-        });
+        );
     }
 
     // 5. SQL Group-By, Hash Join, and Window Functions (1t & parallel)
@@ -385,16 +375,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     .expect("sql mt");
                 ProbeOutcome::checksum(hash_sql_rows(&res.rows()))
             }));
-            let parity = check_case_parity(&entries);
-            cases.push(CaseRecord {
-                suite: "tabular".into(),
-                case_id: case_id.into(),
-                description: desc.into(),
-                input_bytes: pq_len,
-                parity,
-                extra_note: None,
-                entries,
-            });
+            push_case(&mut cases, "tabular", case_id, desc, pq_len, entries);
         }
     }
 
@@ -492,17 +473,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 )
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "parquet_nested_read_10k".into(),
-            description: "Nested Parquet read (Struct + List + Map, 10k rows, stury vs parquet-rs)"
-                .into(),
-            input_bytes: nested_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "parquet_nested_read_10k",
+            "Nested Parquet read (Struct + List + Map, 10k rows, stury vs parquet-rs)",
+            nested_len,
             entries,
-        });
+        );
 
         // 6b. Write (same 10,000 nested rows via stury ParquetBatchWriter vs parquet-rs ArrowWriter)
         let (stury_nested_batches, arrow_nested_batch) = build_nested_10k_inputs();
@@ -559,18 +537,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(10_000).with_bytes(out.len() as u64)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "parquet_nested_write_10k".into(),
-            description:
-                "Nested Parquet write (Struct + List + Map, Snappy, 10k rows, stury vs parquet-rs)"
-                    .into(),
-            input_bytes: nested_len,
-            parity,
-            extra_note: Some("Tool label shows encoded Parquet size in KiB".into()),
+        push_case_note(
+            &mut cases,
+            "tabular",
+            "parquet_nested_write_10k",
+            "Nested Parquet write (Struct + List + Map, Snappy, 10k rows, stury vs parquet-rs)",
+            nested_len,
+            Some("Tool label shows encoded Parquet size in KiB"),
             entries,
-        });
+        );
     }
 
     // 7. Complex Arrow IPC round-trip (10,000 rows: Map, FixedSizeList, Union, REE, Decimal256, Date64, Time64)
@@ -632,15 +607,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(rows ^ (sum_d64 as u64) ^ (sum_t64 as u64).rotate_left(17))
             },
         )];
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "arrow_complex_roundtrip_10k".into(),
-            description: "Complex Arrow IPC File write+read round-trip (Map, FixedSizeList, Dense Union, REE, Decimal256, Date64, Time64; 10k rows)".into(),
-            input_bytes: complex_len,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "arrow_complex_roundtrip_10k",
+            "Complex Arrow IPC File write+read round-trip (Map, FixedSizeList, Dense Union, REE, Decimal256, Date64, Time64; 10k rows)",
+            complex_len,
             entries,
-        });
+        );
     }
 
     // 8. Apache Avro 1.11.1 OCF scan & score sum (50k rows): stury vs apache-avro
@@ -691,21 +665,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "avro_scan_50k".into(),
-            description:
-                "Apache Avro OCF projected scan + score sum over 50,000 rows (stury vs apache-avro)"
-                    .into(),
-            input_bytes: avro_len,
-            parity,
-            extra_note: Some(
-                "apache-avro uses into_deser_iter::<AvroScoreRow> (fastest path; ~2.5x faster than Value Reader::new and ~4.6x faster than reader_schema projection in apache-avro 0.23)"
-                    .into(),
+        push_case_note(
+            &mut cases,
+            "tabular",
+            "avro_scan_50k",
+            "Apache Avro OCF projected scan + score sum over 50,000 rows (stury vs apache-avro)",
+            avro_len,
+            Some(
+                "apache-avro uses into_deser_iter::<AvroScoreRow> (fastest path; ~2.5x faster than Value Reader::new and ~4.6x faster than reader_schema projection in apache-avro 0.23)",
             ),
             entries,
-        });
+        );
     }
 
     // 9. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows): stury vs orc-rust
@@ -766,18 +736,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             }),
         ];
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "orc_scan_50k".into(),
-            description:
-                "Apache ORC v0.12 projected scan + score sum over 50,000 rows (stury 1t/mt vs orc-rust)"
-                    .into(),
-            input_bytes: orc_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "orc_scan_50k",
+            "Apache ORC v0.12 projected scan + score sum over 50,000 rows (stury 1t/mt vs orc-rust)",
+            orc_len,
             entries,
-        });
+        );
     }
 
     // 10. SQLite 3 table scan & score sum (50k rows): stury pure-Rust (1t & mt) vs rusqlite
@@ -829,18 +795,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(rows ^ (sum as u64))
             }),
         ];
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "sqlite_scan_50k".into(),
-            description:
-                "SQLite 3 projected table scan + score sum over 50,000 rows (1t/mt vs rusqlite)"
-                    .into(),
-            input_bytes: sq_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "tabular",
+            "sqlite_scan_50k",
+            "SQLite 3 projected table scan + score sum over 50,000 rows (1t/mt vs rusqlite)",
+            sq_len,
             entries,
-        });
+        );
     }
 
     // 11. Logfmt scan + status sum (20k lines): stury (columnar & streaming) vs tpt-logfmt-parse vs logfmt
@@ -1003,19 +965,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::checksum(rows ^ (sum as u64))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "logfmt_table_20k".into(),
-            description: "Structured logfmt parse + status sum over 20,000 log lines (stury columnar & stream vs tpt-logfmt-parse vs logfmt)".into(),
-            input_bytes: lf_len,
-            parity,
-            extra_note: Some(
-                "stury builds all 7 typed columnar VectorBatches; stury-stream & tpt-logfmt-parse stream zero-copy key=value pairs; logfmt allocates Vec<Pair> per line"
-                    .into(),
+        push_case_note(
+            &mut cases,
+            "tabular",
+            "logfmt_table_20k",
+            "Structured logfmt parse + status sum over 20,000 log lines (stury columnar & stream vs tpt-logfmt-parse vs logfmt)",
+            lf_len,
+            Some(
+                "stury builds all 7 typed columnar VectorBatches; stury-stream & tpt-logfmt-parse stream zero-copy key=value pairs; logfmt allocates Vec<Pair> per line",
             ),
             entries,
-        });
+        );
     }
 
     // 12. Analytical SQL: multi-ref shared CTE, ASOF join, and stats/quantile aggs (50k rows)
@@ -1068,16 +1028,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(rows)
             },
         )];
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "sql_shared_cte_50k".into(),
-            description:
-                "Multi-reference spooled CTE with GROUP BY + scalar subquery over 50k rows".into(),
-            input_bytes: trades_len,
-            parity: "ok".into(),
-            extra_note: None,
-            entries: cte_entries,
-        });
+        push_case(
+            &mut cases,
+            "tabular",
+            "sql_shared_cte_50k",
+            "Multi-reference spooled CTE with GROUP BY + scalar subquery over 50k rows",
+            trades_len,
+            cte_entries,
+        );
 
         let asof_sql = "SELECT t.sym, COUNT(*) AS matched, SUM(q.bid) AS bid_sum \
                         FROM trades t ASOF LEFT JOIN quotes q \
@@ -1099,15 +1057,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(sum_matched)
             },
         )];
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "sql_asof_join_50k".into(),
-            description: "Keyed ASOF LEFT JOIN (50k x 50k) + GROUP BY sum".into(),
-            input_bytes: trades_len + quotes_len,
-            parity: "ok".into(),
-            extra_note: None,
-            entries: asof_entries,
-        });
+        push_case(
+            &mut cases,
+            "tabular",
+            "sql_asof_join_50k",
+            "Keyed ASOF LEFT JOIN (50k x 50k) + GROUP BY sum",
+            trades_len + quotes_len,
+            asof_entries,
+        );
 
         let agg_sql = "SELECT sym, STDDEV_SAMP(px) AS sd, MEDIAN(px) AS med, ARG_MAX(ts, px) AS peak_ts \
                        FROM trades GROUP BY sym";
@@ -1123,39 +1080,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(res.rows().len() as u64)
             },
         )];
-        cases.push(CaseRecord {
-            suite: "tabular".into(),
-            case_id: "sql_agg_stats_quantile_50k".into(),
-            description: "Grouped STDDEV_SAMP + exact MEDIAN + ARG_MAX over 50k rows".into(),
-            input_bytes: trades_len,
-            parity: "ok".into(),
-            extra_note: None,
-            entries: agg_entries,
-        });
+        push_case(
+            &mut cases,
+            "tabular",
+            "sql_agg_stats_quantile_50k",
+            "Grouped STDDEV_SAMP + exact MEDIAN + ARG_MAX over 50k rows",
+            trades_len,
+            agg_entries,
+        );
     }
 
     Ok(cases)
-}
-
-fn make_utf8_col(vals: &[&str]) -> ColumnVector<'static> {
-    let mut raw = Vec::new();
-    let mut views = Vec::with_capacity(vals.len());
-    for s in vals {
-        let b = s.as_bytes();
-        if let Some(inl) = StringView::try_new_inline(b) {
-            views.push(inl);
-        } else {
-            let off = raw.len() as u32;
-            raw.extend_from_slice(b);
-            views.push(StringView::new_outline(b, 0, off));
-        }
-    }
-    let buffers = if raw.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(raw))
-    };
-    ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
 }
 
 fn checksum_stury_nested(batches: &[VectorBatch<'static>]) -> u64 {
@@ -1215,26 +1150,8 @@ fn checksum_stury_nested(batches: &[VectorBatch<'static>]) -> u64 {
 }
 
 fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
-    const SERVICES: &[&str] = &[
-        "auth-api",
-        "billing-core",
-        "catalog-svc",
-        "edge-proxy",
-        "ingest-worker",
-        "query-router",
-        "search-idx",
-        "storage-node",
-    ];
-    const REGIONS: &[&str] = &["us-east-1", "us-west-2", "eu-central-1", "ap-northeast-1"];
     let n = 10_000usize;
-    let mut rng = 0x7301u64;
-    let mut next_u64 = || {
-        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    };
+    let mut rng = Rng::new(0x7301);
     let mut ids = Vec::with_capacity(n);
     let mut svcs = Vec::with_capacity(n);
     let mut regs = Vec::with_capacity(n);
@@ -1255,9 +1172,9 @@ fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
     for i in 0..n {
         let row_id = i as i64;
         ids.push(row_id);
-        let svc = SERVICES[(next_u64() as usize) % SERVICES.len()];
-        let reg = REGIONS[(next_u64() as usize) % REGIONS.len()];
-        let score = 10 + ((next_u64() as usize) % 990) as i64;
+        let svc = SERVICES[rng.range(SERVICES.len())];
+        let reg = REGIONS[rng.range(REGIONS.len())];
+        let score = 10 + rng.range(990) as i64;
         meta_valid.push(row_id % 17 != 0);
         svcs.push(svc);
         regs.push(reg);
@@ -1285,65 +1202,17 @@ fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
             meta_bm.set_null(i);
         }
     }
-    let meta_col = ColumnVector::with_validity(
-        LogicalType::Struct(Arc::from([
-            (Box::from("service"), LogicalType::Utf8),
-            (Box::from("region"), LogicalType::Utf8),
-            (Box::from("score"), LogicalType::Int64),
-        ])),
-        ColumnData::Struct {
-            fields: vec![
-                (Box::from("service"), make_utf8_col(&svcs)),
-                (Box::from("region"), make_utf8_col(&regs)),
-                (
-                    Box::from("score"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(scores.clone())),
-                ),
-            ],
-            len: n,
-        },
+    let stury_batch = build_nested_stury_batch(
+        ids.clone(),
+        &svcs,
+        &regs,
+        scores.clone(),
         Some(meta_bm),
-    );
-    let tags_col = ColumnVector::new(
-        LogicalType::List(Box::new(LogicalType::Utf8)),
-        ColumnData::List {
-            offsets: tag_offs_u32,
-            values: Box::new(make_utf8_col(&tag_vals)),
-        },
-    );
-    let entry_lt = LogicalType::Struct(Arc::from([
-        (Box::from("key"), LogicalType::Utf8),
-        (Box::from("value"), LogicalType::Int64),
-    ]));
-    let map_entries = ColumnVector::new(
-        entry_lt.clone(),
-        ColumnData::Struct {
-            fields: vec![
-                (Box::from("key"), make_utf8_col(&map_keys)),
-                (
-                    Box::from("value"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(map_vals.clone())),
-                ),
-            ],
-            len: map_keys.len(),
-        },
-    );
-    let attrs_col = ColumnVector::new(
-        LogicalType::List(Box::new(entry_lt)),
-        ColumnData::List {
-            offsets: map_offs_u32,
-            values: Box::new(map_entries),
-        },
-    );
-    let stury_batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids.clone())),
-            meta_col,
-            tags_col,
-            attrs_col,
-        ],
-        n,
-        0,
+        tag_offs_u32,
+        &tag_vals,
+        map_offs_u32,
+        &map_keys,
+        map_vals.clone(),
     );
 
     // Build arrow-array RecordBatch with identical schema/data for parquet-rs ArrowWriter

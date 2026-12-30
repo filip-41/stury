@@ -2,7 +2,7 @@ use super::super::budget::BudgetPool;
 use super::super::pipeline::CollectBatchSink;
 use super::merge::{kway_merge_spill_runs_into_sink, spill_batches_multiplexed};
 use super::*;
-use crate::host::{InlineExecutor, NeverCancel, SpillFile};
+use crate::host::{InlineExecutor, NeverCancel};
 use crate::model::columnar::{
     OwnedBatch, StringView, ValidityBitmap, VariantColumn, VariantMetadataBuilder, variant_enc,
 };
@@ -469,45 +469,26 @@ fn decimal_date32_timestamp64_external_sort_and_topk_preserve_values_and_order()
 
 #[test]
 fn sort_fallback_multiplexes_runs_into_single_spill_file() {
-    use crate::host::{IoError, MemSpillIo, SpillIo};
+    use crate::engine::test_util::CountingSpillIo;
+    use crate::host::SpillIo;
 
-    struct CountingSpillIo {
-        inner: MemSpillIo,
-        created: AtomicUsize,
-    }
-    impl SpillIo for CountingSpillIo {
-        fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
-            self.created.fetch_add(1, AtomicOrdering::Relaxed);
-            self.inner.create_file()
-        }
-        fn spill_bytes(&self) -> u64 {
-            self.inner.spill_bytes()
-        }
-    }
-
-    let spill = Arc::new(CountingSpillIo {
-        inner: MemSpillIo::new(32 << 20),
-        created: AtomicUsize::new(0),
-    });
+    let spill = CountingSpillIo::new(32 << 20);
     let schema = vec![LogicalType::Int64];
-    let mut batches = Vec::new();
-    for bi in 0..8u64 {
-        let vals: Vec<i64> = (0..128i64)
-            .map(|i| 10_000 - (bi as i64 * 128 + i))
-            .collect();
-        batches.push(VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vals),
-            )],
-            sel: None,
-            raw_len: 128,
-            batch_seq: bi,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        });
-    }
+    let batches: Vec<_> = (0..8u64)
+        .map(|bi| {
+            let vals: Vec<i64> = (0..128i64)
+                .map(|i| 10_000 - (bi as i64 * 128 + i))
+                .collect();
+            VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vals),
+                )],
+                128,
+                bi,
+            )
+        })
+        .collect();
     let runs = spill_batches_multiplexed(
         batches,
         &schema,
@@ -615,28 +596,16 @@ fn cmp_col_non_null_across_respects_logical_type_scale_and_unit() {
 #[test]
 fn gather_sorted_into_sink_cancels_mid_wave() {
     use crate::engine::pipeline::{PipelineGraph, Sink};
+    use crate::engine::test_util::CancelAfterN;
     use crate::host::NoopClock;
     use crate::model::columnar::BatchSliceSource;
-
-    struct CancelAfterCalls {
-        calls: AtomicUsize,
-        limit: usize,
-    }
-    impl crate::host::CancelToken for CancelAfterCalls {
-        fn is_cancelled(&self) -> bool {
-            self.calls.fetch_add(1, AtomicOrdering::Relaxed) >= self.limit
-        }
-    }
 
     let n = if cfg!(miri) {
         return;
     } else {
         16_384 + 2_048
     };
-    let mut vals = Vec::with_capacity(n);
-    for i in 0..n {
-        vals.push(((i * 7_919 + 13) % n) as i64);
-    }
+    let vals: Vec<i64> = (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect();
     let batch = VectorBatch::dense(
         vec![ColumnVector::new(
             LogicalType::Int64,
@@ -647,10 +616,7 @@ fn gather_sorted_into_sink_cancels_mid_wave() {
     );
     let exec = crate::host::ThreadPoolExecutor::new(4);
     let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
-    let cancel = CancelAfterCalls {
-        calls: AtomicUsize::new(0),
-        limit: 8,
-    };
+    let cancel = CancelAfterN::new(8);
     let res = PipelineGraph::new()
         .with_sink(Sink::Sort(vec![SortKey::asc(0)]))
         .execute(&src, &exec, &cancel, &NoopClock);
@@ -758,20 +724,11 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
     );
 
     // 3. If a chunk error occurs alongside cancellation, the error is surfaced ahead of `Cancelled`.
-    struct CancelOnFlag {
-        flag: AtomicBool,
-    }
-    impl crate::host::CancelToken for CancelOnFlag {
-        fn is_cancelled(&self) -> bool {
-            self.flag.load(AtomicOrdering::Acquire)
-        }
-    }
-    let cancel_after_err = CancelOnFlag {
-        flag: AtomicBool::new(false),
-    };
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel_after_err = crate::engine::test_util::FlagCancel(Arc::clone(&flag));
     let err = super::merge::run_gather_wave(64, 2, &exec, &cancel_after_err, |i| {
         if i == 0 {
-            cancel_after_err.flag.store(true, AtomicOrdering::Release);
+            flag.store(true, AtomicOrdering::Release);
             Err(EngineError::OutOfMemory)
         } else {
             Ok(i)

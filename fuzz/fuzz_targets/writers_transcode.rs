@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use stury::formats::json;
 use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
@@ -13,24 +13,12 @@ use stury::formats::yaml::cst::{QuotingPolicy, parse_yaml_cst, project_yaml_tape
 use stury::formats::yaml::write::{FactsPolicy, YamlBatchWriter, YamlWriteOptions, YamlWriter};
 use stury::host::{ByteRead, InlineExecutor, IoError, NeverCancel, OwnedReadAt};
 use stury::io::stream::{ChunkTranscoder, TextEncoding, TranscodePolicy, TranscodingReader};
-use stury::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue,
-    StringView, TimeUnit, ValidityBitmap, VectorBatch,
-};
+use stury::model::columnar::VectorBatch;
 use stury::model::cst::SourceBuf;
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
+use stury_fuzz::{ChunkedReader, FuzzBatchConfig, build_fuzz_batch, build_scalar};
 
 const MAX_FUZZ_INPUT: usize = 16_384;
-
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
-    if s.len() > max_bytes {
-        let mut end = max_bytes;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-}
 
 const ALL_ENCODINGS: [TextEncoding; 7] = [
     TextEncoding::Auto,
@@ -41,52 +29,6 @@ const ALL_ENCODINGS: [TextEncoding; 7] = [
     TextEncoding::Utf32Be,
     TextEncoding::Windows1252,
 ];
-
-/// In-memory `ByteRead` returning at most `max_read` bytes per `read` call.
-struct ChunkedSliceReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    max_read: usize,
-}
-
-impl<'a> ChunkedSliceReader<'a> {
-    fn new(data: &'a [u8], max_read: usize) -> Self {
-        Self {
-            data,
-            pos: 0,
-            max_read: max_read.max(1),
-        }
-    }
-}
-
-impl ByteRead for ChunkedSliceReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        if self.pos >= self.data.len() || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = (self.data.len() - self.pos)
-            .min(buf.len())
-            .min(self.max_read);
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-fn transcode_whole(
-    encoding: TextEncoding,
-    strip_bom: bool,
-    policy: TranscodePolicy,
-    input: &[u8],
-) -> Result<Vec<u8>, stury::io::stream::TranscodeError> {
-    let mut tx = ChunkTranscoder::new(encoding)
-        .with_strip_bom(strip_bom)
-        .with_policy(policy);
-    let mut out = Vec::with_capacity(input.len());
-    tx.push_chunk(input, &mut out)?;
-    tx.finish(&mut out)?;
-    Ok(out)
-}
 
 fn transcode_chunked(
     encoding: TextEncoding,
@@ -117,7 +59,7 @@ fn read_via_transcoding_reader(
     let tx = ChunkTranscoder::new(encoding)
         .with_strip_bom(strip_bom)
         .with_policy(policy);
-    let src = ChunkedSliceReader::new(input, in_chunk);
+    let src = ChunkedReader::new(input, in_chunk);
     let mut reader = TranscodingReader::with_chunk_size(src, tx, in_chunk);
     let mut out = Vec::with_capacity(input.len());
     let mut tmp = vec![0u8; out_chunk.max(1)];
@@ -143,7 +85,7 @@ fn fuzz_transcoders(payload: &[u8], b0: u8, b1: u8) {
     let chunk_size = usize::from(b1 % 17) + 1;
     let out_chunk = usize::from((b1 >> 4) % 17) + 1;
 
-    let whole = transcode_whole(encoding, strip_bom, policy, payload);
+    let whole = transcode_chunked(encoding, strip_bom, policy, payload, payload.len().max(1));
     let chunked = transcode_chunked(encoding, strip_bom, policy, payload, chunk_size);
     assert_eq!(
         whole, chunked,
@@ -178,249 +120,6 @@ fn fuzz_transcoders(payload: &[u8], b0: u8, b1: u8) {
     }
 }
 
-fn build_scalar(u: &mut Unstructured<'_>, depth: usize, budget: &mut usize) -> ScalarValue {
-    if *budget == 0 {
-        return ScalarValue::Null;
-    }
-    *budget -= 1;
-    let tag = u8::arbitrary(u).unwrap_or(0);
-    let max_tag = if depth >= 4 { 10 } else { 12 };
-    match tag % max_tag {
-        0 => ScalarValue::Null,
-        1 => ScalarValue::Bool(bool::arbitrary(u).unwrap_or(false)),
-        2 => ScalarValue::Int32(i32::from(i16::arbitrary(u).unwrap_or(0))),
-        3 => ScalarValue::Int64(i64::from(i16::arbitrary(u).unwrap_or(0))),
-        4 => ScalarValue::UInt64(u64::from(u16::arbitrary(u).unwrap_or(0))),
-        5 => {
-            let f = match u8::arbitrary(u).unwrap_or(0) % 6 {
-                0 => 0.0,
-                1 => -0.0,
-                2 => f64::NAN,
-                3 => f64::INFINITY,
-                _ => f64::from(i16::arbitrary(u).unwrap_or(0)) * 0.25,
-            };
-            ScalarValue::Float64(f)
-        }
-        6 => {
-            let mut s = String::arbitrary(u).unwrap_or_default();
-            truncate_utf8(&mut s, 32);
-            ScalarValue::Utf8(s)
-        }
-        7 => {
-            let mut b = Vec::<u8>::arbitrary(u).unwrap_or_default();
-            b.truncate(16);
-            ScalarValue::Binary(b)
-        }
-        8 => ScalarValue::Date32(i32::from(i16::arbitrary(u).unwrap_or(0))),
-        9 => ScalarValue::Timestamp64 {
-            ticks: i64::from(i32::arbitrary(u).unwrap_or(0)),
-            unit: TimeUnit::Microsecond,
-            tz_id: 0,
-        },
-        10 => {
-            let len = usize::from(u8::arbitrary(u).unwrap_or(0) % 5);
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                if *budget == 0 {
-                    break;
-                }
-                items.push(build_scalar(u, depth + 1, budget));
-            }
-            ScalarValue::List(items)
-        }
-        _ => {
-            let len = usize::from(u8::arbitrary(u).unwrap_or(0) % 5);
-            let mut fields = Vec::with_capacity(len);
-            for i in 0..len {
-                if *budget == 0 {
-                    break;
-                }
-                let name = if bool::arbitrary(u).unwrap_or(true) {
-                    format!("k{i}")
-                } else {
-                    let mut s = String::arbitrary(u).unwrap_or_default();
-                    truncate_utf8(&mut s, 12);
-                    s
-                };
-                fields.push((name.into_boxed_str(), build_scalar(u, depth + 1, budget)));
-            }
-            ScalarValue::Struct(fields)
-        }
-    }
-}
-
-fn build_fuzz_batch(
-    u: &mut Unstructured<'_>,
-) -> (Vec<&'static str>, Vec<LogicalType>, VectorBatch<'static>) {
-    let nrows = usize::from(u8::arbitrary(u).unwrap_or(1) % 24) + 1;
-    let names = vec![
-        "c_bool", "c_i32", "c_i64", "c_f64", "c_str", "c_bin", "c_date", "c_dict",
-    ];
-    let schema = vec![
-        LogicalType::Bool,
-        LogicalType::Int32,
-        LogicalType::Int64,
-        LogicalType::Float64,
-        LogicalType::Utf8,
-        LogicalType::Binary,
-        LogicalType::Date32,
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-    ];
-
-    let mut bools = Vec::with_capacity(nrows);
-    let mut i32s = Vec::with_capacity(nrows);
-    let mut i64s = Vec::with_capacity(nrows);
-    let mut f64s = Vec::with_capacity(nrows);
-    let mut s_views = Vec::with_capacity(nrows);
-    let mut s_buf = Vec::new();
-    let mut b_views = Vec::with_capacity(nrows);
-    let mut b_buf = Vec::new();
-    let mut dates = Vec::with_capacity(nrows);
-    let mut dict_keys = Vec::with_capacity(nrows);
-
-    let mut null_map = ValidityBitmap::all_valid(nrows);
-    let mut any_null = false;
-
-    for r in 0..nrows {
-        if u8::arbitrary(u).unwrap_or(1) % 5 == 0 {
-            null_map.set_null(r);
-            any_null = true;
-        }
-        bools.push(u8::from(bool::arbitrary(u).unwrap_or(false)));
-        i32s.push(i32::arbitrary(u).unwrap_or(0));
-        i64s.push(i64::arbitrary(u).unwrap_or(0));
-        let f = f64::from(i16::arbitrary(u).unwrap_or(0)) * 0.5;
-        f64s.push(f);
-
-        let mut s = String::arbitrary(u).unwrap_or_default();
-        truncate_utf8(&mut s, 20);
-        let sb = s.as_bytes();
-        if let Some(sv) = StringView::try_new_inline(sb) {
-            s_views.push(sv);
-        } else {
-            let off = s_buf.len() as u32;
-            s_buf.extend_from_slice(sb);
-            s_views.push(StringView::new_outline(sb, 0, off));
-        }
-
-        let mut raw = Vec::<u8>::arbitrary(u).unwrap_or_default();
-        raw.truncate(16);
-        if let Some(bv) = StringView::try_new_inline(&raw) {
-            b_views.push(bv);
-        } else {
-            let off = b_buf.len() as u32;
-            b_buf.extend_from_slice(&raw);
-            b_views.push(StringView::new_outline(&raw, 0, off));
-        }
-
-        dates.push(i32::from(i16::arbitrary(u).unwrap_or(0)));
-        dict_keys.push(u16::from(u8::arbitrary(u).unwrap_or(0) % 3));
-    }
-
-    let s_backing = if s_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(s_buf))
-    };
-    let b_backing = if b_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(b_buf))
-    };
-    let val_opt = any_null.then_some(null_map);
-
-    let dict_values = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"alpha"),
-                StringView::new_inline(b"beta"),
-                StringView::new_inline(b"gamma"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    ));
-
-    let columns = vec![
-        ColumnVector::with_validity(
-            LogicalType::Bool,
-            ColumnData::FlatBool(bools),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Int32,
-            ColumnData::FlatI32(i32s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Int64,
-            ColumnData::FlatI64(i64s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Float64,
-            ColumnData::FlatF64(f64s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: s_views,
-                buffers: s_backing,
-            },
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Binary,
-            ColumnData::StringView {
-                views: b_views,
-                buffers: b_backing,
-            },
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Date32,
-            ColumnData::FlatI32(dates),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            schema[7].clone(),
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(dict_keys),
-                values: dict_values,
-            },
-            val_opt,
-        ),
-    ];
-
-    let use_sel = bool::arbitrary(u).unwrap_or(false) && nrows > 1;
-    let sel = if use_sel {
-        let mut idx = Vec::new();
-        for r in 0..nrows {
-            if (r & 1) == 0 {
-                idx.push(r as u32);
-            }
-        }
-        Some(idx)
-    } else {
-        None
-    };
-
-    let batch = VectorBatch {
-        columns,
-        sel,
-        raw_len: nrows,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    (names, schema, batch)
-}
-
 fuzz_target!(|data: &[u8]| {
     if data.len() < 4 || data.len() > MAX_FUZZ_INPUT {
         return;
@@ -442,8 +141,16 @@ fuzz_target!(|data: &[u8]| {
 
     let mut u = Unstructured::new(payload);
     let mut scalar_budget = 48usize;
-    let scalar = build_scalar(&mut u, 0, &mut scalar_budget);
-    let (col_names, schema, batch) = build_fuzz_batch(&mut u);
+    let scalar = build_scalar(&mut u, 0, &mut scalar_budget, false);
+    let (col_names, schema, batch) = build_fuzz_batch(
+        &mut u,
+        &FuzzBatchConfig {
+            max_rows: 24,
+            dict_words: &[b"alpha", b"beta", b"gamma"],
+            extended: false,
+            batch_seq: 0,
+        },
+    );
     let expected_rows = batch.len();
 
     // 2. YamlWriter + YamlBatchWriter.

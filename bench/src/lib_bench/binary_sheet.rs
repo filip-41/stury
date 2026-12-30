@@ -10,9 +10,9 @@ use stury::formats::cbor;
 use stury::formats::msgpack;
 use stury::formats::sheet::{SheetReadOptions, SheetReader};
 
-use super::{compile_proto_message, tape_object_field_array_len};
+use super::{compile_proto_message, push_case, tape_object_field_array_len};
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, String> {
     let mut cases = Vec::new();
@@ -40,17 +40,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             };
             ProbeOutcome::count(top)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "binary_sheet".into(),
-            case_id: "cbor_decode_4000".into(),
-            description: "RFC 8949 CBOR decode of 4,000 structured records (stury vs ciborium)"
-                .into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "binary_sheet",
+            "cbor_decode_4000",
+            "RFC 8949 CBOR decode of 4,000 structured records (stury vs ciborium)",
+            len,
             entries,
-        });
+        );
     }
 
     // 2. MessagePack decode: stury vs rmp-serde
@@ -74,17 +71,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             };
             ProbeOutcome::count(top)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "binary_sheet".into(),
-            case_id: "msgpack_decode_4000".into(),
-            description: "MessagePack decode of 4,000 structured records (stury vs rmp-serde)"
-                .into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "binary_sheet",
+            "msgpack_decode_4000",
+            "MessagePack decode of 4,000 structured records (stury vs rmp-serde)",
+            len,
             entries,
-        });
+        );
     }
 
     // 3. XLSX workbook read: stury vs calamine
@@ -110,17 +104,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let rows = range.height().saturating_sub(1) as u64;
             ProbeOutcome::count(rows)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "binary_sheet".into(),
-            case_id: "xlsx_read_4000".into(),
-            description: "OOXML .xlsx workbook read of 4,000 rows x 8 cols (stury vs calamine)"
-                .into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "binary_sheet",
+            "xlsx_read_4000",
+            "OOXML .xlsx workbook read of 4,000 rows x 8 cols (stury vs calamine)",
+            len,
             entries,
-        });
+        );
     }
 
     // 4. ODS workbook read: stury vs calamine
@@ -145,17 +136,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let rows = range.height().saturating_sub(1) as u64;
             ProbeOutcome::count(rows)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "binary_sheet".into(),
-            case_id: "ods_read_4000".into(),
-            description:
-                "OpenDocument .ods workbook read of 4,000 rows x 8 cols (stury vs calamine)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "binary_sheet",
+            "ods_read_4000",
+            "OpenDocument .ods workbook read of 4,000 rows x 8 cols (stury vs calamine)",
+            len,
             entries,
-        });
+        );
     }
 
     // 5. Protobuf typed wire decode (4,000 log records): stury vs prost-reflect
@@ -187,18 +175,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             };
             ProbeOutcome::count(n)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "binary_sheet".into(),
-            case_id: "protobuf_wire_4000".into(),
-            description:
-                "Typed Protocol Buffers wire binary decode of 4,000 records (stury vs prost-reflect)"
-                    .into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "binary_sheet",
+            "protobuf_wire_4000",
+            "Typed Protocol Buffers wire binary decode of 4,000 records (stury vs prost-reflect)",
+            len,
             entries,
-        });
+        );
     }
 
     Ok(cases)

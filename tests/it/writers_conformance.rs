@@ -1,10 +1,9 @@
 //! Conformance suite covering streaming YAML 1.2, XML 1.0, Apache Parquet writers
 //! (including DuckDB v2.0.1 differential read-back), and pull-based chunked text transcoding.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb};
 
 use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
 use stury::formats::parquet::{CompressionCodec, ParquetSource, read_parquet_batches};
@@ -32,67 +31,6 @@ use stury::model::cst::source::SourceBuf;
 use stury::model::facts::FactMask;
 use stury::model::format::FormatId;
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions};
-
-fn duckdb_bin() -> Option<PathBuf> {
-    let brew = Path::new("/opt/homebrew/bin/duckdb");
-    if brew.exists() {
-        return Some(brew.to_path_buf());
-    }
-    if Command::new("duckdb")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
-        return Some(PathBuf::from("duckdb"));
-    }
-    assert!(
-        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
-        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
-    );
-    None
-}
-
-struct TempParquet(PathBuf);
-
-impl TempParquet {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "stury_wr_{tag}_{}_{id}.parquet",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempParquet {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn run_duckdb(sql: &str) -> String {
-    let bin = duckdb_bin().expect("duckdb binary must be available");
-    let out = Command::new(bin)
-        .arg("-csv")
-        .arg("-noheader")
-        .arg("-c")
-        .arg(sql)
-        .output()
-        .expect("spawn duckdb");
-    assert!(
-        out.status.success(),
-        "duckdb failed:\nSQL: {sql}\nstderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("duckdb utf8")
-}
 
 fn yaml_to_json(src: &str) -> String {
     let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
@@ -298,8 +236,8 @@ fn yaml_preserves_comments_tags_anchors_aliases_and_multidoc() {
 
 #[test]
 fn yaml_batch_writer_streams_rows() {
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
             ColumnVector::new(
                 LogicalType::Utf8,
@@ -312,13 +250,9 @@ fn yaml_batch_writer_streams_rows() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let mut out = Vec::new();
     let mut bw = make_batch_writer(FormatId::Yaml, WriteOptions::default()).unwrap();
     bw.begin(
@@ -535,8 +469,8 @@ fn xml_refuses_empty_list_and_illegal_control_chars() {
         ..XmlWriteOptions::default()
     })
     .unwrap();
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(vec![1, 2])),
             ColumnVector::new(
                 LogicalType::Utf8,
@@ -549,13 +483,9 @@ fn xml_refuses_empty_list_and_illegal_control_chars() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     bw.begin(&["id", "val"], &[], &mut bout).unwrap();
     bw.write_batch(&batch, &mut bout).unwrap();
     bw.finish(&mut bout).unwrap();
@@ -565,8 +495,8 @@ fn xml_refuses_empty_list_and_illegal_control_chars() {
     assert!(parse_xml_to_tape(bxml.as_bytes()).is_ok());
 
     // Empty List column cell in XmlBatchWriter MUST be refused.
-    let empty_list_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let empty_list_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::List(Box::new(LogicalType::Int32)),
             ColumnData::List {
                 offsets: vec![0, 0],
@@ -576,13 +506,9 @@ fn xml_refuses_empty_list_and_illegal_control_chars() {
                 )),
             },
         )],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     let mut eout = Vec::new();
     let mut ebw = make_batch_writer(FormatId::Xml, WriteOptions::default()).unwrap();
     ebw.begin(&["xs"], &[], &mut eout).unwrap();
@@ -701,8 +627,8 @@ fn build_all_types_batch(start: usize, count: usize) -> VectorBatch<'static> {
         },
     ));
 
-    VectorBatch {
-        columns: vec![
+    VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(b_vals)),
             ColumnVector::with_validity(
                 LogicalType::Int32,
@@ -774,13 +700,9 @@ fn build_all_types_batch(start: usize, count: usize) -> VectorBatch<'static> {
                 Some(null_all),
             ),
         ],
-        sel: None,
-        raw_len: count,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+        count,
+        0,
+    )
 }
 
 #[test]
@@ -929,7 +851,7 @@ fn parquet_all_types_codecs_nulls_multi_rg_dict_and_duckdb_oracle() {
 
         // 2. Differential read-back with DuckDB v2.0.1!
         if has_duckdb {
-            let tmp = TempParquet::new(codec_name);
+            let tmp = TempFileGuard::parquet(codec_name);
             std::fs::write(tmp.path(), &out).unwrap();
             let p = tmp.path().to_str().unwrap();
 
@@ -987,18 +909,14 @@ fn parquet_page_index_pruning_and_make_batch_writer() {
     // Write 1,000 sorted rows into 1 row group with 10 pages (100 rows/page).
     let n = 1000usize;
     let ids: Vec<i64> = (0..n as i64).collect();
-    let batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(ids),
         )],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        n,
+        0,
+    );
 
     let mut out = Vec::new();
     let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
@@ -1015,7 +933,7 @@ fn parquet_page_index_pruning_and_make_batch_writer() {
     w.finish(&mut out).unwrap();
 
     // Query with selective predicate `id >= 850 AND id < 860` -> must prune >= 8 of 10 pages!
-    let tmp = TempParquet::new("page_index_prune");
+    let tmp = TempFileGuard::parquet("page_index_prune");
     std::fs::write(tmp.path(), &out).unwrap();
     let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
     let preds = vec![
@@ -1296,15 +1214,7 @@ fn chunk_transcoder_cp1252_specials_and_error_policies() {
 // ============================================================================
 
 fn make_batch(columns: Vec<ColumnVector<'static>>, raw_len: usize) -> VectorBatch<'static> {
-    VectorBatch {
-        columns,
-        sel: None,
-        raw_len,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+    VectorBatch::dense(columns, raw_len, 0)
 }
 
 fn make_str_col(lt: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<'static> {
@@ -1400,7 +1310,7 @@ fn parquet_rle_hybrid_non_aligned_prefix_before_run_roundtrips_duckdb() {
         }
 
         if duckdb_bin().is_some() {
-            let tmp = TempParquet::new("rle_non_aligned");
+            let tmp = TempFileGuard::parquet("rle_non_aligned");
             std::fs::write(tmp.path(), &pq_bytes).unwrap();
             let sql = format!(
                 "SELECT COALESCE(CAST(nullable_i AS VARCHAR), 'NULL'), dict_v FROM read_parquet('{}')",
@@ -1470,7 +1380,7 @@ fn parquet_all_null_page_inside_dictionary_row_group_reads_in_duckdb() {
     }
 
     if duckdb_bin().is_some() {
-        let tmp = TempParquet::new("all_null_dict_page");
+        let tmp = TempFileGuard::parquet("all_null_dict_page");
         std::fs::write(tmp.path(), &pq_bytes).unwrap();
         let sql = format!(
             "SELECT COUNT(*), COUNT(s) FROM read_parquet('{}')",
@@ -1567,7 +1477,7 @@ fn parquet_decimal_flat_i128_schema_validation_and_truncated_stats() {
     assert!(bin_stats.max.is_none());
 
     if duckdb_bin().is_some() {
-        let tmp = TempParquet::new("dec_i128_trunc_stats");
+        let tmp = TempFileGuard::parquet("dec_i128_trunc_stats");
         std::fs::write(tmp.path(), &pq_bytes).unwrap();
         let sql = format!(
             "SELECT d32, d64, length(txt), octet_length(bin) FROM read_parquet('{}')",
@@ -2570,7 +2480,7 @@ fn parquet_rejects_mismatched_column_payloads_and_duckdb_isnan_stats() {
     w.finish(&mut out).unwrap();
 
     if duckdb_bin().is_some() {
-        let tmp = TempParquet::new("float_nan_stats");
+        let tmp = TempFileGuard::parquet("float_nan_stats");
         std::fs::write(tmp.path(), &out).unwrap();
         let p = tmp.path().to_str().unwrap();
         let res = run_duckdb(&format!(
@@ -2687,7 +2597,7 @@ fn parquet_chunk_builder_multi_rg_roundtrip_and_duckdb_oracle() {
     }
 
     if duckdb_bin().is_some() {
-        let tmp = TempParquet::new("chunk_builder_multi_rg");
+        let tmp = TempFileGuard::parquet("chunk_builder_multi_rg");
         std::fs::write(tmp.path(), &out).unwrap();
         let p = tmp.path().to_str().unwrap();
         let res = run_duckdb(&format!(

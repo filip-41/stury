@@ -60,20 +60,11 @@ pub fn handle_to_json(h: ValueHandle, store: &VmStore<'_>) -> String {
     out
 }
 
-/// Appends canonical jq JSON for `root` directly into a reusable byte buffer `out` with zero
-/// intermediate `String` allocation.
 #[inline]
-pub fn write_handle_json_into(root: ValueHandle, store: &VmStore<'_>, out: &mut Vec<u8>) {
-    let mut work = 0usize;
-    let _ = write_handle_json_out(root, store, out, usize::MAX, &mut work, usize::MAX, None);
-}
-
-/// Appends canonical jq JSON for `root` directly into `out` while enforcing byte, work, and
-/// cancellation ceilings.
-pub(crate) fn write_handle_json_bytes_checked(
+fn write_json_checked<O: JsonOut>(
     root: ValueHandle,
     store: &VmStore<'_>,
-    out: &mut Vec<u8>,
+    out: &mut O,
     max_out_bytes: usize,
     work_limit: usize,
     cancel: Option<&dyn CancelToken>,
@@ -88,6 +79,26 @@ pub(crate) fn write_handle_json_bytes_checked(
         work_limit,
         cancel,
     )
+}
+
+/// Appends canonical jq JSON for `root` directly into a reusable byte buffer `out` with zero
+/// intermediate `String` allocation.
+#[inline]
+pub fn write_handle_json_into(root: ValueHandle, store: &VmStore<'_>, out: &mut Vec<u8>) {
+    let _ = write_json_checked(root, store, out, usize::MAX, usize::MAX, None);
+}
+
+/// Appends canonical jq JSON for `root` directly into `out` while enforcing byte, work, and
+/// cancellation ceilings.
+pub(crate) fn write_handle_json_bytes_checked(
+    root: ValueHandle,
+    store: &VmStore<'_>,
+    out: &mut Vec<u8>,
+    max_out_bytes: usize,
+    work_limit: usize,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<(), String> {
+    write_json_checked(root, store, out, max_out_bytes, work_limit, cancel)
 }
 
 pub(crate) fn format_json_short(h: VH, store: &VmStore<'_>) -> String {
@@ -322,16 +333,7 @@ pub fn write_handle_json_checked(
     work_limit: usize,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<(), String> {
-    let mut work = 0usize;
-    write_handle_json_out(
-        root,
-        store,
-        out,
-        max_out_bytes,
-        &mut work,
-        work_limit,
-        cancel,
-    )
+    write_json_checked(root, store, out, max_out_bytes, work_limit, cancel)
 }
 
 pub(crate) fn write_handle_json_with_work(

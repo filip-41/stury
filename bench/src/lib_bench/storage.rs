@@ -32,8 +32,9 @@ use stury::ops::store::{
     ColumnSpec, DbEngine, DbOptions, DbTableSource, Durability, IndexKind, SearchOptions,
 };
 
+use super::{push_case, push_case_note};
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 #[derive(Debug, Deserialize)]
 struct SeedDoc {
@@ -139,16 +140,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(50_000).with_bytes(out.len() as u64)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "container_write_50k".into(),
-            description: "Columnar write speed & encoded size: .sty vs Parquet (Snappy) vs Arrow IPC (50k rows)".into(),
-            input_bytes: csv_len,
-            parity,
-            extra_note: Some("Tool label shows output file size in KiB".into()),
+        push_case_note(
+            &mut cases,
+            "storage",
+            "container_write_50k",
+            "Columnar write speed & encoded size: .sty vs Parquet (Snappy) vs Arrow IPC (50k rows)",
+            csv_len,
+            Some("Tool label shows output file size in KiB"),
             entries,
-        });
+        );
     }
 
     // A2. Full scan & Selective predicate pruning: .sty vs Parquet vs Arrow IPC
@@ -238,18 +238,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(rows).with_bytes(pq_bytes.len() as u64)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "container_full_scan_50k".into(),
-            description:
-                "Full 8-column scan: .sty vs stury Parquet vs stury Arrow vs parquet-rs (50k rows)"
-                    .into(),
-            input_bytes: csv_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "storage",
+            "container_full_scan_50k",
+            "Full 8-column scan: .sty vs stury Parquet vs stury Arrow vs parquet-rs (50k rows)",
+            csv_len,
             entries,
-        });
+        );
     }
 
     // A3. Selective predicate pruning (`id == 42000` with projection of `[id, score]`)
@@ -363,16 +359,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(score)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "container_selective_prune".into(),
-            description: "Selective point predicate (id=42000) with SBBF/zone-map/Page-Index pruning: .sty vs Parquet".into(),
-            input_bytes: sty_bytes.len() as u64,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "storage",
+            "container_selective_prune",
+            "Selective point predicate (id=42000) with SBBF/zone-map/Page-Index pruning: .sty vs Parquet",
+            sty_bytes.len() as u64,
             entries,
-        });
+        );
     }
 
     // =========================================================================
@@ -442,10 +436,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 let _ = fs::remove_dir_all(&ins_dir);
                 fs::create_dir_all(&ins_dir).expect("mkdir");
                 let vfs: Arc<dyn StoreVfs> = Arc::new(OsStoreVfs::new(ins_dir.clone()));
-                let opts = DbOptions {
-                    durability: Durability::Buffered,
-                    ..DbOptions::default()
-                };
+                let mut opts = DbOptions::default();
+                opts.durability = Durability::Buffered;
                 let db = DbEngine::open(vfs, opts).expect("dbsty open");
                 let mut tx = db.begin_write().expect("begin write");
                 tx.create_table("docs", doc_cols(), vec![0])
@@ -501,31 +493,22 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(doc_count)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "db_batch_insert_5k".into(),
-            description:
-                "Embedded DB transactional batch insert of 5,000 rows (.dbsty/ Buffered vs SQLite WAL synchronous=NORMAL)"
-                    .into(),
-            input_bytes: seed_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "storage",
+            "db_batch_insert_5k",
+            "Embedded DB transactional batch insert of 5,000 rows (.dbsty/ Buffered vs SQLite WAL synchronous=NORMAL)",
+            seed_len,
             entries,
-        });
+        );
     }
 
     // Prepare persistent populated `.dbsty/` (with `.sidx` BM25F search index) and SQLite WAL + FTS5
     fs::create_dir_all(&dbsty_path).expect("mkdir dbsty");
     let vfs: Arc<dyn StoreVfs> = Arc::new(OsStoreVfs::new(dbsty_path.clone()));
-    let db = DbEngine::open(
-        vfs,
-        DbOptions {
-            durability: Durability::Buffered,
-            ..DbOptions::default()
-        },
-    )
-    .map_err(|e| format!("dbsty open: {e}"))?;
+    let mut db_opts = DbOptions::default();
+    db_opts.durability = Durability::Buffered;
+    let db = DbEngine::open(vfs, db_opts).map_err(|e| format!("dbsty open: {e}"))?;
     {
         let mut tx = db.begin_write().map_err(|e| format!("begin write: {e}"))?;
         tx.create_table("docs", doc_cols(), vec![0])
@@ -615,17 +598,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(sum as u64)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "db_point_lookup_1000".into(),
-            description: "1,000 primary-key point lookups (.dbsty/ CoW B+Tree vs SQLite WAL)"
-                .into(),
-            input_bytes: 0,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "storage",
+            "db_point_lookup_1000",
+            "1,000 primary-key point lookups (.dbsty/ CoW B+Tree vs SQLite WAL)",
+            0,
             entries,
-        });
+        );
     }
 
     // B3. Full table scan & SQL GROUP BY aggregation
@@ -669,25 +649,20 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(sum as u64)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "db_sql_scan_sum_5k".into(),
-            description: "SQL full-table scan SUM(score) over 5,000 rows (.dbsty/ vs SQLite WAL)"
-                .into(),
-            input_bytes: seed_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "storage",
+            "db_sql_scan_sum_5k",
+            "SQL full-table scan SUM(score) over 5,000 rows (.dbsty/ vs SQLite WAL)",
+            seed_len,
             entries,
-        });
+        );
     }
 
     // B4. Full-text search: `.dbsty/` `.sidx` BM25F vs SQLite FTS5
     {
-        let search_opts = SearchOptions {
-            require_all_terms: true,
-            ..SearchOptions::default()
-        };
+        let mut search_opts = SearchOptions::default();
+        search_opts.require_all_terms = true;
         let mut entries = Vec::new();
         entries.push(measure_lib(
             "stury-dbsty-bm25f",
@@ -720,16 +695,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(count)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "storage".into(),
-            case_id: "db_fts_search_5k".into(),
-            description: "Full-text BM25 search ('vectorized AND columnar') over 5,000 docs (.dbsty/ .sidx vs SQLite FTS5)".into(),
-            input_bytes: seed_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "storage",
+            "db_fts_search_5k",
+            "Full-text BM25 search ('vectorized AND columnar') over 5,000 docs (.dbsty/ .sidx vs SQLite FTS5)",
+            seed_len,
             entries,
-        });
+        );
     }
 
     let _ = db.close();

@@ -13,8 +13,7 @@ use crate::lang::lex_common::{
     is_ident_cont as is_idc, is_ident_start as is_id0, scan_slash_regex,
 };
 use crate::lang::{
-    CompileError, CompileErrorKind, looks_like_embed_start, read_hex_n, scan_embed,
-    scan_embed_compile_err,
+    CompileError, CompileErrorKind, looks_like_embed_start, scan_embed, scan_embed_compile_err,
 };
 
 use super::PegCompileOptions;
@@ -835,6 +834,12 @@ fn parse_class_atom(raw: &str, i: usize) -> Result<(ClassAtom, usize), &'static 
 
 fn decode_escape(raw: &str, i: usize) -> Result<(char, usize), &'static str> {
     let b = raw.as_bytes();
+    let hex_n = |off: usize, n: usize| -> Option<u32> {
+        (0..n).try_fold(0u32, |v, k| {
+            let d = crate::model::hex_nibble(*b.get(off + k)?);
+            (d < 16).then_some((v << 4) | u32::from(d))
+        })
+    };
     let esc = *b.get(i).ok_or("unterminated escape")?;
     let ch = match esc {
         b'n' => '\n',
@@ -843,24 +848,21 @@ fn decode_escape(raw: &str, i: usize) -> Result<(char, usize), &'static str> {
         b'0' => '\0',
         b'\\' | b'"' | b'\'' => esc as char,
         b'x' => {
-            return Ok((
-                read_hex_n(b, i + 1, 2).ok_or("invalid \\xHH")? as u8 as char,
-                i + 3,
-            ));
+            return Ok((hex_n(i + 1, 2).ok_or("invalid \\xHH")? as u8 as char, i + 3));
         }
         b'u' if b.get(i + 1) == Some(&b'{') => {
             let rel = raw[i + 2..]
                 .find('}')
                 .filter(|&r| (1..=6).contains(&r))
                 .ok_or("invalid \\u{...}")?;
-            let v = read_hex_n(b, i + 2, rel).ok_or("invalid \\u{...}")?;
+            let v = hex_n(i + 2, rel).ok_or("invalid \\u{...}")?;
             return Ok((
                 char::from_u32(v).ok_or("invalid Unicode scalar")?,
                 i + 3 + rel,
             ));
         }
         b'u' => {
-            let v = read_hex_n(b, i + 1, 4).ok_or("invalid \\uXXXX")?;
+            let v = hex_n(i + 1, 4).ok_or("invalid \\uXXXX")?;
             return Ok((char::from_u32(v).ok_or("invalid surrogate")?, i + 5));
         }
         _ => return Err("invalid escape"),

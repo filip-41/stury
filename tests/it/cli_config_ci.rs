@@ -6,106 +6,16 @@
 //! sandboxed XML XInclude (`--xinclude`), and Unix SIGINT cancellation.
 
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 
-use stury::formats::json as fjson;
+use crate::common::cli::{
+    cli_err_code_in, cli_err_in, cli_expect_in, cli_expect_raw_in, cli_ok_in, cli_ok_raw_in,
+    code_of, json_field as field, parse_json_scalar, run_cli_in as run_in, stderr_str, stdout_str,
+    stury_bin as bin,
+};
+use crate::common::mocks::TempDir;
 use stury::formats::xml as fxml;
 use stury::model::columnar::ScalarValue;
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("stury-cli-cfg-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-
-    fn mkdir(&self, rel: &str) -> PathBuf {
-        let p = self.path(rel);
-        fs::create_dir_all(&p).expect("create dir");
-        p
-    }
-
-    fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
-        let p = self.path(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).expect("create parent dirs");
-        }
-        fs::write(&p, data.as_ref()).expect("write fixture");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn run_in(cwd: Option<&Path>, args: &[&str], stdin: Option<&[u8]>) -> Output {
-    let mut cmd = Command::new(bin());
-    cmd.args(args);
-    cmd.env_remove("STURY_CONFIG");
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd.spawn().expect("spawn stury");
-    if let Some(input) = stdin {
-        let mut sin = child.stdin.take().expect("stdin pipe");
-        let _ = sin.write_all(input);
-    }
-    child.wait_with_output().expect("wait stury")
-}
-
-fn stdout_str(out: &Output) -> String {
-    String::from_utf8(out.stdout.clone()).expect("utf8 stdout")
-}
-
-fn stderr_str(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn code_of(out: &Output) -> i32 {
-    out.status.code().unwrap_or(-1)
-}
-
-fn parse_json_scalar(s: &str) -> ScalarValue {
-    let tape = fjson::build_with_options(s.as_bytes(), fjson::ParseOptions::default())
-        .unwrap_or_else(|e| panic!("invalid JSON ({e:?}):\n{s}"));
-    tape.to_scalar(0)
-}
-
-fn field<'a>(v: &'a ScalarValue, key: &str) -> &'a ScalarValue {
-    let ScalarValue::Struct(fs) = v else {
-        panic!("expected object, got {v:?}");
-    };
-    &fs.iter()
-        .find(|(k, _)| k.as_ref() == key)
-        .unwrap_or_else(|| panic!("missing key '{key}' in {v:?}"))
-        .1
-}
 
 // ============================================================================
 // 1. Directory Walk, Globs, .gitignore / .sturyignore, --hidden, Symlink Loops
@@ -132,74 +42,69 @@ fn walk_gitignore_globs_hidden_and_deterministic_order() {
 
     // 1. Default walk honors .gitignore, skips .git and hidden dotfiles/dotdirs,
     //    in deterministic sorted order.
-    let out = run_in(
-        Some(&tmp.0),
-        &["--no-config", "--jq", "-r", ".id", "."],
-        None,
+    assert_eq!(
+        cli_ok_in(&tmp.0, &["--no-config", "--jq", "-r", ".id", "."], None),
+        "a\nb\nc\nsub_root_only\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "a\nb\nc\nsub_root_only\n");
 
     // 2. --hidden includes dotfiles and dotdirectories while still skipping .git.
-    let out = run_in(
-        Some(&tmp.0),
-        &["--no-config", "--hidden", "--jq", "-r", ".id", "."],
-        None,
-    );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     assert_eq!(
-        stdout_str(&out),
+        cli_ok_in(
+            &tmp.0,
+            &["--no-config", "--hidden", "--jq", "-r", ".id", "."],
+            None
+        ),
         "hidden\nhidden_dir\na\nb\nc\nsub_root_only\n"
     );
 
     // 2b. stury.toml [files] hidden = true enables hidden walk without --hidden.
     let cfg_dir = TempDir::new("walk_hidden_cfg");
     let cfg = cfg_dir.write("stury.toml", "[files]\nhidden = true\n");
-    let out = run_in(
-        Some(&tmp.0),
-        &["--config", cfg.to_str().unwrap(), "--jq", "-r", ".id", "."],
-        None,
-    );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     assert_eq!(
-        stdout_str(&out),
+        cli_ok_in(
+            &tmp.0,
+            &["--config", cfg.to_str().unwrap(), "--jq", "-r", ".id", "."],
+            None
+        ),
         "hidden\nhidden_dir\na\nb\nc\nsub_root_only\n"
     );
 
     // 3. Globs with brace expansion `{json,yaml}`, `**`, `?`, `[abc]`, and `--exclude`.
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "--no-config",
-            "--include",
-            "sub/[bc].{json,yaml}",
-            "--jq",
-            "-r",
-            ".id",
-            ".",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &tmp.0,
+            &[
+                "--no-config",
+                "--include",
+                "sub/[bc].{json,yaml}",
+                "--jq",
+                "-r",
+                ".id",
+                ".",
+            ],
+            None
+        ),
+        "b\nc\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "b\nc\n");
 
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "--no-config",
-            "--glob",
-            "**/*.json",
-            "--exclude",
-            "sub/**",
-            "--jq",
-            "-r",
-            ".id",
-            ".",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &tmp.0,
+            &[
+                "--no-config",
+                "--glob",
+                "**/*.json",
+                "--exclude",
+                "sub/**",
+                "--jq",
+                "-r",
+                ".id",
+                ".",
+            ],
+            None
+        ),
+        "a\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "a\n");
 
     // 4. --no-ignore picks up ignored.json (invalid JSON), so `check` fails!
     let out = run_in(
@@ -222,13 +127,12 @@ fn walk_sturyignore_negation_and_files_from() {
     tmp.write("bad.json", "{broken");
     tmp.write("good.json", r#"{"ok":true}"#);
 
-    let out = run_in(Some(&tmp.0), &["check", "--no-config", "."], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    cli_ok_raw_in(&tmp.0, &["check", "--no-config", "."], None);
 
     // --files-from reads explicit paths
     let list = tmp.write("list.txt", "good.json\n");
-    let out = run_in(
-        Some(&tmp.0),
+    cli_ok_raw_in(
+        &tmp.0,
         &[
             "check",
             "--no-config",
@@ -237,7 +141,6 @@ fn walk_sturyignore_negation_and_files_from() {
         ],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
 }
 
 #[cfg(unix)]
@@ -248,9 +151,10 @@ fn walk_symlink_loop_protection() {
     tmp.write("a/ok.json", r#"{"v":1}"#);
     symlink(&tmp.0, tmp.path("a/loop_back")).expect("create cyclic symlink");
 
-    let out = run_in(Some(&tmp.0), &["--no-config", "--jq", ".v", "."], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out).trim(), "1");
+    assert_eq!(
+        cli_ok_in(&tmp.0, &["--no-config", "--jq", ".v", "."], None).trim(),
+        "1"
+    );
 }
 
 // ============================================================================
@@ -295,56 +199,51 @@ schema = "schemas/user.schema.json"
     let nested = tmp.mkdir("users/deep");
 
     // 1. Upward discovery from nested subdir (`stury config show --to json`).
-    let out = run_in(Some(&nested), &["config", "show", "--to", "json"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let j = parse_json_scalar(&stdout_str(&out));
+    let j = parse_json_scalar(&cli_ok_in(
+        &nested,
+        &["config", "show", "--to", "json"],
+        None,
+    ));
     assert_eq!(*field(&j, "loaded"), ScalarValue::Bool(true));
 
     // 2. `stury config validate` passes on valid stury.toml & schemas.
-    let out = run_in(Some(&nested), &["config", "validate"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    cli_ok_raw_in(&nested, &["config", "validate"], None);
 
     // 3. `stury config schema` emits valid JSON Schema.
-    let out = run_in(Some(&tmp.0), &["config", "schema"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let sj = parse_json_scalar(&stdout_str(&out));
+    let sj = parse_json_scalar(&cli_ok_in(&tmp.0, &["config", "schema"], None));
     assert_eq!(*field(&sj, "title"), ScalarValue::Utf8("stury.toml".into()));
 
     // 4. Per-file format override (`configs/app.cfg` treated as jsonc) & `[files].exclude`.
-    let out = run_in(Some(&tmp.0), &["check", "configs/app.cfg"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    cli_ok_raw_in(&tmp.0, &["check", "configs/app.cfg"], None);
 
     // 5. Per-file schema mapping (`users/good.json` passes, `users/bad.json` fails!).
-    let out = run_in(Some(&tmp.0), &["check", "users/good.json"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    cli_ok_raw_in(&tmp.0, &["check", "users/good.json"], None);
 
-    let out = run_in(Some(&tmp.0), &["check", "users/bad.json"], None);
-    assert_eq!(code_of(&out), 1, "stderr={}", stderr_str(&out));
+    cli_expect_raw_in(&tmp.0, &["check", "users/bad.json"], None, 1);
 
     // 6. `[fmt]` defaults (indent=4, sort_keys=true) applied, and CLI `--indent 2` wins!
     tmp.write("fmt_in.json", r#"{"b":1,"a":2}"#);
-    let out = run_in(Some(&tmp.0), &["fmt", "fmt_in.json"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "{\n    \"a\": 2,\n    \"b\": 1\n}\n");
+    assert_eq!(
+        cli_ok_in(&tmp.0, &["fmt", "fmt_in.json"], None),
+        "{\n    \"a\": 2,\n    \"b\": 1\n}\n"
+    );
 
-    let out = run_in(Some(&tmp.0), &["fmt", "--indent", "2", "fmt_in.json"], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "{\n  \"a\": 2,\n  \"b\": 1\n}\n");
+    assert_eq!(
+        cli_ok_in(&tmp.0, &["fmt", "--indent", "2", "fmt_in.json"], None),
+        "{\n  \"a\": 2,\n  \"b\": 1\n}\n"
+    );
 
     // 7. --no-config disables stury.toml discovery.
-    let out = run_in(Some(&nested), &["config", "--no-config", "show"], None);
-    assert_eq!(code_of(&out), 0);
-    assert!(stdout_str(&out).contains("config: none"));
+    assert!(cli_ok_in(&nested, &["config", "--no-config", "show"], None).contains("config: none"));
 
     // 8. Invalid config key is rejected with did-you-mean suggestion.
     let bad_cfg = tmp.write("bad.toml", "[fmt]\nindnt = 2\n");
-    let out = run_in(
-        Some(&tmp.0),
+    let se = cli_err_code_in(
+        &tmp.0,
         &["config", "validate", "--config", bad_cfg.to_str().unwrap()],
         None,
+        2,
     );
-    assert_eq!(code_of(&out), 2);
-    let se = stderr_str(&out);
     assert!(se.contains("did you mean 'indent'"), "{se}");
 }
 
@@ -363,22 +262,24 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     tmp.write("bad.json", "{\n  \"id\": \"oops\"\n}\n");
 
     // 1. SARIF 2.1.0
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "check",
-            "--no-config",
-            "--schema",
-            "schema.json",
-            "--report",
-            "sarif",
-            "ok.json",
-            "bad.json",
-        ],
-        None,
+    let sarif = parse_json_scalar(
+        &cli_expect_in(
+            &tmp.0,
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                "schema.json",
+                "--report",
+                "sarif",
+                "ok.json",
+                "bad.json",
+            ],
+            None,
+            1,
+        )
+        .0,
     );
-    assert_eq!(code_of(&out), 1, "stderr={}", stderr_str(&out));
-    let sarif = parse_json_scalar(&stdout_str(&out));
     assert_eq!(*field(&sarif, "version"), ScalarValue::Utf8("2.1.0".into()));
     let ScalarValue::List(runs) = field(&sarif, "runs") else {
         panic!("expected runs array");
@@ -396,8 +297,8 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
     ));
 
     // 2. JUnit XML (valid well-formed XML with passing + failing testcases)
-    let out = run_in(
-        Some(&tmp.0),
+    let xml = cli_expect_in(
+        &tmp.0,
         &[
             "check",
             "--no-config",
@@ -409,17 +310,17 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
             "bad.json",
         ],
         None,
-    );
-    assert_eq!(code_of(&out), 1);
-    let xml = stdout_str(&out);
+        1,
+    )
+    .0;
     fxml::validate(xml.as_bytes()).unwrap_or_else(|e| panic!("invalid JUnit XML ({e:?}):\n{xml}"));
     assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
     assert!(xml.contains("name=\"ok.json\"/>"), "{xml}");
     assert!(xml.contains("<failure type="), "{xml}");
 
     // 3. GitHub Actions annotations
-    let out = run_in(
-        Some(&tmp.0),
+    let gh = cli_expect_in(
+        &tmp.0,
         &[
             "check",
             "--no-config",
@@ -430,38 +331,40 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
             "bad.json",
         ],
         None,
-    );
-    assert_eq!(code_of(&out), 1);
-    let gh = stdout_str(&out);
+        1,
+    )
+    .0;
     assert!(
         gh.starts_with("::error file=bad.json,title=schema."),
         "{gh}"
     );
 
     // 4. Structured JSON via --ci-format alias
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "check",
-            "--no-config",
-            "--schema",
-            "schema.json",
-            "--ci-format",
-            "json",
-            "bad.json",
-        ],
-        None,
+    let jr = parse_json_scalar(
+        &cli_expect_in(
+            &tmp.0,
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                "schema.json",
+                "--ci-format",
+                "json",
+                "bad.json",
+            ],
+            None,
+            1,
+        )
+        .0,
     );
-    assert_eq!(code_of(&out), 1);
-    let jr = parse_json_scalar(&stdout_str(&out));
     assert_eq!(
         *field(field(&jr, "summary"), "errors"),
         ScalarValue::Int64(1)
     );
 
     // 5. Baseline workflow: create -> suppress (even after line shift!) -> fail on new -> report resolved
-    let out = run_in(
-        Some(&tmp.0),
+    cli_ok_raw_in(
+        &tmp.0,
         &[
             "check",
             "--no-config",
@@ -474,7 +377,6 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
         ],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     assert!(tmp.path("baseline.json").is_file());
 
     // Shift lines in bad.json (fingerprint must stay stable!)
@@ -502,25 +404,27 @@ fn ci_reporters_sarif_junit_github_json_and_baseline_drift() {
 
     // Introduce a NEW failure -> fails with exit 1 and reports only 1 new error!
     tmp.write("bad2.json", r#"{"id": false}"#);
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "check",
-            "--no-config",
-            "--schema",
-            "schema.json",
-            "--baseline",
-            "baseline.json",
-            "--report",
-            "json",
-            "ok.json",
-            "bad.json",
-            "bad2.json",
-        ],
-        None,
+    let jr = parse_json_scalar(
+        &cli_expect_in(
+            &tmp.0,
+            &[
+                "check",
+                "--no-config",
+                "--schema",
+                "schema.json",
+                "--baseline",
+                "baseline.json",
+                "--report",
+                "json",
+                "ok.json",
+                "bad.json",
+                "bad2.json",
+            ],
+            None,
+            1,
+        )
+        .0,
     );
-    assert_eq!(code_of(&out), 1);
-    let jr = parse_json_scalar(&stdout_str(&out));
     let sum = field(&jr, "summary");
     assert_eq!(*field(sum, "baselined"), ScalarValue::Int64(1));
     assert_eq!(*field(sum, "new"), ScalarValue::Int64(1));
@@ -563,22 +467,23 @@ fn quarantine_ndjson_csv_and_circuit_breakers() {
 
     // 1. Quarantine NDJSON within --max-bad-rows 2 succeeds and writes 2 NDJSON quarantine records.
     let qpath = tmp.path("q.ndjson");
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "--no-config",
-            "--quarantine",
-            qpath.to_str().unwrap(),
-            "--max-bad-rows",
-            "2",
-            "--jq",
-            ".id",
-            "events.ndjson",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &tmp.0,
+            &[
+                "--no-config",
+                "--quarantine",
+                qpath.to_str().unwrap(),
+                "--max-bad-rows",
+                "2",
+                "--jq",
+                ".id",
+                "events.ndjson",
+            ],
+            None
+        ),
+        "1\n2\n3\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "1\n2\n3\n");
     let q_lines: Vec<String> = fs::read_to_string(&qpath)
         .expect("read quarantine")
         .lines()
@@ -630,8 +535,8 @@ fn quarantine_ndjson_csv_and_circuit_breakers() {
         stderr_str(&out)
     );
 
-    let out = run_in(
-        Some(&tmp.0),
+    cli_ok_raw_in(
+        &tmp.0,
         &[
             "check",
             "--no-config",
@@ -642,29 +547,29 @@ fn quarantine_ndjson_csv_and_circuit_breakers() {
         ],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
 
     // 4. CSV quarantine filters malformed rows while valid rows flow through SQL!
     tmp.write("rows.csv", "id,name\n1,alice\n2,bob,extra_col\n3,carol\n");
     let qcsv = tmp.path("qcsv.ndjson");
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "--no-config",
-            "--quarantine",
-            qcsv.to_str().unwrap(),
-            "--max-bad-rows",
-            "1",
-            "--sql",
-            "SELECT name FROM _ ORDER BY id",
-            "--to",
-            "raw",
-            "rows.csv",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &tmp.0,
+            &[
+                "--no-config",
+                "--quarantine",
+                qcsv.to_str().unwrap(),
+                "--max-bad-rows",
+                "1",
+                "--sql",
+                "SELECT name FROM _ ORDER BY id",
+                "--to",
+                "raw",
+                "rows.csv",
+            ],
+            None
+        ),
+        "alice\ncarol\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "alice\ncarol\n");
     let qcsv_txt = fs::read_to_string(&qcsv).expect("read qcsv");
     assert!(qcsv_txt.contains("extra_col"), "{qcsv_txt}");
 }
@@ -695,20 +600,22 @@ fn xml_xinclude_normal_text_fallback_and_security_guards() {
     );
 
     // 1. Normal XML include + parse="text" escaping + <xi:fallback> + ignored comment.
-    let out = run_in(
-        Some(&root),
-        &[
-            "--no-config",
-            "--xinclude",
-            "--xpath",
-            "concat(/doc/item, '|', /doc/raw, '|', /doc/fb/ok)",
-            "-r",
-            "main.xml",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &root,
+            &[
+                "--no-config",
+                "--xinclude",
+                "--xpath",
+                "concat(/doc/item, '|', /doc/raw, '|', /doc/fb/ok)",
+                "-r",
+                "main.xml",
+            ],
+            None
+        )
+        .trim(),
+        "from-child|1 < 2 & 3|fallback-hit"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out).trim(), "from-child|1 < 2 & 3|fallback-hit");
 
     // 2. Path traversal (`../outside.xml`) is ALWAYS forbidden even with <xi:fallback>!
     tmp.write(
@@ -753,13 +660,12 @@ fn xml_xinclude_normal_text_fallback_and_security_guards() {
         "jail/b.xml",
         r#"<b xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="a.xml"/></b>"#,
     );
-    let out = run_in(
-        Some(&root),
+    let (_, out) = cli_err_in(
+        &root,
         &["validate", "--no-config", "--xinclude", "a.xml"],
         None,
     );
-    assert_ne!(code_of(&out), 0);
-    assert!(stderr_str(&out).contains("cycle"), "{}", stderr_str(&out));
+    assert!(out.contains("cycle"), "{}", out.as_str());
 
     // 5. Symlink escaping base directory is rejected on Unix.
     #[cfg(unix)]
@@ -770,13 +676,12 @@ fn xml_xinclude_normal_text_fallback_and_security_guards() {
             "jail/sym.xml",
             r#"<doc xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="escape.xml"/></doc>"#,
         );
-        let out = run_in(
-            Some(&root),
+        let (_, out) = cli_err_in(
+            &root,
             &["validate", "--no-config", "--xinclude", "sym.xml"],
             None,
         );
-        assert_ne!(code_of(&out), 0);
-        assert!(stderr_str(&out).contains("escapes"), "{}", stderr_str(&out));
+        assert!(out.contains("escapes"), "{}", out.as_str());
     }
 }
 
@@ -848,8 +753,7 @@ fn untrusted_stury_toml_rejects_quarantine_and_path_escapes() {
         "repo/stury.toml",
         "version = 1\n[check]\nquarantine = \"../pwned.ndjson\"\n",
     );
-    let out = run_in(Some(&repo), &["check", "ok.json"], None);
-    assert_eq!(code_of(&out), 2, "stderr={}", stderr_str(&out));
+    cli_expect_raw_in(&repo, &["check", "ok.json"], None, 2);
     assert!(!tmp.path("pwned.ndjson").exists());
 
     // 2. `[check].baseline` escaping root via `..` is rejected when discovered automatically.
@@ -857,27 +761,24 @@ fn untrusted_stury_toml_rejects_quarantine_and_path_escapes() {
         "repo/stury.toml",
         "version = 1\n[check]\nbaseline = \"../outside_bl.json\"\n",
     );
-    let out = run_in(Some(&repo), &["check", "ok.json"], None);
-    assert_eq!(code_of(&out), 2, "stderr={}", stderr_str(&out));
-    assert!(stderr_str(&out).contains("escapes"), "{}", stderr_str(&out));
+    let out = cli_err_code_in(&repo, &["check", "ok.json"], None, 2);
+    assert!(out.contains("escapes"), "{}", out.as_str());
 
     // 3. `[[rules]].schema` escaping root via `..` or absolute path is rejected.
     tmp.write(
         "repo/stury.toml",
         "version = 1\n[[rules]]\nfiles = [\"*.json\"]\nschema = \"../outside.schema.json\"\n",
     );
-    let out = run_in(Some(&repo), &["check", "ok.json"], None);
-    assert_eq!(code_of(&out), 2, "stderr={}", stderr_str(&out));
-    assert!(stderr_str(&out).contains("escapes"), "{}", stderr_str(&out));
+    let out = cli_err_code_in(&repo, &["check", "ok.json"], None, 2);
+    assert!(out.contains("escapes"), "{}", out.as_str());
 
     // 4. `[defaults].lib_dirs` escaping root via `..` or absolute path is rejected.
     tmp.write(
         "repo/stury.toml",
         "version = 1\n[defaults]\nlib_dirs = [\"../outside_lib\"]\n",
     );
-    let out = run_in(Some(&repo), &["check", "ok.json"], None);
-    assert_eq!(code_of(&out), 2, "stderr={}", stderr_str(&out));
-    assert!(stderr_str(&out).contains("escapes"), "{}", stderr_str(&out));
+    let out = cli_err_code_in(&repo, &["check", "ok.json"], None, 2);
+    assert!(out.contains("escapes"), "{}", out.as_str());
 
     // 5. Symlink inside repo pointing outside root is rejected for schema.
     #[cfg(unix)]
@@ -892,9 +793,8 @@ fn untrusted_stury_toml_rejects_quarantine_and_path_escapes() {
             "repo/stury.toml",
             "version = 1\n[[rules]]\nfiles = [\"*.json\"]\nschema = \"sneaky.schema.json\"\n",
         );
-        let out = run_in(Some(&repo), &["check", "ok.json"], None);
-        assert_eq!(code_of(&out), 2, "stderr={}", stderr_str(&out));
-        assert!(stderr_str(&out).contains("escapes"), "{}", stderr_str(&out));
+        let out = cli_err_code_in(&repo, &["check", "ok.json"], None, 2);
+        assert!(out.contains("escapes"), "{}", out.as_str());
     }
 }
 
@@ -923,8 +823,7 @@ fn walk_ignores_symlink_diamond_dos_and_out_of_repo_dir_symlinks() {
     }
 
     let t0 = std::time::Instant::now();
-    let out = run_in(Some(&repo), &["check", "--no-config", "."], None);
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
+    cli_ok_raw_in(&repo, &["check", "--no-config", "."], None);
     assert!(
         t0.elapsed().as_secs() < 5,
         "walk should finish immediately without following dir symlinks"
@@ -1030,12 +929,11 @@ fn xinclude_adversarial_dangling_symlink_budget_xpointer_fallback_doctype_prolog
         "jail/nested_fb.xml",
         r#"<doc xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="missing.xml"><other><xi:fallback><wrong/></xi:fallback></other></xi:include></doc>"#,
     );
-    let out = run_in(
-        Some(&root),
+    cli_err_in(
+        &root,
         &["validate", "--no-config", "--xinclude", "nested_fb.xml"],
         None,
     );
-    assert_ne!(code_of(&out), 0);
 
     // 5. DOCTYPE containing a comment with an apostrophe AND prolog comment before DOCTYPE.
     tmp.write(
@@ -1046,20 +944,22 @@ fn xinclude_adversarial_dangling_symlink_budget_xpointer_fallback_doctype_prolog
         "jail/prolog_main.xml",
         r#"<doc xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="prolog_child.xml"/></doc>"#,
     );
-    let out = run_in(
-        Some(&root),
-        &[
-            "--no-config",
-            "--xinclude",
-            "--xpath",
-            "string(/doc/item)",
-            "-r",
-            "prolog_main.xml",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &root,
+            &[
+                "--no-config",
+                "--xinclude",
+                "--xpath",
+                "string(/doc/item)",
+                "-r",
+                "prolog_main.xml",
+            ],
+            None
+        )
+        .trim(),
+        "clean"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out).trim(), "clean");
 }
 
 #[test]
@@ -1070,23 +970,24 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
     let q = tmp.path("multi.ndjson");
 
     // 1. Multi-file --jq appends quarantined records from BOTH files without truncating.
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "--no-config",
-            "--quarantine",
-            q.to_str().unwrap(),
-            "--max-bad-rows",
-            "2",
-            "--jq",
-            ".id",
-            "f1.ndjson",
-            "f2.ndjson",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &tmp.0,
+            &[
+                "--no-config",
+                "--quarantine",
+                q.to_str().unwrap(),
+                "--max-bad-rows",
+                "2",
+                "--jq",
+                ".id",
+                "f1.ndjson",
+                "f2.ndjson",
+            ],
+            None
+        ),
+        "1\n2\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "1\n2\n");
     let qlines: Vec<_> = fs::read_to_string(&q)
         .unwrap()
         .lines()
@@ -1125,24 +1026,25 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
     csv_bytes.extend_from_slice(b"\n3,\"unterminated\n4,carol\n5,dave\n");
     tmp.write("tricky.csv", csv_bytes);
     let qcsv = tmp.path("tricky_q.ndjson");
-    let out = run_in(
-        Some(&tmp.0),
-        &[
-            "--no-config",
-            "--quarantine",
-            qcsv.to_str().unwrap(),
-            "--max-bad-rows",
-            "2",
-            "--sql",
-            "SELECT name FROM _ ORDER BY id",
-            "--to",
-            "raw",
-            "tricky.csv",
-        ],
-        None,
+    assert_eq!(
+        cli_ok_in(
+            &tmp.0,
+            &[
+                "--no-config",
+                "--quarantine",
+                qcsv.to_str().unwrap(),
+                "--max-bad-rows",
+                "2",
+                "--sql",
+                "SELECT name FROM _ ORDER BY id",
+                "--to",
+                "raw",
+                "tricky.csv",
+            ],
+            None
+        ),
+        "alice\ncarol\ndave\n"
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    assert_eq!(stdout_str(&out), "alice\ncarol\ndave\n");
     let qcsv_lines: Vec<_> = fs::read_to_string(&qcsv)
         .unwrap()
         .lines()
@@ -1160,8 +1062,8 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
         "id,name\n1,alice\n-5,bad_id\n2,bob,extra\n3,carol\n",
     );
     let qsch = tmp.path("qschema.ndjson");
-    let out = run_in(
-        Some(&tmp.0),
+    cli_ok_raw_in(
+        &tmp.0,
         &[
             "check",
             "--no-config",
@@ -1175,7 +1077,6 @@ fn quarantine_multifile_cumulative_csv_utf8_unterminated_and_schema() {
         ],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     let qsch_lines: Vec<_> = fs::read_to_string(&qsch)
         .unwrap()
         .lines()
@@ -1190,22 +1091,18 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     let empty = tmp.mkdir("empty");
 
     // 1. Empty directory walk emits valid empty SARIF 2.1.0 and JUnit XML.
-    let out = run_in(
-        Some(&empty),
+    let sarif = parse_json_scalar(&cli_ok_in(
+        &empty,
         &["check", "--no-config", "--report", "sarif", "."],
         None,
-    );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let sarif = parse_json_scalar(&stdout_str(&out));
+    ));
     assert_eq!(*field(&sarif, "version"), ScalarValue::Utf8("2.1.0".into()));
 
-    let out = run_in(
-        Some(&empty),
+    let xml = cli_ok_in(
+        &empty,
         &["check", "--no-config", "--report", "junit", "."],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let xml = stdout_str(&out);
     fxml::validate(xml.as_bytes()).unwrap_or_else(|e| panic!("invalid JUnit XML: {e:?}\n{xml}"));
     assert!(xml.contains("tests=\"0\" failures=\"0\""), "{xml}");
 
@@ -1216,24 +1113,16 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     tmp.write("nogit/ignored.json", r#"{"k":"not_ignored_outside_git"}"#);
     tmp.write("nogit/.github/workflows/ci.yml", "k: gh_ci\n");
     tmp.write("nogit/.eslintrc.json", r#"{"k":"eslint"}"#);
-    let out = run_in(
-        Some(&nogit),
-        &["--no-config", "--jq", "-r", ".k", "."],
-        None,
-    );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
-    let got = stdout_str(&out);
+    let got = cli_ok_in(&nogit, &["--no-config", "--jq", "-r", ".k", "."], None);
     assert!(!got.contains("gh_ci"), "{got}");
     assert!(!got.contains("eslint"), "{got}");
     assert!(got.contains("not_ignored_outside_git"), "{got}");
 
-    let out_hid = run_in(
-        Some(&nogit),
+    let got_hid = cli_ok_in(
+        &nogit,
         &["--no-config", "--hidden", "--jq", "-r", ".k", "."],
         None,
     );
-    assert_eq!(code_of(&out_hid), 0, "stderr={}", stderr_str(&out_hid));
-    let got_hid = stdout_str(&out_hid);
     assert!(got_hid.contains("gh_ci"), "{got_hid}");
     assert!(got_hid.contains("eslint"), "{got_hid}");
     assert!(got_hid.contains("not_ignored_outside_git"), "{got_hid}");
@@ -1246,37 +1135,29 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
     );
     tmp.write("cfgprec/a.json", r#"{"ok":true}"#);
     let out_sarif = cfgdir.join("out.sarif");
-    let out = run_in(
-        Some(&cfgdir),
+    cli_ok_raw_in(
+        &cfgdir,
         &["check", "--output", out_sarif.to_str().unwrap(), "."],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     let s = parse_json_scalar(&fs::read_to_string(&out_sarif).unwrap());
     assert_eq!(*field(&s, "version"), ScalarValue::Utf8("2.1.0".into()));
 
     // 4. Extra positionals on `stury config show ...` and `--xinclude` on `edit`/`inspect`/`config` rejected.
-    let out = run_in(Some(&cfgdir), &["config", "show", "show"], None);
-    assert_eq!(code_of(&out), 2);
+    cli_expect_raw_in(&cfgdir, &["config", "show", "show"], None, 2);
     for args in [
         &["edit", "--no-config", "--xinclude", ".a = 1", "a.json"][..],
         &["inspect", "--no-config", "--xinclude", "a.json"][..],
         &["config", "--no-config", "--xinclude", "show"][..],
     ] {
-        let out = run_in(Some(&cfgdir), args, None);
-        assert_eq!(
-            code_of(&out),
-            2,
-            "args={args:?} stderr={}",
-            stderr_str(&out)
-        );
+        cli_expect_raw_in(&cfgdir, args, None, 2);
     }
 
     // 5. Syntax-error baseline fingerprints stay line-independent across line shifts!
     let syn = tmp.mkdir("synbl");
     tmp.write("synbl/bad.json", "{\n  \"a\": \n}\n");
-    let out = run_in(
-        Some(&syn),
+    cli_ok_raw_in(
+        &syn,
         &[
             "check",
             "--no-config",
@@ -1286,7 +1167,6 @@ fn empty_walk_ci_reports_dotfiles_gitignore_and_config_precedence() {
         ],
         None,
     );
-    assert_eq!(code_of(&out), 0, "stderr={}", stderr_str(&out));
     // Shift lines down in bad.json!
     tmp.write("synbl/bad.json", "\n\n\n\n{\n  \"a\": \n}\n");
     let out = run_in(
@@ -1311,9 +1191,10 @@ fn stury_toml_default_query_lang_precedence_and_subcommands() {
     tmp.write("proj/filter.sq", "input.a + 1\n");
 
     // 1. Without stury.toml, bare query defaults to jq and hints `--sq` on sq syntax.
-    let bare_jq = run_in(Some(&proj), &[".a + 1", "data.json"], None);
-    assert_eq!(code_of(&bare_jq), 0, "stderr={}", stderr_str(&bare_jq));
-    assert_eq!(stdout_str(&bare_jq).trim(), "42");
+    assert_eq!(
+        cli_ok_in(&proj, &[".a + 1", "data.json"], None).trim(),
+        "42"
+    );
 
     let bare_sq_hint = run_in(
         Some(&proj),
@@ -1333,56 +1214,47 @@ fn stury_toml_default_query_lang_precedence_and_subcommands() {
         "proj/stury.toml",
         "version = 1\n[defaults]\nquery_lang = \"sq\"\n",
     );
-    let cfg_sq = run_in(Some(&proj), &["input.a + 1", "data.json"], None);
-    assert_eq!(code_of(&cfg_sq), 0, "stderr={}", stderr_str(&cfg_sq));
-    assert_eq!(stdout_str(&cfg_sq).trim(), "42");
+    assert_eq!(
+        cli_ok_in(&proj, &["input.a + 1", "data.json"], None).trim(),
+        "42"
+    );
 
     // Explicit `--jq` overrides `defaults.query_lang = "sq"`.
-    let cli_override = run_in(Some(&proj), &["--jq", ".a + 1", "data.json"], None);
     assert_eq!(
-        code_of(&cli_override),
-        0,
-        "stderr={}",
-        stderr_str(&cli_override)
+        cli_ok_in(&proj, &["--jq", ".a + 1", "data.json"], None).trim(),
+        "42"
     );
-    assert_eq!(stdout_str(&cli_override).trim(), "42");
 
     // `-f filter.jq` extension auto-detection overrides `defaults.query_lang = "sq"`.
-    let ext_override = run_in(Some(&proj), &["-f", "filter.jq", "data.json"], None);
     assert_eq!(
-        code_of(&ext_override),
-        0,
-        "stderr={}",
-        stderr_str(&ext_override)
+        cli_ok_in(&proj, &["-f", "filter.jq", "data.json"], None).trim(),
+        "42"
     );
-    assert_eq!(stdout_str(&ext_override).trim(), "42");
 
     // `--no-config` ignores stury.toml and returns to jq default (while `-f filter.sq` still detects sq).
-    let no_cfg = run_in(Some(&proj), &["--no-config", ".a + 1", "data.json"], None);
-    assert_eq!(code_of(&no_cfg), 0, "stderr={}", stderr_str(&no_cfg));
-    assert_eq!(stdout_str(&no_cfg).trim(), "42");
-
-    let ext_sq = run_in(
-        Some(&proj),
-        &["--no-config", "-f", "filter.sq", "data.json"],
-        None,
+    assert_eq!(
+        cli_ok_in(&proj, &["--no-config", ".a + 1", "data.json"], None).trim(),
+        "42"
     );
-    assert_eq!(code_of(&ext_sq), 0, "stderr={}", stderr_str(&ext_sq));
-    assert_eq!(stdout_str(&ext_sq).trim(), "42");
+
+    assert_eq!(
+        cli_ok_in(
+            &proj,
+            &["--no-config", "-f", "filter.sq", "data.json"],
+            None
+        )
+        .trim(),
+        "42"
+    );
 
     // `stury edit` keeps dot-path edit syntax even when `defaults.query_lang = "sq"`.
-    let edit_dot = run_in(Some(&proj), &["edit", ".a = 99", "data.json"], None);
-    assert_eq!(code_of(&edit_dot), 0, "stderr={}", stderr_str(&edit_dot));
-    assert!(stdout_str(&edit_dot).contains("\"a\":99"));
+    assert!(cli_ok_in(&proj, &["edit", ".a = 99", "data.json"], None).contains("\"a\":99"));
 
     // `stury repl` inherits `defaults.query_lang = "sq"`.
-    let repl_sq = run_in(
-        Some(&proj),
-        &["repl", "data.json"],
-        Some(b"input.name\n:quit\n"),
+    assert_eq!(
+        cli_ok_in(&proj, &["repl", "data.json"], Some(b"input.name\n:quit\n")).trim(),
+        "\"ada\""
     );
-    assert_eq!(code_of(&repl_sq), 0, "stderr={}", stderr_str(&repl_sq));
-    assert_eq!(stdout_str(&repl_sq).trim(), "\"ada\"");
 
     // `stury --mcp` inherits `defaults.query_lang = "sq"` when `lang` is omitted.
     let mcp_msg = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","arguments":{"filter":"input.a + 1","path":"data.json"}}}"#;
@@ -1399,20 +1271,16 @@ fn stury_toml_default_query_lang_precedence_and_subcommands() {
     );
 
     // `config show`, `config show --to json`, `config validate`, and `config schema` reflect `query_lang`.
-    let show_txt = run_in(Some(&proj), &["config", "show"], None);
-    assert_eq!(code_of(&show_txt), 0, "stderr={}", stderr_str(&show_txt));
-    assert!(stdout_str(&show_txt).contains("defaults.query_lang: sq"));
+    assert!(cli_ok_in(&proj, &["config", "show"], None).contains("defaults.query_lang: sq"));
 
-    let show_json = run_in(Some(&proj), &["config", "show", "--to", "json"], None);
-    assert_eq!(code_of(&show_json), 0, "stderr={}", stderr_str(&show_json));
-    assert!(stdout_str(&show_json).contains("\"query_lang\": \"sq\""));
+    assert!(
+        cli_ok_in(&proj, &["config", "show", "--to", "json"], None)
+            .contains("\"query_lang\": \"sq\"")
+    );
 
-    let val_ok = run_in(Some(&proj), &["config", "validate"], None);
-    assert_eq!(code_of(&val_ok), 0, "stderr={}", stderr_str(&val_ok));
+    cli_ok_raw_in(&proj, &["config", "validate"], None);
 
-    let schema_out = run_in(Some(&proj), &["config", "schema"], None);
-    assert_eq!(code_of(&schema_out), 0);
-    assert!(stdout_str(&schema_out).contains("\"query_lang\""));
+    assert!(cli_ok_in(&proj, &["config", "schema"], None).contains("\"query_lang\""));
 
     // Invalid `query_lang` in stury.toml fails with usage error exit 2.
     let bad_dir = tmp.mkdir("bad");

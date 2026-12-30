@@ -64,6 +64,8 @@ pub use sink::{DemandSink, SinkAction, ValidateSink};
 use sink::{default_close_array_run, default_close_inline_run, default_open_array_run};
 pub(crate) use tape::ChildCount;
 #[allow(unused_imports)]
+pub(crate) use tape::MarkupObject;
+#[allow(unused_imports)]
 pub(crate) use tape::TagGroups;
 #[cfg(any(feature = "fmt-xml", feature = "fmt-markdown"))]
 pub(crate) use tape::pack_element_lo;

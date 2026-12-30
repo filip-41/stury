@@ -7,6 +7,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::{format, string::String, vec::Vec};
 
+use crate::formats::xml::cst::{is_ncname_char, is_ncname_start_char};
 use crate::host::CancelToken;
 
 use super::ir::{
@@ -16,7 +17,7 @@ use super::ir::{
     XsdSimpleSpec, XsdSimpleVariety as Var, XsdWildcard, XsdWildcardNs, to_u32,
 };
 use super::parse_xsd::{Particle, ParticleKind as Pk, compile_particle_automaton};
-use super::validate::{cancelled_report, xml_name_ch, xml_name_start};
+use super::validate::cancelled_report;
 use super::{
     ExecTier, SchemaDialect as Dia, SchemaError as Err, SchemaLoadOptions, ValidateOptions,
     ValidateScratch, ValidationReport, validate_xml_bytes_with_cancel,
@@ -180,7 +181,9 @@ impl Dtd {
                 };
                 c = ch;
             }
-            let ok = (!out.is_empty() || nm) && xml_name_ch(c) || xml_name_start(c, true);
+            let ok = (!out.is_empty() || nm) && (c == ':' || is_ncname_char(c))
+                || c == ':'
+                || is_ncname_start_char(c);
             if !ok {
                 break;
             }
@@ -631,16 +634,6 @@ pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
 }
 
 /// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
-/// validates the XML document against it using the supplied load and validation limits.
-pub fn validate_xml_internal_dtd_with_options(
-    xml: &[u8],
-    load_opts: &SchemaLoadOptions,
-    validate_opts: &ValidateOptions,
-) -> Res<ValidationReport> {
-    validate_xml_internal_dtd_with_options_and_cancel(xml, load_opts, validate_opts, None)
-}
-
-/// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
 /// validates the XML document against it using the supplied load limits, validation limits, and
 /// cooperative cancellation token.
 pub fn validate_xml_internal_dtd_with_options_and_cancel(
@@ -668,107 +661,82 @@ pub fn validate_xml_internal_dtd_with_options_and_cancel(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{EmptyResolver, load_schema, validate_xml_bytes};
+    use crate::ops::schema::{EmptyResolver, load_schema};
 
     fn validate_with(dtd: &[u8], xml: &[u8]) -> ValidationReport {
-        let doc = parse_dtd(dtd, &SchemaLoadOptions::default()).expect("DTD should parse");
-        assert_eq!(doc.dialect, Dia::XmlDtd);
-        assert_eq!(doc.dialect.as_str(), "xml-dtd");
-        let mut sc = ValidateScratch::new();
-        validate_xml_bytes(&doc, xml, &ValidateOptions::default(), &mut sc)
+        let doc = tu::dtd_doc(dtd);
+        assert_eq!(
+            (doc.dialect, doc.dialect.as_str()),
+            (Dia::XmlDtd, "xml-dtd")
+        );
+        tu::check_xml(&doc, xml)
     }
 
     #[test]
     fn dtd_empty_any_pcdata_and_mixed_models() {
-        let dtd = br#"
-            <!-- Core content model test -->
-            <?target pi-data?>
-            <!ELEMENT root (br, note, rich, bag)>
-            <!ELEMENT br EMPTY>
-            <!ELEMENT note (#PCDATA)>
-            <!ELEMENT rich (#PCDATA | em | strong)*>
-            <!ELEMENT em (#PCDATA)>
-            <!ELEMENT strong (#PCDATA)>
-            <!ELEMENT bag ANY>
-        "#;
-        let ok = validate_with(
-            dtd,
-            br#"<root><br/><note>hello</note><rich>hi <em>world</em> and <strong>rust</strong>!</rich><bag>free <x/> text</bag></root>"#,
-        );
-        assert!(ok.valid, "expected valid XML, got {:?}", ok.details);
-        assert!(!validate_with(dtd, br#"<root><br>nope</br><note/><rich/><bag/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><br/><note><em/></note><rich/><bag/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><br/><note/><rich><br/></rich><bag/></root>"#).valid);
+        let dtd = br#"<!-- Core content model test --><?target pi-data?>
+            <!ELEMENT root (br, note, rich, bag)><!ELEMENT br EMPTY><!ELEMENT note (#PCDATA)>
+            <!ELEMENT rich (#PCDATA | em | strong)*><!ELEMENT em (#PCDATA)><!ELEMENT strong (#PCDATA)><!ELEMENT bag ANY>"#;
+        let ok = validate_with(dtd, br#"<root><br/><note>hello</note><rich>hi <em>world</em> and <strong>rust</strong>!</rich><bag>free <x/> text</bag></root>"#);
+        assert!(ok.valid, "{:?}", ok.details);
+        for bad in [
+            br#"<root><br>nope</br><note/><rich/><bag/></root>"#.as_slice(),
+            br#"<root><br/><note><em/></note><rich/><bag/></root>"#,
+            br#"<root><br/><note/><rich><br/></rich><bag/></root>"#,
+        ] {
+            assert!(!validate_with(dtd, bad).valid);
+        }
     }
 
     #[test]
     fn dtd_nested_sequence_choice_and_quantifiers() {
-        let dtd = br#"
-            <!ELEMENT root (a, (b | c)+, d?)>
-            <!ELEMENT a EMPTY>
-            <!ELEMENT b EMPTY>
-            <!ELEMENT c EMPTY>
-            <!ELEMENT d EMPTY>
-        "#;
-        assert!(validate_with(dtd, br#"<root><a/><b/></root>"#).valid);
-        assert!(validate_with(dtd, br#"<root><a/><c/><b/><c/><d/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><a/><d/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><a/><b/><d/><d/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><b/><a/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><a/><b/><z/></root>"#).valid);
-        assert!(!validate_with(dtd, br#"<root><a/>oops<b/></root>"#).valid);
+        let dtd = br#"<!ELEMENT root (a, (b | c)+, d?)><!ELEMENT a EMPTY><!ELEMENT b EMPTY><!ELEMENT c EMPTY><!ELEMENT d EMPTY>"#;
+        for ok in [
+            br#"<root><a/><b/></root>"#.as_slice(),
+            br#"<root><a/><c/><b/><c/><d/></root>"#,
+        ] {
+            assert!(validate_with(dtd, ok).valid);
+        }
+        for bad in [
+            br#"<root><a/><d/></root>"#.as_slice(),
+            br#"<root><a/><b/><d/><d/></root>"#,
+            br#"<root><b/><a/></root>"#,
+            br#"<root><a/><b/><z/></root>"#,
+            br#"<root><a/>oops<b/></root>"#,
+        ] {
+            assert!(!validate_with(dtd, bad).valid);
+        }
     }
 
     #[test]
     fn dtd_attlist_required_fixed_enum_nmtoken_id_and_merges() {
         let dtd = br#"
-            <!NOTATION png SYSTEM "image/png">
-            <!NOTATION svg PUBLIC "-//W3C//DTD SVG//EN">
-            <!ELEMENT widget (#PCDATA)>
-            <!ATTLIST widget
-                id ID #REQUIRED
-                ref IDREF #IMPLIED
-                refs IDREFS #IMPLIED
-                mode (on | off) "on"
-                ver CDATA #FIXED "2.0"
-                tok NMTOKEN #IMPLIED
-                toks NMTOKENS #IMPLIED
-                fmt NOTATION (png | svg) #IMPLIED>
-            <!ATTLIST widget
-                mode (ignored | second) #REQUIRED
-                extra CDATA #IMPLIED>
-        "#;
-        let ok = validate_with(
-            dtd,
-            br#"<widget id="w1" ref="w1" refs="a b" mode="off" ver="2.0" tok="v-1.2" toks="1 2_a" fmt="png" extra="ok">hi</widget>"#,
-        );
-        assert!(ok.valid, "expected valid attrs, got {:?}", ok.details);
-
-        let missing_req = validate_with(dtd, br#"<widget mode="on"/>"#);
-        assert!(!missing_req.valid);
-        assert!(
-            missing_req
-                .details
-                .iter()
-                .any(|d| d.rule_id == "xsd-attr-required")
-        );
-
-        let bad_fixed = validate_with(dtd, br#"<widget id="w1" ver="1.0"/>"#);
-        assert!(!bad_fixed.valid);
-        assert!(
-            bad_fixed
-                .details
-                .iter()
-                .any(|d| d.rule_id == "xsd-attr-fixed")
-        );
-
-        assert!(!validate_with(dtd, br#"<widget id="w1" mode="ignored"/>"#).valid);
-        assert!(!validate_with(dtd, br#"<widget id="w1" tok="bad token"/>"#).valid);
-        assert!(!validate_with(dtd, br#"<widget id="w1" tok="a@b"/>"#).valid);
-        assert!(!validate_with(dtd, br#"<widget id="1invalid"/>"#).valid);
-        assert!(!validate_with(dtd, br#"<widget id="w1" toks="   "/>"#).valid);
-        assert!(!validate_with(dtd, br#"<widget id="w1" bogus="1"/>"#).valid);
+            <!NOTATION png SYSTEM "image/png"><!NOTATION svg PUBLIC "-//W3C//DTD SVG//EN"><!ELEMENT widget (#PCDATA)>
+            <!ATTLIST widget id ID #REQUIRED ref IDREF #IMPLIED refs IDREFS #IMPLIED mode (on | off) "on" ver CDATA #FIXED "2.0" tok NMTOKEN #IMPLIED toks NMTOKENS #IMPLIED fmt NOTATION (png | svg) #IMPLIED>
+            <!ATTLIST widget mode (ignored | second) #REQUIRED extra CDATA #IMPLIED>"#;
+        let ok = validate_with(dtd, br#"<widget id="w1" ref="w1" refs="a b" mode="off" ver="2.0" tok="v-1.2" toks="1 2_a" fmt="png" extra="ok">hi</widget>"#);
+        assert!(ok.valid, "{:?}", ok.details);
+        for (bad, rule) in [
+            (
+                br#"<widget mode="on"/>"#.as_slice(),
+                Some("xsd-attr-required"),
+            ),
+            (br#"<widget id="w1" ver="1.0"/>"#, Some("xsd-attr-fixed")),
+            (br#"<widget id="w1" mode="ignored"/>"#, None),
+            (br#"<widget id="w1" tok="bad token"/>"#, None),
+            (br#"<widget id="w1" tok="a@b"/>"#, None),
+            (br#"<widget id="1invalid"/>"#, None),
+            (br#"<widget id="w1" toks="   "/>"#, None),
+            (br#"<widget id="w1" bogus="1"/>"#, None),
+        ] {
+            let r = validate_with(dtd, bad);
+            assert!(!r.valid);
+            if let Some(exp) = rule {
+                assert!(r.details.iter().any(|d| d.rule_id == exp));
+            }
+        }
     }
 
     #[test]
@@ -785,86 +753,61 @@ mod tests {
         let sub = extract_internal_dtd_subset(xml_ok).expect("subset should extract");
         assert!(sub.starts_with(b"\n                <!ELEMENT note"));
 
-        let run = |xml: &[u8]| {
-            validate_xml_internal_dtd_with_options(
+        let run = |xml: &[u8], vo: &ValidateOptions| {
+            validate_xml_internal_dtd_with_options_and_cancel(
                 xml,
                 &SchemaLoadOptions::default(),
-                &ValidateOptions::default(),
+                vo,
+                None,
             )
         };
-        let rep = run(xml_ok).expect("internal DTD should compile");
-        assert!(rep.valid, "expected valid XML, got {:?}", rep.details);
+        let rep = run(xml_ok, &ValidateOptions::default()).unwrap();
+        assert!(rep.valid, "{:?}", rep.details);
 
-        let tight = ValidateOptions::default().with_max_nodes(Some(2));
-        let rep_lim =
-            validate_xml_internal_dtd_with_options(xml_ok, &SchemaLoadOptions::default(), &tight)
-                .expect("internal DTD should enforce max_nodes");
-        assert!(!rep_lim.valid, "expected max_nodes failure on internal DTD");
-        assert!(rep_lim.truncated, "expected truncated=true on internal DTD");
-        assert_eq!(
-            rep_lim.details.first().map(|d| d.rule_id),
-            Some("max-nodes")
+        let rep_lim = run(xml_ok, &tu::opts_nodes(2)).unwrap();
+        assert!(
+            !rep_lim.valid
+                && rep_lim.truncated
+                && rep_lim.details.first().map(|d| d.rule_id) == Some("max-nodes")
         );
-
-        let xml_bad = br#"<!DOCTYPE note [
-            <!ELEMENT note (to, body)>
-            <!ELEMENT to (#PCDATA)>
-            <!ELEMENT body (#PCDATA)>
-        ]><note><body>wrong order</body><to>Alice</to></note>"#;
-        assert!(!run(xml_bad).unwrap().valid);
-
-        let xml_wrong_root = br#"<!DOCTYPE note [
-            <!ELEMENT note (to)>
-            <!ELEMENT to (#PCDATA)>
-        ]><to>wrong root</to>"#;
-        assert!(!run(xml_wrong_root).unwrap().valid);
-
-        let doc = load_schema(
-            sub,
-            Dia::XmlDtd,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-        )
-        .expect("load_schema should support XmlDtd");
-        assert_eq!(doc.dialect, Dia::XmlDtd);
+        assert!(!run(br#"<!DOCTYPE note [<!ELEMENT note (to, body)><!ELEMENT to (#PCDATA)><!ELEMENT body (#PCDATA)>]><note><body>wrong order</body><to>Alice</to></note>"#, &ValidateOptions::default()).unwrap().valid);
+        assert!(!run(br#"<!DOCTYPE note [<!ELEMENT note (to)><!ELEMENT to (#PCDATA)>]><to>wrong root</to>"#, &ValidateOptions::default()).unwrap().valid);
+        assert_eq!(
+            load_schema(
+                sub,
+                Dia::XmlDtd,
+                &SchemaLoadOptions::default(),
+                &EmptyResolver
+            )
+            .unwrap()
+            .dialect,
+            Dia::XmlDtd
+        );
     }
 
     #[test]
     fn dtd_entities_notations_pe_expansion_and_anti_dos() {
-        let safe_pe = br#"
-            <!NOTATION gif SYSTEM "image/gif">
-            <!ENTITY logo SYSTEM "logo.gif" NDATA gif>
-            <!ENTITY % inline "(a | b)+">
-            <!ELEMENT doc %inline;>
-            <!ELEMENT a EMPTY>
-            <!ELEMENT b EMPTY>
-        "#;
+        let safe_pe = br#"<!NOTATION gif SYSTEM "image/gif"><!ENTITY logo SYSTEM "logo.gif" NDATA gif><!ENTITY % inline "(a | b)+"><!ELEMENT doc %inline;><!ELEMENT a EMPTY><!ELEMENT b EMPTY>"#;
         assert!(validate_with(safe_pe, br#"<doc><a/><b/></doc>"#).valid);
-
-        let ext_pe = br#"<!ENTITY % evil SYSTEM "http://evil.example/x.dtd"><!ELEMENT a EMPTY>"#;
-        assert!(matches!(
-            parse_dtd(ext_pe, &SchemaLoadOptions::default()),
-            Err(Err::UnsupportedDialectFeature {
-                dialect: Dia::XmlDtd,
-                feature: "external-entity",
-                ..
-            })
-        ));
-        let ext_ge = br#"<!ENTITY xxe SYSTEM "file:///etc/passwd"><!ELEMENT a EMPTY>"#;
-        assert!(matches!(
-            parse_dtd(ext_ge, &SchemaLoadOptions::default()),
-            Err(Err::UnsupportedDialectFeature {
-                dialect: Dia::XmlDtd,
-                feature: "external-entity",
-                ..
-            })
-        ));
-
+        for ext in [
+            br#"<!ENTITY % evil SYSTEM "http://evil.example/x.dtd"><!ELEMENT a EMPTY>"#.as_slice(),
+            br#"<!ENTITY xxe SYSTEM "file:///etc/passwd"><!ELEMENT a EMPTY>"#,
+        ] {
+            assert!(matches!(
+                parse_dtd(ext, &SchemaLoadOptions::default()),
+                Err(Err::UnsupportedDialectFeature {
+                    dialect: Dia::XmlDtd,
+                    feature: "external-entity",
+                    ..
+                })
+            ));
+        }
         let mut bomb = String::from(r#"<!ENTITY % e0 "aaaaaaaaaa">"#);
         for i in 1..12 {
+            let p = i - 1;
             bomb.push_str(&format!(
-                "<!ENTITY % e{i} \"%e{p};%e{p};%e{p};%e{p};%e{p};%e{p};%e{p};%e{p};%e{p};%e{p};\">",
-                p = i - 1
+                "<!ENTITY % e{i} \"{}\">",
+                format!("%e{p};").repeat(10)
             ));
         }
         bomb.push_str("<!ELEMENT a EMPTY>");
@@ -883,17 +826,16 @@ mod tests {
             Err(Err::LimitExceeded { .. })
         ));
 
-        let mut wide = String::from("<!ELEMENT r (");
-        for i in 0..380 {
-            if i > 0 {
-                wide.push(',');
-            }
-            wide.push_str(&format!("e{i}?"));
-        }
-        wide.push_str(")>");
-        for i in 0..380 {
-            wide.push_str(&format!("<!ELEMENT e{i} EMPTY>"));
-        }
+        let wide = format!(
+            "<!ELEMENT r ({})>{}",
+            (0..380)
+                .map(|i| format!("e{i}?"))
+                .collect::<Vec<_>>()
+                .join(","),
+            (0..380)
+                .map(|i| format!("<!ELEMENT e{i} EMPTY>"))
+                .collect::<String>()
+        );
         assert!(matches!(
             parse_dtd(wide.as_bytes(), &SchemaLoadOptions::default()),
             Err(Err::LimitExceeded { .. })
@@ -912,7 +854,7 @@ mod tests {
         ] {
             assert!(
                 parse_dtd(bad, &SchemaLoadOptions::default()).is_err(),
-                "expected error for malformed DTD: {:?}",
+                "{:?}",
                 core::str::from_utf8(bad)
             );
         }
@@ -920,75 +862,29 @@ mod tests {
 
     #[test]
     fn dtd_recursive_element_model() {
-        let dtd = br#"
-            <!ELEMENT node (node*)>
-            <!ATTLIST node name NMTOKEN #REQUIRED>
-        "#;
-        assert!(
-            validate_with(
-                dtd,
-                br#"<node name="root"><node name="c1"/><node name="c2"><node name="gc"/></node></node>"#,
-            )
-            .valid
-        );
+        let dtd = br#"<!ELEMENT node (node*)><!ATTLIST node name NMTOKEN #REQUIRED>"#;
+        assert!(validate_with(dtd, br#"<node name="root"><node name="c1"/><node name="c2"><node name="gc"/></node></node>"#).valid);
         assert!(!validate_with(dtd, br#"<node name="root"><other/></node>"#).valid);
     }
 
     #[test]
     fn internal_dtd_respects_cancel_token() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
-        struct CancelAfter {
-            left: AtomicUsize,
-        }
-        impl CancelToken for CancelAfter {
-            fn is_cancelled(&self) -> bool {
-                #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
-                self.left
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                    .is_err()
-            }
-        }
-
-        let xml = br#"<!DOCTYPE root [
-            <!ELEMENT root (item+)>
-            <!ELEMENT item (#PCDATA)>
-        ]><root><item>a</item><item>b</item><item>c</item></root>"#;
-
-        // Pre-cancelled token returns a cancelled report immediately (even before DOCTYPE scan).
-        let pre = CancelAfter {
-            left: AtomicUsize::new(0),
+        let xml = br#"<!DOCTYPE root [<!ELEMENT root (item+)><!ELEMENT item (#PCDATA)>]><root><item>a</item><item>b</item><item>c</item></root>"#;
+        let run = |src: &[u8], tok: Option<&dyn CancelToken>| {
+            validate_xml_internal_dtd_with_options_and_cancel(
+                src,
+                &SchemaLoadOptions::default(),
+                &ValidateOptions::default(),
+                tok,
+            )
+            .unwrap()
         };
-        let rep_pre = validate_xml_internal_dtd_with_options_and_cancel(
-            b"<not-a-doctype/>",
-            &SchemaLoadOptions::default(),
-            &ValidateOptions::default(),
-            Some(&pre),
-        )
-        .expect("pre-cancelled should return Ok(cancelled report)");
+        let (pre, mid) = (tu::CancelAfter::new(0), tu::CancelAfter::new(2));
+        let rep_pre = run(b"<not-a-doctype/>", Some(&pre));
         assert!(!rep_pre.valid && rep_pre.truncated && rep_pre.cancelled);
-
-        // Delayed cancellation trips inside XML validation after DTD compilation succeeds.
-        let mid = CancelAfter {
-            left: AtomicUsize::new(2),
-        };
-        let rep_mid = validate_xml_internal_dtd_with_options_and_cancel(
-            xml,
-            &SchemaLoadOptions::default(),
-            &ValidateOptions::default(),
-            Some(&mid),
-        )
-        .expect("mid-validation cancel should return Ok(cancelled report)");
+        let rep_mid = run(xml, Some(&mid));
         assert!(!rep_mid.valid && rep_mid.truncated && rep_mid.cancelled);
-
-        // Passing `None` validates normally.
-        let rep_ok = validate_xml_internal_dtd_with_options_and_cancel(
-            xml,
-            &SchemaLoadOptions::default(),
-            &ValidateOptions::default(),
-            None,
-        )
-        .expect("uncancelled internal DTD should succeed");
+        let rep_ok = run(xml, None);
         assert!(rep_ok.valid && !rep_ok.cancelled && !rep_ok.truncated);
     }
 }

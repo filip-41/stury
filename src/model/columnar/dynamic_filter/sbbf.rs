@@ -235,23 +235,6 @@ impl Sbbf256 {
         }
     }
 
-    /// Builds an [`Sbbf256`] directly from 64-bit hashes with zero scratch memory.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_hashes(hashes: &[u64]) -> Self {
-        let mut f = Self::with_ndv(hashes.len());
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if has_avx2() {
-            // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
-            unsafe { f.insert_hashes_avx2(hashes) };
-            return f;
-        }
-        for &h in hashes {
-            f.insert_hash(h);
-        }
-        f
-    }
-
     fn build_parallel_items<T: Copy + Sync, const PREHASH: bool>(
         items: &[T],
         exec: Option<&dyn Executor>,
@@ -706,16 +689,6 @@ impl Sbbf256 {
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[target_feature(enable = "avx2")]
-    unsafe fn insert_hashes_avx2(&mut self, hashes: &[u64]) {
-        for &h in hashes {
-            let idx = self.block_index(h);
-            // SAFETY: `idx < self.blocks.len()` and caller verified AVX2.
-            unsafe { Self::insert_in_block_avx2(&mut self.blocks[idx], h) };
-        }
-    }
-
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    #[target_feature(enable = "avx2")]
     unsafe fn insert_partition_ranges_avx2(
         my_blocks: &mut [[u32; 8]],
         shift: u32,
@@ -1004,72 +977,6 @@ impl Sbbf256 {
         }
     }
 
-    #[cfg(all(test, target_arch = "x86_64", not(miri)))]
-    #[target_feature(enable = "avx2")]
-    unsafe fn merge_or_avx2(&mut self, other: &Self) {
-        use core::arch::x86_64::{
-            __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256,
-        };
-        for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
-            // SAFETY: Both `dst` and `src` are 32 bytes; AVX2 verified by caller.
-            unsafe {
-                let d = dst.as_mut_ptr().cast::<__m256i>();
-                let v = _mm256_or_si256(
-                    _mm256_loadu_si256(d),
-                    _mm256_loadu_si256(src.as_ptr().cast::<__m256i>()),
-                );
-                _mm256_storeu_si256(d, v);
-            }
-        }
-    }
-
-    /// Merges `other` into `self` via block-wise bitwise OR.
-    #[cfg(test)]
-    pub(crate) fn merge_or(&mut self, other: &Self) {
-        debug_assert_eq!(
-            (self.blocks.len(), self.shift),
-            (other.blocks.len(), other.shift)
-        );
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-        {
-            use core::arch::aarch64::{vld1q_u32, vorrq_u32, vst1q_u32};
-            for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
-                // SAFETY: Each `[u32; 8]` is 8 contiguous 4-byte aligned `u32` lanes.
-                unsafe {
-                    let d = dst.as_mut_ptr();
-                    let s = src.as_ptr();
-                    vst1q_u32(d, vorrq_u32(vld1q_u32(d), vld1q_u32(s)));
-                    vst1q_u32(
-                        d.add(4),
-                        vorrq_u32(vld1q_u32(d.add(4)), vld1q_u32(s.add(4))),
-                    );
-                }
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        {
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
-                unsafe { self.merge_or_avx2(other) };
-            } else {
-                for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
-                    for i in 0..8 {
-                        dst[i] |= src[i];
-                    }
-                }
-            }
-        }
-        #[cfg(not(any(
-            all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-            all(target_arch = "x86_64", not(miri))
-        )))]
-        for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
-            for i in 0..8 {
-                dst[i] |= src[i];
-            }
-        }
-    }
-
     /// Returns `(num_blocks, shift)` matching [`Self::with_ndv`].
     #[allow(dead_code)]
     #[inline]
@@ -1220,7 +1127,7 @@ mod tests {
         let hashes: Vec<u64> = (0..24_000u64)
             .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .collect();
-        let serial = Sbbf256::from_hashes(&hashes);
+        let serial = Sbbf256::from_hashes_parallel(&hashes, None);
         let parallel = Sbbf256::from_hashes_parallel(&hashes, Some(&LyingWorkerIdExecutor));
         assert_eq!(serial, parallel);
 

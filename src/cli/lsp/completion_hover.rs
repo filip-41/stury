@@ -16,9 +16,9 @@ use super::DocEntry;
 use super::position::{CursorContext, format_path, node_kind_str, resolve_cursor_context};
 use super::schema_ctx::{
     LoadedSchema, ResolvedSchemaInfo, format_scalar_display, format_value_for_format,
-    quote_json_string,
 };
 use crate::cli::input::{s_obj, sb, sf, ss};
+use crate::cli::io::json_quote;
 
 const MAX_COMPLETION_ITEMS: usize = 120;
 
@@ -95,7 +95,7 @@ pub(super) fn build_completions(
                 continue;
             }
             let insert_text = if is_json_dialect {
-                quote_json_string(&key)
+                json_quote(&key)
             } else {
                 key.clone()
             };
@@ -217,10 +217,10 @@ fn format_key_insert_text(key: &str, fmt: F, in_quotes: bool) -> String {
     match fmt {
         F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464 => {
             if in_quotes {
-                let q = quote_json_string(key);
+                let q = json_quote(key);
                 q[1..q.len().saturating_sub(1)].to_owned()
             } else {
-                format!("{}: ", quote_json_string(key))
+                format!("{}: ", json_quote(key))
             }
         }
         F::Yaml | F::Textproto => format!("{key}: "),

@@ -151,15 +151,6 @@ pub(crate) fn read_open_file_capped_with_meta(
     }
 }
 
-pub(crate) fn read_regular_file_capped(
-    path: &Path,
-    max_bytes: u64,
-) -> Result<Vec<u8>, RegularReadErr> {
-    let f = File::open(path).map_err(|e| RegularReadErr::Io("open", e))?;
-    let meta = f.metadata().map_err(|e| RegularReadErr::Io("stat", e))?;
-    read_open_file_capped_with_meta(f, &meta, max_bytes)
-}
-
 pub(crate) struct ByteReadToStd<R>(pub(crate) R);
 impl<R: ByteRead> Read for ByteReadToStd<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1011,6 +1002,78 @@ pub(crate) fn strip_win_verbatim_path(p: &Path) -> PathBuf {
     } else {
         p.to_path_buf()
     }
+}
+
+pub(crate) fn canonicalize_no_verbatim(p: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(p).map(|c| strip_win_verbatim_path(&c))
+}
+
+pub(crate) fn canonicalize_no_verbatim_or_self(p: &Path) -> PathBuf {
+    canonicalize_no_verbatim(p).unwrap_or_else(|_| strip_win_verbatim_path(p))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes `raw` into bytes. When `strict`, rejects malformed `%` escapes;
+/// when `reject_nul`, rejects literal or decoded NUL (`0x00`) bytes.
+pub(crate) fn percent_decode_bytes(
+    raw: &str,
+    strict: bool,
+    reject_nul: bool,
+) -> Result<Vec<u8>, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if reject_nul && bytes[i] == 0 {
+            return Err("file URI contains NUL byte");
+        }
+        if bytes[i] == b'%' {
+            if i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+            {
+                let b = (hi << 4) | lo;
+                if reject_nul && b == 0 {
+                    return Err("file URI contains NUL byte (%00)");
+                }
+                out.push(b);
+                i += 3;
+                continue;
+            }
+            if strict {
+                return Err("invalid percent-encoding in file URI");
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub(crate) fn percent_decode_utf8(raw: &str, strict: bool) -> Result<String, &'static str> {
+    String::from_utf8(percent_decode_bytes(raw, strict, true)?)
+        .map_err(|_| "file URI is not valid UTF-8")
+}
+
+pub(crate) fn percent_decode_lossy(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_owned();
+    }
+    String::from_utf8_lossy(&percent_decode_bytes(raw, false, false).unwrap_or_default())
+        .into_owned()
+}
+
+pub(crate) fn json_quote(s: &str) -> String {
+    let mut buf = Vec::with_capacity(s.len() + 2);
+    stury::model::write::write_json_escaped_str(s.as_bytes(), false, &mut buf);
+    String::from_utf8(buf).unwrap_or_else(|_| String::from("\"\""))
 }
 
 pub(crate) fn lexical_clean(path: &Path) -> PathBuf {

@@ -23,9 +23,10 @@ use crate::host::{Rng, SplitMix64};
 use crate::model::cst::FormatId;
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::write::{WriteOptions, write_json_escaped_str, write_json_escaped_str_sink};
+use crate::model::write::WriteOptions;
 use crate::model::{NodeKind, TreeTape};
 use crate::ops::edit::{EditOptions, EditSession, EditTarget};
+use crate::ops::push_json_str;
 
 #[cfg(feature = "schema-validate")]
 use crate::ops::schema::{Constraint, SchemaDoc, SchemaNodeId, StringFormat};
@@ -471,27 +472,20 @@ pub fn parse_key_spec(raw: &str) -> Result<Vec<u8>, AnonymizeError> {
         let mut out = Vec::with_capacity(hex_part.len() / 2);
         let bytes = hex_part.as_bytes();
         for chunk in bytes.as_chunks::<2>().0 {
-            let hi = hex_val(chunk[0]).ok_or_else(|| {
-                AnonymizeError::InvalidKey(String::from("hex: key contains non-hex digit"))
-            })?;
-            let lo = hex_val(chunk[1]).ok_or_else(|| {
-                AnonymizeError::InvalidKey(String::from("hex: key contains non-hex digit"))
-            })?;
+            let (hi, lo) = (
+                crate::model::hex_nibble(chunk[0]),
+                crate::model::hex_nibble(chunk[1]),
+            );
+            if (hi | lo) >= 16 {
+                return Err(AnonymizeError::InvalidKey(String::from(
+                    "hex: key contains non-hex digit",
+                )));
+            }
             out.push((hi << 4) | lo);
         }
         return Ok(out);
     }
     Ok(raw.as_bytes().to_vec())
-}
-
-#[inline]
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Expands a deterministic test `--seed` into a 32-byte key via [`SplitMix64`].
@@ -1503,16 +1497,6 @@ fn format_float_clean(v: f64) -> String {
     }
 }
 
-#[inline]
-fn push_json_str(out: &mut String, s: &str) {
-    write_json_escaped_str_sink(s.as_bytes(), false, out);
-}
-
-#[inline]
-fn push_json_str_bytes(out: &mut Vec<u8>, s: &str) {
-    write_json_escaped_str(s.as_bytes(), false, out);
-}
-
 fn tape_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
     let node = tape.nodes()[idx];
     let mut scratch = Vec::new();
@@ -1936,7 +1920,7 @@ fn walk_tape_anon(
                             out.push(b',');
                         }
                         first = false;
-                        push_json_str_bytes(out, &key);
+                        push_json_str(*out, &key);
                         out.push(b':');
                         walk_tape_anon(
                             anon,
@@ -2047,12 +2031,12 @@ fn walk_tape_anon(
                                     cl,
                                 );
                             }
-                            push_json_str_bytes(out, &v);
+                            push_json_str(*out, &v);
                         } else {
                             out.extend_from_slice(b"null");
                         }
                     } else {
-                        push_json_str_bytes(out, &s);
+                        push_json_str(*out, &s);
                     }
                 }
             }
@@ -2083,7 +2067,7 @@ fn walk_tape_anon(
                     }
                     TapeWalkMode::Json { out } => {
                         acc.record_transform(&pstr, rule.class.name(), false);
-                        push_json_str_bytes(out, &tok);
+                        push_json_str(*out, &tok);
                     }
                 }
             } else if let TapeWalkMode::Json { out } = mode {
@@ -2179,7 +2163,7 @@ fn walk_tape_anon(
                         acc.record_transform(&format_rule_path(path), rule.class.name(), false);
                         match res {
                             Ok(v) => out.extend_from_slice(format_float_clean(v).as_bytes()),
-                            Err(tok) => push_json_str_bytes(out, &tok),
+                            Err(tok) => push_json_str(*out, &tok),
                         }
                     } else {
                         out.extend_from_slice(raw_num.as_deref().unwrap_or("0").as_bytes());

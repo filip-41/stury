@@ -18,20 +18,20 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::formats::xml::parse_xml_to_tape_with_depth;
-use crate::model::{NodeKind as TapeKind, NodeRole as TapeRole, TreeTape};
+use crate::model::format_validate::resolve_uri;
+use crate::model::{NodeKind as TapeKind, TreeTape};
 
 use super::ir::{
     ArraySpec, BinSpec, BinaryEncoding, CounterBound, CounterOp, CountingAutomaton, Decimal128,
-    GlushkovMatch, GlushkovTransition, NodeKind, NodeMeta, NumSpec, QNameId, RegexDialect,
-    SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
-    SymbolId, WhiteSpaceMode, XsdAttrUse, XsdAttrUseKind, XsdComplexSpec, XsdContentModel,
+    GlushkovMatch, GlushkovTransition, NodeKind, NumSpec, QNameId, RegexDialect, SchemaDoc,
+    SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat, SymbolId,
+    WhiteSpaceMode, XML_NS, XsdAttrUse, XsdAttrUseKind, XsdComplexSpec, XsdContentModel,
     XsdElemSpec, XsdProcessContents, XsdSimpleSpec, XsdSimpleVariety, XsdWildcard, XsdWildcardNs,
-    normalize_pattern, to_u32,
+    normalize_pattern, tape_str, to_u32, xml_elem_bounds, xml_for_each_attr, xml_split_qname,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
 pub(crate) const XSD_NS: &str = "http://www.w3.org/2001/XMLSchema";
-const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const VC_NS: &str = "http://www.w3.org/2007/XMLSchema-versioning";
 const MAX_UPA_STATES: usize = 65_536;
 const MAX_GLUSHKOV_TRANSITIONS: usize = 65_536;
@@ -116,24 +116,8 @@ fn split_raw_qname(
     ns_map: &BTreeMap<String, String>,
     is_attr: bool,
 ) -> (String, String) {
-    match raw.split_once(':') {
-        Some((p, l)) => (
-            if p == "xml" {
-                String::from(XML_NS)
-            } else {
-                ns_map.get(p).cloned().unwrap_or_default()
-            },
-            String::from(l),
-        ),
-        None => (
-            if is_attr {
-                String::new()
-            } else {
-                ns_map.get("").cloned().unwrap_or_default()
-            },
-            String::from(raw),
-        ),
-    }
+    let (ns, l) = xml_split_qname(raw, is_attr, |p| ns_map.get(p).map_or("", String::as_str));
+    (String::from(ns), String::from(l))
 }
 fn extract_elem(
     tape: &TreeTape<'_>,
@@ -148,10 +132,10 @@ fn extract_elem(
         });
     }
     let nodes = tape.nodes();
-    let end = idx + (nodes[idx].n() as usize).max(1);
     let elem_u32 = u32::try_from(idx).map_err(|_| SchemaError::LimitExceeded {
         limit: "XSD tape node index",
     })?;
+    let (end, first_content) = xml_elem_bounds(tape, idx);
     let ns_map = match tape
         .ns_scopes()
         .map(|s| (s, s.declared_bindings(elem_u32)))
@@ -178,26 +162,12 @@ fn extract_elem(
         }
         None => Arc::clone(parent_ns),
     };
-    let node_str = |i: usize| {
-        nodes
-            .get(i)
-            .and_then(|&n| tape.raw_bytes(n))
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .unwrap_or("")
-    };
-    let (ns, local) = split_raw_qname(node_str(idx + 1), &ns_map, false);
-    let first_content = tape.first_content(elem_u32);
-    let (mut attrs, mut cur) = (Vec::new(), idx + 2);
-    while cur + 1 < first_content && cur + 1 < end {
-        if nodes[cur].role() == Some(TapeRole::Key) && nodes[cur + 1].kind() == Some(TapeKind::Attr)
-        {
-            let (ans, al) = split_raw_qname(node_str(cur), &ns_map, true);
-            attrs.push((ans, al, String::from(node_str(cur + 1))));
-            cur += 2;
-        } else {
-            break;
-        }
-    }
+    let (ns, local) = split_raw_qname(tape_str(tape, idx + 1), &ns_map, false);
+    let mut attrs = Vec::new();
+    xml_for_each_attr(tape, idx, end, first_content, |ki, vi| {
+        let (ans, al) = split_raw_qname(tape_str(tape, ki), &ns_map, true);
+        attrs.push((ans, al, String::from(tape_str(tape, vi))));
+    });
     let (mut children, mut c) = (Vec::new(), first_content);
     while c < end {
         if nodes[c].kind() == Some(TapeKind::Element) {
@@ -334,7 +304,7 @@ impl XsdAssembler<'_> {
                 let Some(loc) = ch.attr("schemaLocation") else {
                     continue;
                 };
-                let resolved = super::parse_json::resolve_uri(doc_uri, loc);
+                let resolved = resolve_uri(doc_uri, loc);
                 if self.active.contains(&resolved) {
                     return Err(SchemaError::CyclicInclude { uri: resolved });
                 }
@@ -695,14 +665,7 @@ impl XsdCompiler<'_> {
         if let Some(p) = self.complex_particles.get(&cid).cloned() {
             self.complex_particles.insert(ph, p);
         }
-        let sym = self.doc.intern(local);
-        self.doc.meta.insert(
-            ph,
-            NodeMeta {
-                name_hint: Some(sym),
-                ..NodeMeta::default()
-            },
-        );
+        self.doc.set_named_meta(ph, local, None, None, None);
         Ok(ph)
     }
     fn compile_builtin_type(&mut self, name: &str) -> Result<SchemaNodeId, SchemaError> {
@@ -728,15 +691,9 @@ impl XsdCompiler<'_> {
                 Some(f),
             )?
         } else if let Some(&(_, fmt)) = XSD_FMT_BUILTINS.iter().find(|&&(n, _)| n == name) {
-            let f = self.doc.push_str(
-                SchemaType::STRING,
-                StrSpec {
-                    format: Some(fmt as u16),
-                    assert_format: true,
-                    whitespace: WhiteSpaceMode::Collapse,
-                    ..StrSpec::default()
-                },
-            )?;
+            let f = self
+                .doc
+                .push_str_format(SchemaType::STRING, fmt, WhiteSpaceMode::Collapse)?;
             self.push_builtin(name, WhiteSpaceMode::Collapse, SchemaType::STRING, Some(f))?
         } else {
             match name {
@@ -1799,121 +1756,98 @@ fn parse_max_occurs(v: Option<&str>) -> Result<Option<u32>, SchemaError> {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
     use crate::ops::schema::{Constraint, EmptyResolver, MapResolver};
 
+    fn parse_err(xsd: &[u8]) -> SchemaError {
+        parse_xsd_schema(xsd, &SchemaLoadOptions::default(), &EmptyResolver).unwrap_err()
+    }
+    fn xsd_wrap(body: &str) -> String {
+        format!(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{body}</xs:schema>"#)
+    }
+    fn cx_of(doc: &SchemaDoc, elem_id: SchemaNodeId) -> &XsdComplexSpec {
+        let Constraint::XsdElement(el) = doc.constraint(elem_id) else {
+            panic!("expected XsdElement");
+        };
+        let Constraint::XsdComplex(cx) = doc.constraint(el.default_type) else {
+            panic!("expected XsdComplex");
+        };
+        cx
+    }
+
     #[test]
     fn xsd10_builtins_facets_large_counter_and_group() {
-        let xsd = br#"<?xml version="1.0" encoding="UTF-8"?>
-        <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
-                   targetNamespace="urn:orders" xmlns:tns="urn:orders"
-                   elementFormDefault="qualified">
-            <xs:simpleType name="SkuType">
-                <xs:restriction base="xs:token">
-                    <xs:pattern value="[A-Z]{2}-[0-9]{4}"/>
-                    <xs:minLength value="7"/>
-                    <xs:maxLength value="7"/>
-                </xs:restriction>
-            </xs:simpleType>
+        let doc = tu::xsd_doc(br#"<?xml version="1.0" encoding="UTF-8"?>
+        <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:orders" xmlns:tns="urn:orders" elementFormDefault="qualified">
+            <xs:simpleType name="SkuType"><xs:restriction base="xs:token"><xs:pattern value="[A-Z]{2}-[0-9]{4}"/><xs:minLength value="7"/><xs:maxLength value="7"/></xs:restriction></xs:simpleType>
             <xs:simpleType name="TagList"><xs:list itemType="xs:token"/></xs:simpleType>
             <xs:simpleType name="IntOrStr"><xs:union memberTypes="xs:int xs:string"/></xs:simpleType>
             <xs:group name="TailGroup"><xs:sequence><xs:element name="note" type="tns:IntOrStr" minOccurs="0"/></xs:sequence></xs:group>
-            <xs:element name="order">
-                <xs:complexType>
-                    <xs:sequence>
-                        <xs:element name="sku" type="tns:SkuType" minOccurs="1000" maxOccurs="5000"/>
-                        <xs:element name="qty" type="xs:positiveInteger"/>
-                        <xs:group ref="tns:TailGroup"/>
-                    </xs:sequence>
-                    <xs:attribute name="id" type="xs:int" use="required"/>
-                    <xs:attribute name="tags" type="tns:TagList"/>
-                </xs:complexType>
-            </xs:element>
-        </xs:schema>"#;
-        let doc = parse_xsd_schema(xsd, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+            <xs:element name="order"><xs:complexType>
+                <xs:sequence><xs:element name="sku" type="tns:SkuType" minOccurs="1000" maxOccurs="5000"/><xs:element name="qty" type="xs:positiveInteger"/><xs:group ref="tns:TailGroup"/></xs:sequence>
+                <xs:attribute name="id" type="xs:int" use="required"/><xs:attribute name="tags" type="tns:TagList"/>
+            </xs:complexType></xs:element>
+        </xs:schema>"#);
         assert_eq!(doc.dialect, SchemaDialect::Xsd10);
         let Constraint::XsdElement(root_el) = doc.constraint(doc.root) else {
             panic!("expected XsdElement");
         };
         assert_eq!(doc.qname(root_el.qname), Some(("urn:orders", "order")));
-        let Constraint::XsdComplex(cx) = doc.constraint(root_el.default_type) else {
-            panic!("expected XsdComplex");
-        };
-        assert_eq!(cx.content_kind, XsdContentModel::ElementOnly);
-        assert_eq!(cx.attrs.len(), 2);
-        let auto = &doc.automata[cx.content_target as usize];
-        assert_eq!((auto.num_positions, auto.num_counters), (3, 1));
+        let cx = cx_of(&doc, doc.root);
         assert_eq!(
-            auto.counters[0],
-            CounterBound {
-                min: 1000,
-                max: Some(5000)
-            }
+            (cx.content_kind, cx.attrs.len()),
+            (XsdContentModel::ElementOnly, 2)
+        );
+        let auto = &doc.automata[cx.content_target as usize];
+        assert_eq!(
+            (auto.num_positions, auto.num_counters, auto.counters[0]),
+            (
+                3,
+                1,
+                CounterBound {
+                    min: 1000,
+                    max: Some(5000)
+                }
+            )
         );
     }
 
     #[test]
     fn xsd10_upa_violation_choice_wildcard_and_all() {
-        let bad_choice = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="root"><xs:complexType><xs:choice>
-                <xs:sequence><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/></xs:sequence>
-                <xs:sequence><xs:element name="a" type="xs:string"/><xs:element name="c" type="xs:string"/></xs:sequence>
-            </xs:choice></xs:complexType></xs:element></xs:schema>"#;
-        assert!(matches!(
-            parse_xsd_schema(bad_choice, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::UpaViolation { .. })
-        ));
-
-        let bad_wild = br###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="root"><xs:complexType><xs:sequence>
-                <xs:any namespace="##any" minOccurs="0"/>
-                <xs:element name="x" type="xs:int"/>
-            </xs:sequence></xs:complexType></xs:element></xs:schema>"###;
-        assert!(matches!(
-            parse_xsd_schema(bad_wild, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::UpaViolation { .. })
-        ));
-
-        let bad_all = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="root"><xs:complexType><xs:all>
-                <xs:element name="x" type="xs:int"/>
-                <xs:element name="x" type="xs:string"/>
-            </xs:all></xs:complexType></xs:element></xs:schema>"#;
-        assert!(matches!(
-            parse_xsd_schema(bad_all, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::UpaViolation { .. })
-        ));
+        for body in [
+            r#"<xs:element name="root"><xs:complexType><xs:choice><xs:sequence><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string"/></xs:sequence><xs:sequence><xs:element name="a" type="xs:string"/><xs:element name="c" type="xs:string"/></xs:sequence></xs:choice></xs:complexType></xs:element>"#,
+            r###"<xs:element name="root"><xs:complexType><xs:sequence><xs:any namespace="##any" minOccurs="0"/><xs:element name="x" type="xs:int"/></xs:sequence></xs:complexType></xs:element>"###,
+            r#"<xs:element name="root"><xs:complexType><xs:all><xs:element name="x" type="xs:int"/><xs:element name="x" type="xs:string"/></xs:all></xs:complexType></xs:element>"#,
+        ] {
+            assert!(matches!(
+                parse_err(xsd_wrap(body).as_bytes()),
+                SchemaError::UpaViolation { .. }
+            ));
+        }
     }
 
     #[test]
     fn xsd11_features_are_explicitly_rejected() {
-        for (snippet, expected_feat) in [
+        for (body, expected_feat) in [
             (
-                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:assert test="@a &gt; 0"/></xs:complexType></xs:element></xs:schema>"#,
+                r#"<xs:element name="r"><xs:complexType><xs:assert test="@a &gt; 0"/></xs:complexType></xs:element>"#,
                 "xs:assert",
             ),
             (
-                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:alternative test="@k='1'" type="xs:int"/></xs:element></xs:schema>"#,
+                r#"<xs:element name="r"><xs:alternative test="@k='1'" type="xs:int"/></xs:element>"#,
                 "xs:alternative",
             ),
+            (r#"<xs:override schemaLocation="a.xsd"/>"#, "xs:override"),
             (
-                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:override schemaLocation="a.xsd"/></xs:schema>"#,
-                "xs:override",
-            ),
-            (
-                r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:openContent mode="interleave"><xs:any/></xs:openContent></xs:complexType></xs:element></xs:schema>"#,
+                r#"<xs:element name="r"><xs:complexType><xs:openContent mode="interleave"><xs:any/></xs:openContent></xs:complexType></xs:element>"#,
                 "xs:openContent",
             ),
         ] {
-            let err = parse_xsd_schema(
-                snippet.as_bytes(),
-                &SchemaLoadOptions::default(),
-                &EmptyResolver,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(err, SchemaError::UnsupportedDialectFeature { dialect: SchemaDialect::Xsd10, feature, .. } if feature == expected_feat)
-            );
+            assert!(matches!(
+                parse_err(xsd_wrap(body).as_bytes()),
+                SchemaError::UnsupportedDialectFeature { dialect: SchemaDialect::Xsd10, feature, .. } if feature == expected_feat
+            ));
         }
     }
 
@@ -1922,14 +1856,9 @@ mod tests {
         let mut resolver = MapResolver::new();
         resolver.insert(
             "https://example.com/types.xsd",
-            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:common">
-                <xs:simpleType name="Code"><xs:restriction base="xs:string"><xs:minLength value="3"/></xs:restriction></xs:simpleType>
-            </xs:schema>"#.to_vec(),
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:common"><xs:simpleType name="Code"><xs:restriction base="xs:string"><xs:minLength value="3"/></xs:restriction></xs:simpleType></xs:schema>"#.to_vec(),
         );
-        let main_xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:app" xmlns:c="urn:common">
-            <xs:import namespace="urn:common" schemaLocation="types.xsd"/>
-            <xs:element name="item" type="c:Code"/>
-        </xs:schema>"#;
+        let main_xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:app" xmlns:c="urn:common"><xs:import namespace="urn:common" schemaLocation="types.xsd"/><xs:element name="item" type="c:Code"/></xs:schema>"#;
         let opts = SchemaLoadOptions {
             base_uri: Some(String::from("https://example.com/main.xsd")),
             ..SchemaLoadOptions::default()
@@ -1946,38 +1875,19 @@ mod tests {
 
     #[test]
     fn xsd10_cyclic_attr_group_group_dag_and_transition_cap() {
-        // Cyclic xs:attributeGroup
-        let cyc_ag = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:attributeGroup name="A"><xs:attributeGroup ref="A"/></xs:attributeGroup>
-            <xs:element name="r"><xs:complexType><xs:attributeGroup ref="A"/></xs:complexType></xs:element>
-        </xs:schema>"#;
-        assert!(matches!(
-            parse_xsd_schema(cyc_ag, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::CyclicInclude { .. })
-        ));
-
-        // Cyclic xs:group with 2 self-refs
-        let cyc_g = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:group name="G"><xs:sequence><xs:group ref="G"/><xs:group ref="G"/></xs:sequence></xs:group>
-            <xs:element name="r"><xs:complexType><xs:group ref="G"/></xs:complexType></xs:element>
-        </xs:schema>"#;
-        assert!(matches!(
-            parse_xsd_schema(cyc_g, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::CyclicInclude { .. })
-        ));
-
-        // Acyclic 25-level DAG billion-laughs hits max_nodes cleanly
-        let mut dag = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
-        for i in 0..25 {
-            dag.push_str(&format!(
-                r#"<xs:group name="G{i}"><xs:sequence><xs:group ref="G{n}"/><xs:group ref="G{n}"/></xs:sequence></xs:group>"#,
-                n = i + 1
+        for body in [
+            r#"<xs:attributeGroup name="A"><xs:attributeGroup ref="A"/></xs:attributeGroup><xs:element name="r"><xs:complexType><xs:attributeGroup ref="A"/></xs:complexType></xs:element>"#,
+            r#"<xs:group name="G"><xs:sequence><xs:group ref="G"/><xs:group ref="G"/></xs:sequence></xs:group><xs:element name="r"><xs:complexType><xs:group ref="G"/></xs:complexType></xs:element>"#,
+        ] {
+            assert!(matches!(
+                parse_err(xsd_wrap(body).as_bytes()),
+                SchemaError::CyclicInclude { .. }
             ));
         }
-        dag.push_str(
-            r#"<xs:group name="G25"><xs:sequence><xs:element name="x" type="xs:int"/></xs:sequence></xs:group>
-            <xs:element name="r"><xs:complexType><xs:group ref="G0"/></xs:complexType></xs:element></xs:schema>"#,
-        );
+        let dag_groups: String = (0..25).map(|i| format!(r#"<xs:group name="G{i}"><xs:sequence><xs:group ref="G{n}"/><xs:group ref="G{n}"/></xs:sequence></xs:group>"#, n = i + 1)).collect();
+        let dag = xsd_wrap(&format!(
+            r#"{dag_groups}<xs:group name="G25"><xs:sequence><xs:element name="x" type="xs:int"/></xs:sequence></xs:group><xs:element name="r"><xs:complexType><xs:group ref="G0"/></xs:complexType></xs:element>"#
+        ));
         let opts = SchemaLoadOptions {
             max_nodes: 2_000,
             ..SchemaLoadOptions::default()
@@ -1987,176 +1897,83 @@ mod tests {
             Err(SchemaError::LimitExceeded { .. })
         ));
 
-        // Quadratic Glushkov transitions capped cleanly
-        let mut wide = String::from(
-            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence>"#,
-        );
-        for i in 0..400 {
-            wide.push_str(&format!(
-                r#"<xs:element name="e{i}" type="xs:int" minOccurs="0"/>"#
-            ));
-        }
-        wide.push_str("</xs:sequence></xs:complexType></xs:element></xs:schema>");
+        let elems: String = (0..400)
+            .map(|i| format!(r#"<xs:element name="e{i}" type="xs:int" minOccurs="0"/>"#))
+            .collect();
+        let wide = xsd_wrap(&format!(
+            r#"<xs:element name="r"><xs:complexType><xs:sequence>{elems}</xs:sequence></xs:complexType></xs:element>"#
+        ));
         assert!(matches!(
-            parse_xsd_schema(
-                wide.as_bytes(),
-                &SchemaLoadOptions::default(),
-                &EmptyResolver
-            ),
-            Err(SchemaError::LimitExceeded { .. })
+            parse_err(wide.as_bytes()),
+            SchemaError::LimitExceeded { .. }
         ));
     }
 
     #[test]
     fn xsd10_upa_same_to_pos_counter_ambiguity_and_accept_ops() {
-        // Same to_pos with different counter_ops is a UPA violation
-        let amb = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="r"><xs:complexType>
-                <xs:sequence maxOccurs="3">
-                    <xs:element name="a" type="xs:string" minOccurs="0" maxOccurs="2"/>
-                </xs:sequence>
-            </xs:complexType></xs:element>
-        </xs:schema>"#;
         assert!(matches!(
-            parse_xsd_schema(amb, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::UpaViolation { .. })
+            parse_err(xsd_wrap(r#"<xs:element name="r"><xs:complexType><xs:sequence maxOccurs="3"><xs:element name="a" type="xs:string" minOccurs="0" maxOccurs="2"/></xs:sequence></xs:complexType></xs:element>"#).as_bytes()),
+            SchemaError::UpaViolation { .. }
         ));
-
-        // accept_ops preserves CheckRange on end-of-sequence minOccurs="2"
-        let seq = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="r"><xs:complexType><xs:sequence>
-                <xs:element name="a" type="xs:string"/>
-                <xs:element name="b" type="xs:string" minOccurs="2" maxOccurs="4"/>
-            </xs:sequence></xs:complexType></xs:element>
-        </xs:schema>"#;
-        let doc = parse_xsd_schema(seq, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-        let Constraint::XsdElement(el) = doc.constraint(doc.root) else {
-            panic!("expected XsdElement");
-        };
-        let Constraint::XsdComplex(cx) = doc.constraint(el.default_type) else {
-            panic!("expected XsdComplex");
-        };
-        let auto = &doc.automata[cx.content_target as usize];
-        assert_eq!(auto.accept_positions, vec![2]);
+        let doc = tu::xsd_doc(xsd_wrap(r#"<xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:string"/><xs:element name="b" type="xs:string" minOccurs="2" maxOccurs="4"/></xs:sequence></xs:complexType></xs:element>"#).as_bytes());
+        assert_eq!(
+            doc.automata[cx_of(&doc, doc.root).content_target as usize].accept_positions,
+            vec![2]
+        );
     }
 
     #[test]
     fn xsd10_complex_extension_preserves_base_particles() {
-        let xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
-            targetNamespace="urn:ext" xmlns:tns="urn:ext" elementFormDefault="qualified">
-            <xs:complexType name="Base">
-                <xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence>
-            </xs:complexType>
-            <xs:complexType name="AttrOnlyExt">
-                <xs:complexContent><xs:extension base="tns:Base">
-                    <xs:attribute name="id" type="xs:int"/>
-                </xs:extension></xs:complexContent>
-            </xs:complexType>
-            <xs:complexType name="SeqExt">
-                <xs:complexContent><xs:extension base="tns:Base">
-                    <xs:sequence><xs:element name="b" type="xs:int"/></xs:sequence>
-                </xs:extension></xs:complexContent>
-            </xs:complexType>
-            <xs:element name="r1" type="tns:AttrOnlyExt"/>
-            <xs:element name="r2" type="tns:SeqExt"/>
-        </xs:schema>"#;
-        let doc = parse_xsd_schema(xsd, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+        let doc = tu::xsd_doc(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:ext" xmlns:tns="urn:ext" elementFormDefault="qualified">
+            <xs:complexType name="Base"><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType>
+            <xs:complexType name="AttrOnlyExt"><xs:complexContent><xs:extension base="tns:Base"><xs:attribute name="id" type="xs:int"/></xs:extension></xs:complexContent></xs:complexType>
+            <xs:complexType name="SeqExt"><xs:complexContent><xs:extension base="tns:Base"><xs:sequence><xs:element name="b" type="xs:int"/></xs:sequence></xs:extension></xs:complexContent></xs:complexType>
+            <xs:element name="r1" type="tns:AttrOnlyExt"/><xs:element name="r2" type="tns:SeqExt"/>
+        </xs:schema>"#);
         let Constraint::AnyOf(roots) = doc.constraint(doc.root) else {
             panic!("expected AnyOf");
         };
-        let Constraint::XsdElement(e1) = doc.constraint(roots[0]) else {
-            panic!("expected XsdElement");
-        };
-        let Constraint::XsdComplex(c1) = doc.constraint(e1.default_type) else {
-            panic!("expected XsdComplex");
-        };
-        assert_eq!(c1.content_kind, XsdContentModel::ElementOnly);
-        assert_eq!(doc.automata[c1.content_target as usize].num_positions, 1);
-
-        let Constraint::XsdElement(e2) = doc.constraint(roots[1]) else {
-            panic!("expected XsdElement");
-        };
-        let Constraint::XsdComplex(c2) = doc.constraint(e2.default_type) else {
-            panic!("expected XsdComplex");
-        };
-        assert_eq!(c2.content_kind, XsdContentModel::ElementOnly);
-        assert_eq!(doc.automata[c2.content_target as usize].num_positions, 2);
+        for (idx, exp_pos) in [(0, 1u16), (1, 2)] {
+            let cx = cx_of(&doc, roots[idx]);
+            assert_eq!(
+                (
+                    cx.content_kind,
+                    doc.automata[cx.content_target as usize].num_positions
+                ),
+                (XsdContentModel::ElementOnly, exp_pos)
+            );
+        }
     }
 
     #[test]
     fn xsd10_qname_redefine_simple_list_binary_cycles_and_unresolved_refs() {
-        // Undeclared prefix rejected
-        let bad_pfx =
-            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a">
-            <xs:element name="x" type="bogus:Foo"/>
-        </xs:schema>"#;
-        assert!(parse_xsd_schema(bad_pfx, &SchemaLoadOptions::default(), &EmptyResolver).is_err());
+        assert!(parse_xsd_schema(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:a"><xs:element name="x" type="bogus:Foo"/></xs:schema>"#, &SchemaLoadOptions::default(), &EmptyResolver).is_err());
 
-        // Self-deriving xs:redefine works cleanly
         let mut res = MapResolver::new();
-        res.insert(
-            "https://example.com/base.xsd",
-            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:r">
-                <xs:simpleType name="Code"><xs:restriction base="xs:string"><xs:minLength value="3"/></xs:restriction></xs:simpleType>
-            </xs:schema>"#
-                .to_vec(),
+        res.insert("https://example.com/base.xsd", br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:r"><xs:simpleType name="Code"><xs:restriction base="xs:string"><xs:minLength value="3"/></xs:restriction></xs:simpleType></xs:schema>"#.to_vec());
+        let rdoc = tu::xsd_doc_res(
+            br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:r" xmlns:tns="urn:r"><xs:redefine schemaLocation="https://example.com/base.xsd"><xs:simpleType name="Code"><xs:restriction base="tns:Code"><xs:maxLength value="10"/></xs:restriction></xs:simpleType></xs:redefine><xs:element name="c" type="tns:Code"/></xs:schema>"#,
+            &res,
         );
-        let redef = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
-            targetNamespace="urn:r" xmlns:tns="urn:r">
-            <xs:redefine schemaLocation="https://example.com/base.xsd">
-                <xs:simpleType name="Code">
-                    <xs:restriction base="tns:Code"><xs:maxLength value="10"/></xs:restriction>
-                </xs:simpleType>
-            </xs:redefine>
-            <xs:element name="c" type="tns:Code"/>
-        </xs:schema>"#;
-        let rdoc = parse_xsd_schema(redef, &SchemaLoadOptions::default(), &res).unwrap();
         let Constraint::XsdElement(cel) = rdoc.constraint(rdoc.root) else {
-            panic!("expected XsdElement");
+            panic!();
         };
         let Constraint::XsdSimple(cs) = rdoc.constraint(cel.default_type) else {
-            panic!("expected XsdSimple");
+            panic!();
         };
-        assert!(cs.base.is_some());
-        assert_ne!(cs.base, Some(cel.default_type));
+        assert!(cs.base.is_some() && cs.base != Some(cel.default_type));
 
-        // Cyclic global simpleType derivation rejected
-        let cyc_st = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
-            targetNamespace="urn:c" xmlns:tns="urn:c">
-            <xs:simpleType name="A"><xs:restriction base="tns:B"/></xs:simpleType>
-            <xs:simpleType name="B"><xs:restriction base="tns:A"/></xs:simpleType>
-            <xs:element name="x" type="tns:A"/>
-        </xs:schema>"#;
-        assert!(parse_xsd_schema(cyc_st, &SchemaLoadOptions::default(), &EmptyResolver).is_err());
+        assert!(parse_xsd_schema(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:c" xmlns:tns="urn:c"><xs:simpleType name="A"><xs:restriction base="tns:B"/></xs:simpleType><xs:simpleType name="B"><xs:restriction base="tns:A"/></xs:simpleType><xs:element name="x" type="tns:A"/></xs:schema>"#, &SchemaLoadOptions::default(), &EmptyResolver).is_err());
+        assert!(parse_xsd_schema(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:rec" xmlns:tns="urn:rec"><xs:complexType name="Node"><xs:sequence><xs:element name="child" type="tns:Node" minOccurs="0"/></xs:sequence></xs:complexType><xs:element name="root" type="tns:Node"/></xs:schema>"#, &SchemaLoadOptions::default(), &EmptyResolver).is_ok());
 
-        // Valid recursive element complexType still succeeds
-        let rec_cx = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
-            targetNamespace="urn:rec" xmlns:tns="urn:rec">
-            <xs:complexType name="Node">
-                <xs:sequence><xs:element name="child" type="tns:Node" minOccurs="0"/></xs:sequence>
-            </xs:complexType>
-            <xs:element name="root" type="tns:Node"/>
-        </xs:schema>"#;
-        assert!(parse_xsd_schema(rec_cx, &SchemaLoadOptions::default(), &EmptyResolver).is_ok());
-
-        // NMTOKENS minLength=1, list restriction preserves variety/ArraySpec, hexBinary uses BinSpec
-        let facets_xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
-            targetNamespace="urn:f" xmlns:tns="urn:f">
+        let fdoc = tu::xsd_doc(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:f" xmlns:tns="urn:f">
             <xs:simpleType name="L"><xs:list itemType="xs:int"/></xs:simpleType>
-            <xs:simpleType name="LR">
-                <xs:restriction base="tns:L"><xs:minLength value="2"/><xs:maxLength value="5"/></xs:restriction>
-            </xs:simpleType>
-            <xs:simpleType name="Hex16">
-                <xs:restriction base="xs:hexBinary"><xs:length value="16"/></xs:restriction>
-            </xs:simpleType>
-            <xs:element name="a" type="xs:NMTOKENS"/>
-            <xs:element name="b" type="tns:LR"/>
-            <xs:element name="c" type="tns:Hex16"/>
-        </xs:schema>"#;
-        let fdoc =
-            parse_xsd_schema(facets_xsd, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+            <xs:simpleType name="LR"><xs:restriction base="tns:L"><xs:minLength value="2"/><xs:maxLength value="5"/></xs:restriction></xs:simpleType>
+            <xs:simpleType name="Hex16"><xs:restriction base="xs:hexBinary"><xs:length value="16"/></xs:restriction></xs:simpleType>
+            <xs:element name="a" type="xs:NMTOKENS"/><xs:element name="b" type="tns:LR"/><xs:element name="c" type="tns:Hex16"/>
+        </xs:schema>"#);
         let Constraint::AnyOf(els) = fdoc.constraint(fdoc.root) else {
-            panic!("expected AnyOf");
+            panic!();
         };
         let simple_of = |nid| {
             let Constraint::XsdElement(e) = fdoc.constraint(nid) else {
@@ -2168,86 +1985,40 @@ mod tests {
             s
         };
         let nm = simple_of(els[0]);
-        assert_eq!(nm.variety, XsdSimpleVariety::List);
-        let Constraint::Array(nm_arr) = fdoc.constraint(nm.facets.unwrap()) else {
-            panic!("expected Array facet on NMTOKENS");
-        };
-        assert_eq!(nm_arr.min_items, 1);
-
+        assert!(
+            nm.variety == XsdSimpleVariety::List
+                && matches!(fdoc.constraint(nm.facets.unwrap()), Constraint::Array(a) if a.min_items == 1)
+        );
         let lr = simple_of(els[1]);
-        assert_eq!(lr.variety, XsdSimpleVariety::List);
-        assert!(lr.item_type.is_some());
-        let Constraint::Array(lr_arr) = fdoc.constraint(lr.facets.unwrap()) else {
-            panic!("expected Array facet on list restriction");
-        };
-        assert_eq!((lr_arr.min_items, lr_arr.max_items), (2, Some(5)));
-
+        assert!(
+            lr.variety == XsdSimpleVariety::List
+                && lr.item_type.is_some()
+                && matches!(fdoc.constraint(lr.facets.unwrap()), Constraint::Array(a) if (a.min_items, a.max_items) == (2, Some(5)))
+        );
         let hx = simple_of(els[2]);
-        let Constraint::Binary(bs) = fdoc.constraint(hx.facets.unwrap()) else {
-            panic!("expected Binary facet on hexBinary restriction");
-        };
-        assert_eq!(
-            (bs.min_bytes, bs.max_bytes, bs.encoding),
-            (16, Some(16), BinaryEncoding::Hex)
+        assert!(
+            matches!(fdoc.constraint(hx.facets.unwrap()), Constraint::Binary(bs) if (bs.min_bytes, bs.max_bytes, bs.encoding) == (16, Some(16), BinaryEncoding::Hex))
         );
 
-        // Unresolved attributeGroup ref and attribute ref return UnresolvedRef
-        let bad_ag = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="r"><xs:complexType><xs:attributeGroup ref="Missing"/></xs:complexType></xs:element>
-        </xs:schema>"#;
-        assert!(matches!(
-            parse_xsd_schema(bad_ag, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::UnresolvedRef { .. })
-        ));
-        let bad_attr = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:element name="r"><xs:complexType><xs:attribute ref="Missing"/></xs:complexType></xs:element>
-        </xs:schema>"#;
-        assert!(matches!(
-            parse_xsd_schema(bad_attr, &SchemaLoadOptions::default(), &EmptyResolver),
-            Err(SchemaError::UnresolvedRef { .. })
-        ));
+        for body in [
+            r#"<xs:element name="r"><xs:complexType><xs:attributeGroup ref="Missing"/></xs:complexType></xs:element>"#,
+            r#"<xs:element name="r"><xs:complexType><xs:attribute ref="Missing"/></xs:complexType></xs:element>"#,
+        ] {
+            assert!(matches!(
+                parse_err(xsd_wrap(body).as_bytes()),
+                SchemaError::UnresolvedRef { .. }
+            ));
+        }
     }
 
     #[test]
     fn xsd_complex_content_restriction_inherits_attrs_overrides_and_wildcard() {
-        use crate::ops::schema::{ValidateOptions, ValidateScratch, validate_xml_bytes};
-        let xsd = br###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-            <xs:complexType name="Base">
-                <xs:sequence>
-                    <xs:element name="a" type="xs:string" minOccurs="0"/>
-                </xs:sequence>
-                <xs:attribute name="keep" type="xs:string" use="optional"/>
-                <xs:attribute name="ban" type="xs:string" use="optional"/>
-                <xs:anyAttribute namespace="##any" processContents="lax"/>
-            </xs:complexType>
-            <xs:complexType name="Sub">
-                <xs:complexContent>
-                    <xs:restriction base="Base">
-                        <xs:sequence>
-                            <xs:element name="a" type="xs:string" minOccurs="1"/>
-                        </xs:sequence>
-                        <xs:attribute name="ban" use="prohibited"/>
-                    </xs:restriction>
-                </xs:complexContent>
-            </xs:complexType>
+        let doc = tu::xsd_doc(br###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:complexType name="Base"><xs:sequence><xs:element name="a" type="xs:string" minOccurs="0"/></xs:sequence><xs:attribute name="keep" type="xs:string" use="optional"/><xs:attribute name="ban" type="xs:string" use="optional"/><xs:anyAttribute namespace="##any" processContents="lax"/></xs:complexType>
+            <xs:complexType name="Sub"><xs:complexContent><xs:restriction base="Base"><xs:sequence><xs:element name="a" type="xs:string" minOccurs="1"/></xs:sequence><xs:attribute name="ban" use="prohibited"/></xs:restriction></xs:complexContent></xs:complexType>
             <xs:element name="root" type="Sub"/>
-        </xs:schema>"###;
-        let doc = parse_xsd_schema(xsd, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-        let mut sc = ValidateScratch::default();
-        let opts = ValidateOptions::default();
-        // Inherited `keep` and wildcard `extra` are accepted.
-        assert!(
-            validate_xml_bytes(
-                &doc,
-                br#"<root keep="ok" extra="1"><a>x</a></root>"#,
-                &opts,
-                &mut sc
-            )
-            .valid
-        );
-        // Prohibited `ban` is rejected.
-        assert!(
-            !validate_xml_bytes(&doc, br#"<root ban="nope"><a>x</a></root>"#, &opts, &mut sc).valid
-        );
+        </xs:schema>"###);
+        assert!(tu::check_xml(&doc, br#"<root keep="ok" extra="1"><a>x</a></root>"#).valid);
+        assert!(!tu::check_xml(&doc, br#"<root ban="nope"><a>x</a></root>"#).valid);
     }
 }

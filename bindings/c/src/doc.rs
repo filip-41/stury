@@ -5,12 +5,13 @@ use std::mem::{ManuallyDrop, size_of};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use stury::formats::dispatch::{ReadOptions, parse_json_stream_tape, with_doc_tape};
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::columnar::{ColumnVector, LogicalType, OwnedBatch, TimezoneTable};
-use stury::model::cst::{CstTree, SourceBuf};
-use stury::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
+use stury::model::typed_model::{TapeBuilder, copy_tape_into};
+use stury::model::{Node, NodeKind, NodeRole, SourceError, TreeTape, node_flags};
 use stury::ops::query::{BatchTableSource, TableSource};
-use stury::{FormatId, WriteOptions};
+use stury::{CapFlags, FormatId, WriteOptions};
 
 use crate::arrow::export::export_batch;
 use crate::arrow::import::import_batch_with_tz;
@@ -38,23 +39,17 @@ pub const STURY_KIND_ELEMENT: SturyNodeKind = 10;
 pub const STURY_KIND_TEXT: SturyNodeKind = 11;
 pub const STURY_KIND_DOCUMENT: SturyNodeKind = 12;
 
-/// Heap-owned backing storage kept behind a raw pointer so moving [`OwnedTape`] never retags
-/// the referenced allocation under Stacked Borrows / Tree Borrows.
-enum TapeBacking {
-    Bytes(*mut [u8]),
-    Cst(*mut CstTree),
-}
-
-/// Self-owning parsed [`TreeTape`] holding a heap-allocated immutable backing buffer (or CST) and
-/// a [`ManuallyDrop<TreeTape<'static>>`] dropped strictly before the backing storage is reclaimed.
+/// Self-owning parsed [`TreeTape`] holding a heap-allocated immutable backing buffer kept behind a
+/// raw pointer (so moving [`OwnedTape`] never retags it under Stacked/Tree Borrows) and a
+/// [`ManuallyDrop<TreeTape<'static>>`] dropped strictly before the backing storage is reclaimed.
 pub struct OwnedTape {
     tape: ManuallyDrop<TreeTape<'static>>,
-    backing: TapeBacking,
+    backing: *mut [u8],
     facts_mask: u32,
 }
 
-// SAFETY: `TreeTape<'static>`, `[u8]`, and `CstTree` are `Send + Sync`, and `backing` points to
-// exclusively owned immutable heap data never mutated after construction until `OwnedTape::drop`.
+// SAFETY: `TreeTape<'static>` and `[u8]` are `Send + Sync`, and `backing` points to exclusively
+// owned immutable heap data never mutated after construction until `OwnedTape::drop`.
 unsafe impl Send for OwnedTape {}
 // SAFETY: `backing` is strictly read-only while shared through `&OwnedTape`.
 unsafe impl Sync for OwnedTape {}
@@ -65,19 +60,16 @@ impl Drop for OwnedTape {
         // borrowed reference into the backing storage survives deallocation.
         unsafe {
             ManuallyDrop::drop(&mut self.tape);
-            match self.backing {
-                TapeBacking::Bytes(p) => drop(Box::from_raw(p)),
-                TapeBacking::Cst(p) => drop(Box::from_raw(p)),
-            }
+            drop(Box::from_raw(self.backing));
         }
     }
 }
 
-struct RawBoxGuard<T: ?Sized>(Option<*mut T>);
-impl<T: ?Sized> Drop for RawBoxGuard<T> {
+struct RawBytesGuard(Option<*mut [u8]>);
+impl Drop for RawBytesGuard {
     fn drop(&mut self) {
         if let Some(raw) = self.0.take() {
-            // SAFETY: Only runs if parsing/projection fails before ownership transfers to `OwnedTape`.
+            // SAFETY: Only runs if parsing fails before ownership transfers to `OwnedTape`.
             unsafe { drop(Box::from_raw(raw)) };
         }
     }
@@ -88,7 +80,7 @@ impl OwnedTape {
         let empty: Box<[u8]> = Vec::new().into_boxed_slice();
         Self {
             tape: ManuallyDrop::new(tape),
-            backing: TapeBacking::Bytes(Box::into_raw(empty)),
+            backing: Box::into_raw(empty),
             facts_mask,
         }
     }
@@ -98,50 +90,22 @@ impl OwnedTape {
         F: FnOnce(&'static [u8]) -> Result<(TreeTape<'static>, u32), FfiError>,
     {
         let raw_src: *mut [u8] = Box::into_raw(bytes.into_boxed_slice());
-        let mut guard = RawBoxGuard(Some(raw_src));
+        let mut guard = RawBytesGuard(Some(raw_src));
         // SAFETY: `raw_src` remains immutable and live until `OwnedTape::drop` drops `tape` first.
         let (tape, facts_mask) = parse_fn(unsafe { &*raw_src })?;
         guard.0 = None;
         Ok(Self {
             tape: ManuallyDrop::new(tape),
-            backing: TapeBacking::Bytes(raw_src),
+            backing: raw_src,
             facts_mask,
         })
     }
 
-    fn from_cst<F>(tree: CstTree, project_fn: F) -> Result<Self, FfiError>
-    where
-        F: FnOnce(&'static CstTree) -> Result<(TreeTape<'static>, u32), FfiError>,
-    {
-        let raw_cst: *mut CstTree = Box::into_raw(Box::new(tree));
-        let mut guard = RawBoxGuard(Some(raw_cst));
-        // SAFETY: `raw_cst` remains immutable and live until `OwnedTape::drop` drops `tape` first.
-        let (tape, facts_mask) = project_fn(unsafe { &*raw_cst })?;
-        guard.0 = None;
-        Ok(Self {
-            tape: ManuallyDrop::new(tape),
-            backing: TapeBacking::Cst(raw_cst),
-            facts_mask,
-        })
-    }
-
-    /// Parses `input` in `fmt` into an [`OwnedTape`], using direct native tape construction for
-    /// all tree formats to preserve binary bytes, exact `u64`, and markup facts without JSON loss.
+    /// Parses `input` in `fmt` into an [`OwnedTape`], keeping zero-copy direct tape construction
+    /// for JSON and markup formats (`Xml`, `Html`, `Markdown`) and delegating all other tree
+    /// formats to [`stury::formats::dispatch::with_doc_tape`].
     pub fn parse(input: &[u8], fmt: FormatId) -> Result<Self, FfiError> {
         let syn = |e: &dyn std::fmt::Display| FfiError::new(STURY_ERR_SYNTAX, e.to_string());
-        let src_buf = || {
-            SourceBuf::from_encoded(input, SourceBuf::detect_encoding(input)).map_err(|e| syn(&e))
-        };
-        macro_rules! cst_tape {
-            ($parse:expr, $project:expr) => {{
-                let tree = ($parse)(src_buf()?)?;
-                Self::from_cst(tree, |t| {
-                    ($project)(t)
-                        .map(|(tape, facts, _)| (tape, facts.map_or(0, |f| f.mask().bits())))
-                        .map_err(FfiError::from)
-                })
-            }};
-        }
         macro_rules! bytes_tape {
             ($f:expr) => {
                 Self::from_bytes(input.to_vec(), |s| ($f)(s).map_err(|e| syn(&e)))
@@ -149,88 +113,36 @@ impl OwnedTape {
         }
         match fmt {
             FormatId::Json => bytes_tape!(|s| stury::formats::json::build(s).map(|t| (t, 0))),
-            FormatId::Yaml => cst_tape!(
-                stury::formats::yaml::cst::parse_yaml_cst,
-                stury::formats::yaml::cst::project_yaml_tape
-            ),
-            FormatId::Toml => {
-                bytes_tape!(|s| stury::formats::toml::parse_toml_tape(s).map(|t| (t, 0)))
-            }
             FormatId::Xml => bytes_tape!(|s| stury::formats::xml::parse_xml_to_tape(s)
                 .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
             FormatId::Html => bytes_tape!(|s| stury::formats::html::parse_html(s)
                 .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
             FormatId::Markdown => bytes_tape!(|s| stury::formats::markdown::parse_markdown(s)
                 .map(|(t, f)| (t, f.map_or(0, |x| x.mask().bits())))),
-            FormatId::Cbor => bytes_tape!(
-                |s| stury::formats::cbor::parse(s).map(|d| (d.tape, d.facts.mask().bits()))
-            ),
-            FormatId::MsgPack => bytes_tape!(
-                |s| stury::formats::msgpack::parse(s).map(|d| (d.tape, d.facts.mask().bits()))
-            ),
-            FormatId::Jsonc | FormatId::Json5 => {
-                let d = stury::formats::json::cst::JsonDialect::from_format_id(fmt)
-                    .ok_or_else(|| FfiError::unsupported("unsupported JSON dialect"))?;
-                cst_tape!(
-                    |b| stury::formats::json::cst::parse_json_cst(b, d),
-                    stury::formats::json::cst::project_json_tape
-                )
-            }
-            FormatId::Ini => cst_tape!(
-                stury::formats::ini::parse_ini_cst,
-                stury::formats::ini::project_ini_tape
-            ),
-            FormatId::Dotenv => cst_tape!(
-                stury::formats::dotenv::parse_dotenv_cst,
-                stury::formats::dotenv::project_dotenv_tape
-            ),
-            FormatId::Hcl => cst_tape!(
-                stury::formats::hcl::parse_hcl_cst,
-                stury::formats::hcl::project_hcl_tape
-            ),
-            FormatId::Properties => cst_tape!(
-                stury::formats::properties::parse_properties_cst,
-                stury::formats::properties::project_properties_tape
-            ),
-            FormatId::Lua => cst_tape!(
-                stury::formats::lua::parse_lua_cst,
-                stury::formats::lua::project_lua_tape
-            ),
-            FormatId::Xlsx | FormatId::Ods => {
-                let r = stury::formats::sheet::SheetReader::open(input).map_err(|e| syn(&e))?;
-                let is_xlsx = r.format() == stury::formats::sheet::SheetFormat::Xlsx;
-                if (fmt == FormatId::Xlsx) != is_xlsx {
-                    return Err(syn(&"spreadsheet container mismatch"));
-                }
-                let tape = r
-                    .to_tree_tape(&stury::formats::sheet::SheetReadOptions::default())
-                    .map_err(|e| syn(&e))?;
-                Ok(Self::from_owned_tape(tape, 0))
-            }
             FormatId::Ndjson | FormatId::Rfc7464 => {
-                let tape = stury::formats::dispatch::parse_json_stream_tape(
-                    input,
-                    fmt,
-                    &stury::formats::dispatch::ReadOptions::default(),
-                )
-                .map_err(|e| syn(&e))?;
+                let tape = parse_json_stream_tape(input, fmt, &ReadOptions::default())?;
                 Ok(Self::from_owned_tape(tape, 0))
             }
-            FormatId::Protobuf => {
-                bytes_tape!(|s| stury::formats::protobuf::parse_wire(s).map(|t| (t, 0)))
-            }
-            FormatId::Textproto => cst_tape!(
-                stury::formats::protobuf::parse_textproto_cst,
-                stury::formats::protobuf::project_textproto_tape
-            ),
-            FormatId::Sqlite => {
-                let tape = stury::formats::sqlite::parse_sqlite_tape(
-                    input,
-                    None,
-                    &stury::host::NeverCancel,
-                )
-                .map_err(stury::model::SourceError::from)?;
-                Ok(Self::from_owned_tape(tape, 0))
+            other
+                if other.caps().flags.contains(CapFlags::READ_TREE)
+                    && other != FormatId::Logfmt =>
+            {
+                let mut ro = ReadOptions::default();
+                #[allow(clippy::field_reassign_with_default)]
+                {
+                    ro.preserve_facts = true;
+                }
+                with_doc_tape::<Self, FfiError>(input, other, &ro, |tape, facts| {
+                    let mut tb = TapeBuilder::with_capacity(tape.nodes().len());
+                    if !tape.nodes().is_empty() {
+                        copy_tape_into(tape, &mut tb);
+                    }
+                    let owned = tb.finish().map_err(SourceError::from)?;
+                    Ok(Self::from_owned_tape(
+                        owned,
+                        facts.map_or(0, |f| f.mask().bits()),
+                    ))
+                })
             }
             other => {
                 let mut wo = WriteOptions::default();

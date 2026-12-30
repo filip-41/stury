@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::io::{
-    RegularReadErr, has_sensitive_component, lexical_clean, read_open_file_capped_with_meta,
-    strip_win_verbatim_path,
+    RegularReadErr, canonicalize_no_verbatim, has_sensitive_component, lexical_clean,
+    read_open_file_capped_with_meta, strip_win_verbatim_path,
 };
 
 /// Security policy governing path resolution inside a [`JailedWorkspace`].
@@ -125,9 +125,7 @@ impl JailedWorkspace {
             root.to_path_buf()
         };
         let raw_clean = lexical_clean(&strip_win_verbatim_path(&abs_root));
-        let canon = fs::canonicalize(&abs_root)
-            .map(|p| strip_win_verbatim_path(&p))
-            .unwrap_or_else(|_| raw_clean.clone());
+        let canon = canonicalize_no_verbatim(&abs_root).unwrap_or_else(|_| raw_clean.clone());
         let raw_root =
             (raw_clean.is_absolute() && !raw_clean.as_os_str().is_empty() && raw_clean != canon)
                 .then_some(raw_clean);
@@ -350,9 +348,8 @@ impl JailedWorkspace {
                 }
             };
             if meta.file_type().is_symlink() {
-                match fs::canonicalize(&cur) {
+                match canonicalize_no_verbatim(&cur) {
                     Ok(target) => {
-                        let target = strip_win_verbatim_path(&target);
                         let trel = target
                             .strip_prefix(&self.canon_root)
                             .ok()
@@ -393,8 +390,8 @@ impl JailedWorkspace {
     ) -> Result<PathBuf, JailError> {
         let cand = self.resolve_lexical_from(base_dir, raw, policy)?;
         self.check_components_no_escape(&cand, raw, policy)?;
-        let canon = match fs::canonicalize(&cand) {
-            Ok(c) => strip_win_verbatim_path(&c),
+        let canon = match canonicalize_no_verbatim(&cand) {
+            Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(JailError::NotFound(format!("path '{raw}' not found")));
             }

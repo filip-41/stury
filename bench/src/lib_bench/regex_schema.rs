@@ -12,8 +12,9 @@ use stury::ops::schema::{
     validate_xml_bytes,
 };
 
+use super::push_case;
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, String> {
     let mut cases = Vec::new();
@@ -95,16 +96,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::checksum(err_count ^ (lat_sum << 16))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "regex_schema".into(),
-            case_id: "log_extract_35k".into(),
-            description: "Structured log extraction (status>=500 + latency sum) over 35,000 lines (stury PEG vs regex crate)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "regex_schema",
+            "log_extract_35k",
+            "Structured log extraction (status>=500 + latency sum) over 35,000 lines (stury PEG vs regex crate)",
+            len,
             entries,
-        });
+        );
     }
 
     // 2. JSON Schema Validation: Tier 1 (streaming) & Tier 2 (oneOf/pattern/uniqueItems)
@@ -193,16 +192,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             },
         ));
 
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "regex_schema".into(),
-            case_id: case_id.into(),
-            description: desc.into(),
-            input_bytes: inst_len,
-            parity,
-            extra_note: None,
-            entries,
-        });
+        push_case(&mut cases, "regex_schema", case_id, desc, inst_len, entries);
     }
 
     // 3. JSON Schema Draft-06 validation: stury vs jsonschema (0.61)
@@ -246,16 +236,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(valid)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "regex_schema".into(),
-            case_id: "schema_validate_draft06".into(),
-            description: "JSON Schema Draft-06 validation (exclusiveMinimum, const, contains, propertyNames) over 4,000 JSON docs (stury vs jsonschema)".into(),
-            input_bytes: inst_len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "regex_schema",
+            "schema_validate_draft06",
+            "JSON Schema Draft-06 validation (exclusiveMinimum, const, contains, propertyNames) over 4,000 JSON docs (stury vs jsonschema)",
+            inst_len,
             entries,
-        });
+        );
     }
 
     // 4. XML 1.0 Internal DTD validation
@@ -287,17 +275,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             debug_assert!(rep.valid);
             ProbeOutcome::count(u64::from(rep.valid))
         })];
-        cases.push(CaseRecord {
-            suite: "regex_schema".into(),
-            case_id: "schema_validate_xml_dtd".into(),
-            description:
-                "XML 1.0 internal DTD validation (pre-compiled DTD) over 2,000 catalog records"
-                    .into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "regex_schema",
+            "schema_validate_xml_dtd",
+            "XML 1.0 internal DTD validation (pre-compiled DTD) over 2,000 catalog records",
+            len,
             entries,
-        });
+        );
     }
 
     Ok(cases)

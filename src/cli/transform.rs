@@ -5,13 +5,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use stury::formats::dispatch::{ReadOptions, for_each_doc_tape};
 use stury::formats::json as fjson;
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::cst::source::SourceBuf;
 use stury::model::format::{Duplicates, FormatId as F};
+use stury::model::pointer::push_seg;
 use stury::model::{NodeKind, SourceError, TreeTape};
 use stury::ops::diff::{DiffOp, DiffValue as DV};
 
@@ -392,6 +393,15 @@ pub(crate) fn redact_json_record(raw: &[u8], redact_ptrs: &[Vec<String>]) -> Str
 // RFC 7396 JSON Merge Patch (`--emit-merge-patch` & `--merge-patch`)
 // ============================================================================
 
+/// Builds a first-occurrence key -> value map for duplicate-preserving `DiffValue::Object` slices.
+fn first_occ_map(entries: &[(String, DV)]) -> HashMap<&str, &DV> {
+    let mut map = HashMap::with_capacity(entries.len());
+    for (k, v) in entries {
+        map.entry(k.as_str()).or_insert(v);
+    }
+    map
+}
+
 /// Builds an RFC 7396 merge patch transforming `old` into `new` in O(n) time without recursion.
 pub(crate) fn diff_to_merge_patch(old: &DV, new: &DV) -> DV {
     enum Frame<'a> {
@@ -415,11 +425,7 @@ pub(crate) fn diff_to_merge_patch(old: &DV, new: &DV) -> DV {
                     continue;
                 };
                 let n_keys: HashSet<&str> = n_es.iter().map(|(k, _)| k.as_str()).collect();
-                let mut o_map: std::collections::HashMap<&str, &DV> =
-                    std::collections::HashMap::with_capacity(o_es.len());
-                for (k, v) in o_es {
-                    o_map.entry(k.as_str()).or_insert(v);
-                }
+                let o_map = first_occ_map(o_es);
                 let mut deleted_seen: HashSet<&str> = HashSet::new();
                 let mut out: Vec<Option<(String, DV)>> = o_es
                     .iter()
@@ -431,18 +437,13 @@ pub(crate) fn diff_to_merge_patch(old: &DV, new: &DV) -> DV {
                 let mut pending = Vec::new();
                 for (k, nv) in n_es {
                     match o_map.get(k.as_str()).copied() {
-                        Some(ov) => {
-                            if matches!((ov, nv), (DV::Object(_), DV::Object(_))) {
-                                // Descend unconditionally to avoid O(D^2) equality checks on deep objects.
-                                let idx = out.len();
-                                out.push(Some((k.clone(), DV::Null)));
-                                pending.push((idx, ov, nv));
-                            } else if ov != nv {
-                                // `DV::eq` delegates to iterative `semantically_eq_iter`.
-                                out.push(Some((k.clone(), nv.clone())));
-                            }
+                        Some(ov) if matches!((ov, nv), (DV::Object(_), DV::Object(_))) => {
+                            let idx = out.len();
+                            out.push(Some((k.clone(), DV::Null)));
+                            pending.push((idx, ov, nv));
                         }
-                        None => out.push(Some((k.clone(), nv.clone()))),
+                        Some(ov) if ov == nv => {}
+                        _ => out.push(Some((k.clone(), nv.clone()))),
                     }
                 }
                 pending.reverse();
@@ -489,9 +490,7 @@ pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
         }
         fn push(&mut self, idx: usize) {
             match self {
-                Self::One(first) => {
-                    *self = Self::Many(vec![*first, idx]);
-                }
+                Self::One(first) => *self = Self::Many(vec![*first, idx]),
                 Self::Many(vs) => vs.push(idx),
             }
         }
@@ -510,7 +509,7 @@ pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
         Enter(DV, &'a DV),
         Build {
             out: Vec<(String, DV)>,
-            index: std::collections::HashMap<String, KeySlots>,
+            index: HashMap<String, KeySlots>,
             removed: Vec<bool>,
             iter: std::slice::Iter<'a, (String, DV)>,
         },
@@ -532,15 +531,12 @@ pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
                     DV::Object(es) => std::mem::take(es),
                     _ => Vec::new(),
                 };
-                let mut index: std::collections::HashMap<String, KeySlots> =
-                    std::collections::HashMap::with_capacity(es.len());
+                let mut index: HashMap<String, KeySlots> = HashMap::with_capacity(es.len());
                 for (i, (k, _)) in es.iter().enumerate() {
-                    match index.get_mut(k) {
-                        Some(slots) => slots.push(i),
-                        None => {
-                            index.insert(k.clone(), KeySlots::One(i));
-                        }
-                    }
+                    index
+                        .entry(k.clone())
+                        .and_modify(|s| s.push(i))
+                        .or_insert(KeySlots::One(i));
                 }
                 let removed = vec![false; es.len()];
                 stack.push(Frame::Build {
@@ -581,22 +577,11 @@ pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
                         if let Some(slots) = index.remove(k) {
                             slots.mark_removed(&mut removed);
                         }
-                    } else if let Some(slots) = index.get(k) {
-                        let pos = slots.first();
-                        if matches!(pv, DV::Object(_)) {
-                            let prev = core::mem::replace(&mut out[pos].1, DV::Null);
-                            stack.push(Frame::Build {
-                                out,
-                                index,
-                                removed,
-                                iter,
-                            });
-                            stack.push(Frame::Attach { key: k.clone() });
-                            stack.push(Frame::Enter(prev, pv));
-                            continue 'outer;
-                        }
-                        out[pos].1 = pv.clone();
                     } else if matches!(pv, DV::Object(_)) {
+                        let prev = index.get(k).map_or_else(
+                            || DV::Object(Vec::new()),
+                            |s| core::mem::replace(&mut out[s.first()].1, DV::Null),
+                        );
                         stack.push(Frame::Build {
                             out,
                             index,
@@ -604,8 +589,10 @@ pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
                             iter,
                         });
                         stack.push(Frame::Attach { key: k.clone() });
-                        stack.push(Frame::Enter(DV::Object(Vec::new()), pv));
+                        stack.push(Frame::Enter(prev, pv));
                         continue 'outer;
+                    } else if let Some(slots) = index.get(k) {
+                        out[slots.first()].1 = pv.clone();
                     } else {
                         index.insert(k.clone(), KeySlots::One(out.len()));
                         out.push((k.clone(), pv.clone()));
@@ -627,7 +614,7 @@ pub(crate) fn apply_merge_patch_value(target: DV, patch: &DV) -> DV {
 fn collect_merge_patch_ops(prefix: &str, cur: &DV, patch: &DV, ops: &mut Vec<DiffOp>) {
     struct Frame<'a> {
         prev_len: usize,
-        c_map: std::collections::HashMap<&'a str, &'a DV>,
+        c_map: HashMap<&'a str, &'a DV>,
         iter: std::slice::Iter<'a, (String, DV)>,
     }
     fn enter_frame<'a>(
@@ -648,39 +635,23 @@ fn collect_merge_patch_ops(prefix: &str, cur: &DV, patch: &DV, ops: &mut Vec<Dif
             }
             return None;
         };
-        let mut c_map = std::collections::HashMap::with_capacity(c_es.len());
-        for (ck, v) in c_es {
-            c_map.entry(ck.as_str()).or_insert(v);
-        }
         Some(Frame {
             prev_len,
-            c_map,
+            c_map: first_occ_map(c_es),
             iter: p_es.iter(),
         })
     }
     let mut buf = prefix.to_owned();
-    let mut stack = Vec::new();
-    if let Some(root) = enter_frame(&buf, buf.len(), cur, patch, ops) {
-        stack.push(root);
-    }
+    let mut stack: Vec<Frame<'_>> = enter_frame(&buf, buf.len(), cur, patch, ops)
+        .into_iter()
+        .collect();
     while let Some(mut frame) = stack.pop() {
         let Some((k, pv)) = frame.iter.next() else {
             buf.truncate(frame.prev_len);
             continue;
         };
         let seg_start = buf.len();
-        buf.push('/');
-        if k.contains(['~', '/']) {
-            for ch in k.chars() {
-                match ch {
-                    '~' => buf.push_str("~0"),
-                    '/' => buf.push_str("~1"),
-                    _ => buf.push(ch),
-                }
-            }
-        } else {
-            buf.push_str(k);
-        }
+        push_seg(&mut buf, k);
         let child = frame.c_map.get(k.as_str()).copied();
         let next = if *pv == DV::Null {
             if child.is_some() {
@@ -730,237 +701,14 @@ pub(crate) fn merge_patch_to_diff_ops(cur: &DV, patch: &DV) -> Vec<DiffOp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_util::{TempDir, parse_cli_res};
 
     fn parse_j(s: &str) -> DV {
-        let t = fjson::build(s.as_bytes()).unwrap();
-        DV::from_tape(&t, 0)
-    }
-
-    #[test]
-    fn dups_policy_refuse_first_last_all() {
-        let t = fjson::build(br#"{"a":1,"b":2,"a":3}"#).unwrap();
-        assert!(check_tape_dups(&t, CliDupsPolicy::Refuse, "test.json").is_err());
-        assert!(check_tape_dups(&t, CliDupsPolicy::First, "test.json").is_ok());
-
-        let first =
-            apply_dups_to_scalar(t.to_scalar(0), CliDupsPolicy::First, "test.json").unwrap();
-        assert_eq!(compact_json_scalar(&first), r#"{"a":1,"b":2}"#);
-
-        let last = apply_dups_to_scalar(t.to_scalar(0), CliDupsPolicy::Last, "test.json").unwrap();
-        assert_eq!(compact_json_scalar(&last), r#"{"a":3,"b":2}"#);
-
-        let all = apply_dups_to_scalar(t.to_scalar(0), CliDupsPolicy::All, "test.json").unwrap();
-        assert_eq!(compact_json_scalar(&all), r#"{"a":1,"b":2,"a":3}"#);
-    }
-
-    #[test]
-    fn redact_pointer_validation_and_scalar_redaction() {
-        assert!(parse_redact_pointer("no-slash").is_err());
-        assert!(parse_redact_pointer("/bad~2escape").is_err());
-        assert_eq!(
-            parse_redact_pointer("/a~1b/c~0d").unwrap(),
-            vec!["a/b", "c~d"]
-        );
-
-        assert!(pointer_matches("/secret", "/secret"));
-        assert!(pointer_matches("/secret/token", "/secret"));
-        assert!(!pointer_matches("/secret2", "/secret"));
-
-        let t =
-            fjson::build(br#"{"user":"ada","auth":{"token":"xyz","pin":1234},"ok":true}"#).unwrap();
-        let ptrs = compile_redact_pointers(&["/auth".into()]);
-        let red = redact_scalar(t.to_scalar(0), &ptrs);
-        assert_eq!(
-            compact_json_scalar(&red),
-            r#"{"user":"ada","auth":{"token":"[REDACTED]","pin":"[REDACTED]"},"ok":true}"#
-        );
-    }
-
-    #[test]
-    fn merge_patch_handles_deep_nesting_and_large_objects() {
-        // 1. Deeply nested objects and arrays (depth 5,000) must not stack-overflow.
-        const DEPTH: usize = 5_000;
-        let mut old_obj = DV::Int(0);
-        let mut new_obj = DV::Int(1);
-        let mut old_arr = DV::Int(0);
-        let mut new_arr = DV::Int(1);
-        for _ in 0..DEPTH {
-            old_obj = DV::Object(vec![("n".into(), old_obj)]);
-            new_obj = DV::Object(vec![("n".into(), new_obj)]);
-            old_arr = DV::Array(vec![old_arr]);
-            new_arr = DV::Array(vec![new_arr]);
-        }
-        assert_ne!(old_obj, new_obj);
-        assert_ne!(old_arr, new_arr);
-        assert_eq!(old_arr, old_arr);
-
-        let patch_obj = diff_to_merge_patch(&old_obj, &new_obj);
-        let mut cur = &patch_obj;
-        for _ in 0..DEPTH {
-            match cur {
-                DV::Object(es) => {
-                    assert_eq!(es.len(), 1);
-                    cur = &es[0].1;
-                }
-                other => panic!("expected nested object, got {other:?}"),
-            }
-        }
-        assert_eq!(cur, &DV::Int(1));
-
-        let applied = apply_merge_patch_value(old_obj.clone(), &patch_obj);
-        assert_eq!(applied, new_obj);
-        let ops = merge_patch_to_diff_ops(&old_obj, &patch_obj);
-        assert_eq!(ops.len(), 1);
-        assert!(matches!(&ops[0], DiffOp::Replace { value, .. } if *value == DV::Int(1)));
-
-        let patch_arr = diff_to_merge_patch(&old_arr, &new_arr);
-        assert_eq!(patch_arr, new_arr);
-
-        // 2. Large flat object (4,000 keys) runs linearly and preserves exact semantics.
-        let n = 4_000usize;
-        let old_big = DV::Object(
-            (0..n)
-                .map(|i| (format!("k{i}"), DV::Int(i as i64)))
-                .collect(),
-        );
-        let mut new_entries: Vec<(String, DV)> = (0..n)
-            .filter(|i| *i % 4 != 0)
-            .map(|i| {
-                let v = if i % 5 == 0 {
-                    DV::Int((i as i64) + 100_000)
-                } else {
-                    DV::Int(i as i64)
-                };
-                (format!("k{i}"), v)
-            })
-            .collect();
-        new_entries.push(("added".into(), DV::Bool(true)));
-        let new_big = DV::Object(new_entries);
-        let patch_big = diff_to_merge_patch(&old_big, &new_big);
-        let applied_big = apply_merge_patch_value(old_big, &patch_big);
-        let DV::Object(ref ae) = applied_big else {
-            panic!("expected object");
-        };
-        let DV::Object(ref ne) = new_big else {
-            panic!("expected object");
-        };
-        let amap: std::collections::BTreeMap<_, _> =
-            ae.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let nmap: std::collections::BTreeMap<_, _> =
-            ne.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        assert_eq!(amap, nmap);
-    }
-
-    #[test]
-    fn merge_patch_duplicate_keys_and_first_occurrence() {
-        let tgt = DV::Object(vec![
-            ("a".into(), DV::Int(1)),
-            ("b".into(), DV::Int(9)),
-            ("a".into(), DV::Int(2)),
-        ]);
-        let del = DV::Object(vec![("a".into(), DV::Null)]);
-        let patched = apply_merge_patch_value(tgt.clone(), &del);
-        assert_eq!(patched, DV::Object(vec![("b".into(), DV::Int(9))]));
-
-        let same_first = DV::Object(vec![("a".into(), DV::Int(1))]);
-        let diff_patch = diff_to_merge_patch(&tgt, &same_first);
-        assert_eq!(
-            diff_patch,
-            DV::Object(vec![("b".into(), DV::Null)]),
-            "expected first-occurrence match for duplicate key 'a'"
-        );
-
-        let op_patch = DV::Object(vec![("a".into(), DV::Int(1))]);
-        let ops = merge_patch_to_diff_ops(&tgt, &op_patch);
-        assert!(
-            ops.is_empty(),
-            "expected first-occurrence match in collect_merge_patch_ops, got {ops:?}"
-        );
-
-        let dup_nested = DV::Object(vec![
-            ("a".into(), DV::Object(vec![("x".into(), DV::Int(1))])),
-            ("a".into(), DV::Int(2)),
-        ]);
-        let nested_patch = DV::Object(vec![(
-            "a".into(),
-            DV::Object(vec![("y".into(), DV::Int(2))]),
-        )]);
-        assert_eq!(
-            apply_merge_patch_value(dup_nested, &nested_patch),
-            DV::Object(vec![
-                (
-                    "a".into(),
-                    DV::Object(vec![("x".into(), DV::Int(1)), ("y".into(), DV::Int(2))]),
-                ),
-                ("a".into(), DV::Int(2)),
-            ])
-        );
-    }
-
-    #[test]
-    fn collect_merge_patch_ops_emits_true_dfs_order() {
-        let cur = parse_j(r#"{"a":{"x":0},"b":0}"#);
-        let patch = parse_j(r#"{"a":{"x":1},"b":2}"#);
-        let ops = merge_patch_to_diff_ops(&cur, &patch);
-        let paths: Vec<&str> = ops
-            .iter()
-            .map(|op| match op {
-                DiffOp::Add { path, .. }
-                | DiffOp::Remove { path }
-                | DiffOp::Replace { path, .. } => path.as_str(),
-                _ => "",
-            })
-            .collect();
-        assert_eq!(paths, vec!["/a/x", "/b"]);
-    }
-
-    #[test]
-    fn rfc7396_merge_patch_generate_and_apply_round_trip() {
-        let old = parse_j(r#"{"a":"b","c":{"d":"e","f":"g"},"keep":1}"#);
-        let new = parse_j(r#"{"a":"z","c":{"d":"e"},"keep":1,"add":{"x":2}}"#);
-        let mp = diff_to_merge_patch(&old, &new);
-        assert_eq!(
-            compact_json_scalar(&mp.to_scalar()),
-            r#"{"a":"z","c":{"f":null},"add":{"x":2}}"#
-        );
-        let applied = apply_merge_patch_value(old.clone(), &mp);
-        assert_eq!(applied, new);
-
-        // Lossless CST round-trip preserves comments on untouched keys.
-        let src = b"// top\n{\n  \"a\": \"b\",\n  \"keep\": 1,\n  \"drop\": true\n}\n";
-        let patch = parse_j(r#"{"a":"z","drop":null,"added":42}"#);
-        let mut sess = stury::ops::edit::EditSession::parse_encoded(src, None, F::Jsonc).unwrap();
-        let (tape, _, _) = sess.project_tape().unwrap();
-        let cur = DV::from_tape(&tape, 0);
-        let ops = merge_patch_to_diff_ops(&cur, &patch);
-        stury::ops::diff::apply_patch_to_session(&mut sess, &ops).unwrap();
-        let committed = sess
-            .commit(stury::ops::edit::EditOptions::default())
-            .unwrap();
-        let out_str = String::from_utf8(committed.bytes).unwrap();
-        assert!(out_str.contains("// top"), "{out_str}");
-        assert!(out_str.contains("\"a\": \"z\""), "{out_str}");
-        assert!(out_str.contains("\"keep\": 1"), "{out_str}");
-        assert!(!out_str.contains("\"drop\""), "{out_str}");
-        assert!(out_str.contains("\"added\": 42"), "{out_str}");
-    }
-
-    fn mk_tmp(tag: &str) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "stury-merge-patch-{}-{}-{}",
-            std::process::id(),
-            tag,
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        DV::from_tape(&fjson::build(s.as_bytes()).unwrap(), 0)
     }
 
     fn run_parsed(args: &[&str]) -> Result<super::super::RunExit, E> {
-        let o =
-            super::super::args::parse_args_from(lexopt::Parser::from_args(args.iter().copied()))?;
+        let o = parse_cli_res(args)?;
         match o.subcommand {
             super::super::args::Subcommand::Validate => {
                 if o.schema_path.is_some() {
@@ -985,72 +733,284 @@ mod tests {
     }
 
     #[test]
-    fn cli_dups_end_to_end_check_fmt_query_edit_diff() {
-        let dir = mk_tmp("dups");
-        let dup_json = dir.join("dup.json");
-        let other_json = dir.join("other.json");
-        let out = dir.join("out.json");
-        std::fs::write(&dup_json, r#"{"a":1,"a":2}"#).unwrap();
-        std::fs::write(&other_json, r#"{"a":1}"#).unwrap();
+    fn dups_policy_and_redact_pointer() {
+        let t = fjson::build(br#"{"a":1,"b":2,"a":3}"#).unwrap();
+        assert!(check_tape_dups(&t, CliDupsPolicy::Refuse, "test.json").is_err());
+        assert!(check_tape_dups(&t, CliDupsPolicy::First, "test.json").is_ok());
+        for (pol, want) in [
+            (CliDupsPolicy::First, r#"{"a":1,"b":2}"#),
+            (CliDupsPolicy::Last, r#"{"a":3,"b":2}"#),
+            (CliDupsPolicy::All, r#"{"a":1,"b":2,"a":3}"#),
+        ] {
+            assert_eq!(
+                compact_json_scalar(
+                    &apply_dups_to_scalar(t.to_scalar(0), pol, "test.json").unwrap()
+                ),
+                want
+            );
+        }
 
-        let dup_s = dup_json.to_str().unwrap();
-        let other_s = other_json.to_str().unwrap();
-        let out_s = out.to_str().unwrap();
-
-        let err = run_parsed(&["check", "--dups", "refuse", dup_s]).unwrap_err();
-        assert!(err.message.contains("duplicate key 'a'"), "{}", err.message);
-
-        assert!(run_parsed(&["--jq", "--dups", "refuse", ".a", dup_s, "-o", out_s]).is_err());
-
-        run_parsed(&["--jq", "-c", "--dups", "first", ".a", dup_s, "-o", out_s]).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "1");
-
-        run_parsed(&["--jq", "-c", "--dups", "last", ".a", dup_s, "-o", out_s]).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "2");
-
-        run_parsed(&["fmt", "-c", "--dups", "first", dup_s, "-o", out_s]).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), r#"{"a":1}"#);
-        run_parsed(&["fmt", "-c", "--dups", "last", dup_s, "-o", out_s]).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), r#"{"a":2}"#);
-        assert!(run_parsed(&["fmt", "--dups", "refuse", dup_s, "-o", out_s]).is_err());
-
-        assert!(run_parsed(&["edit", "--dups", "refuse", ".a = 9", dup_s, "-o", out_s]).is_err());
-
+        assert!(parse_redact_pointer("no-slash").is_err());
+        assert!(parse_redact_pointer("/bad~2escape").is_err());
         assert_eq!(
-            run_parsed(&["diff", "--dups", "first", dup_s, other_s, "-o", out_s]).unwrap(),
-            super::super::RunExit::Code(0)
+            parse_redact_pointer("/a~1b/c~0d").unwrap(),
+            vec!["a/b", "c~d"]
         );
-        assert_eq!(
-            run_parsed(&["diff", "--dups", "last", dup_s, other_s, "-o", out_s]).unwrap(),
-            super::super::RunExit::Code(1)
+        assert!(
+            pointer_matches("/secret", "/secret")
+                && pointer_matches("/secret/token", "/secret")
+                && !pointer_matches("/secret2", "/secret")
         );
-        assert!(run_parsed(&["diff", "--dups", "refuse", dup_s, other_s, "-o", out_s]).is_err());
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let t2 =
+            fjson::build(br#"{"user":"ada","auth":{"token":"xyz","pin":1234},"ok":true}"#).unwrap();
+        let red = redact_scalar(t2.to_scalar(0), &compile_redact_pointers(&["/auth".into()]));
+        assert_eq!(
+            compact_json_scalar(&red),
+            r#"{"user":"ada","auth":{"token":"[REDACTED]","pin":"[REDACTED]"},"ok":true}"#
+        );
     }
 
     #[test]
-    fn cli_markdown_max_width_each_no_filename_and_redact() {
-        let dir = mk_tmp("md-each-redact");
-        let f1 = dir.join("a.json");
-        let f2 = dir.join("b.json");
-        let out = dir.join("out.txt");
-        std::fs::write(
-            &f1,
-            r#"[{"name":"ada","secret":"topsecret123","note":"very long description here"}]"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &f2,
-            r#"[{"name":"grace","secret":"hidden456","note":"short"}]"#,
-        )
-        .unwrap();
-        let (f1s, f2s, outs) = (
-            f1.to_str().unwrap(),
-            f2.to_str().unwrap(),
-            out.to_str().unwrap(),
+    fn merge_patch_deep_large_dups_dfs_and_cst_roundtrip() {
+        const DEPTH: usize = 5_000;
+        let (mut old_obj, mut new_obj, mut old_arr, mut new_arr) =
+            (DV::Int(0), DV::Int(1), DV::Int(0), DV::Int(1));
+        for _ in 0..DEPTH {
+            old_obj = DV::Object(vec![("n".into(), old_obj)]);
+            new_obj = DV::Object(vec![("n".into(), new_obj)]);
+            old_arr = DV::Array(vec![old_arr]);
+            new_arr = DV::Array(vec![new_arr]);
+        }
+        assert!(old_obj != new_obj && old_arr != new_arr && old_arr == old_arr);
+        let patch_obj = diff_to_merge_patch(&old_obj, &new_obj);
+        let mut cur = &patch_obj;
+        for _ in 0..DEPTH {
+            let DV::Object(es) = cur else {
+                panic!("expected nested object")
+            };
+            assert_eq!(es.len(), 1);
+            cur = &es[0].1;
+        }
+        assert_eq!(cur, &DV::Int(1));
+        assert_eq!(
+            apply_merge_patch_value(old_obj.clone(), &patch_obj),
+            new_obj
+        );
+        let ops = merge_patch_to_diff_ops(&old_obj, &patch_obj);
+        assert!(
+            ops.len() == 1
+                && matches!(&ops[0], DiffOp::Replace { value, .. } if *value == DV::Int(1))
+        );
+        assert_eq!(diff_to_merge_patch(&old_arr, &new_arr), new_arr);
+
+        // Large flat object (4,000 keys).
+        let n = 4_000usize;
+        let old_big = DV::Object(
+            (0..n)
+                .map(|i| (format!("k{i}"), DV::Int(i as i64)))
+                .collect(),
+        );
+        let mut new_entries: Vec<_> = (0..n)
+            .filter(|i| *i % 4 != 0)
+            .map(|i| {
+                (
+                    format!("k{i}"),
+                    DV::Int(if i % 5 == 0 {
+                        i as i64 + 100_000
+                    } else {
+                        i as i64
+                    }),
+                )
+            })
+            .collect();
+        new_entries.push(("added".into(), DV::Bool(true)));
+        let new_big = DV::Object(new_entries);
+        let applied_big =
+            apply_merge_patch_value(old_big.clone(), &diff_to_merge_patch(&old_big, &new_big));
+        let (DV::Object(ae), DV::Object(ne)) = (&applied_big, &new_big) else {
+            panic!("expected object")
+        };
+        let amap: std::collections::BTreeMap<_, _> =
+            ae.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let nmap: std::collections::BTreeMap<_, _> =
+            ne.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        assert_eq!(amap, nmap);
+
+        // Duplicate keys & first-occurrence semantics + deleted dup dedup.
+        let tgt = DV::Object(vec![
+            ("a".into(), DV::Int(1)),
+            ("b".into(), DV::Int(9)),
+            ("a".into(), DV::Int(2)),
+        ]);
+        assert_eq!(
+            apply_merge_patch_value(tgt.clone(), &DV::Object(vec![("a".into(), DV::Null)])),
+            DV::Object(vec![("b".into(), DV::Int(9))])
+        );
+        assert_eq!(
+            diff_to_merge_patch(&tgt, &DV::Object(vec![("a".into(), DV::Int(1))])),
+            DV::Object(vec![("b".into(), DV::Null)])
+        );
+        assert!(
+            merge_patch_to_diff_ops(&tgt, &DV::Object(vec![("a".into(), DV::Int(1))])).is_empty()
+        );
+        let dup_nested = DV::Object(vec![
+            ("a".into(), DV::Object(vec![("x".into(), DV::Int(1))])),
+            ("a".into(), DV::Int(2)),
+        ]);
+        assert_eq!(
+            apply_merge_patch_value(
+                dup_nested,
+                &DV::Object(vec![(
+                    "a".into(),
+                    DV::Object(vec![("y".into(), DV::Int(2))])
+                )])
+            ),
+            DV::Object(vec![
+                (
+                    "a".into(),
+                    DV::Object(vec![("x".into(), DV::Int(1)), ("y".into(), DV::Int(2))])
+                ),
+                ("a".into(), DV::Int(2))
+            ])
+        );
+        let old_dups = DV::Object(vec![
+            ("a".into(), DV::Int(1)),
+            ("a".into(), DV::Int(2)),
+            ("b".into(), DV::Int(3)),
+            ("a".into(), DV::Int(4)),
+            ("keep".into(), DV::Int(5)),
+        ]);
+        assert_eq!(
+            diff_to_merge_patch(&old_dups, &DV::Object(vec![("keep".into(), DV::Int(5))])),
+            DV::Object(vec![("a".into(), DV::Null), ("b".into(), DV::Null)])
         );
 
+        // True DFS op order.
+        let dfs_ops = merge_patch_to_diff_ops(
+            &parse_j(r#"{"a":{"x":0},"b":0}"#),
+            &parse_j(r#"{"a":{"x":1},"b":2}"#),
+        );
+        let paths: Vec<&str> = dfs_ops
+            .iter()
+            .map(|op| match op {
+                DiffOp::Add { path, .. }
+                | DiffOp::Remove { path }
+                | DiffOp::Replace { path, .. } => path.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(paths, vec!["/a/x", "/b"]);
+
+        // RFC 7396 round-trip + lossless JSONC CST commit.
+        let (old, new) = (
+            parse_j(r#"{"a":"b","c":{"d":"e","f":"g"},"keep":1}"#),
+            parse_j(r#"{"a":"z","c":{"d":"e"},"keep":1,"add":{"x":2}}"#),
+        );
+        let mp = diff_to_merge_patch(&old, &new);
+        assert_eq!(
+            compact_json_scalar(&mp.to_scalar()),
+            r#"{"a":"z","c":{"f":null},"add":{"x":2}}"#
+        );
+        assert_eq!(apply_merge_patch_value(old, &mp), new);
+
+        let src = b"// top\n{\n  \"a\": \"b\",\n  \"keep\": 1,\n  \"drop\": true\n}\n";
+        let mut sess = stury::ops::edit::EditSession::parse_encoded(src, None, F::Jsonc).unwrap();
+        let (tape, _, _) = sess.project_tape().unwrap();
+        let cst_ops = merge_patch_to_diff_ops(
+            &DV::from_tape(&tape, 0),
+            &parse_j(r#"{"a":"z","drop":null,"added":42}"#),
+        );
+        stury::ops::diff::apply_patch_to_session(&mut sess, &cst_ops).unwrap();
+        let out_str = String::from_utf8(
+            sess.commit(stury::ops::edit::EditOptions::default())
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
+        assert!(
+            out_str.contains("// top")
+                && out_str.contains("\"a\": \"z\"")
+                && out_str.contains("\"keep\": 1")
+                && !out_str.contains("\"drop\"")
+                && out_str.contains("\"added\": 42"),
+            "{out_str}"
+        );
+    }
+
+    #[test]
+    fn cli_dups_markdown_each_redact_and_knobs_end_to_end() {
+        let dir = TempDir::new("transform-e2e");
+        let dup_s = dir
+            .write("dup.json", r#"{"a":1,"a":2}"#)
+            .to_string_lossy()
+            .into_owned();
+        let other_s = dir
+            .write("other.json", r#"{"a":1}"#)
+            .to_string_lossy()
+            .into_owned();
+        let out = dir.join("out.txt");
+        let out_s = out.to_string_lossy().into_owned();
+
+        assert!(
+            run_parsed(&["check", "--dups", "refuse", &dup_s])
+                .unwrap_err()
+                .message
+                .contains("duplicate key 'a'")
+        );
+        for bad in [
+            &["--jq", "--dups", "refuse", ".a", &dup_s, "-o", &out_s][..],
+            &["fmt", "--dups", "refuse", &dup_s, "-o", &out_s],
+            &["edit", "--dups", "refuse", ".a = 9", &dup_s, "-o", &out_s],
+            &["diff", "--dups", "refuse", &dup_s, &other_s, "-o", &out_s],
+        ] {
+            assert!(run_parsed(bad).is_err(), "{bad:?}");
+        }
+        for (argv, want) in [
+            (
+                &["--jq", "-c", "--dups", "first", ".a", &dup_s, "-o", &out_s][..],
+                "1",
+            ),
+            (
+                &["--jq", "-c", "--dups", "last", ".a", &dup_s, "-o", &out_s],
+                "2",
+            ),
+            (
+                &["fmt", "-c", "--dups", "first", &dup_s, "-o", &out_s],
+                r#"{"a":1}"#,
+            ),
+            (
+                &["fmt", "-c", "--dups", "last", &dup_s, "-o", &out_s],
+                r#"{"a":2}"#,
+            ),
+        ] {
+            run_parsed(argv).unwrap();
+            assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), want);
+        }
+        assert_eq!(
+            run_parsed(&["diff", "--dups", "first", &dup_s, &other_s, "-o", &out_s]).unwrap(),
+            super::super::RunExit::Code(0)
+        );
+        assert_eq!(
+            run_parsed(&["diff", "--dups", "last", &dup_s, &other_s, "-o", &out_s]).unwrap(),
+            super::super::RunExit::Code(1)
+        );
+
+        // Markdown max-width, --each, --no-filename, --redact.
+        let f1s = dir
+            .write(
+                "a.json",
+                r#"[{"name":"ada","secret":"topsecret123","note":"very long description here"}]"#,
+            )
+            .to_string_lossy()
+            .into_owned();
+        let f2s = dir
+            .write(
+                "b.json",
+                r#"[{"name":"grace","secret":"hidden456","note":"short"}]"#,
+            )
+            .to_string_lossy()
+            .into_owned();
         run_parsed(&[
             "--jq",
             "--to",
@@ -1060,21 +1020,27 @@ mod tests {
             "--redact",
             "/secret",
             ".[]",
-            f1s,
+            &f1s,
             "-o",
-            outs,
+            &out_s,
         ])
         .unwrap();
         let md = std::fs::read_to_string(&out).unwrap();
-        assert!(md.contains("| name"), "{md}");
-        assert!(md.contains("| ---"), "{md}");
-        assert!(!md.contains("topsecret123"), "{md}");
-        assert!(md.contains('…'), "{md}");
-
-        run_parsed(&["--jq", "-c", "-s", "--each", "length", f1s, f2s, "-o", outs]).unwrap();
-        let each_out = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(each_out, format!("{f1s}:1\n{f2s}:1\n"));
-
+        assert!(
+            md.contains("| name")
+                && md.contains("| ---")
+                && !md.contains("topsecret123")
+                && md.contains('…'),
+            "{md}"
+        );
+        run_parsed(&[
+            "--jq", "-c", "-s", "--each", "length", &f1s, &f2s, "-o", &out_s,
+        ])
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!("{f1s}:1\n{f2s}:1\n")
+        );
         run_parsed(&[
             "--jq",
             "-c",
@@ -1082,54 +1048,48 @@ mod tests {
             "--each",
             "--no-filename",
             "length",
-            f1s,
-            f2s,
+            &f1s,
+            &f2s,
             "-o",
-            outs,
+            &out_s,
         ])
         .unwrap();
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "1\n1\n");
-
-        run_parsed(&["--jq", "-c", "--redact", "/secret", ".[]", f1s, "-o", outs]).unwrap();
-        let red_out = std::fs::read_to_string(&out).unwrap();
-        assert!(red_out.contains("\"[REDACTED]\""), "{red_out}");
-        assert!(!red_out.contains("topsecret123"), "{red_out}");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn cli_xml_root_csv_knobs_schema_knobs_and_merge_patch() {
-        let dir = mk_tmp("knobs");
-        let data_json = dir.join("data.json");
-        let csv_in = dir.join("in.csv");
-        let old_json = dir.join("old.json");
-        let new_json = dir.join("new.json");
-        let patch_json = dir.join("mp.json");
-        let target_jsonc = dir.join("target.jsonc");
-        let out = dir.join("out.txt");
-
-        std::fs::write(&data_json, r#"{"id":1,"name":"ada"}"#).unwrap();
-        std::fs::write(&csv_in, "id,name\n1,ada\n2,bob\n").unwrap();
-        std::fs::write(&old_json, r#"{"a":1,"b":2,"c":3}"#).unwrap();
-        std::fs::write(&new_json, r#"{"a":1,"b":20,"d":4}"#).unwrap();
-        std::fs::write(
-            &target_jsonc,
-            "// keep comment\n{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n",
-        )
+        run_parsed(&[
+            "--jq", "-c", "--redact", "/secret", ".[]", &f1s, "-o", &out_s,
+        ])
         .unwrap();
+        let red_out = std::fs::read_to_string(&out).unwrap();
+        assert!(red_out.contains("\"[REDACTED]\"") && !red_out.contains("topsecret123"));
 
-        let (djs, cis, old_s, new_s, patch_s, tgt_s, outs) = (
-            data_json.to_str().unwrap(),
-            csv_in.to_str().unwrap(),
-            old_json.to_str().unwrap(),
-            new_json.to_str().unwrap(),
-            patch_json.to_str().unwrap(),
-            target_jsonc.to_str().unwrap(),
-            out.to_str().unwrap(),
-        );
+        // XML --root, CSV knobs, merge-patch, schema format-assert & file-refs.
+        let djs = dir
+            .write("data.json", r#"{"id":1,"name":"ada"}"#)
+            .to_string_lossy()
+            .into_owned();
+        let cis = dir
+            .write("in.csv", "id,name\n1,ada\n2,bob\n")
+            .to_string_lossy()
+            .into_owned();
+        let old_s = dir
+            .write("old.json", r#"{"a":1,"b":2,"c":3}"#)
+            .to_string_lossy()
+            .into_owned();
+        let new_s = dir
+            .write("new.json", r#"{"a":1,"b":20,"d":4}"#)
+            .to_string_lossy()
+            .into_owned();
+        let patch_p = dir.join("mp.json");
+        let patch_s = patch_p.to_string_lossy().into_owned();
+        let tgt_s = dir
+            .write(
+                "target.jsonc",
+                "// keep comment\n{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n",
+            )
+            .to_string_lossy()
+            .into_owned();
 
-        run_parsed(&["fmt", "--to", "xml", "--root", "record", djs, "-o", outs]).unwrap();
+        run_parsed(&["fmt", "--to", "xml", "--root", "record", &djs, "-o", &out_s]).unwrap();
         let xml = std::fs::read_to_string(&out).unwrap();
         assert!(
             xml.contains("<record>") && xml.contains("</record>"),
@@ -1144,123 +1104,90 @@ mod tests {
             ";",
             "--out-no-header",
             "--crlf",
-            cis,
+            &cis,
             "-o",
-            outs,
+            &out_s,
         ])
         .unwrap();
-        let csv_out = std::fs::read(&out).unwrap();
-        assert_eq!(csv_out, b"1;ada\r\n2;bob\r\n");
+        assert_eq!(std::fs::read(&out).unwrap(), b"1;ada\r\n2;bob\r\n");
 
         assert_eq!(
-            run_parsed(&["diff", "--emit-merge-patch", old_s, new_s, "-o", patch_s]).unwrap(),
+            run_parsed(&["diff", "--emit-merge-patch", &old_s, &new_s, "-o", &patch_s]).unwrap(),
             super::super::RunExit::Code(1)
         );
-        let mp_txt = std::fs::read_to_string(&patch_json).unwrap();
-        assert!(mp_txt.contains("\"b\":20"), "{mp_txt}");
-        assert!(mp_txt.contains("\"c\":null"), "{mp_txt}");
-        assert!(mp_txt.contains("\"d\":4"), "{mp_txt}");
+        let mp_txt = std::fs::read_to_string(&patch_p).unwrap();
+        assert!(
+            mp_txt.contains("\"b\":20")
+                && mp_txt.contains("\"c\":null")
+                && mp_txt.contains("\"d\":4")
+        );
 
-        run_parsed(&["edit", "--merge-patch", patch_s, tgt_s, "-o", outs]).unwrap();
+        run_parsed(&["edit", "--merge-patch", &patch_s, &tgt_s, "-o", &out_s]).unwrap();
         let edited = std::fs::read_to_string(&out).unwrap();
-        assert!(edited.contains("// keep comment"), "{edited}");
-        assert!(edited.contains("\"b\": 20"), "{edited}");
-        assert!(!edited.contains("\"c\""), "{edited}");
-        assert!(edited.contains("\"d\": 4"), "{edited}");
+        assert!(
+            edited.contains("// keep comment")
+                && edited.contains("\"b\": 20")
+                && !edited.contains("\"c\"")
+                && edited.contains("\"d\": 4")
+        );
 
-        let email_schema = dir.join("email.schema.json");
-        let email_bad = dir.join("bad_email.json");
-        std::fs::write(
-            &email_schema,
-            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"email":{"type":"string","format":"email"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(&email_bad, r#"{"email":"not-an-email"}"#).unwrap();
-
+        let em_s = dir.write("email.schema.json", r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"email":{"type":"string","format":"email"}}}"#).to_string_lossy().into_owned();
+        let em_b = dir
+            .write("bad_email.json", r#"{"email":"not-an-email"}"#)
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
             run_parsed(&[
                 "check",
                 "--schema",
-                email_schema.to_str().unwrap(),
+                &em_s,
                 "--format-assert",
                 "--redact",
                 "/email",
                 "--format",
                 "json",
-                email_bad.to_str().unwrap(),
+                &em_b,
                 "-o",
-                outs,
+                &out_s
             ])
             .unwrap(),
             super::super::RunExit::Code(1)
         );
-        let rep_json = std::fs::read_to_string(&out).unwrap();
-        assert!(rep_json.contains("[REDACTED]"), "{rep_json}");
-
-        assert_eq!(
-            run_parsed(&[
-                "check",
-                "--schema",
-                email_schema.to_str().unwrap(),
-                "--no-format",
-                email_bad.to_str().unwrap(),
-                "-o",
-                outs,
-            ])
-            .unwrap(),
-            super::super::RunExit::Code(0)
-        );
-
-        let sub_schema = dir.join("sub.schema.json");
-        let ref_schema = dir.join("ref.schema.json");
-        let ref_data = dir.join("ref_data.json");
-        std::fs::write(&sub_schema, r#"{"type":"integer"}"#).unwrap();
-        std::fs::write(
-            &ref_schema,
-            r#"{"type":"object","properties":{"n":{"$ref":"sub.schema.json"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(&ref_data, r#"{"n":42}"#).unwrap();
-
-        assert_eq!(
-            run_parsed(&[
-                "check",
-                "--schema",
-                ref_schema.to_str().unwrap(),
-                "--allow-files",
-                ref_data.to_str().unwrap(),
-            ])
-            .unwrap(),
-            super::super::RunExit::Code(0)
-        );
         assert!(
+            std::fs::read_to_string(&out)
+                .unwrap()
+                .contains("[REDACTED]")
+        );
+        assert_eq!(
             run_parsed(&[
                 "check",
                 "--schema",
-                ref_schema.to_str().unwrap(),
-                "--no-file-refs",
-                ref_data.to_str().unwrap(),
+                &em_s,
+                "--no-format",
+                &em_b,
+                "-o",
+                &out_s
             ])
-            .is_err()
+            .unwrap(),
+            super::super::RunExit::Code(0)
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn diff_to_merge_patch_deduplicates_deleted_duplicate_keys() {
-        let old = DV::Object(vec![
-            ("a".into(), DV::Int(1)),
-            ("a".into(), DV::Int(2)),
-            ("b".into(), DV::Int(3)),
-            ("a".into(), DV::Int(4)),
-            ("keep".into(), DV::Int(5)),
-        ]);
-        let new = DV::Object(vec![("keep".into(), DV::Int(5))]);
-        let patch = diff_to_merge_patch(&old, &new);
+        dir.write("sub.schema.json", r#"{"type":"integer"}"#);
+        let ref_s = dir
+            .write(
+                "ref.schema.json",
+                r#"{"type":"object","properties":{"n":{"$ref":"sub.schema.json"}}}"#,
+            )
+            .to_string_lossy()
+            .into_owned();
+        let ref_d = dir
+            .write("ref_data.json", r#"{"n":42}"#)
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(
-            patch,
-            DV::Object(vec![("a".into(), DV::Null), ("b".into(), DV::Null)])
+            run_parsed(&["check", "--schema", &ref_s, "--allow-files", &ref_d]).unwrap(),
+            super::super::RunExit::Code(0)
         );
+        assert!(run_parsed(&["check", "--schema", &ref_s, "--no-file-refs", &ref_d]).is_err());
     }
 }

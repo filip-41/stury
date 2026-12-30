@@ -180,40 +180,42 @@ pub struct HookTables {
 }
 
 impl HookTables {
-    pub(super) fn push_validator(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.validators.len() as u32;
-        self.validators.push(obj.unbind());
+    fn push(dst: &mut Vec<Py<PyAny>>, obj: Bound<'_, PyAny>) -> u32 {
+        let id = dst.len() as u32;
+        dst.push(obj.unbind());
         id
+    }
+    pub(super) fn py_tables(&self) -> [&[Py<PyAny>]; 7] {
+        [
+            &self.validators,
+            &self.serializers,
+            &self.computed,
+            &self.enum_classes,
+            &self.default_values,
+            &self.default_factories,
+            &self.model_classes,
+        ]
+    }
+    pub(super) fn push_validator(&mut self, obj: Bound<'_, PyAny>) -> u32 {
+        Self::push(&mut self.validators, obj)
     }
     pub(super) fn push_serializer(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.serializers.len() as u32;
-        self.serializers.push(obj.unbind());
-        id
+        Self::push(&mut self.serializers, obj)
     }
     pub(super) fn push_computed(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.computed.len() as u32;
-        self.computed.push(obj.unbind());
-        id
+        Self::push(&mut self.computed, obj)
     }
     pub(super) fn push_enum(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.enum_classes.len() as u32;
-        self.enum_classes.push(obj.unbind());
-        id
+        Self::push(&mut self.enum_classes, obj)
     }
     pub(super) fn push_default_value(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.default_values.len() as u32;
-        self.default_values.push(obj.unbind());
-        id
+        Self::push(&mut self.default_values, obj)
     }
     pub(super) fn push_default_factory(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.default_factories.len() as u32;
-        self.default_factories.push(obj.unbind());
-        id
+        Self::push(&mut self.default_factories, obj)
     }
     pub(super) fn push_model_class(&mut self, obj: Bound<'_, PyAny>) -> u32 {
-        let id = self.model_classes.len() as u32;
-        self.model_classes.push(obj.unbind());
-        id
+        Self::push(&mut self.model_classes, obj)
     }
     pub(super) fn push_field_key(&mut self, py: Python<'_>, name: &str) -> u32 {
         let id = self.field_keys.len() as u32;

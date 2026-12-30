@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -17,7 +17,7 @@ use super::args::{CliOptions, ReportFormat};
 use super::config::ProjectConfig;
 use super::diag::{CliError as E, EXIT_OK};
 use super::input::{Res, map_write_err, sf, ss, su};
-use super::io::{AtomicFileWriter, read_stream_bounded, strip_win_verbatim_path};
+use super::io::{AtomicFileWriter, canonicalize_no_verbatim_or_self, read_stream_bounded};
 use super::out::{OutWriter, pretty_json_scalar};
 use super::report_ci::CiReport;
 
@@ -157,12 +157,6 @@ pub(crate) fn load_baseline(
     Ok((bl, true))
 }
 
-fn canon_no_verbatim(p: &Path) -> PathBuf {
-    fs::canonicalize(p)
-        .map(|c| strip_win_verbatim_path(&c))
-        .unwrap_or_else(|_| strip_win_verbatim_path(p))
-}
-
 /// Resolves the report root `base_dir` (`--baseline-root` > config root > baseline file parent).
 pub(crate) fn resolve_report_base_dir(
     o: &CliOptions,
@@ -176,7 +170,7 @@ pub(crate) fn resolve_report_base_dir(
                 "stury: error: --baseline-root {root} is not a directory"
             )));
         }
-        return Ok(Some(canon_no_verbatim(p)));
+        return Ok(Some(canonicalize_no_verbatim_or_self(p)));
     }
     if let Some(c) = cfg {
         return Ok(Some(c.root_dir.clone()));
@@ -186,7 +180,7 @@ pub(crate) fn resolve_report_base_dir(
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        return Ok(Some(canon_no_verbatim(dir)));
+        return Ok(Some(canonicalize_no_verbatim_or_self(dir)));
     }
     Ok(None)
 }

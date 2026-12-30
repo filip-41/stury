@@ -49,7 +49,7 @@ use super::args::CliOptions;
 use super::config::{ProjectConfig, discover_and_load, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK};
 use super::input::{Res, s_obj, sb, sf, ss};
-use super::io::{detect_format_from_path, read_file_bounded, strip_win_verbatim_path};
+use super::io::{canonicalize_no_verbatim, detect_format_from_path, read_file_bounded};
 use super::jail::{JailPolicy, JailedWorkspace};
 use super::jsonrpc::{
     RPC_INVALID_PARAMS, RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR,
@@ -397,25 +397,11 @@ impl LspState {
             return f;
         }
         if let Some(lid) = language_id {
-            match lid.to_ascii_lowercase().as_str() {
-                "json" => return F::Json,
-                "jsonc" => return F::Jsonc,
-                "json5" => return F::Json5,
-                "yaml" | "yml" => return F::Yaml,
-                "toml" => return F::Toml,
-                "xml" => return F::Xml,
-                "html" => return F::Html,
-                "markdown" | "md" => return F::Markdown,
-                "hcl" | "terraform" | "tf" => return F::Hcl,
-                "ini" => return F::Ini,
-                "dotenv" => return F::Dotenv,
-                "properties" => return F::Properties,
-                "lua" => return F::Lua,
-                "textproto" | "txtpb" | "pbtxt" => return F::Textproto,
-                "csv" => return F::Csv,
-                "tsv" => return F::Tsv,
-                "ndjson" | "jsonl" => return F::Ndjson,
-                _ => {}
+            if lid.eq_ignore_ascii_case("terraform") {
+                return F::Hcl;
+            }
+            if let Some(f) = F::from_name(lid) {
+                return f;
             }
         }
         let path_part = uri.strip_prefix("file://").unwrap_or(uri);
@@ -507,9 +493,7 @@ impl LspState {
         let Some(local) = uri_to_local_path(uri) else {
             return;
         };
-        let canon = fs::canonicalize(&local)
-            .map(|p| strip_win_verbatim_path(&p))
-            .unwrap_or(local);
+        let canon = canonicalize_no_verbatim(&local).unwrap_or(local);
         if self.doc_schemas.remove(&canon).is_none() {
             return;
         }

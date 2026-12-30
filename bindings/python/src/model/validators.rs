@@ -51,120 +51,6 @@ pub enum CapturedVal {
     Object(Vec<(String, CapturedVal)>),
 }
 
-impl Clone for CapturedVal {
-    fn clone(&self) -> Self {
-        fn clone_leaf(v: &CapturedVal) -> Option<CapturedVal> {
-            Some(match v {
-                CapturedVal::Null => CapturedVal::Null,
-                CapturedVal::Bool(b) => CapturedVal::Bool(*b),
-                CapturedVal::Int(n) => CapturedVal::Int(*n),
-                CapturedVal::Uint(n) => CapturedVal::Uint(*n),
-                CapturedVal::Float(f) => CapturedVal::Float(*f),
-                CapturedVal::NumText(s) => CapturedVal::NumText(s.clone()),
-                CapturedVal::Str(s) => CapturedVal::Str(s.clone()),
-                CapturedVal::Bytes(b) => CapturedVal::Bytes(b.clone()),
-                CapturedVal::Date32(d) => CapturedVal::Date32(*d),
-                CapturedVal::Timestamp64 { ticks, tz_id, unit } => CapturedVal::Timestamp64 {
-                    ticks: *ticks,
-                    tz_id: *tz_id,
-                    unit: *unit,
-                },
-                CapturedVal::Array(items) if items.is_empty() => CapturedVal::Array(Vec::new()),
-                CapturedVal::Object(entries) if entries.is_empty() => {
-                    CapturedVal::Object(Vec::new())
-                }
-                CapturedVal::Array(_) | CapturedVal::Object(_) => return None,
-            })
-        }
-
-        if let Some(leaf) = clone_leaf(self) {
-            return leaf;
-        }
-
-        enum CloneFrame<'a> {
-            Array {
-                src: &'a [CapturedVal],
-                idx: usize,
-                out: Vec<CapturedVal>,
-            },
-            Object {
-                src: &'a [(String, CapturedVal)],
-                idx: usize,
-                out: Vec<(String, CapturedVal)>,
-            },
-        }
-
-        fn make_frame(v: &CapturedVal) -> CloneFrame<'_> {
-            match v {
-                CapturedVal::Array(items) => CloneFrame::Array {
-                    src: items.as_slice(),
-                    idx: 0,
-                    out: Vec::with_capacity(items.len()),
-                },
-                CapturedVal::Object(entries) => CloneFrame::Object {
-                    src: entries.as_slice(),
-                    idx: 0,
-                    out: Vec::with_capacity(entries.len()),
-                },
-                _ => unreachable!("make_frame only called for non-empty containers"),
-            }
-        }
-
-        let mut stack = vec![make_frame(self)];
-        loop {
-            let next_child: Option<&CapturedVal> = match stack.last_mut().unwrap() {
-                CloneFrame::Array { src, idx, out } => {
-                    let mut child = None;
-                    while *idx < src.len() {
-                        let item = &src[*idx];
-                        *idx += 1;
-                        if let Some(leaf) = clone_leaf(item) {
-                            out.push(leaf);
-                        } else {
-                            child = Some(item);
-                            break;
-                        }
-                    }
-                    child
-                }
-                CloneFrame::Object { src, idx, out } => {
-                    let mut child = None;
-                    while *idx < src.len() {
-                        let (k, v) = &src[*idx];
-                        *idx += 1;
-                        if let Some(leaf) = clone_leaf(v) {
-                            out.push((k.clone(), leaf));
-                        } else {
-                            child = Some(v);
-                            break;
-                        }
-                    }
-                    child
-                }
-            };
-
-            if let Some(child) = next_child {
-                stack.push(make_frame(child));
-            } else {
-                let finished = match stack.pop().unwrap() {
-                    CloneFrame::Array { out, .. } => Self::Array(out),
-                    CloneFrame::Object { out, .. } => Self::Object(out),
-                };
-                if let Some(parent) = stack.last_mut() {
-                    match parent {
-                        CloneFrame::Array { out, .. } => out.push(finished),
-                        CloneFrame::Object { src, idx, out } => {
-                            out.push((src[*idx - 1].0.clone(), finished));
-                        }
-                    }
-                } else {
-                    return finished;
-                }
-            }
-        }
-    }
-}
-
 impl Drop for CapturedVal {
     fn drop(&mut self) {
         let mut stack = match self {
@@ -1765,15 +1651,33 @@ fn validate_value_inner<'py, I: ValInput<'py>>(
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     match ctx.plan.node(node_id) {
-        PlanNode::List { item, constraints } => {
-            validate_list(ctx, *item, constraints, input, cfg_strict, ec)
-        }
-        PlanNode::Set { item, constraints } => {
-            validate_set(ctx, *item, constraints, input, cfg_strict, ec)
-        }
-        PlanNode::FrozenSet { item, constraints } => {
-            validate_frozenset(ctx, *item, constraints, input, cfg_strict, ec)
-        }
+        PlanNode::List { item, constraints } => validate_seq_collection(
+            ctx,
+            SeqTarget::List,
+            *item,
+            constraints,
+            input,
+            cfg_strict,
+            ec,
+        ),
+        PlanNode::Set { item, constraints } => validate_seq_collection(
+            ctx,
+            SeqTarget::Set,
+            *item,
+            constraints,
+            input,
+            cfg_strict,
+            ec,
+        ),
+        PlanNode::FrozenSet { item, constraints } => validate_seq_collection(
+            ctx,
+            SeqTarget::FrozenSet,
+            *item,
+            constraints,
+            input,
+            cfg_strict,
+            ec,
+        ),
         PlanNode::Tuple {
             items,
             variadic,
@@ -2109,125 +2013,32 @@ fn validate_scalar_node<'py, I: ValInput<'py>>(
 }
 
 #[inline(never)]
-fn validate_list<'py, I: ValInput<'py>>(
+fn validate_seq_collection<'py, I: ValInput<'py>>(
     ctx: &mut ValCtx<'_, 'py>,
+    target: SeqTarget,
     item: PlanNodeId,
     constraints: &SeqConstraints,
     input: &I,
     cfg_strict: bool,
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let Some((items, seq_ex)) = input.as_seq_items(SeqTarget::List) else {
-        ec.push(
-            "list_type",
-            "Input should be a valid list",
-            &input.preview(),
-        );
+    let (err_type, err_msg) = match target {
+        SeqTarget::List => ("list_type", "Input should be a valid list"),
+        SeqTarget::Set => ("set_type", "Input should be a valid set"),
+        SeqTarget::FrozenSet => ("frozen_set_type", "Input should be a valid frozenset"),
+        SeqTarget::Tuple => unreachable!("tuples handled by validate_tuple"),
+    };
+    let Some((items, seq_ex)) = input.as_seq_items(target) else {
+        ec.push(err_type, err_msg, &input.preview());
         return Ok(None);
     };
     ctx.floor_exactness(seq_ex);
     let Some(cid) = enter_cycle(ctx, input, ec)? else {
         return Ok(None);
     };
+    let errs_before = ec.error_count();
     let seen_len = items.len();
-    let out = PyList::empty(ctx.py);
-    let mut loop_err = Ok(());
-    for (i, el) in items.iter().enumerate() {
-        ec.push_index(i);
-        let item_res = validate_value(ctx, item, &**el, cfg_strict, ec);
-        ec.pop();
-        match item_res {
-            Ok(Some(v)) => {
-                if let Err(e) = out.append(v) {
-                    loop_err = Err(e);
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                loop_err = Err(e);
-                break;
-            }
-        }
-    }
-    exit_cycle(ctx, cid);
-    loop_err?;
-    check_seq_constraints(constraints, seen_len, &input.preview(), ec);
-    Ok(Some(out.into_any()))
-}
-
-#[inline(never)]
-fn validate_set<'py, I: ValInput<'py>>(
-    ctx: &mut ValCtx<'_, 'py>,
-    item: PlanNodeId,
-    constraints: &SeqConstraints,
-    input: &I,
-    cfg_strict: bool,
-    ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let Some((items, seq_ex)) = input.as_seq_items(SeqTarget::Set) else {
-        ec.push("set_type", "Input should be a valid set", &input.preview());
-        return Ok(None);
-    };
-    ctx.floor_exactness(seq_ex);
-    let Some(cid) = enter_cycle(ctx, input, ec)? else {
-        return Ok(None);
-    };
-    let errs_before = ec.error_count();
-    let out = PySet::empty(ctx.py)?;
-    let mut loop_err = Ok(());
-    for (i, el) in items.iter().enumerate() {
-        ec.push_index(i);
-        let item_res = validate_value(ctx, item, &**el, cfg_strict, ec);
-        ec.pop();
-        match item_res {
-            Ok(Some(v)) => {
-                if let Err(e) = out.add(v) {
-                    loop_err = Err(e);
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                loop_err = Err(e);
-                break;
-            }
-        }
-    }
-    exit_cycle(ctx, cid);
-    loop_err?;
-    let check_len = if ec.error_count() == errs_before {
-        out.len()
-    } else {
-        items.len()
-    };
-    check_seq_constraints(constraints, check_len, &input.preview(), ec);
-    Ok(Some(out.into_any()))
-}
-
-#[inline(never)]
-fn validate_frozenset<'py, I: ValInput<'py>>(
-    ctx: &mut ValCtx<'_, 'py>,
-    item: PlanNodeId,
-    constraints: &SeqConstraints,
-    input: &I,
-    cfg_strict: bool,
-    ec: &mut ErrorCollector,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let Some((items, seq_ex)) = input.as_seq_items(SeqTarget::FrozenSet) else {
-        ec.push(
-            "frozen_set_type",
-            "Input should be a valid frozenset",
-            &input.preview(),
-        );
-        return Ok(None);
-    };
-    ctx.floor_exactness(seq_ex);
-    let Some(cid) = enter_cycle(ctx, input, ec)? else {
-        return Ok(None);
-    };
-    let errs_before = ec.error_count();
-    let mut elems = Vec::with_capacity(items.len());
+    let mut elems = Vec::with_capacity(seen_len);
     let mut loop_err = Ok(());
     for (i, el) in items.iter().enumerate() {
         ec.push_index(i);
@@ -2244,14 +2055,30 @@ fn validate_frozenset<'py, I: ValInput<'py>>(
     }
     exit_cycle(ctx, cid);
     loop_err?;
-    let out = PyFrozenSet::new(ctx.py, &elems)?;
-    let check_len = if ec.error_count() == errs_before {
-        out.len()
-    } else {
-        items.len()
+    let (out, check_len) = match target {
+        SeqTarget::List => (PyList::new(ctx.py, &elems)?.into_any(), seen_len),
+        SeqTarget::Set => {
+            let s = PySet::new(ctx.py, &elems)?;
+            let len = if ec.error_count() == errs_before {
+                s.len()
+            } else {
+                seen_len
+            };
+            (s.into_any(), len)
+        }
+        SeqTarget::FrozenSet => {
+            let fs = PyFrozenSet::new(ctx.py, &elems)?;
+            let len = if ec.error_count() == errs_before {
+                fs.len()
+            } else {
+                seen_len
+            };
+            (fs.into_any(), len)
+        }
+        SeqTarget::Tuple => unreachable!("tuples handled by validate_tuple"),
     };
     check_seq_constraints(constraints, check_len, &input.preview(), ec);
-    Ok(Some(out.into_any()))
+    Ok(Some(out))
 }
 
 #[inline(never)]
@@ -2691,6 +2518,111 @@ fn validate_struct<'py, I: ValInput<'py>>(
     validate_struct_body(ctx, sid, sp, input, ec)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_pre_wrap_pipeline<'py>(
+    ctx: &mut ValCtx<'_, 'py>,
+    hooks: &[ValidatorHook],
+    target: WrapTarget,
+    cfg_strict: bool,
+    active_struct: Option<StructPlanId>,
+    wrap_depth: usize,
+    model_name: &str,
+    mut cur: Bound<'py, PyAny>,
+    model_cls: Option<&Bound<'py, PyAny>>,
+    preview: &str,
+    run_after: bool,
+    ec: &mut ErrorCollector,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = ctx.py;
+    if hooks.iter().any(|h| h.kind == ValidatorKind::Plain) {
+        return run_hooks_collecting(
+            ctx.compiled,
+            hooks,
+            ValidatorKind::Plain,
+            cur,
+            model_cls,
+            preview,
+            ec,
+        );
+    }
+    if hooks.iter().any(|h| h.kind == ValidatorKind::Before) {
+        let Some(next) = run_hooks_collecting(
+            ctx.compiled,
+            hooks,
+            ValidatorKind::Before,
+            cur,
+            model_cls,
+            preview,
+            ec,
+        )?
+        else {
+            return Ok(None);
+        };
+        cur = next;
+    }
+    let errs_before = ec.error_count();
+    let mut validated = if hooks.iter().any(|h| h.kind == ValidatorKind::Wrap) {
+        let score_out = Arc::new(WrapScore::new());
+        let base = WrapStep::Base {
+            compiled: ctx.compiled.clone().unbind(),
+            target,
+            cfg_strict,
+            strict_override: ctx.strict_override,
+            ro_dup_override: ctx.ro_dup_override,
+            active_struct,
+            tz_table: ctx.tz_table.cloned(),
+            depth: wrap_depth,
+            active_py_ids: ctx.active_py_ids.clone(),
+            model_name: model_name.to_owned(),
+            score_out: Arc::clone(&score_out),
+        };
+        match run_wrap_validator_hooks(ctx, hooks, cur, model_cls, base) {
+            Ok(v) => {
+                ctx.fields_set_count += score_out.fields_set_count.load(Ordering::Acquire);
+                ctx.floor_exactness(u8_to_exactness(score_out.exactness.load(Ordering::Acquire)));
+                v
+            }
+            Err(e) => {
+                handle_hook_err(py, e, preview, ec)?;
+                return Ok(None);
+            }
+        }
+    } else {
+        let inner = match target {
+            WrapTarget::Struct(sid) => {
+                let sp = ctx.plan.struct_plan(sid);
+                validate_struct_body(ctx, sid, sp, &cur, ec)?
+            }
+            WrapTarget::Node(nid) => validate_py_value(ctx, nid, &cur, cfg_strict, ec)?,
+        };
+        let Some(v) = inner else {
+            return Ok(None);
+        };
+        v
+    };
+    if run_after
+        && ec.error_count() == errs_before
+        && hooks.iter().any(|h| h.kind == ValidatorKind::After)
+    {
+        let v_preview = py_preview(&validated);
+        let Some(after) = run_hooks_collecting(
+            ctx.compiled,
+            hooks,
+            ValidatorKind::After,
+            validated,
+            model_cls,
+            &v_preview,
+            ec,
+        )?
+        else {
+            return Ok(None);
+        };
+        validated = after;
+    }
+    Ok(Some(validated))
+}
+
 #[inline(never)]
 fn validate_struct_with_hooks<'py, I: ValInput<'py>>(
     ctx: &mut ValCtx<'_, 'py>,
@@ -2706,76 +2638,25 @@ fn validate_struct_with_hooks<'py, I: ValInput<'py>>(
     let model_cls_b = model_cls.as_ref().map(|c| c.bind(py));
     let errs_before = ec.error_count();
     let eff_dup = ctx.effective_dup_mode(sp.config.duplicate_keys);
-    let mut cur = input.to_py_output_with_dup(ctx, eff_dup, ec)?;
+    let cur = input.to_py_output_with_dup(ctx, eff_dup, ec)?;
     if ec.error_count() > errs_before {
         return Ok(None);
     }
-    if sp
-        .model_validators
-        .iter()
-        .any(|h| h.kind == ValidatorKind::Plain)
-    {
-        return run_hooks_collecting(
-            ctx.compiled,
-            &sp.model_validators,
-            ValidatorKind::Plain,
-            cur,
-            model_cls_b,
-            &input.preview(),
-            ec,
-        );
-    }
-    if sp
-        .model_validators
-        .iter()
-        .any(|h| h.kind == ValidatorKind::Before)
-    {
-        let Some(next) = run_hooks_collecting(
-            ctx.compiled,
-            &sp.model_validators,
-            ValidatorKind::Before,
-            cur,
-            model_cls_b,
-            &input.preview(),
-            ec,
-        )?
-        else {
-            return Ok(None);
-        };
-        cur = next;
-    }
-    if sp
-        .model_validators
-        .iter()
-        .any(|h| h.kind == ValidatorKind::Wrap)
-    {
-        let score_out = Arc::new(WrapScore::new());
-        let base = WrapStep::Base {
-            compiled: ctx.compiled.clone().unbind(),
-            target: WrapTarget::Struct(sid),
-            cfg_strict: sp.config.strict,
-            strict_override: ctx.strict_override,
-            ro_dup_override: ctx.ro_dup_override,
-            active_struct: Some(sid),
-            tz_table: ctx.tz_table.cloned(),
-            depth: ctx.depth.saturating_sub(1),
-            active_py_ids: ctx.active_py_ids.clone(),
-            model_name: sp.name.as_ref().to_owned(),
-            score_out: Arc::clone(&score_out),
-        };
-        return match run_wrap_validator_hooks(ctx, &sp.model_validators, cur, model_cls_b, base) {
-            Ok(v) => {
-                ctx.fields_set_count += score_out.fields_set_count.load(Ordering::Acquire);
-                ctx.floor_exactness(u8_to_exactness(score_out.exactness.load(Ordering::Acquire)));
-                Ok(Some(v))
-            }
-            Err(e) => {
-                handle_hook_err(py, e, &input.preview(), ec)?;
-                Ok(None)
-            }
-        };
-    }
-    validate_struct_body(ctx, sid, sp, &cur, ec)
+    let preview = input.preview();
+    run_pre_wrap_pipeline(
+        ctx,
+        &sp.model_validators,
+        WrapTarget::Struct(sid),
+        sp.config.strict,
+        Some(sid),
+        ctx.depth.saturating_sub(1),
+        &sp.name,
+        cur,
+        model_cls_b,
+        &preview,
+        false,
+        ec,
+    )
 }
 
 struct CollectedStructFields<'a, 'py, I: ValInput<'py> + 'a> {
@@ -3055,94 +2936,21 @@ fn validate_field<'py>(
     ec: &mut ErrorCollector,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     debug_assert!(fp.has_pre_or_wrap_validator && fp.has_validators);
-    let py = ctx.py;
-    if fp.validators.iter().any(|h| h.kind == ValidatorKind::Plain) {
-        let preview = py_preview(raw);
-        return run_hooks_collecting(
-            ctx.compiled,
-            &fp.validators,
-            ValidatorKind::Plain,
-            raw.clone(),
-            model_cls,
-            &preview,
-            ec,
-        );
-    }
-    let mut cur_owned: Option<Bound<'py, PyAny>> = None;
-    if fp
-        .validators
-        .iter()
-        .any(|h| h.kind == ValidatorKind::Before)
-    {
-        let preview = py_preview(raw);
-        let Some(next) = run_hooks_collecting(
-            ctx.compiled,
-            &fp.validators,
-            ValidatorKind::Before,
-            raw.clone(),
-            model_cls,
-            &preview,
-            ec,
-        )?
-        else {
-            return Ok(None);
-        };
-        cur_owned = Some(next);
-    }
-    let cur = cur_owned.as_ref().unwrap_or(raw);
-    let errs_before = ec.error_count();
-    let mut validated = if fp.validators.iter().any(|h| h.kind == ValidatorKind::Wrap) {
-        let score_out = Arc::new(WrapScore::new());
-        let base = WrapStep::Base {
-            compiled: ctx.compiled.clone().unbind(),
-            target: WrapTarget::Node(fp.node),
-            cfg_strict: sp.config.strict,
-            strict_override: ctx.strict_override,
-            ro_dup_override: ctx.ro_dup_override,
-            active_struct: ctx.active_struct,
-            tz_table: ctx.tz_table.cloned(),
-            depth: ctx.depth,
-            active_py_ids: ctx.active_py_ids.clone(),
-            model_name: sp.name.as_ref().to_owned(),
-            score_out: Arc::clone(&score_out),
-        };
-        match run_wrap_validator_hooks(ctx, &fp.validators, cur.clone(), model_cls, base) {
-            Ok(v) => {
-                ctx.fields_set_count += score_out.fields_set_count.load(Ordering::Acquire);
-                ctx.floor_exactness(u8_to_exactness(score_out.exactness.load(Ordering::Acquire)));
-                v
-            }
-            Err(e) => {
-                let preview = py_preview(raw);
-                handle_hook_err(py, e, &preview, ec)?;
-                return Ok(None);
-            }
-        }
-    } else {
-        let Some(v) = validate_py_value(ctx, fp.node, cur, sp.config.strict, ec)? else {
-            return Ok(None);
-        };
-        v
-    };
-    if ec.error_count() == errs_before
-        && fp.validators.iter().any(|h| h.kind == ValidatorKind::After)
-    {
-        let v_preview = py_preview(&validated);
-        let Some(after) = run_hooks_collecting(
-            ctx.compiled,
-            &fp.validators,
-            ValidatorKind::After,
-            validated,
-            model_cls,
-            &v_preview,
-            ec,
-        )?
-        else {
-            return Ok(None);
-        };
-        validated = after;
-    }
-    Ok(Some(validated))
+    let preview = py_preview(raw);
+    run_pre_wrap_pipeline(
+        ctx,
+        &fp.validators,
+        WrapTarget::Node(fp.node),
+        sp.config.strict,
+        ctx.active_struct,
+        ctx.depth,
+        &sp.name,
+        raw.clone(),
+        model_cls,
+        &preview,
+        true,
+        ec,
+    )
 }
 
 #[inline]
@@ -3176,177 +2984,6 @@ mod tests {
         for _ in 0..100_000 {
             obj = CapturedVal::Object(vec![(String::from("k"), obj)]);
         }
-        drop(obj);
-    }
-
-    fn assert_captured_eq(lhs: &CapturedVal, rhs: &CapturedVal) {
-        let mut stack = vec![(lhs, rhs)];
-        while let Some((a, b)) = stack.pop() {
-            match (a, b) {
-                (CapturedVal::Null, CapturedVal::Null) => {}
-                (CapturedVal::Bool(x), CapturedVal::Bool(y)) => assert_eq!(x, y),
-                (CapturedVal::Int(x), CapturedVal::Int(y)) => assert_eq!(x, y),
-                (CapturedVal::Uint(x), CapturedVal::Uint(y)) => assert_eq!(x, y),
-                (CapturedVal::Float(x), CapturedVal::Float(y)) => {
-                    assert_eq!(x.to_bits(), y.to_bits());
-                }
-                (CapturedVal::NumText(x), CapturedVal::NumText(y)) => assert_eq!(x, y),
-                (CapturedVal::Str(x), CapturedVal::Str(y)) => assert_eq!(x, y),
-                (CapturedVal::Bytes(x), CapturedVal::Bytes(y)) => assert_eq!(x, y),
-                (CapturedVal::Date32(x), CapturedVal::Date32(y)) => assert_eq!(x, y),
-                (
-                    CapturedVal::Timestamp64 {
-                        ticks: t1,
-                        tz_id: z1,
-                        unit: u1,
-                    },
-                    CapturedVal::Timestamp64 {
-                        ticks: t2,
-                        tz_id: z2,
-                        unit: u2,
-                    },
-                ) => {
-                    assert_eq!((t1, z1, u1), (t2, z2, u2));
-                }
-                (CapturedVal::Array(xs), CapturedVal::Array(ys)) => {
-                    assert_eq!(xs.len(), ys.len());
-                    for (x, y) in xs.iter().zip(ys.iter()).rev() {
-                        stack.push((x, y));
-                    }
-                }
-                (CapturedVal::Object(xs), CapturedVal::Object(ys)) => {
-                    assert_eq!(xs.len(), ys.len());
-                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()).rev() {
-                        assert_eq!(kx, ky);
-                        stack.push((vx, vy));
-                    }
-                }
-                _ => panic!("mismatched CapturedVal variants: {a:?} != {b:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn captured_val_iterative_clone_handles_deep_nesting() {
-        // Empty containers at root.
-        let empty_arr = CapturedVal::Array(Vec::new());
-        assert_captured_eq(&empty_arr, &empty_arr.clone());
-        let empty_obj = CapturedVal::Object(Vec::new());
-        assert_captured_eq(&empty_obj, &empty_obj.clone());
-
-        // All leaf variants at root.
-        let all_leaves = vec![
-            CapturedVal::Null,
-            CapturedVal::Bool(false),
-            CapturedVal::Bool(true),
-            CapturedVal::Int(-42),
-            CapturedVal::Uint(u64::MAX),
-            CapturedVal::Float(3.25),
-            CapturedVal::Float(-0.0),
-            CapturedVal::Float(f64::NAN),
-            CapturedVal::NumText(String::from("123456789012345678901234567890.5")),
-            CapturedVal::Str(String::from("hello")),
-            CapturedVal::Bytes(vec![0, 1, 2, 255]),
-            CapturedVal::Date32(19_723),
-            CapturedVal::Timestamp64 {
-                ticks: 1_700_000_000_123_456_789,
-                tz_id: 2,
-                unit: 3,
-            },
-        ];
-        for leaf in &all_leaves {
-            assert_captured_eq(leaf, &leaf.clone());
-        }
-
-        // Alternating Array/Object tree with nested empty containers, multiple sibling containers,
-        // duplicate keys preserving order, and every leaf variant.
-        let mixed = CapturedVal::Object(vec![
-            (String::from("empty_arr"), CapturedVal::Array(Vec::new())),
-            (String::from("empty_obj"), CapturedVal::Object(Vec::new())),
-            (
-                String::from("siblings"),
-                CapturedVal::Array(vec![
-                    CapturedVal::Array(Vec::new()),
-                    CapturedVal::Object(vec![
-                        (String::from("dup"), CapturedVal::Int(1)),
-                        (String::from("dup"), CapturedVal::Uint(2)),
-                        (
-                            String::from("nested"),
-                            CapturedVal::Array(vec![
-                                CapturedVal::Object(Vec::new()),
-                                CapturedVal::Object(vec![
-                                    (String::from("n"), CapturedVal::Null),
-                                    (String::from("b"), CapturedVal::Bool(true)),
-                                    (String::from("f"), CapturedVal::Float(2.5)),
-                                    (
-                                        String::from("num"),
-                                        CapturedVal::NumText(String::from("9e99")),
-                                    ),
-                                    (String::from("raw"), CapturedVal::Bytes(vec![7, 8, 9])),
-                                    (String::from("d"), CapturedVal::Date32(-5)),
-                                    (
-                                        String::from("ts"),
-                                        CapturedVal::Timestamp64 {
-                                            ticks: 99,
-                                            tz_id: 1,
-                                            unit: 2,
-                                        },
-                                    ),
-                                ]),
-                            ]),
-                        ),
-                    ]),
-                    CapturedVal::Array(vec![
-                        CapturedVal::Str(String::from("a")),
-                        CapturedVal::Object(vec![(
-                            String::from("inner"),
-                            CapturedVal::Array(vec![CapturedVal::Bool(false)]),
-                        )]),
-                    ]),
-                ]),
-            ),
-            (String::from("leaves"), CapturedVal::Array(all_leaves)),
-        ]);
-        assert_captured_eq(&mixed, &mixed.clone());
-
-        let mut arr = CapturedVal::Int(42);
-        for _ in 0..100_000 {
-            arr = CapturedVal::Array(vec![arr]);
-        }
-        let cloned_arr = arr.clone();
-        let mut cur = &cloned_arr;
-        for _ in 0..100_000 {
-            let CapturedVal::Array(items) = cur else {
-                panic!("expected nested array");
-            };
-            assert_eq!(items.len(), 1);
-            cur = &items[0];
-        }
-        assert!(matches!(cur, CapturedVal::Int(42)));
-        drop(cloned_arr);
-        drop(arr);
-
-        let mut obj = CapturedVal::Str(String::from("leaf"));
-        for i in 0..100_000 {
-            obj = CapturedVal::Object(vec![
-                (String::from("a"), CapturedVal::Int(i)),
-                (String::from("k"), obj),
-            ]);
-        }
-        let cloned_obj = obj.clone();
-        let mut cur = &cloned_obj;
-        for i in (0..100_000).rev() {
-            let CapturedVal::Object(entries) = cur else {
-                panic!("expected nested object");
-            };
-            assert_eq!(entries.len(), 2);
-            assert_eq!(entries[0].0, "a");
-            assert!(matches!(entries[0].1, CapturedVal::Int(v) if v == i));
-            assert_eq!(entries[1].0, "k");
-            cur = &entries[1].1;
-        }
-        assert!(matches!(cur, CapturedVal::Str(s) if s == "leaf"));
-        drop(cloned_obj);
         drop(obj);
     }
 }

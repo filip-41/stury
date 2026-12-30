@@ -15,7 +15,7 @@ mod check;
 pub mod spec;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -31,8 +31,10 @@ use crate::engine::{
 use crate::host::{ByteWrite, CancelToken, Clock, Executor};
 use crate::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use crate::lang::sql::TableSchema;
+#[cfg(test)]
+use crate::model::columnar::ColumnVector;
 use crate::model::columnar::{
-    BATCH_SIZE, ColumnVector, LogicalType, OwnedBatch, ScalarValue, VectorBatch, widen_logical_type,
+    BATCH_SIZE, LogicalType, OwnedBatch, ScalarValue, VectorBatch, widen_logical_type,
 };
 use crate::model::write::{FormatBatchWriter, WriteError};
 #[cfg(all(feature = "cst", feature = "fmt-json"))]
@@ -411,91 +413,42 @@ fn scalars_to_pipeline_table(
             res,
         ));
     }
-    let struct_names: Vec<String> = if values.iter().all(|v| matches!(v, ScalarValue::Struct(_))) {
-        let mut seen = BTreeSet::<&str>::new();
-        let mut out = Vec::new();
-        for v in &values {
-            if let ScalarValue::Struct(fs) = v {
-                for (k, _) in fs {
-                    if seen.insert(k.as_ref()) {
-                        out.push(String::from(k.as_ref()));
-                    }
-                }
-            }
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    let is_struct_table = !struct_names.is_empty();
-    let (column_names, schema) = if is_struct_table {
-        let col_idx: BTreeMap<&str, usize> = struct_names
+    let is_struct_table = values.iter().all(|v| matches!(v, ScalarValue::Struct(_)))
+        && values
             .iter()
-            .enumerate()
-            .map(|(i, n)| (n.as_str(), i))
-            .collect();
-        let mut schema = vec![LogicalType::Null; struct_names.len()];
-        for v in &values {
-            if let ScalarValue::Struct(fs) = v {
-                for (k, val) in fs {
-                    if let Some(&ci) = col_idx.get(k.as_ref()) {
-                        schema[ci] = widen_jq_logical_type(&schema[ci], &val.logical_type());
-                    }
-                }
-            }
-        }
-        (struct_names, schema)
-    } else {
-        let ty = values.iter().fold(LogicalType::Null, |acc, v| {
-            widen_jq_logical_type(&acc, &v.logical_type())
-        });
-        (vec![String::from("value")], vec![ty])
-    };
-    let col_idx: BTreeMap<&str, usize> = column_names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
-    let n_cols = column_names.len();
-    let mut batches = Vec::with_capacity(values.len().div_ceil(BATCH_SIZE));
-    for (seq, chunk) in values.chunks(BATCH_SIZE).enumerate() {
+            .any(|v| matches!(v, ScalarValue::Struct(fs) if !fs.is_empty()));
+    let mut on_batch = |batch: &OwnedBatch| {
         if cancel.is_cancelled() {
-            return Err(PipelineError::Cancelled);
+            return Err(EngineError::Cancelled);
         }
-        let cols = if is_struct_table {
-            let mut col_vecs: Vec<Vec<ScalarValue>> = (0..n_cols)
-                .map(|_| vec![ScalarValue::Null; chunk.len()])
-                .collect();
-            for (row_idx, v) in chunk.iter().enumerate() {
-                if let ScalarValue::Struct(fs) = v {
-                    for (k, val) in fs {
-                        if let Some(&ci) = col_idx.get(k.as_ref()) {
-                            col_vecs[ci][row_idx] = val.clone();
-                        }
-                    }
-                }
-            }
-            schema
-                .iter()
-                .zip(&col_vecs)
-                .map(|(ty, vals)| {
-                    ColumnVector::try_from_scalars(ty.clone(), vals)
-                        .ok_or_else(|| PipelineError::Stage(String::from("jq column build failed")))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            vec![
-                ColumnVector::try_from_scalars(schema[0].clone(), chunk)
-                    .ok_or_else(|| PipelineError::Stage(String::from("jq scalar build failed")))?,
-            ]
-        };
-        let batch = OwnedBatch::dense(cols, chunk.len(), seq as u64);
-        res.try_reserve(estimate_batch_untracked_bytes(&batch))
-            .map_err(|_| PipelineError::MemoryLimitExceeded {
-                limit_bytes: budget.limit(),
-            })?;
-        batches.push(batch);
-    }
+        res.try_reserve(estimate_batch_untracked_bytes(batch))
+            .map_err(|_| EngineError::OutOfMemory)
+    };
+    let built = if is_struct_table {
+        BatchTableSource::from_object_entries_chunked(
+            values.into_iter().map(|v| match v {
+                ScalarValue::Struct(fs) => fs,
+                _ => Vec::new(),
+            }),
+            widen_jq_logical_type,
+            Some(BATCH_SIZE),
+            &mut on_batch,
+        )
+    } else {
+        BatchTableSource::from_object_entries_chunked(
+            values.into_iter().map(|v| [("value", v)]),
+            widen_jq_logical_type,
+            Some(BATCH_SIZE),
+            &mut on_batch,
+        )
+    };
+    let (column_names, schema, batches) = built.map_err(|e| match e {
+        EngineError::Cancelled => PipelineError::Cancelled,
+        EngineError::OutOfMemory => PipelineError::MemoryLimitExceeded {
+            limit_bytes: budget.limit(),
+        },
+        other => PipelineError::Engine(other),
+    })?;
     Ok((
         PipelineTable {
             column_names,

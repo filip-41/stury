@@ -7,14 +7,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use stury::model::format::FormatId;
 
 use super::args::CliOptions;
 use super::diag::CliError as E;
-use super::io::{has_uri_scheme, strip_win_verbatim_path};
+use super::io::{canonicalize_no_verbatim, has_uri_scheme, percent_decode_lossy};
 use super::jail::{JailError, JailPolicy, JailedWorkspace};
 
 const XINCLUDE_NS: &str = "http://www.w3.org/2001/XInclude";
@@ -97,14 +96,12 @@ pub(crate) fn maybe_expand_xinclude(
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
         (None, None) => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let canon_root = fs::canonicalize(&root_raw)
-        .map(|p| strip_win_verbatim_path(&p))
-        .map_err(|_| {
-            E::runtime(format!(
-                "stury: {disp}: xinclude base directory '{}' cannot be resolved",
-                root_raw.display()
-            ))
-        })?;
+    let canon_root = canonicalize_no_verbatim(&root_raw).map_err(|_| {
+        E::runtime(format!(
+            "stury: {disp}: xinclude base directory '{}' cannot be resolved",
+            root_raw.display()
+        ))
+    })?;
     if !canon_root.is_dir() {
         return Err(E::runtime(format!(
             "stury: {disp}: xinclude base '{}' is not a directory",
@@ -112,8 +109,7 @@ pub(crate) fn maybe_expand_xinclude(
         )));
     }
     let base_uri = file_path
-        .and_then(|p| fs::canonicalize(p).ok())
-        .map(|p| strip_win_verbatim_path(&p))
+        .and_then(|p| canonicalize_no_verbatim(Path::new(p)).ok())
         .filter(|p| p.starts_with(&canon_root))
         .unwrap_or_else(|| canon_root.clone());
     let max_bytes = o
@@ -148,32 +144,6 @@ fn has_forbidden_scheme_or_nul(href: &str) -> bool {
         || has_uri_scheme(href)
 }
 
-fn percent_decode(href: &str) -> String {
-    if !href.contains('%') {
-        return href.to_owned();
-    }
-    let hex = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    let (b, mut out, mut i) = (href.as_bytes(), Vec::with_capacity(href.len()), 0);
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn load_contained_file(
     ctx: &mut XIncludeCtx,
     base_uri: &Path,
@@ -186,7 +156,7 @@ fn load_contained_file(
             format!("forbidden href '{href}' (URI schemes and NUL bytes are disallowed)"),
         ));
     }
-    let decoded = percent_decode(href);
+    let decoded = percent_decode_lossy(href);
     if decoded != href && has_forbidden_scheme_or_nul(&decoded) {
         return Err((LS::Forbidden, format!("forbidden href '{href}'")));
     }
@@ -230,6 +200,104 @@ fn load_contained_file(
     Ok((buf, canon))
 }
 
+/// Shared low-level XML/HTML token emitted by [`scan_xml_tok`] for XInclude, syntax highlighting,
+/// and LSP cursor resolution.
+pub(crate) enum XmlRawTok<'a> {
+    Text(&'a str),
+    Comment {
+        raw: &'a str,
+        closed: bool,
+    },
+    Cdata {
+        raw: &'a str,
+        closed: bool,
+    },
+    Pi {
+        raw: &'a str,
+        closed: bool,
+    },
+    Decl {
+        raw: &'a str,
+        closed: bool,
+    },
+    EndTag {
+        raw: &'a str,
+        name: &'a str,
+        closed: bool,
+    },
+    StartTag {
+        raw: &'a str,
+        body: &'a str,
+        self_closing: bool,
+        closed: bool,
+    },
+}
+
+/// Scans the next raw XML/HTML token starting at `*pos`, always advancing `*pos` to the end of
+/// the token (or `src.len()` if unclosed, with `closed == false`).
+pub(crate) fn scan_xml_tok<'a>(src: &'a str, pos: &mut usize) -> Option<XmlRawTok<'a>> {
+    let i = *pos;
+    if i >= src.len() {
+        return None;
+    }
+    let tail = &src[i..];
+    if !tail.starts_with('<') {
+        let len = tail.find('<').unwrap_or(tail.len());
+        *pos = i + len;
+        return Some(XmlRawTok::Text(&tail[..len]));
+    }
+    let scan_delim = |open: &str, close: &str| -> Option<(&'a str, bool, usize)> {
+        tail.starts_with(open)
+            .then(|| match tail[open.len()..].find(close) {
+                Some(r) => {
+                    let end = open.len() + r + close.len();
+                    (&tail[..end], true, i + end)
+                }
+                None => (tail, false, src.len()),
+            })
+    };
+    if let Some((raw, closed, next)) = scan_delim("<!--", "-->") {
+        *pos = next;
+        return Some(XmlRawTok::Comment { raw, closed });
+    }
+    if let Some((raw, closed, next)) = scan_delim("<![CDATA[", "]]>") {
+        *pos = next;
+        return Some(XmlRawTok::Cdata { raw, closed });
+    }
+    if let Some((raw, closed, next)) = scan_delim("<?", "?>") {
+        *pos = next;
+        return Some(XmlRawTok::Pi { raw, closed });
+    }
+    if tail.starts_with("<!") {
+        let (end, closed) = find_doctype_end(tail).map_or((tail.len(), false), |e| (e, true));
+        *pos = i + end;
+        return Some(XmlRawTok::Decl {
+            raw: &tail[..end],
+            closed,
+        });
+    }
+    if tail.starts_with("</") {
+        let (end, closed) = find_tag_end(src, i + 2).map_or((src.len(), false), |e| (e, true));
+        *pos = end;
+        let inner_end = if closed { end - 1 } else { end };
+        return Some(XmlRawTok::EndTag {
+            raw: &src[i..end],
+            name: src[i + 2..inner_end].trim(),
+            closed,
+        });
+    }
+    let (end, closed) = find_tag_end(src, i + 1).map_or((src.len(), false), |e| (e, true));
+    let inner_end = if closed { end - 1 } else { end };
+    let body = &src[i + 1..inner_end];
+    *pos = end;
+    Some(XmlRawTok::StartTag {
+        raw: &src[i..end],
+        body,
+        self_closing: closed && body.trim_end().ends_with('/'),
+        closed,
+    })
+}
+
 enum XmlTok<'a> {
     Text(&'a str),
     Misc(&'a str),
@@ -245,47 +313,45 @@ enum XmlTok<'a> {
 }
 
 fn next_xml_tok<'a>(src: &'a str, pos: &mut usize) -> Result<Option<XmlTok<'a>>, String> {
-    let i = *pos;
-    if i >= src.len() {
+    let Some(tok) = scan_xml_tok(src, pos) else {
         return Ok(None);
-    }
-    let tail = &src[i..];
-    if !tail.starts_with('<') {
-        let len = tail.find('<').unwrap_or(tail.len());
-        *pos = i + len;
-        return Ok(Some(XmlTok::Text(&tail[..len])));
-    }
-    for (open, close, msg) in [
-        ("<!--", "-->", "unclosed XML comment"),
-        ("<![CDATA[", "]]>", "unclosed CDATA section"),
-        ("<?", "?>", "unclosed processing instruction"),
-    ] {
-        if tail.starts_with(open) {
-            let end = tail.find(close).ok_or(msg)? + close.len();
-            *pos = i + end;
-            return Ok(Some(XmlTok::Misc(&tail[..end])));
+    };
+    let check = |closed: bool, msg: &str| closed.then_some(()).ok_or_else(|| msg.to_owned());
+    Ok(Some(match tok {
+        XmlRawTok::Text(s) => XmlTok::Text(s),
+        XmlRawTok::Comment { raw, closed } => {
+            check(closed, "unclosed XML comment")?;
+            XmlTok::Misc(raw)
         }
-    }
-    if tail.starts_with("<!") {
-        let end = find_doctype_end(tail).ok_or("unclosed declaration")?;
-        *pos = i + end;
-        return Ok(Some(XmlTok::Misc(&tail[..end])));
-    }
-    if tail.starts_with("</") {
-        let end = find_tag_end(src, i + 2).ok_or("unclosed end tag")?;
-        *pos = end;
-        return Ok(Some(XmlTok::EndTag {
-            raw: &src[i..end],
-            name: src[i + 2..end - 1].trim(),
-        }));
-    }
-    let end = find_tag_end(src, i + 1).ok_or("unclosed start tag")?;
-    let body = &src[i + 1..end - 1];
-    *pos = end;
-    Ok(Some(XmlTok::StartTag {
-        raw: &src[i..end],
-        body,
-        self_closing: body.trim_end().ends_with('/'),
+        XmlRawTok::Cdata { raw, closed } => {
+            check(closed, "unclosed CDATA section")?;
+            XmlTok::Misc(raw)
+        }
+        XmlRawTok::Pi { raw, closed } => {
+            check(closed, "unclosed processing instruction")?;
+            XmlTok::Misc(raw)
+        }
+        XmlRawTok::Decl { raw, closed } => {
+            check(closed, "unclosed declaration")?;
+            XmlTok::Misc(raw)
+        }
+        XmlRawTok::EndTag { raw, name, closed } => {
+            check(closed, "unclosed end tag")?;
+            XmlTok::EndTag { raw, name }
+        }
+        XmlRawTok::StartTag {
+            raw,
+            body,
+            self_closing,
+            closed,
+        } => {
+            check(closed, "unclosed start tag")?;
+            XmlTok::StartTag {
+                raw,
+                body,
+                self_closing,
+            }
+        }
     }))
 }
 
@@ -645,6 +711,8 @@ fn expand_doc(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

@@ -851,8 +851,8 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
         Some(null_mid.clone()),
     );
 
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Null,
                 ColumnData::Constant {
@@ -960,13 +960,9 @@ fn build_all_types_batch() -> (ArrowSchema, VectorBatch<'static>) {
             list_col,
             struct_col,
         ],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     (schema, batch)
 }
 
@@ -1019,18 +1015,14 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
             }
         })
         .collect();
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![42; n])),
             make_sv_col(&rep_strings),
         ],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        n,
+        0,
+    );
     let names = ["id", "msg"];
     let ltypes = [LogicalType::Int64, LogicalType::Utf8];
 
@@ -1114,36 +1106,28 @@ fn arrow_compression_lz4_and_zstd_plus_dictionary_delta_and_factory() {
         key_bits: 32,
         value_type: Box::new(LogicalType::Utf8),
     };
-    let b1 = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let b1 = VectorBatch::dense(
+        vec![ColumnVector::new(
             lt_dict.clone(),
             ColumnData::Dictionary {
                 keys: DictKeys::from_u32_vec(vec![0, 1, 0], 2),
                 values: d1,
             },
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let b2 = VectorBatch {
-        columns: vec![ColumnVector::new(
+        3,
+        0,
+    );
+    let b2 = VectorBatch::dense(
+        vec![ColumnVector::new(
             lt_dict,
             ColumnData::Dictionary {
                 keys: DictKeys::from_u32_vec(vec![2, 1, 2], 3),
                 values: d2,
             },
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 1,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        1,
+    );
     for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
         let mut buf = Vec::new();
         let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
@@ -1218,19 +1202,15 @@ fn arrow_zero_copy_tracked_buf_parallel_projection_and_sql_table_source() {
                 })
             })
             .collect();
-        batches.push(VectorBatch {
-            columns: vec![
+        batches.push(VectorBatch::dense(
+            vec![
                 make_sv_col(&gs),
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vs)),
                 make_sv_col(&ns),
             ],
-            sel: None,
-            raw_len: 10,
-            batch_seq: bi as u64,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        });
+            10,
+            bi as u64,
+        ));
     }
     let file_bytes: Arc<[u8]> = Arc::from(
         write_arrow_file(&names, &ltypes, &batches, ArrowWriteOptions::default()).unwrap(),
@@ -1785,18 +1765,14 @@ fn arrow_dependent_lz4_blocks_and_external_250_rows() {
         i64::from_le_bytes(*b"01234567"),
         i64::from_le_bytes(*b"89abcdef"),
     ];
-    let batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(expected_vals.clone()),
         )],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
     let base_stream = write_arrow_stream(
         &["x"],
         &[LogicalType::Int64],
@@ -1885,15 +1861,7 @@ fn detect_xml_multibyte_char_at_512_boundary() {
 #[test]
 fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
     let make_utf8_stream = |vals: &[Option<&str>]| {
-        let batch = VectorBatch {
-            columns: vec![make_sv_col(vals)],
-            sel: None,
-            raw_len: vals.len(),
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+        let batch = VectorBatch::dense(vec![make_sv_col(vals)], vals.len(), 0);
         write_arrow_stream(
             &["s"],
             &[LogicalType::Utf8],
@@ -1957,18 +1925,14 @@ fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
     ));
 
     // (d) FieldNode.length != RecordBatch.length (1 vs 4) rejected on both decoded & skipped cols!
-    let batch2 = VectorBatch {
-        columns: vec![
+    let batch2 = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3, 4])),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 6, 7, 8])),
         ],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
     let mut mismatch = write_arrow_stream(
         &["a", "b"],
         &[LogicalType::Int64, LogicalType::Int64],
@@ -2009,15 +1973,7 @@ fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
 fn arrow_utf8_rejects_mid_codepoint_offset_split() {
     // Write two valid rows ["é", ""] -> data = [0xC3, 0xA9], offsets = [0, 2, 2].
     // Patch offsets[1] from 2 to 1 so row 0 = [0xC3] and row 1 = [0xA9] (mid-codepoint split!).
-    let batch = VectorBatch {
-        columns: vec![make_sv_col(&[Some("é"), Some("")])],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![make_sv_col(&[Some("é"), Some("")])], 2, 0);
     let mut stream = write_arrow_stream(
         &["u"],
         &[LogicalType::Utf8],
@@ -2041,15 +1997,7 @@ fn arrow_utf8_rejects_mid_codepoint_offset_split() {
 
 #[test]
 fn arrow_utf8_view_null_row_sanitizes_untrusted_view() {
-    let batch = VectorBatch {
-        columns: vec![make_sv_col(&[Some("hello"), None])],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![make_sv_col(&[Some("hello"), None])], 2, 0);
     let mut stream = write_arrow_stream(
         &["v"],
         &[LogicalType::Utf8],
@@ -2104,42 +2052,14 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
             },
         )
     };
-    let b1 = VectorBatch {
-        columns: vec![mk_dict(&["apple", "banana"], &[0, 1])],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let b2 = VectorBatch {
-        columns: vec![mk_dict(&["cherry", "date"], &[0, 1])],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 1,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let b3 = VectorBatch {
-        columns: vec![mk_dict(&["elderberry_long_string"], &[0, 0])],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 2,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let b4 = VectorBatch {
-        columns: vec![mk_dict(&["fig", "grape", "honeydew_long_value"], &[2, 0])],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 3,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let b1 = VectorBatch::dense(vec![mk_dict(&["apple", "banana"], &[0, 1])], 2, 0);
+    let b2 = VectorBatch::dense(vec![mk_dict(&["cherry", "date"], &[0, 1])], 2, 1);
+    let b3 = VectorBatch::dense(vec![mk_dict(&["elderberry_long_string"], &[0, 0])], 2, 2);
+    let b4 = VectorBatch::dense(
+        vec![mk_dict(&["fig", "grape", "honeydew_long_value"], &[2, 0])],
+        2,
+        3,
+    );
     let expected = vec![
         vec![ScalarValue::Utf8("apple".into())],
         vec![ScalarValue::Utf8("banana".into())],
@@ -2188,8 +2108,8 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
         (Box::from("tag"), lt_dict.clone()),
         (Box::from("n"), LogicalType::Int64),
     ]));
-    let nb1 = VectorBatch {
-        columns: vec![
+    let nb1 = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 list_ty.clone(),
                 ColumnData::List {
@@ -2214,15 +2134,11 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let nb2 = VectorBatch {
-        columns: vec![
+        2,
+        0,
+    );
+    let nb2 = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 list_ty.clone(),
                 ColumnData::List {
@@ -2244,13 +2160,9 @@ fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 1,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        1,
+    );
     for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
         let bytes = match fmt {
             ArrowFormat::File => write_arrow_file(
@@ -2301,21 +2213,17 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
         key_bits: 16,
         value_type: Box::new(LogicalType::Utf8),
     };
-    let batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             lt.clone(),
             ColumnData::Dictionary {
                 keys: dk,
                 values: dv,
             },
         )],
-        sel: None,
-        raw_len: 5,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        5,
+        0,
+    );
     let fbytes = write_arrow_file(
         &["big_dict"],
         &[lt],
@@ -2358,8 +2266,8 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
             }],
         };
         let dv = Arc::new(make_sv_col(&[Some("zero"), Some("one"), Some("two")]));
-        let b = VectorBatch {
-            columns: vec![ColumnVector::new(
+        let b = VectorBatch::dense(
+            vec![ColumnVector::new(
                 LogicalType::Dict {
                     key_bits: 16,
                     value_type: Box::new(LogicalType::Utf8),
@@ -2369,13 +2277,9 @@ fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
                     values: dv,
                 },
             )],
-            sel: None,
-            raw_len: 3,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+            3,
+            0,
+        );
         let mut buf = Vec::new();
         let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
             format: ArrowFormat::Stream,
@@ -2544,18 +2448,14 @@ fn msgpack_sort_keys_matches_utf8_order_and_external() {
 
 #[test]
 fn arrow_compression_rejects_corrupt_zstd_lz4_bombs_dictid_trailing() {
-    let batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![1, 2, 3, 4]),
         )],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
 
     // 1. Corrupt Zstd buffer claiming 256 MiB uncompressed fails fast without OOM.
     let zstd_base = write_arrow_stream(
@@ -2727,18 +2627,14 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
     assert_eq!(sniff_bytes(&mp_17).format, Some(FormatId::MsgPack));
 
     // Forged 10-byte Zstd frame claiming 256 MiB output must be rejected before allocation.
-    let batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![1, 2, 3, 4]),
         )],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
     let mut stream = write_arrow_stream(
         &["x"],
         &[LogicalType::Int64],
@@ -2799,8 +2695,8 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
         key_bits: 32,
         value_type: Box::new(LogicalType::Utf8),
     };
-    let conflict_batch = VectorBatch {
-        columns: vec![
+    let conflict_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 lt_dict.clone(),
                 ColumnData::Dictionary {
@@ -2816,13 +2712,9 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     let mut aw = ArrowBatchWriter::new(ArrowWriteOptions::default());
     let mut out = Vec::new();
     aw.begin_arrow_schema(shared_dict_schema, &mut out).unwrap();
@@ -3028,17 +2920,13 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
 fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     // 1. Cumulative materialized bytes across columns enforce `max_buffer_bytes` per batch.
     let n = 1024usize;
-    let batch = OwnedBatch {
-        columns: (0..4)
+    let batch = OwnedBatch::dense(
+        (0..4)
             .map(|_| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7i64; n])))
             .collect(),
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        n,
+        0,
+    );
     let stream = write_arrow_stream(
         &["c0", "c1", "c2", "c3"],
         &[const { LogicalType::Int64 }; 4],
@@ -3108,15 +2996,7 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
                 value_type: Box::new(LogicalType::Int32),
             },
         ],
-        &[OwnedBatch {
-            columns: vec![dict_str_col, dict_i32_col],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }],
+        &[OwnedBatch::dense(vec![dict_str_col, dict_i32_col], 1, 0)],
         ArrowWriteOptions::default(),
     )
     .unwrap();
@@ -3161,15 +3041,7 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
                 values: dvals,
             },
         );
-        dict_batches.push(OwnedBatch {
-            columns: vec![col],
-            sel: None,
-            raw_len: 64,
-            batch_seq: b as u64,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        });
+        dict_batches.push(OwnedBatch::dense(vec![col], 64, b as u64));
     }
     let dict_stream = write_arrow_stream(
         &["s"],
@@ -3192,8 +3064,8 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     let big_str = "é".repeat(32_768); // 65,536 bytes of valid multi-byte UTF-8
     let view_rows = 20_000usize;
     let sv = StringView::try_new_outline(big_str.as_bytes(), 0, 0).unwrap();
-    let view_batch = OwnedBatch {
-        columns: vec![ColumnVector::new(
+    let view_batch = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Utf8,
             ColumnData::StringView {
                 views: vec![sv; view_rows],
@@ -3202,13 +3074,9 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
                 )),
             },
         )],
-        sel: None,
-        raw_len: view_rows,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        view_rows,
+        0,
+    );
     let view_stream = write_arrow_stream(
         &["v"],
         &[LogicalType::Utf8],
@@ -3225,18 +3093,14 @@ fn arrow_ipc_security_caps_and_non_aliasing_guards() {
     assert_eq!(decoded[0].raw_len, view_rows);
 
     // 5. Overlapping Footer::batches blocks in an Arrow IPC File are rejected.
-    let b1 = OwnedBatch {
-        columns: vec![ColumnVector::new(
+    let b1 = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int32,
             ColumnData::FlatI32(vec![1, 2]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let mut file_bytes = write_arrow_file(
         &["x"],
         &[LogicalType::Int32],
@@ -3350,8 +3214,8 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
         LogicalType::Int32,
         ColumnData::FlatI32((0..2_048i32).collect()),
     ));
-    let b0 = OwnedBatch {
-        columns: vec![
+    let b0 = OwnedBatch::dense(
+        vec![
             ColumnVector::new(
                 lt0.clone(),
                 ColumnData::Dictionary {
@@ -3367,13 +3231,9 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
 
     // Batch 1: 1-row delta to d0 introducing a NULL (triggers a 1,032-byte validity bitmap on d0!).
     let mut d0_with_null_bm = ValidityBitmap::all_valid(8_193);
@@ -3385,8 +3245,8 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
         ColumnData::FlatBool(d0_ext_vals),
         Some(d0_with_null_bm),
     ));
-    let b1 = OwnedBatch {
-        columns: vec![
+    let b1 = OwnedBatch::dense(
+        vec![
             ColumnVector::new(
                 lt0.clone(),
                 ColumnData::Dictionary {
@@ -3402,13 +3262,9 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 1,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        1,
+    );
 
     // Batch 2: replace d0 (non-delta) with 12,288 all-valid Bools (12,288 bytes).
     // Combined live dict bytes = 8,192 (d1) + 12,288 (d0) = 20,480 bytes.
@@ -3416,8 +3272,8 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
         LogicalType::Bool,
         ColumnData::FlatBool(vec![0; 12_288]),
     ));
-    let b2 = OwnedBatch {
-        columns: vec![
+    let b2 = OwnedBatch::dense(
+        vec![
             ColumnVector::new(
                 lt0,
                 ColumnData::Dictionary {
@@ -3433,13 +3289,9 @@ fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 2,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        2,
+    );
 
     let mut stream = Vec::new();
     let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
@@ -3535,21 +3387,17 @@ fn arrow_delta_dict_many_single_row_null_deltas_and_retained_clone_budget() {
             Some(bm.clone()),
         ));
         let idx = (vals.len() - 1) as u32;
-        let b = OwnedBatch {
-            columns: vec![ColumnVector::new(
+        let b = OwnedBatch::dense(
+            vec![ColumnVector::new(
                 lt.clone(),
                 ColumnData::Dictionary {
                     keys: DictKeys::U32(vec![idx]),
                     values: dcol,
                 },
             )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: step as u64,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+            1,
+            step as u64,
+        );
         w.write_batch(&b, &mut stream).unwrap();
         vals.push(1_024 + step as i32);
         bm.push(step % 2 == 0);
@@ -3604,18 +3452,14 @@ fn arrow_utf8_view_aliased_variadic_buffers_validate_once() {
     for bi in 1..k {
         views.push(StringView::try_new_outline(small_str.as_bytes(), bi as u32, 0).unwrap());
     }
-    let batch = OwnedBatch {
-        columns: vec![ColumnVector::new(
+    let batch = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Utf8,
             ColumnData::StringView { views, buffers },
         )],
-        sel: None,
-        raw_len: k,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        k,
+        0,
+    );
     let mut stream = write_arrow_stream(
         &["v"],
         &[LogicalType::Utf8],
@@ -3775,21 +3619,8 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
 
 #[test]
 fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_predicates() {
+    use crate::common::mocks::CountingReadAt;
     use stury::model::columnar::{CmpOp, PredicateOp};
-
-    struct CountingReadAt {
-        inner: OwnedReadAt,
-        bytes_read: AtomicUsize,
-    }
-    impl ReadAt for CountingReadAt {
-        fn len(&self) -> u64 {
-            self.inner.len()
-        }
-        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
-            self.inner.read_exact_at(offset, buf)
-        }
-    }
 
     // 7-column schema: [0:id, 1:cat, 2:pad_big_utf8, 3:val, 4:pad_f64, 5:pad_i64, 6:tag_utf8]
     // 3 batches:
@@ -3872,10 +3703,7 @@ fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_pre
     );
 
     // 1. Projection-aware scattered read_exact_at skips unprojected columns (~50%+ I/O saved).
-    let counting = Arc::new(CountingReadAt {
-        inner: OwnedReadAt::new(Arc::clone(&file_bytes)),
-        bytes_read: AtomicUsize::new(0),
-    });
+    let counting = Arc::new(CountingReadAt::from_arc(Arc::clone(&file_bytes)));
     let proj = vec![1, 3, 6]; // [cat, val, tag]
     let (_, proj_batches) = read_arrow_file(
         Arc::clone(&counting) as Arc<dyn ReadAt>,
@@ -3917,10 +3745,7 @@ fn arrow_scattered_projection_avoids_unprojected_reads_and_late_materializes_pre
         })
         .collect();
 
-    let counting_pred = Arc::new(CountingReadAt {
-        inner: OwnedReadAt::new(Arc::clone(&file_bytes)),
-        bytes_read: AtomicUsize::new(0),
-    });
+    let counting_pred = Arc::new(CountingReadAt::from_arc(Arc::clone(&file_bytes)));
     let src_scattered = ArrowFileSource::new(
         Arc::clone(&counting_pred) as Arc<dyn ReadAt>,
         ArrowReadOptions {

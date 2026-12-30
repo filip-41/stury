@@ -692,131 +692,74 @@ fn classify_yaml11_keyword(s: &[u8]) -> Option<YamlScalarValue<'static>> {
     }
 }
 
-fn strip_underscores_into(src: &[u8], out: &mut Vec<u8>) {
-    out.clear();
-    out.extend(src.iter().copied().filter(|&b| b != b'_'));
-}
-
 fn classify_yaml11_num(s: &[u8]) -> Option<YamlScalarValue<'static>> {
-    match s {
-        b".inf" | b".Inf" | b".INF" | b"+.inf" | b"+.Inf" | b"+.INF" => {
-            return Some(YamlScalarValue::NonFinite(f64::INFINITY));
-        }
-        b"-.inf" | b"-.Inf" | b"-.INF" => {
-            return Some(YamlScalarValue::NonFinite(f64::NEG_INFINITY));
-        }
-        b".nan" | b".NaN" | b".NAN" => return Some(YamlScalarValue::NonFinite(f64::NAN)),
-        _ => {}
+    if let Some(NumClass::NonFinite(f)) = classify_core_num(s) {
+        return Some(YamlScalarValue::NonFinite(f));
     }
     let (neg, body) = match *s.first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
         _ => (false, s),
     };
-    if body.is_empty() {
+    if body.is_empty() || !matches!(body[0], b'0'..=b'9' | b'.') {
         return None;
     }
-    let convert_radix =
-        |raw: &[u8], base: u32, st: YamlNumStyle| -> Option<YamlScalarValue<'static>> {
-            let valid_digit = |b: u8| match base {
-                2 => matches!(b, b'0' | b'1'),
-                8 => matches!(b, b'0'..=b'7'),
-                _ => b.is_ascii_hexdigit(),
-            };
-            if raw.is_empty() || !raw.iter().all(|&b| b == b'_' || valid_digit(b)) {
-                return None;
-            }
-            let mut clean = Vec::with_capacity(raw.len());
-            strip_underscores_into(raw, &mut clean);
-            if clean.is_empty() {
-                return None;
-            }
-            let trimmed = trim_leading_zeros(&clean);
-            if trimmed.len() > MAX_RADIX_INT_DIGITS {
-                return None;
-            }
-            let mut dec = Vec::with_capacity(trimmed.len() + 8);
-            if neg && trimmed != b"0" {
-                dec.push(b'-');
-            }
-            radix_to_decimal(trimmed, base, &mut dec).ok()?;
-            Some(YamlScalarValue::Int(Cow::Owned(dec), st))
-        };
-    if let Some(rest) = body.strip_prefix(b"0b") {
-        return convert_radix(rest, 2, YamlNumStyle::Decimal);
-    }
-    if let Some(rest) = body.strip_prefix(b"0x") {
-        return convert_radix(rest, 16, YamlNumStyle::Hex);
-    }
-    if body.len() > 1
-        && body[0] == b'0'
-        && body[1..]
-            .iter()
-            .all(|&b| b == b'_' || matches!(b, b'0'..=b'7'))
+    let mut clean = Vec::with_capacity(body.len() + usize::from(neg));
+    if let Some((raw, base, st)) = body
+        .strip_prefix(b"0b")
+        .map(|d| (d, 2u32, YamlNumStyle::Decimal))
+        .or_else(|| body.strip_prefix(b"0x").map(|d| (d, 16, YamlNumStyle::Hex)))
+        .or_else(|| {
+            (body.len() > 1
+                && body[0] == b'0'
+                && body[1..]
+                    .iter()
+                    .all(|&b| b == b'_' || matches!(b, b'0'..=b'7')))
+            .then_some((&body[1..], 8, YamlNumStyle::Octal))
+        })
     {
-        return convert_radix(&body[1..], 8, YamlNumStyle::Octal);
-    }
-    if body[0].is_ascii_digit() && body.iter().all(|&b| b.is_ascii_digit() || b == b'_') {
-        if body[0] == b'0' && body.len() > 1 {
+        let valid_digit = |b: u8| match base {
+            2 => matches!(b, b'0' | b'1'),
+            8 => matches!(b, b'0'..=b'7'),
+            _ => b.is_ascii_hexdigit(),
+        };
+        if raw.is_empty() || !raw.iter().all(|&b| b == b'_' || valid_digit(b)) {
             return None;
         }
-        let mut clean = Vec::with_capacity(body.len());
-        strip_underscores_into(body, &mut clean);
+        clean.extend(raw.iter().copied().filter(|&b| b != b'_'));
         let trimmed = trim_leading_zeros(&clean);
-        let mut out = Vec::with_capacity(trimmed.len() + usize::from(neg));
-        if neg && trimmed != b"0" {
-            out.push(b'-');
+        if clean.is_empty() || trimmed.len() > MAX_RADIX_INT_DIGITS {
+            return None;
         }
-        out.extend_from_slice(trimmed);
-        return Some(YamlScalarValue::Int(Cow::Owned(out), YamlNumStyle::Decimal));
+        let mut dec = Vec::with_capacity(trimmed.len() + 8);
+        if neg && trimmed != b"0" {
+            dec.push(b'-');
+        }
+        radix_to_decimal(trimmed, base, &mut dec).ok()?;
+        return Some(YamlScalarValue::Int(Cow::Owned(dec), st));
     }
     let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
     let mantissa = e_pos.map_or(body, |p| &body[..p]);
-    let dot_pos = mantissa.iter().position(|&b| b == b'.');
-    if dot_pos.is_none() && e_pos.is_none() {
-        return None;
+    if neg {
+        clean.push(b'-');
     }
-    let (int_raw, frac_raw) = dot_pos.map_or((mantissa, None), |p| {
-        (&mantissa[..p], Some(&mantissa[p + 1..]))
-    });
-    if !int_raw.is_empty()
-        && (int_raw[0] == b'_' || !int_raw.iter().all(|&b| b.is_ascii_digit() || b == b'_'))
-    {
-        return None;
+    clean.extend(mantissa.iter().copied().filter(|&b| b != b'_'));
+    if let Some(p) = e_pos {
+        clean.extend_from_slice(&body[p..]);
     }
-    if frac_raw.is_some_and(|f| !f.iter().all(|&b| b.is_ascii_digit() || b == b'_')) {
-        return None;
-    }
-    let mut int_clean = Vec::with_capacity(int_raw.len());
-    strip_underscores_into(int_raw, &mut int_clean);
-    let frac_clean = frac_raw.map(|f| {
-        let mut v = Vec::with_capacity(f.len());
-        strip_underscores_into(f, &mut v);
-        v
-    });
-    if int_clean.is_empty() && frac_clean.as_ref().is_none_or(Vec::is_empty) {
-        return None;
-    }
-    let exp_p = match e_pos {
-        Some(p) => {
-            let ep = &body[p + 1..];
-            let d = ep
-                .strip_prefix(b"+")
-                .or_else(|| ep.strip_prefix(b"-"))
-                .unwrap_or(ep);
-            if d.is_empty() || !d.iter().all(u8::is_ascii_digit) {
+    match classify_core_num(&clean)? {
+        NumClass::DecInt(n, digits, _) => {
+            if body.len() > 1 && body[0] == b'0' {
                 return None;
             }
-            Some(&body[p..])
+            let (out, st) = int_class_bytes(&NumClass::DecInt(n, digits, false))?;
+            Some(YamlScalarValue::Int(Cow::Owned(out), st))
         }
-        None => None,
-    };
-    Some(YamlScalarValue::Float(Cow::Owned(format_core_float(
-        neg,
-        &int_clean,
-        frac_clean.as_deref(),
-        exp_p,
-    ))))
+        NumClass::Float(n, ip, fp, ep, _) => Some(YamlScalarValue::Float(Cow::Owned(
+            format_core_float(n, ip, fp, ep),
+        ))),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -993,7 +936,8 @@ pub(crate) fn needs_quoting_for_schema(
     ];
     let is_y11_trap = || {
         (b.len() <= 5 && Y11_TRAPS.iter().any(|t| s.eq_ignore_ascii_case(t)))
-            || looks_numeric_yaml11(b)
+            || classify_yaml11_num(b).is_some()
+            || looks_sexagesimal(b)
             || looks_iso_timestamp(b)
     };
     match schema {
@@ -1017,60 +961,35 @@ pub(crate) fn needs_quoting_for_schema(
     }
 }
 
-fn looks_numeric_yaml11(b: &[u8]) -> bool {
+fn looks_sexagesimal(b: &[u8]) -> bool {
     let body = b
         .strip_prefix(b"+")
         .or_else(|| b.strip_prefix(b"-"))
         .unwrap_or(b);
-    if body.is_empty() {
+    let mut i = body
+        .iter()
+        .take_while(|&&c| c.is_ascii_digit() || c == b'_')
+        .count();
+    if i == 0 || body[0] == b'_' || body.get(i) != Some(&b':') {
         return false;
     }
-    if body.len() >= 3
-        && body[0] == b'0'
-        && matches!(body[1].to_ascii_lowercase(), b'b' | b'o' | b'x')
-    {
-        return true;
+    while body.get(i) == Some(&b':') {
+        let n = body[i + 1..body.len().min(i + 3)]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if n == 0 {
+            return false;
+        }
+        i += 1 + n;
     }
-    let scan_du = |p: usize| {
-        p + body[p..]
+    if body.get(i) == Some(&b'.') {
+        i += 1 + body[i + 1..]
             .iter()
             .take_while(|&&c| c.is_ascii_digit() || c == b'_')
-            .count()
-    };
-    let mut i = scan_du(0);
-    if (i > 0 && body[0] == b'_') || (i == 0 && body[0] != b'.') {
-        return false;
+            .count();
     }
-    if body.get(i) == Some(&b':') {
-        while body.get(i) == Some(&b':') {
-            let n = body[i + 1..body.len().min(i + 3)]
-                .iter()
-                .take_while(|c| c.is_ascii_digit())
-                .count();
-            if n == 0 {
-                return false;
-            }
-            i += 1 + n;
-        }
-        if body.get(i) == Some(&b'.') {
-            i = scan_du(i + 1);
-        }
-        return i == body.len();
-    }
-    if i == body.len() {
-        return true;
-    }
-    if body[i] == b'.' {
-        i = scan_du(i + 1);
-        if i == body.len() {
-            return true;
-        }
-    }
-    if !matches!(body[i], b'e' | b'E') {
-        return false;
-    }
-    i += 1 + usize::from(matches!(body.get(i + 1), Some(b'+' | b'-')));
-    i < body.len() && body[i..].iter().all(u8::is_ascii_digit)
+    i == body.len()
 }
 
 fn looks_iso_timestamp(b: &[u8]) -> bool {

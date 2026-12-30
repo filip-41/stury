@@ -9,9 +9,9 @@ use stury::io::{
     decompress_xz,
 };
 
-use super::fnv1a;
+use super::{fnv1a, push_case_note};
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, String> {
     let mut cases = Vec::new();
@@ -92,16 +92,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(fnv1a(&out)).with_bytes(lz4.len() as u64)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "compression".into(),
-            case_id: "io_bz2_xz_decompress".into(),
-            description: "Streaming decompression throughput (uncompressed output MB/s) across bz2, xz, gzip, zstd, lz4 on config.yaml (181 KiB)".into(),
-            input_bytes: raw_len,
-            parity,
-            extra_note: Some("Tool label shows compressed stream size in KiB; bz2 & xz use pure-Rust decoders".into()),
+        push_case_note(
+            &mut cases,
+            "compression",
+            "io_bz2_xz_decompress",
+            "Streaming decompression throughput (uncompressed output MB/s) across bz2, xz, gzip, zstd, lz4 on config.yaml (181 KiB)",
+            raw_len,
+            Some("Tool label shows compressed stream size in KiB; bz2 & xz use pure-Rust decoders"),
             entries,
-        });
+        );
     }
 
     // 2. Streaming compress + decompress round-trip across gzip, zstd, lz4
@@ -120,16 +119,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::checksum(fnv1a(&out)).with_bytes(comp.len() as u64)
             }));
         }
-        let rt_parity = check_case_parity(&rt_entries);
-        cases.push(CaseRecord {
-            suite: "compression".into(),
-            case_id: "io_compress_roundtrip".into(),
-            description: "Streaming compress + decompress round-trip (gzip, zstd, lz4) on config.yaml (181 KiB)".into(),
-            input_bytes: raw_len,
-            parity: rt_parity,
-            extra_note: Some("Tool label shows compressed stream size in KiB".into()),
-            entries: rt_entries,
-        });
+        push_case_note(
+            &mut cases,
+            "compression",
+            "io_compress_roundtrip",
+            "Streaming compress + decompress round-trip (gzip, zstd, lz4) on config.yaml (181 KiB)",
+            raw_len,
+            Some("Tool label shows compressed stream size in KiB"),
+            rt_entries,
+        );
     }
 
     Ok(cases)

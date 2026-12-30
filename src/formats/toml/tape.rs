@@ -31,8 +31,8 @@ pub(crate) const MODE_IMPLICIT: u8 = 0;
 pub(crate) const MODE_HEADER: u8 = 1;
 pub(crate) const MODE_DOTTED: u8 = 2;
 pub(crate) const MODE_SEALED: u8 = 3;
-pub(crate) const F_KEY_OWNED: u8 = 1 << 2;
-pub(crate) const F_KEY_ASCII: u8 = 1 << 3;
+const F_KEY_OWNED: u8 = 1 << 2;
+const F_KEY_ASCII: u8 = 1 << 3;
 const F_VAL_ASCII: u8 = 1 << 4;
 
 pub(crate) const K_TABLE: u8 = 0;

@@ -671,14 +671,14 @@ fn grouped_variant_keys_and_variant_aggregates_with_spill_parity() {
 
 #[test]
 fn variant_sum_avg_preserves_i64_precision_minmax_nan_aligns_and_spill_uses_1fd_per_flush() {
-    use crate::host::{InlineExecutor, IoError, MemSpillIo, NeverCancel, SpillFile, SpillIo};
+    use crate::host::{InlineExecutor, NeverCancel, SpillIo};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnVector, ScalarValue, StringView,
         VARIANT_EMPTY_METADATA, VariantColumn, VariantRef, variant_enc,
     };
     use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     // 1. Exact i64 accumulation past 2^53: (1<<55)+1 + -(1<<55) == 1.0 (not 0.0!).
     let big = 1i64 << 55;
@@ -774,23 +774,7 @@ fn variant_sum_avg_preserves_i64_precision_minmax_nan_aligns_and_spill_uses_1fd_
     assert!(tiny > 0.0 && tiny.is_finite());
 
     // 3. Multiplexed 1-FD-per-flush spill across all 64 HashAgg partitions.
-    struct CountingSpillIo {
-        inner: MemSpillIo,
-        created: AtomicUsize,
-    }
-    impl SpillIo for CountingSpillIo {
-        fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
-            self.created.fetch_add(1, AtomicOrdering::Relaxed);
-            self.inner.create_file()
-        }
-        fn spill_bytes(&self) -> u64 {
-            self.inner.spill_bytes()
-        }
-    }
-    let c_spill = Arc::new(CountingSpillIo {
-        inner: MemSpillIo::new(32 << 20),
-        created: AtomicUsize::new(0),
-    });
+    let c_spill = crate::engine::test_util::CountingSpillIo::new(32 << 20);
     let budget_bytes = if cfg!(miri) { 2 * 1024 } else { 8 * 1024 };
     let tight = BudgetPool::new(budget_bytes, Some(Arc::clone(&c_spill) as _));
     let p_schema = [LogicalType::Int64, LogicalType::Int64];
@@ -800,8 +784,8 @@ fn variant_sum_avg_preserves_i64_precision_minmax_nan_aligns_and_spill_uses_1fd_
         grouping_sets: Vec::new(),
     };
     let n_rows = if cfg!(miri) { 128i64 } else { 512i64 };
-    let big_batch = VectorBatch {
-        columns: vec![
+    let big_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64((0..n_rows).collect()),
@@ -811,13 +795,9 @@ fn variant_sum_avg_preserves_i64_precision_minmax_nan_aligns_and_spill_uses_1fd_
                 ColumnData::FlatI64(vec![1; n_rows as usize]),
             ),
         ],
-        sel: None,
-        raw_len: n_rows as usize,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        n_rows as usize,
+        0,
+    );
     let mut w = WorkerGroupedState::new(
         &p_spec,
         &p_schema,

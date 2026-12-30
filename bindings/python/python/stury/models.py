@@ -62,8 +62,7 @@ class AliasPath:
         self.path: tuple[str | int, ...] = (first, *rest)
 
     def __repr__(self) -> str:
-        args = ", ".join(repr(p) for p in self.path)
-        return f"AliasPath({args})"
+        return f"AliasPath({', '.join(repr(p) for p in self.path)})"
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, AliasPath) and self.path == other.path
@@ -81,8 +80,7 @@ class AliasChoices:
         self.choices: tuple[str | AliasPath, ...] = (first, *rest)
 
     def __repr__(self) -> str:
-        args = ", ".join(repr(c) for c in self.choices)
-        return f"AliasChoices({args})"
+        return f"AliasChoices({', '.join(repr(c) for c in self.choices)})"
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, AliasChoices) and self.choices == other.choices
@@ -229,89 +227,65 @@ def Field(
     discriminator: str | None = None,
 ) -> Any:
     """Declare field defaults, aliases, constraints, and schema metadata on a `stury.Model`."""
-    return FieldInfo(
-        default,
-        default_factory=default_factory,
-        alias=alias,
-        validation_alias=validation_alias,
-        serialization_alias=serialization_alias,
-        title=title,
-        description=description,
-        exclude=exclude,
-        frozen=frozen,
-        repr=repr,
-        strict=strict,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        multiple_of=multiple_of,
-        min_length=min_length,
-        max_length=max_length,
-        pattern=pattern,
-        format=format,
-        strip_whitespace=strip_whitespace,
-        max_digits=max_digits,
-        decimal_places=decimal_places,
-        allow_inf_nan=allow_inf_nan,
-        discriminator=discriminator,
-    )
+    kw = locals()
+    return FieldInfo(kw.pop("default"), **kw)
 
 
-class _ValidatorDecoratorInfo:
-    __slots__ = ("fields", "mode", "func")
-
-    def __init__(self, fields: tuple[str, ...], mode: str, func: Any) -> None:
-        self.fields = fields
-        self.mode = mode
-        self.func = func
-
-
-class _SerializerDecoratorInfo:
-    __slots__ = ("fields", "mode", "when_used", "func")
-
-    def __init__(
-        self,
-        fields: tuple[str, ...],
-        mode: str,
-        when_used: str,
-        func: Any,
-    ) -> None:
-        self.fields = fields
-        self.mode = mode
-        self.when_used = when_used
-        self.func = func
-
-
-class _ModelValidatorDecoratorInfo:
-    __slots__ = ("mode", "func")
-
-    def __init__(self, mode: str, func: Any) -> None:
-        self.mode = mode
-        self.func = func
-
-
-class _ModelSerializerDecoratorInfo:
-    __slots__ = ("mode", "when_used", "func")
-
-    def __init__(self, mode: str, when_used: str, func: Any) -> None:
-        self.mode = mode
-        self.when_used = when_used
-        self.func = func
-
-
-class _ComputedFieldInfo:
-    __slots__ = ("func", "alias", "repr")
+class _DecoratorInfo:
+    __slots__ = ("func", "mode", "fields", "when_used", "alias", "repr")
 
     def __init__(
         self,
         func: Any,
+        *,
+        mode: str = "",
+        fields: tuple[str, ...] = (),
+        when_used: str = "always",
         alias: str | None = None,
         repr: bool = True,
     ) -> None:
         self.func = func
+        self.mode = mode
+        self.fields = fields
+        self.when_used = when_used
         self.alias = alias
         self.repr = repr
+
+
+_VALIDATOR_MODES = ("before", "after", "wrap", "plain")
+_SERIALIZER_MODES = ("plain", "wrap")
+_WHEN_USED_MODES = ("always", "json", "unless-none", "json-unless-none")
+
+
+def _make_hook_decorator(
+    attr: str,
+    *,
+    mode: str,
+    allowed_modes: tuple[str, ...],
+    kind_label: str,
+    fields: tuple[str, ...] = (),
+    when_used: str | None = None,
+    reject: tuple[type, ...] = (),
+    reject_msg: str = "",
+    unwrap: tuple[type, ...] = (classmethod, staticmethod),
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    if mode not in allowed_modes:
+        raise ValueError(f"invalid {kind_label} mode {mode!r}")
+    if when_used is not None and when_used not in _WHEN_USED_MODES:
+        raise ValueError(f"invalid when_used {when_used!r}")
+
+    def decorator(func: Any) -> Any:
+        if reject and isinstance(func, reject):
+            raise TypeError(reject_msg)
+        raw = func.__func__ if unwrap and isinstance(func, unwrap) else func
+        setattr(
+            raw,
+            attr,
+            _DecoratorInfo(raw, mode=mode, fields=fields, when_used=when_used or "always"),
+        )
+        return func
+
+    return decorator
 
 
 def field_validator(
@@ -321,15 +295,13 @@ def field_validator(
     """Register a field-level validator hook (`before`, `after`, `wrap`, or `plain`)."""
     if not fields:
         raise ValueError("field_validator requires at least one field name")
-    if mode not in ("before", "after", "wrap", "plain"):
-        raise ValueError(f"invalid validator mode {mode!r}")
-
-    def decorator(func: Any) -> Any:
-        raw = func.__func__ if isinstance(func, (classmethod, staticmethod)) else func
-        setattr(raw, "__stury_field_validator__", _ValidatorDecoratorInfo(fields, mode, raw))
-        return func
-
-    return decorator
+    return _make_hook_decorator(
+        "__stury_field_validator__",
+        mode=mode,
+        allowed_modes=_VALIDATOR_MODES,
+        kind_label="validator",
+        fields=fields,
+    )
 
 
 def model_validator(
@@ -337,15 +309,12 @@ def model_validator(
     mode: Literal["before", "after", "wrap", "plain"] = "after",
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a model-level validator hook (`before`, `after`, `wrap`, or `plain`)."""
-    if mode not in ("before", "after", "wrap", "plain"):
-        raise ValueError(f"invalid validator mode {mode!r}")
-
-    def decorator(func: Any) -> Any:
-        raw = func.__func__ if isinstance(func, (classmethod, staticmethod)) else func
-        setattr(raw, "__stury_model_validator__", _ModelValidatorDecoratorInfo(mode, raw))
-        return func
-
-    return decorator
+    return _make_hook_decorator(
+        "__stury_model_validator__",
+        mode=mode,
+        allowed_modes=_VALIDATOR_MODES,
+        kind_label="validator",
+    )
 
 
 def field_serializer(
@@ -356,23 +325,17 @@ def field_serializer(
     """Register a field-level serializer hook."""
     if not fields:
         raise ValueError("field_serializer requires at least one field name")
-    if mode not in ("plain", "wrap"):
-        raise ValueError(f"invalid serializer mode {mode!r}")
-    if when_used not in ("always", "json", "unless-none", "json-unless-none"):
-        raise ValueError(f"invalid when_used {when_used!r}")
-
-    def decorator(func: Any) -> Any:
-        if isinstance(func, classmethod):
-            raise TypeError("@field_serializer does not support @classmethod; use an instance method or @staticmethod")
-        raw = func.__func__ if isinstance(func, staticmethod) else func
-        setattr(
-            raw,
-            "__stury_field_serializer__",
-            _SerializerDecoratorInfo(fields, mode, when_used, raw),
-        )
-        return func
-
-    return decorator
+    return _make_hook_decorator(
+        "__stury_field_serializer__",
+        mode=mode,
+        allowed_modes=_SERIALIZER_MODES,
+        kind_label="serializer",
+        fields=fields,
+        when_used=when_used,
+        reject=(classmethod,),
+        reject_msg="@field_serializer does not support @classmethod; use an instance method or @staticmethod",
+        unwrap=(staticmethod,),
+    )
 
 
 def model_serializer(
@@ -381,22 +344,16 @@ def model_serializer(
     when_used: Literal["always", "json", "unless-none", "json-unless-none"] = "always",
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Register a model-level serializer hook."""
-    if mode not in ("plain", "wrap"):
-        raise ValueError(f"invalid serializer mode {mode!r}")
-    if when_used not in ("always", "json", "unless-none", "json-unless-none"):
-        raise ValueError(f"invalid when_used {when_used!r}")
-
-    def decorator(func: Any) -> Any:
-        if isinstance(func, (classmethod, staticmethod)):
-            raise TypeError("@model_serializer requires an instance method")
-        setattr(
-            func,
-            "__stury_model_serializer__",
-            _ModelSerializerDecoratorInfo(mode, when_used, func),
-        )
-        return func
-
-    return decorator
+    return _make_hook_decorator(
+        "__stury_model_serializer__",
+        mode=mode,
+        allowed_modes=_SERIALIZER_MODES,
+        kind_label="serializer",
+        when_used=when_used,
+        reject=(classmethod, staticmethod),
+        reject_msg="@model_serializer requires an instance method",
+        unwrap=(),
+    )
 
 
 class _ComputedProperty(property):
@@ -412,20 +369,42 @@ def computed_field(
     """Mark a method or `@property` as a computed field included in model dumps."""
 
     def wrap(target: Any) -> property:
-        if isinstance(target, property):
-            fget = target.fget
-        else:
-            fget = target
+        fget = target.fget if isinstance(target, property) else target
         prop = _ComputedProperty(fget)
-        prop.__stury_computed_field__ = _ComputedFieldInfo(fget, alias=alias, repr=repr)  # type: ignore[attr-defined]
+        prop.__stury_computed_field__ = _DecoratorInfo(fget, alias=alias, repr=repr)  # type: ignore[attr-defined]
         return prop
 
-    if func is not None:
-        return wrap(func)
-    return wrap
+    return wrap(func) if func is not None else wrap
 
 
 # ---- Spec compiler (Python typing -> dict AST for Rust `_compile_model`) ----
+
+_FIELD_CONSTRAINT_SPECS: tuple[tuple[str, Callable[[Any], Any] | None], ...] = (
+    ("strict", None),
+    ("gt", float),
+    ("ge", float),
+    ("lt", float),
+    ("le", float),
+    ("multiple_of", float),
+    ("min_length", int),
+    ("max_length", int),
+    ("pattern", None),
+    ("format", None),
+    ("strip_whitespace", None),
+    ("max_digits", int),
+    ("decimal_places", int),
+    ("allow_inf_nan", None),
+)
+_FIELD_MERGE_ATTRS: tuple[str, ...] = (
+    "validation_alias",
+    "serialization_alias",
+    "title",
+    "description",
+    "frozen",
+    *(name for name, _ in _FIELD_CONSTRAINT_SPECS),
+    "discriminator",
+)
+
 
 def _is_model_subclass(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, Model) and tp is not Model
@@ -441,36 +420,11 @@ def _is_typed_dict(tp: Any) -> bool:
 
 
 def _apply_field_constraints(spec: dict[str, Any], fi: FieldInfo | None) -> dict[str, Any]:
-    if fi is None:
-        return spec
-    if fi.strict is not None:
-        spec["strict"] = fi.strict
-    if fi.gt is not None:
-        spec["gt"] = float(fi.gt)
-    if fi.ge is not None:
-        spec["ge"] = float(fi.ge)
-    if fi.lt is not None:
-        spec["lt"] = float(fi.lt)
-    if fi.le is not None:
-        spec["le"] = float(fi.le)
-    if fi.multiple_of is not None:
-        spec["multiple_of"] = float(fi.multiple_of)
-    if fi.min_length is not None:
-        spec["min_length"] = int(fi.min_length)
-    if fi.max_length is not None:
-        spec["max_length"] = int(fi.max_length)
-    if fi.pattern is not None:
-        spec["pattern"] = fi.pattern
-    if fi.format is not None:
-        spec["format"] = fi.format
-    if fi.strip_whitespace is not None:
-        spec["strip_whitespace"] = fi.strip_whitespace
-    if fi.max_digits is not None:
-        spec["max_digits"] = int(fi.max_digits)
-    if fi.decimal_places is not None:
-        spec["decimal_places"] = int(fi.decimal_places)
-    if fi.allow_inf_nan is not None:
-        spec["allow_inf_nan"] = fi.allow_inf_nan
+    if fi is not None:
+        for attr, coerce in _FIELD_CONSTRAINT_SPECS:
+            val = getattr(fi, attr)
+            if val is not None:
+                spec[attr] = coerce(val) if coerce is not None else val
     return spec
 
 
@@ -540,6 +494,22 @@ def _caller_localns(
     ):
         return dict(caller.f_locals), (cls.__module__, origin_prefix)
     return None, None
+
+
+def _capture_caller_localns(
+    cls: type,
+) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    origin_prefix = _local_scope_prefix(cls)
+    if origin_prefix is None:
+        return None, None
+    frame = inspect.currentframe()
+    caller: Any = None
+    try:
+        # Step out of `_capture_caller_localns` and its immediate caller (`__new__` / `model_rebuild`).
+        caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+        return _caller_localns(cls, caller, origin_prefix)
+    finally:
+        del frame, caller
 
 
 def _scoped_localns(
@@ -696,25 +666,21 @@ def _type_to_spec(
             "values": values,
         }
 
-    if _is_model_subclass(tp):
-        if tp in stack:
-            return {"kind": "self_ref", "ref_id": stack[tp]}
-        child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
-        return _build_model_spec(
-            tp, stack, localns=child_localns, local_scope=child_scope, typevars=typevars
-        )
-
-    if dataclasses.is_dataclass(tp) and isinstance(tp, type):
-        if tp in stack:
-            return {"kind": "self_ref", "ref_id": stack[tp]}
-        child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
-        return _build_dataclass_spec(tp, stack, localns=child_localns, local_scope=child_scope)
-
-    if _is_typed_dict(tp):
-        if tp in stack:
-            return {"kind": "self_ref", "ref_id": stack[tp]}
-        child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
-        return _build_typed_dict_spec(tp, stack, localns=child_localns, local_scope=child_scope)
+    if isinstance(tp, type):
+        struct_builder: Callable[..., dict[str, Any]] | None = None
+        if _is_model_subclass(tp):
+            struct_builder = lambda t, s, ln, ls: _build_model_spec(  # noqa: E731
+                t, s, localns=ln, local_scope=ls, typevars=typevars
+            )
+        elif dataclasses.is_dataclass(tp):
+            struct_builder = _build_dataclass_spec
+        elif _is_typed_dict(tp):
+            struct_builder = _build_typed_dict_spec
+        if struct_builder is not None:
+            if tp in stack:
+                return {"kind": "self_ref", "ref_id": stack[tp]}
+            child_localns, child_scope = _scoped_localns(tp, localns, local_scope)
+            return struct_builder(tp, stack, child_localns, child_scope)
 
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
@@ -746,43 +712,19 @@ def _type_to_spec(
 
     if origin is tuple or tp is tuple:
         if tp is tuple or tp is typing.Tuple:
-            return _apply_field_constraints(
-                {"kind": "tuple", "items": [{"kind": "any"}], "variadic": True}, fi
-            )
-        if not args or args == ((),):
-            return _apply_field_constraints(
-                {"kind": "tuple", "items": [], "variadic": False}, fi
-            )
-        if len(args) == 2 and args[1] is Ellipsis:
-            return _apply_field_constraints(
-                {
-                    "kind": "tuple",
-                    "items": [
-                        _type_to_spec(
-                            args[0],
-                            stack,
-                            typevars=typevars,
-                            localns=localns,
-                            local_scope=local_scope,
-                        )
-                    ],
-                    "variadic": True,
-                },
-                fi,
-            )
-        return _apply_field_constraints(
-            {
-                "kind": "tuple",
-                "items": [
-                    _type_to_spec(
-                        a, stack, typevars=typevars, localns=localns, local_scope=local_scope
-                    )
-                    for a in args
-                ],
-                "variadic": False,
-            },
-            fi,
-        )
+            items_spec, variadic = [{"kind": "any"}], True
+        elif not args or args == ((),):
+            items_spec, variadic = [], False
+        elif len(args) == 2 and args[1] is Ellipsis:
+            items_spec = [_type_to_spec(args[0], stack, typevars=typevars, localns=localns, local_scope=local_scope)]
+            variadic = True
+        else:
+            items_spec = [
+                _type_to_spec(a, stack, typevars=typevars, localns=localns, local_scope=local_scope)
+                for a in args
+            ]
+            variadic = False
+        return _apply_field_constraints({"kind": "tuple", "items": items_spec, "variadic": variadic}, fi)
 
     if origin is dict or tp is dict or origin is collections.abc.Mapping:
         k_spec = (
@@ -1181,14 +1123,14 @@ def _collect_decorators(
             continue
         for attr_name, val in base.__dict__.items():
             raw = val.__func__ if isinstance(val, (classmethod, staticmethod)) else val
-            fv: _ValidatorDecoratorInfo | None = getattr(raw, "__stury_field_validator__", None)
+            fv: _DecoratorInfo | None = getattr(raw, "__stury_field_validator__", None)
             if fv is not None:
                 takes_cls = _validator_takes_cls(val, fv.func, fv.mode)
                 for fname in fv.fields:
                     field_validators.setdefault(fname, []).append(
                         {"mode": fv.mode, "fn": fv.func, "takes_cls": takes_cls}
                     )
-            fs: _SerializerDecoratorInfo | None = getattr(raw, "__stury_field_serializer__", None)
+            fs: _DecoratorInfo | None = getattr(raw, "__stury_field_serializer__", None)
             if fs is not None:
                 if isinstance(val, classmethod):
                     raise TypeError("@field_serializer does not support @classmethod; use an instance method or @staticmethod")
@@ -1200,11 +1142,11 @@ def _collect_decorators(
                         "fn": fs.func,
                         "takes_self": takes_self,
                     }
-            mv: _ModelValidatorDecoratorInfo | None = getattr(raw, "__stury_model_validator__", None)
+            mv: _DecoratorInfo | None = getattr(raw, "__stury_model_validator__", None)
             if mv is not None:
                 takes_cls = _validator_takes_cls(val, mv.func, mv.mode)
                 model_validators.append({"mode": mv.mode, "fn": mv.func, "takes_cls": takes_cls})
-            ms: _ModelSerializerDecoratorInfo | None = getattr(raw, "__stury_model_serializer__", None)
+            ms: _DecoratorInfo | None = getattr(raw, "__stury_model_serializer__", None)
             if ms is not None:
                 if isinstance(val, (classmethod, staticmethod)):
                     raise TypeError("@model_serializer requires an instance method")
@@ -1213,7 +1155,7 @@ def _collect_decorators(
                     "when_used": ms.when_used,
                     "fn": ms.func,
                 })
-            cf: _ComputedFieldInfo | None = getattr(val, "__stury_computed_field__", None)
+            cf: _DecoratorInfo | None = getattr(val, "__stury_computed_field__", None)
             if cf is not None:
                 computed_by_name[attr_name] = {
                     "name": attr_name,
@@ -1501,17 +1443,7 @@ class ModelMeta(type):
 
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
         if any(isinstance(b, ModelMeta) for b in bases):
-            localns: dict[str, Any] | None = None
-            local_scope: tuple[str, str] | None = None
-            origin_prefix = _local_scope_prefix(cls)
-            if origin_prefix is not None:
-                frame = inspect.currentframe()
-                caller: Any = None
-                try:
-                    caller = frame.f_back if frame is not None else None
-                    localns, local_scope = _caller_localns(cls, caller, origin_prefix)
-                finally:
-                    del frame, caller
+            localns, local_scope = _capture_caller_localns(cls)
             cls._compile_and_install(localns=localns, local_scope=local_scope)  # type: ignore[attr-defined]
         return cls
 
@@ -1527,28 +1459,7 @@ def _merge_field_infos(extras: list[FieldInfo]) -> FieldInfo | None:
                 merged.validation_alias = None
             if fi.serialization_alias is None:
                 merged.serialization_alias = None
-        for attr in (
-            "validation_alias",
-            "serialization_alias",
-            "title",
-            "description",
-            "frozen",
-            "strict",
-            "gt",
-            "ge",
-            "lt",
-            "le",
-            "multiple_of",
-            "min_length",
-            "max_length",
-            "pattern",
-            "format",
-            "strip_whitespace",
-            "max_digits",
-            "decimal_places",
-            "allow_inf_nan",
-            "discriminator",
-        ):
+        for attr in _FIELD_MERGE_ATTRS:
             val = getattr(fi, attr)
             if val is not None:
                 setattr(merged, attr, val)
@@ -1680,18 +1591,11 @@ class Model(_ModelBase, metaclass=ModelMeta):
     @classmethod
     def model_rebuild(cls, *, _types_namespace: dict[str, Any] | None = None) -> None:
         """Recompile this model atomically after forward references become available."""
-        localns = _types_namespace
-        local_scope: tuple[str, str] | None = None
-        if localns is None:
-            origin_prefix = _local_scope_prefix(cls)
-            if origin_prefix is not None:
-                frame = inspect.currentframe()
-                caller: Any = None
-                try:
-                    caller = frame.f_back if frame is not None else None
-                    localns, local_scope = _caller_localns(cls, caller, origin_prefix)
-                finally:
-                    del frame, caller
+        localns, local_scope = (
+            (_types_namespace, None)
+            if _types_namespace is not None
+            else _capture_caller_localns(cls)
+        )
         cls._compile_and_install(localns=localns, local_scope=local_scope)
 
     def __init__(self, **data: Any) -> None:
@@ -1940,7 +1844,7 @@ class Model(_ModelBase, metaclass=ModelMeta):
             parts.append(f"{name}={val!r}")
         for name in type(self).__stury_computed_names__:
             prop = getattr(type(self), name, None)
-            cf: _ComputedFieldInfo | None = getattr(prop, "__stury_computed_field__", None)
+            cf: _DecoratorInfo | None = getattr(prop, "__stury_computed_field__", None)
             if cf is not None and not cf.repr:
                 continue
             parts.append(f"{name}={getattr(self, name)!r}")

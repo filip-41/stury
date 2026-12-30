@@ -178,12 +178,14 @@ macro_rules! for_flat_data {
             _ => $rest,
         }
     };
-}
-
-macro_rules! map_flat_owned {
-    ($data:expr, $($var:ident),+ ; $other:pat => $rest:expr) => {
+    (map $data:expr, $v:ident => $body:expr, $other:pat => $rest:expr) => {
         match $data {
-            $(ColumnData::$var(v) => ColumnData::$var(v),)+
+            ColumnData::FlatI32($v) => ColumnData::FlatI32($body),
+            ColumnData::FlatI64($v) => ColumnData::FlatI64($body),
+            ColumnData::FlatU64($v) => ColumnData::FlatU64($body),
+            ColumnData::FlatI128($v) => ColumnData::FlatI128($body),
+            ColumnData::FlatF64($v) => ColumnData::FlatF64($body),
+            ColumnData::FlatBool($v) => ColumnData::FlatBool($body),
             $other => $rest,
         }
     };
@@ -1036,6 +1038,88 @@ impl<'src> ColumnVector<'src> {
         }
     }
 
+    /// Returns a sliced copy covering rows `[start..end]`, sharing backing buffers zero-copy.
+    #[allow(dead_code)]
+    pub(crate) fn slice_range(&self, start: usize, end: usize) -> Self {
+        assert!(
+            start <= end && end <= self.len(),
+            "slice_range {start}..{end} out of bounds for len {}",
+            self.len()
+        );
+        if start == 0 && end == self.len() {
+            return self.clone();
+        }
+        let len = end - start;
+        let (validity, absent) = match &self.data {
+            ColumnData::Constant {
+                value: ScalarValue::Absent,
+                ..
+            } => (None, None),
+            ColumnData::Constant {
+                value: ScalarValue::Null,
+                ..
+            } => (
+                None,
+                slice_bitmap_range(self.absent(), start, end, true).map(Box::new),
+            ),
+            _ => (
+                slice_bitmap_range(self.validity(), start, end, false),
+                slice_bitmap_range(self.absent(), start, end, true).map(Box::new),
+            ),
+        };
+        let data = for_flat_data!(map &self.data, v => v[start..end].to_vec(), other => match other {
+            ColumnData::StringView { views, buffers } => ColumnData::StringView {
+                views: views[start..end].to_vec(),
+                buffers: buffers.clone(),
+            },
+            ColumnData::Dictionary { keys, values } => ColumnData::Dictionary {
+                keys: match keys {
+                    DictKeys::U16(v) => DictKeys::U16(v[start..end].to_vec()),
+                    DictKeys::U32(v) => DictKeys::U32(v[start..end].to_vec()),
+                },
+                values: Arc::clone(values),
+            },
+            ColumnData::Struct { fields, .. } => ColumnData::Struct {
+                fields: fields
+                    .iter()
+                    .map(|(n, f)| (n.clone(), f.slice_range(start, end)))
+                    .collect(),
+                len,
+            },
+            ColumnData::List { offsets, values } => {
+                let base = offsets[start];
+                ColumnData::List {
+                    offsets: offsets[start..=end].iter().map(|&o| o - base).collect(),
+                    values: Box::new(values.slice_range(base as usize, offsets[end] as usize)),
+                }
+            }
+            ColumnData::Variant(vc) => {
+                let metadata = match &vc.metadata {
+                    super::variant::VariantMeta::Shared(a) => {
+                        super::variant::VariantMeta::Shared(Arc::clone(a))
+                    }
+                    super::variant::VariantMeta::PerRow { views, buffers } => {
+                        super::variant::VariantMeta::PerRow {
+                            views: views[start..end].to_vec(),
+                            buffers: buffers.clone(),
+                        }
+                    }
+                };
+                ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
+                    metadata,
+                    vc.values[start..end].to_vec(),
+                    vc.buffers.clone(),
+                )))
+            }
+            ColumnData::Constant { value, .. } => ColumnData::Constant {
+                value: value.clone(),
+                len,
+            },
+            _ => unreachable!(),
+        });
+        Self::with_validity_and_absent(self.logical_type.clone(), data, validity, absent)
+    }
+
     /// Rewrites live out-of-line payloads into fresh owned buffer(s) when `< 25%` of this column's
     /// backing buffers are referenced by live rows.
     pub(crate) fn compact_dead_buffers_with_budget(
@@ -1086,8 +1170,8 @@ impl<'src> ColumnVector<'src> {
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<ColumnVector<'static>> {
-        let data = map_flat_owned!(
-            self.data, FlatI32, FlatI64, FlatU64, FlatI128, FlatF64, FlatBool;
+        let data = for_flat_data!(
+            map self.data, v => v,
             other => match other {
                 ColumnData::StringView { views, buffers } => ColumnData::StringView {
                     views,
@@ -1648,133 +1732,31 @@ fn try_gather_bitmap<E>(
 }
 
 #[inline]
-fn slice_validity_range(
+fn slice_bitmap_range(
     bm: Option<&ValidityBitmap>,
     start: usize,
     end: usize,
+    is_absent: bool,
 ) -> Option<ValidityBitmap> {
     bm.and_then(|bm| {
-        let len = end - start;
-        let mut out = ValidityBitmap::with_capacity(len);
+        let mut out = ValidityBitmap::with_capacity(end - start);
         for r in start..end {
-            out.push(bm.is_valid(r));
+            out.push(if is_absent {
+                r < bm.len() && bm.is_valid(r)
+            } else {
+                bm.is_valid(r)
+            });
         }
-        (!out.is_empty() && !out.all_are_valid()).then_some(out)
-    })
-}
-
-#[inline]
-fn slice_absent_range(
-    bm: Option<&ValidityBitmap>,
-    start: usize,
-    end: usize,
-) -> Option<ValidityBitmap> {
-    bm.and_then(|bm| {
-        let len = end - start;
-        let mut out = ValidityBitmap::with_capacity(len);
-        for r in start..end {
-            out.push(r < bm.len() && bm.is_valid(r));
-        }
-        (!out.is_empty() && out.count_valid() > 0).then_some(out)
+        let keep = if is_absent {
+            out.count_valid() > 0
+        } else {
+            !out.all_are_valid()
+        };
+        (!out.is_empty() && keep).then_some(out)
     })
 }
 
 impl<'src> ColumnVector<'src> {
-    /// Returns a sliced copy covering rows `[start..end]`, sharing backing buffers zero-copy.
-    #[allow(dead_code)]
-    pub(crate) fn slice_range(&self, start: usize, end: usize) -> ColumnVector<'src> {
-        assert!(
-            start <= end && end <= self.len(),
-            "slice_range {start}..{end} out of bounds for len {}",
-            self.len()
-        );
-        let len = end - start;
-        if start == 0 && end == self.len() {
-            return self.clone();
-        }
-        let (validity, absent) = match &self.data {
-            ColumnData::Constant {
-                value: ScalarValue::Absent,
-                ..
-            } => (None, None),
-            ColumnData::Constant {
-                value: ScalarValue::Null,
-                ..
-            } => (
-                None,
-                slice_absent_range(self.absent(), start, end).map(Box::new),
-            ),
-            _ => (
-                slice_validity_range(self.validity(), start, end),
-                slice_absent_range(self.absent(), start, end).map(Box::new),
-            ),
-        };
-        let data = match &self.data {
-            ColumnData::FlatBool(v) => ColumnData::FlatBool(v[start..end].to_vec()),
-            ColumnData::FlatI32(v) => ColumnData::FlatI32(v[start..end].to_vec()),
-            ColumnData::FlatI64(v) => ColumnData::FlatI64(v[start..end].to_vec()),
-            ColumnData::FlatU64(v) => ColumnData::FlatU64(v[start..end].to_vec()),
-            ColumnData::FlatI128(v) => ColumnData::FlatI128(v[start..end].to_vec()),
-            ColumnData::FlatF64(v) => ColumnData::FlatF64(v[start..end].to_vec()),
-            ColumnData::StringView { views, buffers } => ColumnData::StringView {
-                views: views[start..end].to_vec(),
-                buffers: buffers.clone(),
-            },
-            ColumnData::Dictionary { keys, values } => {
-                let sub_keys = match keys {
-                    DictKeys::U16(v) => DictKeys::U16(v[start..end].to_vec()),
-                    DictKeys::U32(v) => DictKeys::U32(v[start..end].to_vec()),
-                };
-                ColumnData::Dictionary {
-                    keys: sub_keys,
-                    values: Arc::clone(values),
-                }
-            }
-            ColumnData::Struct { fields, .. } => ColumnData::Struct {
-                fields: fields
-                    .iter()
-                    .map(|(n, f)| (n.clone(), f.slice_range(start, end)))
-                    .collect(),
-                len,
-            },
-            ColumnData::List { offsets, values } => {
-                let base = offsets[start] as usize;
-                let top = offsets[end] as usize;
-                let sub_off = offsets[start..=end]
-                    .iter()
-                    .map(|&o| o - offsets[start])
-                    .collect();
-                ColumnData::List {
-                    offsets: sub_off,
-                    values: Box::new(values.slice_range(base, top)),
-                }
-            }
-            ColumnData::Variant(vc) => {
-                let metadata = match &vc.metadata {
-                    super::variant::VariantMeta::Shared(a) => {
-                        super::variant::VariantMeta::Shared(Arc::clone(a))
-                    }
-                    super::variant::VariantMeta::PerRow { views, buffers } => {
-                        super::variant::VariantMeta::PerRow {
-                            views: views[start..end].to_vec(),
-                            buffers: buffers.clone(),
-                        }
-                    }
-                };
-                ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                    metadata,
-                    vc.values[start..end].to_vec(),
-                    vc.buffers.clone(),
-                )))
-            }
-            ColumnData::Constant { value, .. } => ColumnData::Constant {
-                value: value.clone(),
-                len,
-            },
-        };
-        ColumnVector::with_validity_and_absent(self.logical_type.clone(), data, validity, absent)
-    }
-
     /// Allocates an all-NULL column of `rows` rows matching `lt`, charging every buffer
     /// allocation to `charge` before allocating.
     #[allow(dead_code)]

@@ -24,8 +24,8 @@ pub use atoms::Namespace;
 #[doc(hidden)]
 pub use atoms::is_void_element;
 pub use edit::{
-    AttrQuote, ByteSpan, HtmlChildSpec, HtmlCommitResult, HtmlEditError, HtmlEditOp, HtmlEditor,
-    HtmlInsertPos, HtmlNodeId,
+    AttrQuote, ByteSpan, HtmlChildSpec, HtmlCommitResult, HtmlEditError, HtmlEditor, HtmlInsertPos,
+    HtmlNodeId,
 };
 pub use write::{HtmlWriter, write_html};
 

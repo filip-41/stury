@@ -18,8 +18,8 @@ use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufIdxRemap, BufferBacking, CmpOp, ColumnData, ColumnPredicate,
     ColumnVector, DictKeys, DynamicFilter, DynamicFilterSlot, LogicalType, MorselSource,
     NumericDriftMode, OwnedBatch, PredicateOp, PruningStats, ScanPredicate, SelectivityGate,
-    StringView, ValidityBitmap, VariantColumn, VectorBatch, append_or_promote,
-    apply_dynamic_filters_to_batch, eval_column_predicate,
+    StringView, VectorBatch, append_or_promote, apply_dynamic_filters_to_batch,
+    eval_column_predicate,
 };
 use crate::model::format::FormatId;
 use crate::model::sketches::UltraLogLog;
@@ -902,11 +902,15 @@ impl<'src> StripeAccum<'src> {
         }
     }
 
-    fn push_borrowed(
+    #[inline(always)]
+    fn push_inner<'a>(
         &mut self,
-        batch: &VectorBatch<'src>,
+        batch: &VectorBatch<'a>,
         opts: &StyWriteOptions,
         cap_hint: usize,
+        can_keep: impl Fn(&BufferBacking<'a>) -> bool,
+        clone_keep: impl Fn(&BufferBacking<'a>) -> BufferBacking<'src>,
+        mut fallback_append: impl FnMut(&mut ColumnVector<'src>, &ColumnVector<'a>, bool),
     ) -> bool {
         if batch.is_empty() {
             return false;
@@ -926,22 +930,40 @@ impl<'src> StripeAccum<'src> {
             .as_ref()
             .map_or(batch.columns.as_slice(), |b| b.columns.as_slice());
         for (ci, src) in src_cols.iter().enumerate() {
-            if let Some(added) = self.append_col_fast(ci, src, |_| true, Clone::clone) {
+            if let Some(added) = self.append_col_fast(ci, src, &can_keep, &clone_keep) {
                 bb = bb.saturating_add(added);
                 continue;
             }
             self.flush_str_buf(ci);
-            let dst = &mut self.cols[ci];
-            if dst.is_empty() && self.rows == 0 {
-                *dst = src.clone();
-            } else {
-                append_col_fallback(dst, src, None);
-            }
+            let first = self.cols[ci].is_empty() && self.rows == 0;
+            fallback_append(&mut self.cols[ci], src, first);
             bb = bb.saturating_add(src.estimated_bytes());
         }
         self.rows = self.rows.saturating_add(n);
         self.bytes = self.bytes.saturating_add(bb.max(n.saturating_mul(8)));
         self.rows >= opts.stripe_row_limit || self.bytes >= opts.stripe_byte_limit
+    }
+
+    fn push_borrowed(
+        &mut self,
+        batch: &VectorBatch<'src>,
+        opts: &StyWriteOptions,
+        cap_hint: usize,
+    ) -> bool {
+        self.push_inner(
+            batch,
+            opts,
+            cap_hint,
+            |_| true,
+            Clone::clone,
+            |dst, src, first| {
+                if first {
+                    *dst = src.clone();
+                } else {
+                    append_col_fallback(dst, src, None);
+                }
+            },
+        )
     }
 
     fn take_merged(&mut self) -> Option<VectorBatch<'src>> {
@@ -959,46 +981,21 @@ impl<'src> StripeAccum<'src> {
 
 impl StripeAccum<'static> {
     fn push(&mut self, batch: &VectorBatch<'_>, opts: &StyWriteOptions) -> bool {
-        if batch.is_empty() {
-            return false;
-        }
-        let n = batch.len();
-        let dense_src = batch.sel.is_none();
-        if self.cols.is_empty() {
-            self.init_cols(batch, n);
-        }
-        let mut bb = 0usize;
-        let compacted_batch = (!dense_src).then(|| {
-            let mut b = batch.clone();
-            b.compact();
-            b
-        });
-        let src_cols = compacted_batch
-            .as_ref()
-            .map_or(batch.columns.as_slice(), |b| b.columns.as_slice());
-        for (ci, src) in src_cols.iter().enumerate() {
-            if let Some(added) = self.append_col_fast(
-                ci,
-                src,
-                |b| matches!(b, BufferBacking::Owned { .. }),
-                |b| b.clone().into_owned(),
-            ) {
-                bb = bb.saturating_add(added);
-                continue;
-            }
-            self.flush_str_buf(ci);
-            let dst = &mut self.cols[ci];
-            if dst.is_empty() && self.rows == 0 {
-                *dst = src.clone().into_owned();
-            } else {
+        self.push_inner(
+            batch,
+            opts,
+            0,
+            |b| matches!(b, BufferBacking::Owned { .. }),
+            |b| b.clone().into_owned(),
+            |dst, src, first| {
                 let owned = src.clone().into_owned();
-                append_col_fallback(dst, &owned, None);
-            }
-            bb = bb.saturating_add(src.estimated_bytes());
-        }
-        self.rows = self.rows.saturating_add(n);
-        self.bytes = self.bytes.saturating_add(bb.max(n.saturating_mul(8)));
-        self.rows >= opts.stripe_row_limit || self.bytes >= opts.stripe_byte_limit
+                if first {
+                    *dst = owned;
+                } else {
+                    append_col_fallback(dst, &owned, None);
+                }
+            },
+        )
     }
 
     fn encode_and_clear(
@@ -2129,7 +2126,7 @@ impl StyReader {
         for (pi, ps) in parts.into_iter().enumerate() {
             let mut c = concat_column_vectors(ps, &self.meta.schema.types[proj[pi]], bud);
             if let Some(ref p) = perm {
-                c = pick_column(&c, RowPick::Sel(p));
+                c.compact_by_sel(p);
             }
             cols.push(c);
         }
@@ -2447,7 +2444,7 @@ impl StyFileSource {
                     .cloned()
                     .collect();
                 let mut page_surv = Vec::new();
-                let col = read_column_chunk_pages(
+                let mut col = read_column_chunk_pages(
                     &self.reader,
                     &self.meta,
                     morsel.stripe_idx,
@@ -2490,15 +2487,20 @@ impl StyFileSource {
                         if prev_pc == pc {
                             break;
                         }
-                        if let Some(ref mut pcol) = morsel.loaded_cols[prev_pc] {
-                            *pcol = pick_column(pcol, RowPick::Sel(&sel_prev));
+                        if let Some(ref mut pcol) = morsel.loaded_cols[prev_pc]
+                            && sel_prev.len() != pcol.len()
+                        {
+                            pcol.compact_by_sel(&sel_prev);
                         }
                     }
                     sel_prev.iter().map(|&j| prev[j as usize]).collect()
                 } else {
                     sel_prev
                 };
-                morsel.loaded_cols[pc] = Some(pick_column(&col, RowPick::Sel(&ls)));
+                if ls.len() != col.len() {
+                    col.compact_by_sel(&ls);
+                }
+                morsel.loaded_cols[pc] = Some(col);
                 surv = Some(next_surv);
             }
             for pi in 0..self.projection.len() {
@@ -2544,7 +2546,7 @@ impl StyFileSource {
                 morsel
                     .loaded_cols
                     .iter()
-                    .map(|c| pick_column(c.as_ref().unwrap(), RowPick::Range(start, end)))
+                    .map(|c| c.as_ref().unwrap().slice_range(start, end))
                     .collect()
             };
             let seq = ((morsel.stripe_idx as u64) << 24) | u64::from(morsel.sub_batch);
@@ -2804,7 +2806,30 @@ fn read_column_chunk_pages(
             }
             state.sel_scratch.clear();
             state.sel_scratch.extend(psel.iter().map(|&r| r - p_lo));
-            decoded.push(pick_column(&col, RowPick::Sel(&state.sel_scratch)));
+            let sel = &state.sel_scratch;
+            let picked = if sel.len() == col.len()
+                && sel.iter().enumerate().all(|(i, &r)| r as usize == i)
+            {
+                Arc::unwrap_or_clone(col)
+            } else {
+                match Arc::try_unwrap(col) {
+                    Ok(mut owned) => {
+                        owned.compact_by_sel(sel);
+                        owned
+                    }
+                    Err(shared) => shared
+                        .try_gather_indices(
+                            sel,
+                            &mut |_| Ok::<(), ()>(()),
+                            || (),
+                            0,
+                            usize::MAX,
+                            || (),
+                        )
+                        .expect("page selection indices are in bounds"),
+                }
+            };
+            decoded.push(picked);
         } else {
             if let Some((_, ref mut surv_out)) = page_preds {
                 surv_out.extend(p_lo..p_hi);
@@ -2945,130 +2970,6 @@ fn op_uses_sbbf(op: &PredicateOp) -> bool {
 }
 
 // ============================================================================
-// Unified O(BATCH_SIZE) Column Slicing & Selection Gather
-// ============================================================================
-
-#[derive(Clone, Copy)]
-enum RowPick<'a> {
-    Range(usize, usize),
-    Sel(&'a [u32]),
-}
-
-fn pick_vec<T: Copy>(v: &[T], pick: RowPick<'_>) -> Vec<T> {
-    match pick {
-        RowPick::Range(s, e) => v[s..e].to_vec(),
-        RowPick::Sel(sel) => sel.iter().map(|&r| v[r as usize]).collect(),
-    }
-}
-
-fn pick_column(col: &ColumnVector<'static>, pick: RowPick<'_>) -> ColumnVector<'static> {
-    let n = match pick {
-        RowPick::Range(s, e) => {
-            if s == 0 && e == col.len() {
-                return col.clone();
-            }
-            e - s
-        }
-        RowPick::Sel(sel) => {
-            if sel.len() == col.len() && sel.iter().enumerate().all(|(i, &r)| r as usize == i) {
-                return col.clone();
-            }
-            sel.len()
-        }
-    };
-    let data = match &col.data {
-        ColumnData::FlatBool(v) => ColumnData::FlatBool(pick_vec(v, pick)),
-        ColumnData::FlatI32(v) => ColumnData::FlatI32(pick_vec(v, pick)),
-        ColumnData::FlatI64(v) => ColumnData::FlatI64(pick_vec(v, pick)),
-        ColumnData::FlatU64(v) => ColumnData::FlatU64(pick_vec(v, pick)),
-        ColumnData::FlatI128(v) => ColumnData::FlatI128(pick_vec(v, pick)),
-        ColumnData::FlatF64(v) => ColumnData::FlatF64(pick_vec(v, pick)),
-        ColumnData::StringView { views, buffers } => ColumnData::StringView {
-            views: pick_vec(views, pick),
-            buffers: buffers.clone(),
-        },
-        ColumnData::Dictionary { keys, values } => ColumnData::Dictionary {
-            keys: match keys {
-                DictKeys::U16(v) => DictKeys::U16(pick_vec(v, pick)),
-                DictKeys::U32(v) => DictKeys::U32(pick_vec(v, pick)),
-            },
-            values: Arc::clone(values),
-        },
-        ColumnData::Constant { value, .. } => ColumnData::Constant {
-            value: value.clone(),
-            len: n,
-        },
-        ColumnData::Variant(vc) => {
-            let mut sub = VariantColumn::with_capacity(n);
-            sub.buffers = vc.buffers.clone();
-            sub.values = pick_vec(&vc.values, pick);
-            if vc.metadata.is_shared() {
-                sub.metadata = vc.metadata.clone();
-            } else {
-                match pick {
-                    RowPick::Range(s, e) => (s..e).enumerate().for_each(|(d, r)| {
-                        sub.metadata.push_row_meta(d, vc.metadata.meta_for_row(r));
-                    }),
-                    RowPick::Sel(sel) => sel.iter().enumerate().for_each(|(d, &r)| {
-                        sub.metadata
-                            .push_row_meta(d, vc.metadata.meta_for_row(r as usize));
-                    }),
-                }
-            }
-            ColumnData::Variant(Box::new(sub))
-        }
-        ColumnData::Struct { fields, .. } => ColumnData::Struct {
-            fields: fields
-                .iter()
-                .map(|(nm, f)| (nm.clone(), pick_column(f, pick)))
-                .collect(),
-            len: n,
-        },
-        ColumnData::List { offsets, values } => match pick {
-            RowPick::Range(s, e) => {
-                let base = offsets[s];
-                ColumnData::List {
-                    offsets: offsets[s..=e].iter().map(|&o| o - base).collect(),
-                    values: Box::new(pick_column(
-                        values,
-                        RowPick::Range(base as usize, offsets[e] as usize),
-                    )),
-                }
-            }
-            RowPick::Sel(sel) => {
-                let (mut noffs, mut esel) = (Vec::with_capacity(n + 1), Vec::new());
-                noffs.push(0u32);
-                for &r in sel {
-                    esel.extend(offsets[r as usize]..offsets[r as usize + 1]);
-                    noffs.push(esel.len() as u32);
-                }
-                ColumnData::List {
-                    offsets: noffs,
-                    values: Box::new(pick_column(values, RowPick::Sel(&esel))),
-                }
-            }
-        },
-    };
-    let pick_bm = |bm: &ValidityBitmap| match pick {
-        RowPick::Range(s, e) => {
-            let mut o = ValidityBitmap::with_capacity(n);
-            (s..e).for_each(|r| o.push(bm.is_valid(r)));
-            o
-        }
-        RowPick::Sel(sel) => bm.compact_by_sel(sel),
-    };
-    let val = col.validity().and_then(|bm| {
-        let s = pick_bm(bm);
-        (!s.all_are_valid()).then_some(s)
-    });
-    let abs = col.absent().and_then(|ab| {
-        let s = pick_bm(ab);
-        (s.count_valid() > 0).then(|| Box::new(s))
-    });
-    ColumnVector::with_validity_and_absent(col.logical_type.clone(), data, val, abs)
-}
-
-// ============================================================================
 // Top-Level Helpers (`read_sty_batches`, `validate_sty`) & Linear O(N) Concat
 // ============================================================================
 
@@ -3077,58 +2978,16 @@ fn drain_sty_source(
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, StyError> {
-    if cancel.is_cancelled() {
-        return Err(StyError::Cancelled);
-    }
-    let n = src.surviving_stripe_count();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    let (collected, first_err, stop) = (
-        SyncLock::new(Vec::<OwnedBatch>::new()),
-        SyncLock::new(None::<(usize, StyError)>),
-        AtomicUsize::new(usize::MAX),
-    );
-    exec.run_parallel(exec.parallelism().min(n).max(1), &|_, _| {
-        let (mut state, mut local) = (src.new_worker_state(), Vec::new());
-        let mut scratch = VectorBatch::new_with_schema(src.schema(), BATCH_SIZE);
-        while let Some(mut m) = src.claim_morsel() {
-            let si = m.stripe_idx;
-            while si < stop.load(Ordering::Acquire) {
-                match src.next_batch_inner(&mut m, &mut state, &mut scratch, cancel) {
-                    Ok(true) => local.push(core::mem::replace(
-                        &mut scratch,
-                        VectorBatch::new_with_schema(src.schema(), BATCH_SIZE),
-                    )),
-                    Ok(false) => break,
-                    Err(e) => {
-                        stop.fetch_min(si, Ordering::AcqRel);
-                        first_err.with(|s| {
-                            if !matches!(s, Some((p, _)) if *p <= si) {
-                                *s = Some((si, e));
-                            }
-                        });
-                        return;
-                    }
-                }
-            }
-            if si >= stop.load(Ordering::Acquire) {
-                break;
-            }
-        }
-        if !local.is_empty() {
-            collected.with(|all| all.extend(local));
-        }
-    });
-    if let Some((_, e)) = first_err.into_inner() {
-        return Err(e);
-    }
-    if cancel.is_cancelled() {
-        return Err(StyError::Cancelled);
-    }
-    let mut batches = collected.into_inner();
-    crate::model::sort_by_cold(&mut batches, &mut |a, b| a.batch_seq.cmp(&b.batch_seq));
-    Ok(batches)
+    <dyn crate::model::columnar::DynMorselSource<'static>>::drain_parallel(
+        src.schema(),
+        src.surviving_stripe_count(),
+        exec,
+        cancel,
+        || StyError::Cancelled,
+        || src.new_worker_state(),
+        || src.claim_morsel().map(|m| (m.stripe_idx, m)),
+        |m, st, out| src.next_batch_inner(m, st, out, cancel),
+    )
 }
 
 /// Opens a `.sty` file, reads all surviving projected batches in deterministic order, and

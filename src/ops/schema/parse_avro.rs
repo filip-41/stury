@@ -19,9 +19,9 @@ use crate::formats::json;
 use crate::model::{NodeKind as TapeKind, TreeTape};
 
 use super::ir::{
-    ArraySpec, BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec,
-    POW10_U128, PropEntry, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StrSpec,
-    StringFormat, WhiteSpaceMode, tape_children, tape_obj_entries, tape_to_literal,
+    ArraySpec, BinSpec, BinaryEncoding, Decimal128, NodeKind, ObjectSpec, PropEntry, SchemaDoc,
+    SchemaLiteral, SchemaNodeId, SchemaType, StringFormat, WhiteSpaceMode, tape_children,
+    tape_obj_entries, tape_to_literal,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions};
 
@@ -122,31 +122,13 @@ impl<'a> AvroLowerer<'a> {
 
     fn push_str_format(&mut self, fmt: StringFormat) -> Result<SchemaNodeId, SchemaError> {
         self.doc.check_node_budget(self.opts.max_nodes)?;
-        self.doc.push_str(
-            SchemaType::STRING,
-            StrSpec {
-                format: Some(fmt as u16),
-                assert_format: true,
-                whitespace: WhiteSpaceMode::Preserve,
-                ..StrSpec::default()
-            },
-        )
+        self.doc
+            .push_str_format(SchemaType::STRING, fmt, WhiteSpaceMode::Preserve)
     }
 
     fn push_decimal(&mut self, precision: u8, scale: u8) -> Result<SchemaNodeId, SchemaError> {
         self.doc.check_node_budget(self.opts.max_nodes)?;
-        let mut spec = NumSpec {
-            multiple_of: Decimal128::new(1, scale),
-            max_total_digits: Some(precision),
-            max_fraction_digits: Some(scale),
-            ..NumSpec::default()
-        };
-        if (1..=38).contains(&precision) {
-            let lim = (POW10_U128[usize::from(precision)] - 1) as i128;
-            spec.min = Decimal128::new(-lim, scale);
-            spec.max = Decimal128::new(lim, scale);
-        }
-        self.doc.push_num(SchemaType::JSON_NUM, spec)
+        self.doc.push_decimal_spec(Some(precision), scale)
     }
 
     fn parse_decimal_params(
@@ -530,18 +512,8 @@ impl<'a> AvroLowerer<'a> {
                 ..ObjectSpec::default()
             },
         )?;
-        let name_sym = self.doc.intern(&name);
-        let title_sym = self.doc.intern(&fullname);
-        let desc_sym = doc_str.as_deref().map(|d| self.doc.intern(d));
-        self.doc.meta.insert(
-            slot,
-            NodeMeta {
-                title: Some(title_sym),
-                description: desc_sym,
-                name_hint: Some(name_sym),
-                ..NodeMeta::default()
-            },
-        );
+        self.doc
+            .set_named_meta(slot, &name, Some(&fullname), doc_str.as_deref(), None);
         Ok((slot, ukey, true))
     }
 
@@ -612,19 +584,8 @@ impl<'a> AvroLowerer<'a> {
         };
         self.doc.check_node_budget(self.opts.max_nodes)?;
         let id = self.doc.push_enum(SchemaType::STRING, lits)?;
-        let name_sym = self.doc.intern(&name);
-        let title_sym = self.doc.intern(&fullname);
-        let desc_sym = doc_str.as_deref().map(|d| self.doc.intern(d));
-        self.doc.meta.insert(
-            id,
-            NodeMeta {
-                title: Some(title_sym),
-                description: desc_sym,
-                default_literal: default_lit,
-                name_hint: Some(name_sym),
-                ..NodeMeta::default()
-            },
-        );
+        self.doc
+            .set_named_meta(id, &name, Some(&fullname), doc_str.as_deref(), default_lit);
         let ukey = format!("enum:{fullname}");
         self.named_nodes.insert(fullname, (id, ukey.clone()));
         Ok((id, ukey, true))
@@ -671,18 +632,8 @@ impl<'a> AvroLowerer<'a> {
                 },
             )?
         };
-        let name_sym = self.doc.intern(&name);
-        let title_sym = self.doc.intern(&fullname);
-        let desc_sym = doc_str.as_deref().map(|d| self.doc.intern(d));
-        self.doc.meta.insert(
-            id,
-            NodeMeta {
-                title: Some(title_sym),
-                description: desc_sym,
-                name_hint: Some(name_sym),
-                ..NodeMeta::default()
-            },
-        );
+        self.doc
+            .set_named_meta(id, &name, Some(&fullname), doc_str.as_deref(), None);
         let ukey = format!("fixed:{fullname}");
         self.named_nodes.insert(fullname, (id, ukey.clone()));
         Ok((id, ukey, true))
@@ -709,25 +660,17 @@ pub fn parse_avro_schema(src: &[u8], opts: &SchemaLoadOptions) -> Result<SchemaD
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{ValidateOptions, ValidateScratch, validate_json_bytes};
-
-    fn load(src: &str) -> SchemaDoc {
-        parse_avro_schema(src.as_bytes(), &SchemaLoadOptions::default()).expect("parse_avro_schema")
-    }
 
     fn valid(doc: &SchemaDoc, json: &[u8]) -> bool {
-        let mut sc = ValidateScratch::new();
-        validate_json_bytes(doc, json, &ValidateOptions::default(), &mut sc).valid
+        tu::check_json(doc, json).valid
     }
 
     #[test]
     fn avro_record_primitives_logical_types_and_unions() {
-        let avsc = r#"{
-            "type": "record",
-            "name": "Event",
-            "namespace": "com.acme",
-            "doc": "Domain event",
+        let doc = tu::avro_doc(br#"{
+            "type": "record", "name": "Event", "namespace": "com.acme", "doc": "Domain event",
             "fields": [
                 {"name": "id", "type": {"type": "string", "logicalType": "uuid"}},
                 {"name": "created_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
@@ -740,46 +683,26 @@ mod tests {
                 {"name": "note", "type": ["null", "string"], "default": null},
                 {"name": "payload", "type": ["string", "int"]}
             ]
-        }"#;
-        let doc = load(avsc);
+        }"#);
         assert_eq!(doc.dialect, SchemaDialect::Avro);
-        assert!(valid(
-            &doc,
-            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":["x"],"attrs":{"a":1},"digest":"abcd","payload":"ok"}"#
-        ));
-        assert!(valid(
-            &doc,
-            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"VIEW","tags":[],"attrs":{},"digest":"abcd","note":null,"payload":42}"#
-        ));
-        // Invalid UUID rejected
-        assert!(!valid(
-            &doc,
-            br#"{"id":"not-a-uuid","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"abcd","payload":1}"#
-        ));
-        // Invalid fixed length rejected
-        assert!(!valid(
-            &doc,
-            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"ab","payload":1}"#
-        ));
-        // Missing required field `payload` rejected
-        assert!(!valid(
-            &doc,
-            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"abcd"}"#
-        ));
+        for ok in [
+            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":["x"],"attrs":{"a":1},"digest":"abcd","payload":"ok"}"#.as_slice(),
+            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"VIEW","tags":[],"attrs":{},"digest":"abcd","note":null,"payload":42}"#,
+        ] {
+            assert!(valid(&doc, ok));
+        }
+        for bad in [
+            br#"{"id":"not-a-uuid","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"abcd","payload":1}"#.as_slice(),
+            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"ab","payload":1}"#,
+            br#"{"id":"550e8400-e29b-41d4-a716-446655440000","created_at":"2025-05-01T12:00:00Z","day":"2025-05-01","amount":12.34,"kind":"CLICK","tags":[],"attrs":{},"digest":"abcd"}"#,
+        ] {
+            assert!(!valid(&doc, bad));
+        }
     }
 
     #[test]
     fn avro_recursive_record_and_named_refs() {
-        let avsc = r#"{
-            "type": "record",
-            "name": "ListNode",
-            "namespace": "ds",
-            "fields": [
-                {"name": "value", "type": "int"},
-                {"name": "next", "type": ["null", "ListNode"], "default": null}
-            ]
-        }"#;
-        let doc = load(avsc);
+        let doc = tu::avro_doc(br#"{"type":"record","name":"ListNode","namespace":"ds","fields":[{"name":"value","type":"int"},{"name":"next","type":["null","ListNode"],"default":null}]}"#);
         assert!(valid(&doc, br#"{"value":1}"#));
         assert!(valid(
             &doc,
@@ -790,28 +713,19 @@ mod tests {
 
     #[test]
     fn avro_rejects_invalid_union_and_unknown_ref() {
-        assert!(parse_avro_schema(br#"[]"#, &SchemaLoadOptions::default()).is_err());
-        assert!(
-            parse_avro_schema(br#"["string", "string"]"#, &SchemaLoadOptions::default()).is_err()
-        );
-        assert!(
-            parse_avro_schema(br#"[["null", "string"]]"#, &SchemaLoadOptions::default()).is_err()
-        );
-        assert!(parse_avro_schema(br#""MissingType""#, &SchemaLoadOptions::default()).is_err());
+        for bad in [
+            br#"[]"#.as_slice(),
+            br#"["string", "string"]"#,
+            br#"[["null", "string"]]"#,
+            br#""MissingType""#,
+        ] {
+            assert!(parse_avro_schema(bad, &SchemaLoadOptions::default()).is_err());
+        }
     }
 
     #[test]
     fn avro_error_record_type_supported() {
-        let avsc = r#"{
-            "type": "error",
-            "name": "AuthError",
-            "namespace": "com.acme",
-            "fields": [
-                {"name": "code", "type": "int"},
-                {"name": "message", "type": "string"}
-            ]
-        }"#;
-        let doc = load(avsc);
+        let doc = tu::avro_doc(br#"{"type":"error","name":"AuthError","namespace":"com.acme","fields":[{"name":"code","type":"int"},{"name":"message","type":"string"}]}"#);
         assert_eq!(doc.dialect, SchemaDialect::Avro);
         assert!(valid(&doc, br#"{"code":401,"message":"unauthorized"}"#));
         assert!(!valid(&doc, br#"{"code":"bad","message":"unauthorized"}"#));
@@ -820,32 +734,11 @@ mod tests {
 
     #[test]
     fn avro_single_element_union_preserves_shared_type_metadata() {
-        let avsc = r#"{
-            "type": "record",
-            "name": "Holder",
-            "fields": [
-                {
-                    "name": "orig",
-                    "type": {
-                        "type": "record",
-                        "name": "Shared",
-                        "doc": "shared-doc",
-                        "fields": [{"name": "x", "type": "int"}]
-                    }
-                },
-                {
-                    "name": "wrapped",
-                    "doc": "field-only-doc",
-                    "type": ["Shared"]
-                }
-            ]
-        }"#;
-        let doc = load(avsc);
+        let doc = tu::avro_doc(br#"{"type":"record","name":"Holder","fields":[{"name":"orig","type":{"type":"record","name":"Shared","doc":"shared-doc","fields":[{"name":"x","type":"int"}]}},{"name":"wrapped","doc":"field-only-doc","type":["Shared"]}]}"#);
         let super::super::Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let orig_id = obj.props[0].schema;
-        let wrapped_id = obj.props[1].schema;
+        let (orig_id, wrapped_id) = (obj.props[0].schema, obj.props[1].schema);
         assert_ne!(
             orig_id, wrapped_id,
             "field doc on 1-elem union must wrap shared ref"

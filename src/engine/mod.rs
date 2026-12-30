@@ -11,7 +11,7 @@ pub mod auto;
 #[cfg(feature = "query-core")]
 mod budget;
 #[cfg(feature = "query-core")]
-mod eval_ops;
+pub(crate) mod eval_ops;
 #[cfg(feature = "query-core")]
 mod filter;
 #[cfg(feature = "query-core")]
@@ -349,6 +349,157 @@ pub(crate) fn run_work_stealing<S>(
         return Err(EngineError::Cancelled);
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "query-core"))]
+pub(crate) mod test_util {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::host::{CancelToken, IoError, MemSpillIo, SpillFile, SpillIo};
+    use crate::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
+        StringView,
+    };
+
+    use super::{BatchSink, EngineError};
+
+    #[allow(dead_code)]
+    pub(crate) struct FlagCancel(pub(crate) Arc<AtomicBool>);
+
+    impl CancelToken for FlagCancel {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct CancelAfterN {
+        pub(crate) calls: AtomicUsize,
+        pub(crate) limit: usize,
+    }
+
+    impl CancelAfterN {
+        #[allow(dead_code)]
+        pub(crate) const fn new(limit: usize) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                limit,
+            }
+        }
+    }
+
+    impl CancelToken for CancelAfterN {
+        fn is_cancelled(&self) -> bool {
+            self.calls.fetch_add(1, Ordering::Relaxed) >= self.limit
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct CancelAfterSink {
+        pub(crate) batches: Vec<OwnedBatch>,
+        pub(crate) chunks: usize,
+        pub(crate) cancel_after: usize,
+        pub(crate) flag: Arc<AtomicBool>,
+        pub(crate) retain: bool,
+    }
+
+    impl CancelAfterSink {
+        #[allow(dead_code)]
+        pub(crate) fn collecting(cancel_after: usize, flag: Arc<AtomicBool>) -> Self {
+            Self {
+                batches: Vec::new(),
+                chunks: 0,
+                cancel_after,
+                flag,
+                retain: true,
+            }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn counting(cancel_after: usize, flag: Arc<AtomicBool>) -> Self {
+            Self {
+                batches: Vec::new(),
+                chunks: 0,
+                cancel_after,
+                flag,
+                retain: false,
+            }
+        }
+    }
+
+    impl BatchSink for CancelAfterSink {
+        fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+            self.chunks += 1;
+            if self.retain {
+                self.batches.push(batch);
+            }
+            if self.chunks >= self.cancel_after {
+                self.flag.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct CountingSpillIo {
+        pub(crate) inner: MemSpillIo,
+        pub(crate) created: AtomicUsize,
+    }
+
+    impl CountingSpillIo {
+        #[allow(dead_code)]
+        pub(crate) fn new(max_bytes: u64) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MemSpillIo::new(max_bytes),
+                created: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl SpillIo for CountingSpillIo {
+        fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+            self.created.fetch_add(1, Ordering::Relaxed);
+            self.inner.create_file()
+        }
+
+        fn spill_bytes(&self) -> u64 {
+            self.inner.spill_bytes()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn make_outline_utf8_col<I, B>(items: I) -> ColumnVector<'static>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
+        let mut arena = Vec::new();
+        let mut views = Vec::new();
+        for item in items {
+            let b = item.as_ref();
+            if b.len() <= 12 {
+                views.push(StringView::new_inline(b));
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(b);
+                views.push(StringView::new_outline(b, 0, off));
+            }
+        }
+        ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views,
+                buffers: if arena.is_empty() {
+                    BufferBackingList::Empty
+                } else {
+                    BufferBackingList::One(BufferBacking::from_vec(arena))
+                },
+            },
+        )
+    }
 }
 
 #[cfg(all(test, feature = "query-core"))]

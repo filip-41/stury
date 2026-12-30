@@ -886,7 +886,7 @@ impl QueryEngine {
             )));
         }
 
-        #[cfg(any(feature = "fmt-json", feature = "fmt-config"))]
+        #[cfg(feature = "fmt-json")]
         if let Some(c) = super::sq_update::try_static_root_fast_commit(
             compiled,
             bytes,

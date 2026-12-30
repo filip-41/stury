@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use super::{cursor_scan_number, cursor_scan_string};
 use crate::kern::IsaTier;
-use crate::model::{ParseError, ParseErrorKind};
+use crate::model::{ParseError, ParseErrorKind, hex_nibble};
 
 const INLINE_STACK: usize = 64;
 const FRAME_OBJ: u8 = 1;
@@ -20,72 +20,42 @@ fn err(pos: usize, kind: ParseErrorKind) -> ParseError {
     ParseError::new(pos, kind)
 }
 
-/// Skips JSONC whitespace (` `, `\t`, `\n`, `\r`) and `//` / `/* ... */` comments.
+/// Skips JSONC / JSON5 whitespace and `//` / `/* ... */` comments.
+/// When `JSON5` is `true`, returns `Ok(None)` if a non-ASCII byte is encountered in whitespace
+/// or a `//` comment so the caller falls back to the full Unicode-aware JSON5 CST parser.
 #[inline]
-fn skip_ws_jsonc(src: &[u8], mut p: usize) -> Result<usize, ParseError> {
+fn skip_ws<const JSON5: bool>(src: &[u8], mut p: usize) -> Result<Option<usize>, ParseError> {
     let len = src.len();
     while p < len {
         match src[p] {
             b' ' | b'\t' | b'\n' | b'\r' => p += 1,
+            0x0B | 0x0C if JSON5 => p += 1,
             b'/' => {
                 let next = *src
                     .get(p + 1)
                     .ok_or_else(|| err(p, ParseErrorKind::UnexpectedByte))?;
                 if next == b'/' {
-                    p = match memchr::memchr2(b'\n', b'\r', &src[p + 2..]) {
-                        Some(rel) => p + 2 + rel + 1,
-                        None => len,
-                    };
-                } else if next == b'*' {
-                    let mut q = p + 2;
-                    loop {
-                        let Some(rel) = memchr::memchr(b'*', &src[q..]) else {
-                            return Err(err(p, ParseErrorKind::UnexpectedEof));
-                        };
-                        q += rel + 1;
-                        if src.get(q) == Some(&b'/') {
-                            p = q + 1;
-                            break;
-                        }
-                    }
-                } else {
-                    return Err(err(p, ParseErrorKind::UnexpectedByte));
-                }
-            }
-            _ => break,
-        }
-    }
-    Ok(p)
-}
-
-/// Skips JSON5 ASCII whitespace and `//` / `/* ... */` comments.
-/// Returns `Ok(None)` if a non-ASCII byte is encountered in whitespace position (caller falls back
-/// to the full Unicode-aware JSON5 CST parser).
-#[inline]
-fn skip_ws_json5(src: &[u8], mut p: usize) -> Result<Option<usize>, ParseError> {
-    let len = src.len();
-    while p < len {
-        match src[p] {
-            b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C => p += 1,
-            b'/' => {
-                let next = *src
-                    .get(p + 1)
-                    .ok_or_else(|| err(p, ParseErrorKind::UnexpectedByte))?;
-                if next == b'/' {
-                    let mut q = p + 2;
-                    while q < len {
-                        let b = src[q];
-                        if b == b'\n' || b == b'\r' {
+                    if JSON5 {
+                        let mut q = p + 2;
+                        while q < len {
+                            let b = src[q];
+                            if b == b'\n' || b == b'\r' {
+                                q += 1;
+                                break;
+                            }
+                            if b >= 0x80 {
+                                // U+2028 / U+2029 line terminators in JSON5: defer to full parser.
+                                return Ok(None);
+                            }
                             q += 1;
-                            break;
                         }
-                        if b >= 0x80 {
-                            // U+2028 / U+2029 line terminators in JSON5: defer to full parser.
-                            return Ok(None);
-                        }
-                        q += 1;
+                        p = q;
+                    } else {
+                        p = match memchr::memchr2(b'\n', b'\r', &src[p + 2..]) {
+                            Some(rel) => p + 2 + rel + 1,
+                            None => len,
+                        };
                     }
-                    p = q;
                 } else if next == b'*' {
                     let mut q = p + 2;
                     loop {
@@ -102,16 +72,11 @@ fn skip_ws_json5(src: &[u8], mut p: usize) -> Result<Option<usize>, ParseError> 
                     return Err(err(p, ParseErrorKind::UnexpectedByte));
                 }
             }
-            b if b >= 0x80 => return Ok(None),
+            b if JSON5 && b >= 0x80 => return Ok(None),
             _ => break,
         }
     }
     Ok(Some(p))
-}
-
-#[inline(always)]
-fn is_hex(b: u8) -> bool {
-    b.is_ascii_hexdigit()
 }
 
 /// Validates a JSON5 string delimited by `quote` (`"` or `'`).
@@ -150,24 +115,26 @@ fn scan_json5_string(src: &[u8], start: usize, quote: u8) -> Result<Option<usize
                 }
             }
             b'x' => {
-                if p + 2 >= len || !is_hex(src[p + 1]) || !is_hex(src[p + 2]) {
+                if p + 2 >= len || (hex_nibble(src[p + 1]) | hex_nibble(src[p + 2])) >= 16 {
                     return Err(err(p, ParseErrorKind::InvalidEscape));
                 }
                 p += 3;
             }
             b'u' => {
-                if p + 4 >= len
-                    || !is_hex(src[p + 1])
-                    || !is_hex(src[p + 2])
-                    || !is_hex(src[p + 3])
-                    || !is_hex(src[p + 4])
-                {
+                if p + 4 >= len {
                     return Err(err(p, ParseErrorKind::InvalidEscape));
                 }
-                // Defer surrogate validation to full parser.
-                let hi = ((src[p + 1] as char).to_digit(16).unwrap_or(0) << 12)
-                    | ((src[p + 2] as char).to_digit(16).unwrap_or(0) << 8);
-                if (0xD800..=0xDF00).contains(&hi) {
+                let (d0, d1, d2, d3) = (
+                    hex_nibble(src[p + 1]),
+                    hex_nibble(src[p + 2]),
+                    hex_nibble(src[p + 3]),
+                    hex_nibble(src[p + 4]),
+                );
+                if (d0 | d1 | d2 | d3) >= 16 {
+                    return Err(err(p, ParseErrorKind::InvalidEscape));
+                }
+                // Defer surrogate validation (0xD800..=0xDFFF) to full parser.
+                if d0 == 0xD && d1 >= 8 {
                     return Ok(None);
                 }
                 p += 5;
@@ -188,11 +155,8 @@ fn scan_json5_string(src: &[u8], start: usize, quote: u8) -> Result<Option<usize
 
 /// Validates a JSON5 number (hex `0x...`, `+`/`.`/`Infinity`/`NaN`, or standard decimal).
 fn scan_json5_number(src: &[u8], start: usize) -> Result<usize, ParseError> {
-    let mut p = start;
+    let mut p = start + usize::from(matches!(src.get(start), Some(b'+' | b'-')));
     let len = src.len();
-    if p < len && matches!(src[p], b'+' | b'-') {
-        p += 1;
-    }
     if p >= len {
         return Err(err(start, ParseErrorKind::InvalidNumber));
     }
@@ -245,10 +209,7 @@ fn scan_json5_number(src: &[u8], start: usize) -> Result<usize, ParseError> {
         return Err(err(start, ParseErrorKind::InvalidNumber));
     }
     if p < len && matches!(src[p], b'e' | b'E') {
-        p += 1;
-        if p < len && matches!(src[p], b'+' | b'-') {
-            p += 1;
-        }
+        p += 1 + usize::from(matches!(src.get(p + 1), Some(b'+' | b'-')));
         let e0 = p;
         while p < len && src[p].is_ascii_digit() {
             p += 1;
@@ -319,131 +280,39 @@ impl DepthStack {
     }
 }
 
-/// Strictly validates UTF-8 JSONC (RFC 8259 + `//`/`/* */` comments + trailing commas) without
-/// building a CST or tape.
-pub(crate) fn validate_jsonc(src: &[u8], max_depth: usize) -> Result<(), ParseError> {
-    if !crate::kern::utf8::validate_utf8(src) {
-        return Err(err(0, ParseErrorKind::InvalidUtf8));
-    }
-    let tier = crate::kern::detect_tier();
-    let mut p = usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
-    let mut st = DepthStack::new(max_depth);
-
-    p = skip_ws_jsonc(src, p)?;
-    if p >= src.len() {
-        return Err(err(p, ParseErrorKind::UnexpectedEof));
-    }
-
-    'val: loop {
-        match src[p] {
-            b'{' => {
-                st.push(FRAME_OBJ, p)?;
-                p = skip_ws_jsonc(src, p + 1)?;
-                if p >= src.len() {
-                    return Err(err(p, ParseErrorKind::UnexpectedEof));
-                }
-                if src[p] == b'}' {
-                    st.pop();
-                    p += 1;
-                } else {
-                    if src[p] != b'"' {
-                        return Err(err(p, ParseErrorKind::UnexpectedByte));
-                    }
-                    let (end, _) = cursor_scan_string(src, p + 1, tier)?;
-                    p = skip_ws_jsonc(src, end + 1)?;
-                    if src.get(p) != Some(&b':') {
-                        return Err(err(p, ParseErrorKind::UnexpectedByte));
-                    }
-                    p = skip_ws_jsonc(src, p + 1)?;
-                    if p >= src.len() {
-                        return Err(err(p, ParseErrorKind::UnexpectedEof));
-                    }
-                    continue 'val;
-                }
-            }
-            b'[' => {
-                st.push(FRAME_ARR, p)?;
-                p = skip_ws_jsonc(src, p + 1)?;
-                if p >= src.len() {
-                    return Err(err(p, ParseErrorKind::UnexpectedEof));
-                }
-                if src[p] == b']' {
-                    st.pop();
-                    p += 1;
-                } else {
-                    continue 'val;
-                }
-            }
-            b'"' => {
-                let (end, _) = cursor_scan_string(src, p + 1, tier)?;
-                p = end + 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                let (end, _, _) = cursor_scan_number(src, p)?;
-                p = end;
-            }
-            b't' if src[p..].starts_with(b"true") => p += 4,
-            b'f' if src[p..].starts_with(b"false") => p += 5,
-            b'n' if src[p..].starts_with(b"null") => p += 4,
-            _ => return Err(err(p, ParseErrorKind::UnexpectedByte)),
+#[inline]
+fn scan_obj_key<const JSON5: bool>(
+    src: &[u8],
+    p: usize,
+    tier: IsaTier,
+) -> Option<Result<usize, ParseError>> {
+    if !JSON5 {
+        if src[p] != b'"' {
+            return Some(Err(err(p, ParseErrorKind::UnexpectedByte)));
         }
-
-        // After completing a value, pop closing containers or advance to next sibling.
-        loop {
-            p = skip_ws_jsonc(src, p)?;
-            let Some(frame) = st.top() else {
-                return if p == src.len() {
-                    Ok(())
-                } else {
-                    Err(err(p, ParseErrorKind::TrailingBytes))
-                };
-            };
-            if p >= src.len() {
-                return Err(err(p, ParseErrorKind::UnexpectedEof));
+        return Some(cursor_scan_string(src, p + 1, tier).map(|(end, _)| end + 1));
+    }
+    match src[p] {
+        q @ (b'"' | b'\'') => scan_json5_string(src, p + 1, q).transpose(),
+        b if is_ident_start_ascii(b) => {
+            let mut q = p + 1;
+            while q < src.len() && is_ident_cont_ascii(src[q]) {
+                q += 1;
             }
-            let close = if frame == FRAME_OBJ { b'}' } else { b']' };
-            if src[p] == close {
-                st.pop();
-                p += 1;
-                continue;
+            if matches!(src.get(q), Some(&c) if c == b'\\' || c >= 0x80) {
+                return None;
             }
-            if src[p] != b',' {
-                return Err(err(p, ParseErrorKind::UnexpectedByte));
-            }
-            p = skip_ws_jsonc(src, p + 1)?;
-            if p >= src.len() {
-                return Err(err(p, ParseErrorKind::UnexpectedEof));
-            }
-            if src[p] == close {
-                // Trailing comma allowed in JSONC.
-                st.pop();
-                p += 1;
-                continue;
-            }
-            if frame == FRAME_OBJ {
-                if src[p] != b'"' {
-                    return Err(err(p, ParseErrorKind::UnexpectedByte));
-                }
-                let (end, _) = cursor_scan_string(src, p + 1, tier)?;
-                p = skip_ws_jsonc(src, end + 1)?;
-                if src.get(p) != Some(&b':') {
-                    return Err(err(p, ParseErrorKind::UnexpectedByte));
-                }
-                p = skip_ws_jsonc(src, p + 1)?;
-                if p >= src.len() {
-                    return Err(err(p, ParseErrorKind::UnexpectedEof));
-                }
-            }
-            continue 'val;
+            Some(Ok(q))
         }
+        b'\\' | 0x80..=0xFF => None,
+        _ => Some(Err(err(p, ParseErrorKind::UnexpectedByte))),
     }
 }
 
-/// Fast-path zero-CST validator for ASCII-identifier JSON5 documents.
-///
-/// Returns `None` if the input uses non-ASCII Unicode identifiers, Unicode whitespace/line
-/// terminators, or surrogate escapes so the caller falls back to the full JSON5 CST parser.
-pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result<(), ParseError>> {
+fn validate_json_ext<const JSON5: bool>(
+    src: &[u8],
+    max_depth: usize,
+) -> Option<Result<(), ParseError>> {
     if !crate::kern::utf8::validate_utf8(src) {
         return Some(Err(err(0, ParseErrorKind::InvalidUtf8)));
     }
@@ -451,43 +320,36 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
     let mut p = usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
     let mut st = DepthStack::new(max_depth);
 
-    p = match skip_ws_json5(src, p) {
-        Ok(Some(np)) => np,
-        Ok(None) => return None,
-        Err(e) => return Some(Err(e)),
-    };
+    macro_rules! ws {
+        ($pos:expr) => {
+            match skip_ws::<JSON5>(src, $pos) {
+                Ok(Some(np)) => np,
+                Ok(None) => return None,
+                Err(e) => return Some(Err(e)),
+            }
+        };
+    }
+    macro_rules! key_colon_val {
+        () => {
+            p = match scan_obj_key::<JSON5>(src, p, tier)? {
+                Ok(np) => np,
+                Err(e) => return Some(Err(e)),
+            };
+            p = ws!(p);
+            if src.get(p) != Some(&b':') {
+                return Some(Err(err(p, ParseErrorKind::UnexpectedByte)));
+            }
+            p = ws!(p + 1);
+            if p >= src.len() {
+                return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
+            }
+        };
+    }
+
+    p = ws!(p);
     if p >= src.len() {
         return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
     }
-
-    let scan_key = |src: &[u8], p: usize, tier: IsaTier| -> Option<Result<usize, ParseError>> {
-        match src[p] {
-            b'"' => match scan_json5_string(src, p + 1, b'"') {
-                Ok(Some(end)) => Some(Ok(end)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            },
-            b'\'' => match scan_json5_string(src, p + 1, b'\'') {
-                Ok(Some(end)) => Some(Ok(end)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            },
-            b if is_ident_start_ascii(b) => {
-                let mut q = p + 1;
-                while q < src.len() && is_ident_cont_ascii(src[q]) {
-                    q += 1;
-                }
-                if matches!(src.get(q), Some(&c) if c == b'\\' || c >= 0x80) {
-                    return None;
-                }
-                let _ = tier;
-                Some(Ok(q))
-            }
-            b'\\' => None,
-            b if b >= 0x80 => None,
-            _ => Some(Err(err(p, ParseErrorKind::UnexpectedByte))),
-        }
-    };
 
     'val: loop {
         match src[p] {
@@ -495,11 +357,7 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
                 if let Err(e) = st.push(FRAME_OBJ, p) {
                     return Some(Err(e));
                 }
-                p = match skip_ws_json5(src, p + 1) {
-                    Ok(Some(np)) => np,
-                    Ok(None) => return None,
-                    Err(e) => return Some(Err(e)),
-                };
+                p = ws!(p + 1);
                 if p >= src.len() {
                     return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
                 }
@@ -507,26 +365,7 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
                     st.pop();
                     p += 1;
                 } else {
-                    p = match scan_key(src, p, tier)? {
-                        Ok(np) => np,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    p = match skip_ws_json5(src, p) {
-                        Ok(Some(np)) => np,
-                        Ok(None) => return None,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    if src.get(p) != Some(&b':') {
-                        return Some(Err(err(p, ParseErrorKind::UnexpectedByte)));
-                    }
-                    p = match skip_ws_json5(src, p + 1) {
-                        Ok(Some(np)) => np,
-                        Ok(None) => return None,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    if p >= src.len() {
-                        return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
-                    }
+                    key_colon_val!();
                     continue 'val;
                 }
             }
@@ -534,11 +373,7 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
                 if let Err(e) = st.push(FRAME_ARR, p) {
                     return Some(Err(e));
                 }
-                p = match skip_ws_json5(src, p + 1) {
-                    Ok(Some(np)) => np,
-                    Ok(None) => return None,
-                    Err(e) => return Some(Err(e)),
-                };
+                p = ws!(p + 1);
                 if p >= src.len() {
                     return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
                 }
@@ -549,25 +384,24 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
                     continue 'val;
                 }
             }
-            b'"' => {
-                p = match scan_json5_string(src, p + 1, b'"') {
-                    Ok(Some(np)) => np,
-                    Ok(None) => return None,
+            b'"' if !JSON5 => match cursor_scan_string(src, p + 1, tier) {
+                Ok((end, _)) => p = end + 1,
+                Err(e) => return Some(Err(e)),
+            },
+            q @ (b'"' | b'\'') if JSON5 => match scan_json5_string(src, p + 1, q) {
+                Ok(Some(np)) => p = np,
+                Ok(None) => return None,
+                Err(e) => return Some(Err(e)),
+            },
+            b'-' | b'0'..=b'9' if !JSON5 => match cursor_scan_number(src, p) {
+                Ok((end, _, _)) => p = end,
+                Err(e) => return Some(Err(e)),
+            },
+            b'-' | b'+' | b'.' | b'0'..=b'9' | b'I' | b'N' if JSON5 => {
+                match scan_json5_number(src, p) {
+                    Ok(np) => p = np,
                     Err(e) => return Some(Err(e)),
-                };
-            }
-            b'\'' => {
-                p = match scan_json5_string(src, p + 1, b'\'') {
-                    Ok(Some(np)) => np,
-                    Ok(None) => return None,
-                    Err(e) => return Some(Err(e)),
-                };
-            }
-            b'-' | b'+' | b'.' | b'0'..=b'9' | b'I' | b'N' => {
-                p = match scan_json5_number(src, p) {
-                    Ok(np) => np,
-                    Err(e) => return Some(Err(e)),
-                };
+                }
             }
             b't' if src[p..].starts_with(b"true") => p += 4,
             b'f' if src[p..].starts_with(b"false") => p += 5,
@@ -575,12 +409,9 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
             _ => return Some(Err(err(p, ParseErrorKind::UnexpectedByte))),
         }
 
+        // After completing a value, pop closing containers or advance to next sibling.
         loop {
-            p = match skip_ws_json5(src, p) {
-                Ok(Some(np)) => np,
-                Ok(None) => return None,
-                Err(e) => return Some(Err(e)),
-            };
+            p = ws!(p);
             let Some(frame) = st.top() else {
                 return Some(if p == src.len() {
                     Ok(())
@@ -600,44 +431,36 @@ pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result
             if src[p] != b',' {
                 return Some(Err(err(p, ParseErrorKind::UnexpectedByte)));
             }
-            p = match skip_ws_json5(src, p + 1) {
-                Ok(Some(np)) => np,
-                Ok(None) => return None,
-                Err(e) => return Some(Err(e)),
-            };
+            p = ws!(p + 1);
             if p >= src.len() {
                 return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
             }
             if src[p] == close {
+                // Trailing comma allowed in JSONC and JSON5.
                 st.pop();
                 p += 1;
                 continue;
             }
             if frame == FRAME_OBJ {
-                p = match scan_key(src, p, tier)? {
-                    Ok(np) => np,
-                    Err(e) => return Some(Err(e)),
-                };
-                p = match skip_ws_json5(src, p) {
-                    Ok(Some(np)) => np,
-                    Ok(None) => return None,
-                    Err(e) => return Some(Err(e)),
-                };
-                if src.get(p) != Some(&b':') {
-                    return Some(Err(err(p, ParseErrorKind::UnexpectedByte)));
-                }
-                p = match skip_ws_json5(src, p + 1) {
-                    Ok(Some(np)) => np,
-                    Ok(None) => return None,
-                    Err(e) => return Some(Err(e)),
-                };
-                if p >= src.len() {
-                    return Some(Err(err(p, ParseErrorKind::UnexpectedEof)));
-                }
+                key_colon_val!();
             }
             continue 'val;
         }
     }
+}
+
+/// Strictly validates UTF-8 JSONC (RFC 8259 + `//`/`/* */` comments + trailing commas) without
+/// building a CST or tape.
+pub(crate) fn validate_jsonc(src: &[u8], max_depth: usize) -> Result<(), ParseError> {
+    validate_json_ext::<false>(src, max_depth).unwrap_or(Ok(()))
+}
+
+/// Fast-path zero-CST validator for ASCII-identifier JSON5 documents.
+///
+/// Returns `None` if the input uses non-ASCII Unicode identifiers, Unicode whitespace/line
+/// terminators, or surrogate escapes so the caller falls back to the full JSON5 CST parser.
+pub(crate) fn validate_json5_fast(src: &[u8], max_depth: usize) -> Option<Result<(), ParseError>> {
+    validate_json_ext::<true>(src, max_depth)
 }
 
 #[cfg(test)]

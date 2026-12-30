@@ -812,29 +812,7 @@ impl GroupAggCol {
                     encode_scalar_into(buf, sc).is_ok()
                 }));
             }
-            Self::BoolAgg(v, _) => {
-                let (mut vals, mut bm, mut any_null) = (
-                    Vec::with_capacity(v.len()),
-                    ValidityBitmap::all_valid(v.len()),
-                    false,
-                );
-                for (i, st) in v.into_iter().enumerate() {
-                    match st {
-                        0 => {
-                            bm.set_null(i);
-                            any_null = true;
-                            vals.push(0);
-                        }
-                        1 => vals.push(0),
-                        _ => vals.push(1),
-                    }
-                }
-                out.push(ColumnVector::with_validity(
-                    LogicalType::Bool,
-                    ColumnData::FlatBool(vals),
-                    any_null.then_some(bm),
-                ));
-            }
+            Self::BoolAgg(v, _) => out.push(bool_agg_to_col(v)),
             Self::BitAgg(v, h, _) => push_mm!(LogicalType::Int64, FlatI64, v, h),
             Self::Welford(v, _) => {
                 let n = v.len();
@@ -968,29 +946,7 @@ impl GroupAggCol {
                 finalize_opt_scalars(out_ty, v.into_iter().map(|o| o.map(|w| w.val)))?
             }
             Self::AnyValue(v) => finalize_opt_scalars(out_ty, v.into_iter())?,
-            Self::BoolAgg(v, _) => {
-                let (mut vals, mut bm, mut any_null) = (
-                    Vec::with_capacity(v.len()),
-                    ValidityBitmap::all_valid(v.len()),
-                    false,
-                );
-                for (i, st) in v.into_iter().enumerate() {
-                    match st {
-                        0 => {
-                            bm.set_null(i);
-                            any_null = true;
-                            vals.push(0);
-                        }
-                        1 => vals.push(0),
-                        _ => vals.push(1),
-                    }
-                }
-                ColumnVector::with_validity(
-                    LogicalType::Bool,
-                    ColumnData::FlatBool(vals),
-                    any_null.then_some(bm),
-                )
-            }
+            Self::BoolAgg(v, _) => bool_agg_to_col(v),
             Self::BitAgg(val, has, _) => {
                 unpack_i64_col(out_ty, val, ValidityBitmap::from_byte_flags(&has, true))
             }
@@ -2038,6 +1994,30 @@ fn decode_string_agg_entries(blob: &[u8]) -> Vec<StringAggEntry<'_>> {
         out.push(((bseq, bsub, ridx), val, sep));
     }
     out
+}
+
+fn bool_agg_to_col(v: Vec<u8>) -> ColumnVector<'static> {
+    let (mut vals, mut bm, mut any_null) = (
+        Vec::with_capacity(v.len()),
+        ValidityBitmap::all_valid(v.len()),
+        false,
+    );
+    for (i, st) in v.into_iter().enumerate() {
+        match st {
+            0 => {
+                bm.set_null(i);
+                any_null = true;
+                vals.push(0);
+            }
+            1 => vals.push(0),
+            _ => vals.push(1),
+        }
+    }
+    ColumnVector::with_validity(
+        LogicalType::Bool,
+        ColumnData::FlatBool(vals),
+        any_null.then_some(bm),
+    )
 }
 
 fn finalize_string_agg(blobs: Vec<Vec<u8>>) -> ColumnVector<'static> {

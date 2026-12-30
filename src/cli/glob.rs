@@ -20,8 +20,8 @@ use super::cancel;
 use super::diag::CliError as E;
 use super::input::load_table;
 use super::io::{
-    detect_format_from_path, has_sensitive_component, has_uri_scheme, is_sensitive_dir_component,
-    strip_win_verbatim_path,
+    canonicalize_no_verbatim, detect_format_from_path, has_sensitive_component, has_uri_scheme,
+    is_sensitive_dir_component, strip_win_verbatim_path,
 };
 use super::jail::{
     JailError, JailPolicy, JailedWorkspace, has_win_verbatim_or_device_prefix, normalize_lexical,
@@ -180,9 +180,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
     if !real_meta.is_dir() {
         return Ok(());
     }
-    let canon = fs::canonicalize(dir)
-        .map(|p| strip_win_verbatim_path(&p))
-        .map_err(|e| E::rt_at(ctx.full_pattern, e))?;
+    let canon = canonicalize_no_verbatim(dir).map_err(|e| E::rt_at(ctx.full_pattern, e))?;
     if let Some(jail) = ctx.jail {
         jail.check_sensitive_rel(&canon, ctx.full_pattern)
             .map_err(map_jail_err)?;
@@ -289,8 +287,7 @@ fn walk_dir(ctx: &mut WalkCtx<'_>, dir: &Path, rel: &Path, depth: usize) -> Resu
                     continue;
                 }
                 if let Some(jail) = ctx.jail {
-                    let fcanon = fs::canonicalize(&path)
-                        .map(|p| strip_win_verbatim_path(&p))
+                    let fcanon = canonicalize_no_verbatim(&path)
                         .map_err(|e| E::rt_at(ctx.full_pattern, e))?;
                     jail.check_sensitive_rel(&fcanon, ctx.full_pattern)
                         .map_err(map_jail_err)?;
@@ -432,9 +429,8 @@ fn expand_local_glob_with_canon(
             let cwd =
                 std::env::current_dir().map_err(|e| E::rt_at(&jr.display().to_string(), e))?;
             let clean_raw = normalize_lexical(&cwd, jr);
-            let canon = fs::canonicalize(jr)
-                .map(|p| strip_win_verbatim_path(&p))
-                .map_err(|e| E::rt_at(&jr.display().to_string(), e))?;
+            let canon =
+                canonicalize_no_verbatim(jr).map_err(|e| E::rt_at(&jr.display().to_string(), e))?;
             if !canon.is_dir() {
                 return Err(E::usage(format!(
                     "stury: jail root '{}' is not a directory",

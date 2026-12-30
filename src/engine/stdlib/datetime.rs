@@ -127,7 +127,7 @@ pub(crate) const fn iso_week(days: i32) -> u32 {
 }
 
 #[inline]
-pub(super) fn ticks_to_us(ticks: i64, unit: TimeUnit) -> i64 {
+pub(crate) fn ticks_to_us(ticks: i64, unit: TimeUnit) -> i64 {
     unit.convert_ticks(ticks, TimeUnit::Microsecond)
         .unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
 }

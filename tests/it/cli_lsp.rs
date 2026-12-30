@@ -1,42 +1,13 @@
 //! End-to-end stdio integration tests for `stury lsp`.
 
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use stury::formats::json as fjson;
 use stury::model::columnar::ScalarValue;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("stury-lsp-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
-        let p = self.0.join(rel);
-        fs::write(&p, data.as_ref()).expect("write fixture");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::common::cli::stury_bin as bin;
+use crate::common::mocks::TempDir;
 
 struct LspClient {
     child: Child,

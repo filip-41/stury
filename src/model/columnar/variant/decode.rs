@@ -1,6 +1,5 @@
 //! Zero-allocation Parquet VARIANT v1 value, array, and object cursors plus comparison and hashing.
 
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -9,7 +8,7 @@ use super::super::hash::{
     hash_null_key, hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_object_init,
     hash_object_step,
 };
-use super::super::predicate::{self, CmpOp, PredicateOp, cmp_decimal_vs_f64, cmp_decimal128_exact};
+use super::super::predicate::{self, PredicateOp, cmp_decimal_vs_f64, cmp_decimal128_exact};
 use super::super::{ScalarValue, TimeUnit, timestamp_to_nanos};
 use super::{
     BASIC_ARRAY, BASIC_OBJECT, BASIC_PRIMITIVE, BASIC_SHORT_STRING, MAX_VARIANT_DEPTH, PRIM_BINARY,
@@ -669,90 +668,31 @@ impl<'a> VariantRef<'a> {
     /// Zero-allocation predicate evaluation supporting exact cross-type numeric comparisons.
     #[must_use]
     pub fn eval_predicate(&self, op: &PredicateOp) -> bool {
-        if let PredicateOp::Or(ops) = op {
-            return ops.iter().any(|sub| self.eval_predicate(sub));
-        }
-        if self.is_null() {
-            return matches!(op, PredicateOp::IsNull);
+        if let Some(vv) = self.as_value_view() {
+            return predicate::eval_view_pred(vv, op);
         }
         match op {
-            PredicateOp::IsNull => false,
             PredicateOp::IsNotNull => true,
-            PredicateOp::Cmp(cmp, target) => self.eval_cmp_scalar(*cmp, target),
-            PredicateOp::Between {
-                lo,
-                hi,
-                lo_inclusive,
-                hi_inclusive,
-            } => {
-                let (lo_op, hi_op) = predicate::bound_ops(*lo_inclusive, *hi_inclusive);
-                self.eval_cmp_scalar(lo_op, lo) && self.eval_cmp_scalar(hi_op, hi)
-            }
-            PredicateOp::InList(list) => list
-                .iter()
-                .any(|item| self.eval_cmp_scalar(CmpOp::Eq, item)),
-            PredicateOp::Prefix(prefix) => match self {
-                Self::Str(b) | Self::Binary(b) => b.starts_with(prefix.as_bytes()),
-                _ => false,
-            },
-            PredicateOp::Or(_) => unreachable!(),
+            PredicateOp::Or(ops) => ops.iter().any(|sub| self.eval_predicate(sub)),
+            _ => false,
         }
-    }
-
-    #[inline]
-    fn eval_cmp_scalar(&self, cmp: CmpOp, target: &ScalarValue) -> bool {
-        let lhs_num = matches!(self, Self::Float64(_)) || self.as_decimal().is_some();
-        let tv = target.as_view();
-        if lhs_num
-            && tv.is_numeric()
-            && (matches!(self, Self::Float64(f) if f.is_nan())
-                || matches!(tv, ValueView::Float64(f) if f.is_nan()))
-        {
-            return cmp == CmpOp::Ne;
-        }
-        self.cmp_vs_scalar(target)
-            .is_some_and(|ord| cmp.matches(ord))
     }
 
     /// Materializes this [`VariantRef`] as an owned [`ScalarValue`].
     #[must_use]
     pub fn to_scalar(&self, raw_value: &[u8], typed: bool) -> ScalarValue {
         match *self {
-            Self::Null => ScalarValue::Null,
-            Self::Bool(b) => ScalarValue::Bool(b),
-            Self::Int8(v) => ScalarValue::Int32(i32::from(v)),
-            Self::Int16(v) => ScalarValue::Int32(i32::from(v)),
-            Self::Int32(v) => ScalarValue::Int32(v),
-            Self::Int64(v) => ScalarValue::Int64(v),
-            Self::Float64(f) => ScalarValue::Float64(f),
-            Self::Decimal4 { value, scale } if typed || scale != 0 => ScalarValue::Decimal128 {
-                value: i128::from(value),
-                precision: 9,
-                scale,
-            },
-            Self::Decimal4 { value, .. } => ScalarValue::Int32(value),
-            Self::Decimal8 { value, scale } if typed || scale != 0 => ScalarValue::Decimal128 {
-                value: i128::from(value),
-                precision: 18,
-                scale,
-            },
-            Self::Decimal8 { value, .. } => ScalarValue::Int64(value),
-            Self::Decimal16 { value, scale } if typed || scale != 0 => ScalarValue::Decimal128 {
-                value,
-                precision: 38,
-                scale,
-            },
-            Self::Decimal16 { value, .. } => ScalarValue::Int128(value),
-            Self::Date32(d) if typed => ScalarValue::Date32(d),
-            Self::Date32(d) => ScalarValue::Int32(d),
-            Self::Timestamp64 { ticks, tz_id, unit } if typed => {
-                ScalarValue::Timestamp64 { ticks, tz_id, unit }
-            }
-            Self::Timestamp64 { ticks, .. } => ScalarValue::Int64(ticks),
-            Self::Str(s) => ScalarValue::Utf8(String::from_utf8_lossy(s).into_owned()),
-            Self::Binary(b) => ScalarValue::Binary(b.to_vec()),
+            Self::Decimal4 { value, scale: 0 } if !typed => ScalarValue::Int32(value),
+            Self::Decimal8 { value, scale: 0 } if !typed => ScalarValue::Int64(value),
+            Self::Decimal16 { value, scale: 0 } if !typed => ScalarValue::Int128(value),
+            Self::Date32(d) if !typed => ScalarValue::Int32(d),
+            Self::Timestamp64 { ticks, .. } if !typed => ScalarValue::Int64(ticks),
             Self::Array(arr) => ScalarValue::variant(arr.metadata, raw_value),
             Self::Object(obj) => ScalarValue::variant(obj.metadata, raw_value),
+            other => other
+                .as_value_view()
+                .expect("primitive variant")
+                .to_owned_scalar(),
         }
     }
 }

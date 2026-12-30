@@ -18,6 +18,7 @@ use stury::ops::edit::{
     BatchEditOp, EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
     InsertSpec, Position, ValueSpec,
 };
+use stury_fuzz::collect_cst_nodes;
 
 const FUZZ_YAML_LIMITS: YamlProjectionLimits = YamlProjectionLimits {
     max_depth: 128,
@@ -39,24 +40,6 @@ fn parse_for_format(buf: SourceBuf, fmt: FormatId) -> Result<CstTree, EditError>
         FormatId::Xml => parse_xml_cst(buf),
         _ => unreachable!(),
     }
-}
-
-/// Collects up to `max_nodes` live CST nodes in deterministic preorder.
-fn collect_cst_nodes(tree: &CstTree, max_nodes: usize) -> Vec<NodeId> {
-    let mut out = Vec::with_capacity(max_nodes.min(64));
-    let mut stack = vec![tree.root()];
-    while let Some(nid) = stack.pop() {
-        out.push(nid);
-        if out.len() >= max_nodes {
-            break;
-        }
-        for &child in tree.children_of(nid).iter().rev() {
-            if let Some(cn) = child.as_node() {
-                stack.push(cn);
-            }
-        }
-    }
-    out
 }
 
 /// Counts direct semantic entries/items/elements inside a container node for `reorder`.

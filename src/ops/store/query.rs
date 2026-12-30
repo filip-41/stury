@@ -121,15 +121,9 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
                 tz_id: stz,
             },
         ) if stz == tz_id => {
-            let (st, dt, t) = (su.ticks_per_sec(), unit.ticks_per_sec(), i128::from(*ticks));
-            let sc = if dt >= st {
-                t.checked_mul(dt / st)?
-            } else {
-                let f = st / dt;
-                (t % f == 0).then_some(t / f)?
-            };
-            Some(SV::Timestamp64 {
-                ticks: i64::try_from(sc).ok()?,
+            let scaled = su.convert_ticks(*ticks, *unit)?;
+            (unit.convert_ticks(scaled, *su) == Some(*ticks)).then_some(SV::Timestamp64 {
+                ticks: scaled,
                 tz_id: *tz_id,
                 unit: *unit,
             })
@@ -144,13 +138,7 @@ fn coerce_pk_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarVal
             super::rescale_decimal(raw, ss, *precision, *scale)
         }
         (LT::Int32 | LT::Int64 | LT::UInt64, SV::Int32(_) | SV::Int64(_) | SV::UInt64(_)) => {
-            let v = scalar_as_i128(val)?;
-            match target.unwrap_dict() {
-                LT::Int32 => i32::try_from(v).ok().map(SV::Int32),
-                LT::Int64 => i64::try_from(v).ok().map(SV::Int64),
-                LT::UInt64 => u64::try_from(v).ok().map(SV::UInt64),
-                _ => None,
-            }
+            super::narrow_int_scalar(val, target)
         }
         _ => None,
     }
@@ -203,6 +191,16 @@ fn empty_source(
     BatchTableSource::new(schema, Vec::new()).open_source(None, &[], None, budget, exec, cancel)
 }
 
+#[inline]
+fn has_hint_filter(hint: Option<&ScanHint>) -> bool {
+    hint.is_some_and(|h| {
+        h.point_lookup.is_some()
+            || !h.range_bounds.is_empty()
+            || h.in_list.is_some()
+            || !h.text_hints.is_empty()
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CleanMode {
     MvccMerged,
@@ -219,6 +217,7 @@ struct BitmapWorkerState {
     dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
     dyn_pred: Option<Arc<ColumnPredicate>>,
     dyn_gates: Vec<SelectivityGate>,
+    always_false: bool,
 }
 
 struct BitmapFilterMorselSource {
@@ -299,31 +298,28 @@ impl MorselSource<'static> for BitmapFilterMorselSource {
                     out.apply_selection(st.sel.clone());
                 }
             }
-            apply_scan_predicates(&self.predicates, out, &mut st.sel);
-            if out.is_empty() {
-                continue;
-            }
-            if let Some(slot) = self.dynamic_filter.as_deref() {
-                if slot.is_always_false() {
+            if !self.predicates.is_empty() {
+                apply_scan_predicates(&self.predicates, out, &mut st.sel);
+                if out.is_empty() {
                     continue;
                 }
-                let g = slot.generation();
-                if g != 0 {
-                    if g != st.dyn_gen {
-                        (st.dyn_filters, st.dyn_pred, st.dyn_gen) =
-                            (slot.filters_snapshot(), slot.snapshot(), g);
-                        st.dyn_gates.clear();
-                    }
-                    if let Some(ref filters) = st.dyn_filters {
-                        apply_dynamic_filters_to_batch(
-                            filters,
-                            out,
-                            &mut st.sel,
-                            &mut st.dyn_gates,
-                        );
-                    } else if let Some(ref pred) = st.dyn_pred {
-                        apply_scan_predicates(pred.predicates(), out, &mut st.sel);
-                    }
+            }
+            if let Some(slot) = self.dynamic_filter.as_deref() {
+                if slot.refresh_all(
+                    &mut st.dyn_gen,
+                    &mut st.dyn_pred,
+                    &mut st.dyn_filters,
+                    &mut st.always_false,
+                ) {
+                    st.dyn_gates.clear();
+                }
+                if st.always_false {
+                    return Ok(false);
+                }
+                if let Some(ref filters) = st.dyn_filters {
+                    apply_dynamic_filters_to_batch(filters, out, &mut st.sel, &mut st.dyn_gates);
+                } else if let Some(ref pred) = st.dyn_pred {
+                    apply_scan_predicates(pred.predicates(), out, &mut st.sel);
                 }
                 if out.is_empty() {
                     continue;
@@ -924,6 +920,24 @@ impl DbTableSource {
             .collect()
     }
 
+    fn lookup_index_keys_batch(
+        &self,
+        idx_name: Option<&str>,
+        vals: &[Vec<ScalarValue>],
+        proj_cols: &[usize],
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        match idx_name {
+            None => self
+                .tx
+                .lookup_pk_batch(&self.def.name, vals, proj_cols, cancel),
+            Some(name) => self
+                .tx
+                .lookup_index_batch(&self.def.name, name, vals, proj_cols, cancel),
+        }
+        .map_err(db_err_to_engine)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_internal(
         &self,
@@ -939,15 +953,11 @@ impl DbTableSource {
             return Err(EngineError::Cancelled);
         }
         let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
+        let hint_filtered = has_hint_filter(hint);
         if proj_cols.is_empty()
             && predicates.is_empty()
             && dynamic_filter.is_none()
-            && hint.is_none_or(|h| {
-                h.point_lookup.is_none()
-                    && h.range_bounds.is_empty()
-                    && h.in_list.is_none()
-                    && h.text_hints.is_empty()
-            })
+            && !hint_filtered
         {
             let total = match self.exact_row_count() {
                 Some(rc) => rc,
@@ -970,17 +980,39 @@ impl DbTableSource {
         } else {
             Vec::new()
         };
-        let has_hint_filter = hint.is_some_and(|h| {
-            h.point_lookup.is_some()
-                || !h.range_bounds.is_empty()
-                || h.in_list.is_some()
-                || !h.text_hints.is_empty()
-        });
-        let stream_limit = if predicates.is_empty() && dynamic_filter.is_none() && !has_hint_filter
-        {
+        let stream_limit = if predicates.is_empty() && dynamic_filter.is_none() && !hint_filtered {
             hint.and_then(|h| h.limit)
         } else {
             None
+        };
+        let wrap_batches = |schema, batches, df, bud| {
+            BatchTableSource::new(schema, batches)
+                .open_source(None, predicates, df, bud, exec, cancel)
+        };
+        let open_range = |idx_name: Option<&str>,
+                          lo: Bound<Vec<ScalarValue>>,
+                          hi: Bound<Vec<ScalarValue>>,
+                          schema: TableSchema,
+                          df: Option<Arc<DynamicFilterSlot>>,
+                          bud: Option<Arc<dyn BudgetAccount>>|
+         -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+            match self
+                .tx
+                .open_range_stream(
+                    &self.def.name,
+                    idx_name,
+                    lo.as_ref().map(Vec::as_slice),
+                    hi.as_ref().map(Vec::as_slice),
+                    &proj_cols,
+                    predicates.to_vec(),
+                    df,
+                    stream_limit,
+                )
+                .map_err(db_err_to_engine)?
+            {
+                Some(s) => Ok(Box::new(s)),
+                None => empty_source(schema, bud, exec, cancel),
+            }
         };
         if let Some(plan) = idx_plan {
             let prefer_sty = matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
@@ -994,75 +1026,22 @@ impl DbTableSource {
                     }
                 );
             if !prefer_sty {
-                match plan {
-                    IndexAccessPlan::Empty => {
-                        return empty_source(out_schema, budget, exec, cancel);
-                    }
+                return match plan {
+                    IndexAccessPlan::Empty => empty_source(out_schema, budget, exec, cancel),
                     IndexAccessPlan::Exact { idx_name, vals } => {
                         let batches =
                             self.fetch_lookup_batches(idx_name, &vals, &proj_cols, &out_schema)?;
-                        return BatchTableSource::new(out_schema, batches).open_source(
-                            None,
-                            predicates,
-                            dynamic_filter,
-                            budget,
-                            exec,
-                            cancel,
-                        );
+                        wrap_batches(out_schema, batches, dynamic_filter, budget)
                     }
                     IndexAccessPlan::InList { idx_name, vals } => {
-                        let batches = match idx_name {
-                            None => self
-                                .tx
-                                .lookup_pk_batch(&self.def.name, &vals, &proj_cols, cancel)
-                                .map_err(db_err_to_engine)?,
-                            Some(name) => self
-                                .tx
-                                .lookup_index_batch(&self.def.name, name, &vals, &proj_cols, cancel)
-                                .map_err(db_err_to_engine)?,
-                        };
-                        return BatchTableSource::new(out_schema, batches).open_source(
-                            None,
-                            predicates,
-                            dynamic_filter,
-                            budget,
-                            exec,
-                            cancel,
-                        );
+                        let batches =
+                            self.lookup_index_keys_batch(idx_name, &vals, &proj_cols, cancel)?;
+                        wrap_batches(out_schema, batches, dynamic_filter, budget)
                     }
                     IndexAccessPlan::Range {
                         idx_name, lo, hi, ..
-                    } => {
-                        let lo_ref = lo.as_ref().map(Vec::as_slice);
-                        let hi_ref = hi.as_ref().map(Vec::as_slice);
-                        let stream = match idx_name {
-                            None => self.tx.open_pk_range_stream(
-                                &self.def.name,
-                                lo_ref,
-                                hi_ref,
-                                &proj_cols,
-                                predicates.to_vec(),
-                                dynamic_filter,
-                                stream_limit,
-                            ),
-                            Some(name) => self.tx.open_index_range_stream(
-                                &self.def.name,
-                                name,
-                                lo_ref,
-                                hi_ref,
-                                &proj_cols,
-                                predicates.to_vec(),
-                                dynamic_filter,
-                                stream_limit,
-                            ),
-                        }
-                        .map_err(db_err_to_engine)?;
-                        return match stream {
-                            Some(s) => Ok(Box::new(s)),
-                            None => empty_source(out_schema, budget, exec, cancel),
-                        };
-                    }
-                }
+                    } => open_range(idx_name, lo, hi, out_schema, dynamic_filter, budget),
+                };
             }
         }
         if matches!(self.clean_mode, CleanMode::SingleCleanSty(_))
@@ -1088,14 +1067,7 @@ impl DbTableSource {
                                 cancel,
                             )
                             .map_err(db_err_to_engine)?;
-                        return BatchTableSource::new(out_schema, batches).open_source(
-                            None,
-                            predicates,
-                            dynamic_filter,
-                            budget,
-                            exec,
-                            cancel,
-                        );
+                        return wrap_batches(out_schema, batches, dynamic_filter, budget);
                     }
                     _ => {}
                 }
@@ -1152,16 +1124,12 @@ impl DbTableSource {
                     .materialize_mem_delta_batches(&self.def, plan.mem_live, &proj_cols, cancel)
                     .map_err(db_err_to_engine)?;
                 if !mem_batches.is_empty() {
-                    sources.push(
-                        BatchTableSource::new(out_schema.clone(), mem_batches).open_source(
-                            None,
-                            predicates,
-                            dynamic_filter,
-                            budget,
-                            exec,
-                            cancel,
-                        )?,
-                    );
+                    sources.push(wrap_batches(
+                        out_schema.clone(),
+                        mem_batches,
+                        dynamic_filter,
+                        budget,
+                    )?);
                 }
             }
             return match sources.len() {
@@ -1178,31 +1146,16 @@ impl DbTableSource {
                 .tx
                 .scan_table_text_prefiltered(&self.def.name, &proj_cols, &text_filters, cancel)
                 .map_err(db_err_to_engine)?;
-            return BatchTableSource::new(out_schema, b).open_source(
-                None,
-                predicates,
-                dynamic_filter,
-                budget,
-                exec,
-                cancel,
-            );
+            return wrap_batches(out_schema, b, dynamic_filter, budget);
         }
-        let stream = self
-            .tx
-            .open_pk_range_stream(
-                &self.def.name,
-                Bound::Unbounded,
-                Bound::Unbounded,
-                &proj_cols,
-                predicates.to_vec(),
-                dynamic_filter,
-                stream_limit,
-            )
-            .map_err(db_err_to_engine)?;
-        match stream {
-            Some(s) => Ok(Box::new(s)),
-            None => empty_source(out_schema, budget, exec, cancel),
-        }
+        open_range(
+            None,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            out_schema,
+            dynamic_filter,
+            budget,
+        )
     }
 }
 
@@ -1303,16 +1256,7 @@ impl RowLookup for DbTableSource {
             if coerced.is_empty() {
                 return Ok(Vec::new());
             }
-            return match idx_name {
-                None => self
-                    .tx
-                    .lookup_pk_batch(&self.def.name, &coerced, &proj_cols, cancel)
-                    .map_err(db_err_to_engine),
-                Some(name) => self
-                    .tx
-                    .lookup_index_batch(&self.def.name, name, &coerced, &proj_cols, cancel)
-                    .map_err(db_err_to_engine),
-            };
+            return self.lookup_index_keys_batch(idx_name, &coerced, &proj_cols, cancel);
         }
         let valid_keys: Vec<ScalarValue> = keys
             .iter()
@@ -3159,8 +3103,9 @@ mod tests {
             op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(10)),
         }];
         let src = rtx
-            .open_pk_range_stream(
+            .open_range_stream(
                 "items",
+                None,
                 Bound::Unbounded,
                 Bound::Unbounded,
                 &[0],

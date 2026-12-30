@@ -710,31 +710,24 @@ impl PlanLowerer<'_> {
             } else {
                 NullTreatment::RespectNulls
             };
-            let a0 = || w.args.first().and_then(|e| cur_sc.resolve_expr_col(e));
-            let (wop, out_ty) = match w.func.as_str() {
-                "row_number" => (WindowOp::RowNumber, LogicalType::Int64),
-                "rank" => (WindowOp::Rank, LogicalType::Int64),
-                "dense_rank" => (WindowOp::DenseRank, LogicalType::Int64),
-                "percent_rank" => (WindowOp::PercentRank, LogicalType::Float64),
-                "cume_dist" => (WindowOp::CumeDist, LogicalType::Float64),
-                "count" if w.args.is_empty() => (WindowOp::CountStar, LogicalType::Int64),
-                "count" => (WindowOp::Count(a0()?), LogicalType::Int64),
-                "sum" => (WindowOp::Sum(a0()?), LogicalType::Float64),
-                "avg" => (WindowOp::Avg(a0()?), LogicalType::Float64),
-                "min" | "max" | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => {
-                    let c = a0()?;
-                    let ty = cur_sc.col_types[c].clone();
+            let (wop, out_ty) = if let Some(pair) = crate::lang::lookup_zero_arg_window_op(&w.func)
+            {
+                pair
+            } else if w.func == "count" && w.args.is_empty() {
+                (WindowOp::CountStar, LogicalType::Int64)
+            } else {
+                let c = w.args.first().and_then(|e| cur_sc.resolve_expr_col(e))?;
+                let ty = cur_sc.col_types[c].clone();
+                if let Some(pair) = crate::lang::lookup_simple_col_window_op(
+                    &w.func,
+                    c,
+                    ty.clone(),
+                    LogicalType::Float64,
+                    nt,
+                ) {
+                    pair
+                } else {
                     let op = match w.func.as_str() {
-                        "min" => WindowOp::Min(c),
-                        "max" => WindowOp::Max(c),
-                        "first_value" => WindowOp::FirstValue {
-                            col: c,
-                            null_treatment: nt,
-                        },
-                        "last_value" => WindowOp::LastValue {
-                            col: c,
-                            null_treatment: nt,
-                        },
                         "nth_value" => {
                             let ExprKind::Lit(Literal::Int(v)) = w.args.get(1)?.kind else {
                                 return None;
@@ -745,33 +738,19 @@ impl PlanLowerer<'_> {
                                 null_treatment: nt,
                             }
                         }
-                        _ => {
+                        "lag" | "lead" => {
                             let offset = match w.args.get(1).map(|e| &e.kind) {
                                 None => 1usize,
                                 Some(ExprKind::Lit(Literal::Int(v))) => usize::try_from(*v).ok()?,
                                 _ => return None,
                             };
                             let default = w.args.get(2).and_then(expr_to_scalar_lit);
-                            if w.func == "lag" {
-                                WindowOp::Lag {
-                                    col: c,
-                                    offset,
-                                    default,
-                                    null_treatment: nt,
-                                }
-                            } else {
-                                WindowOp::Lead {
-                                    col: c,
-                                    offset,
-                                    default,
-                                    null_treatment: nt,
-                                }
-                            }
+                            crate::lang::lag_lead_window_op(w.func == "lag", c, offset, default, nt)
                         }
+                        _ => return None,
                     };
                     (op, ty)
                 }
-                _ => return None,
             };
             let frame = w.frame.unwrap_or_default();
             let out_col = cur_sc.total_cols;
@@ -808,55 +787,16 @@ impl PlanLowerer<'_> {
             }
         };
         let (lim_n, off_n) = (nonneg(limit)?, nonneg(offset)?.unwrap_or(0));
-        if !order_by.is_empty() {
-            let mut keys = Vec::with_capacity(order_by.len());
-            for ok in order_by {
-                let eid = lower_key(self, &ok.expr)?;
-                keys.push(SortKey {
-                    col: self.as_col(eid)?,
-                    descending: ok.desc,
-                    nulls_first: ok.nulls_first.unwrap_or(false),
-                });
-            }
-            if let Some(limit) = lim_n {
-                if off_n == 0 || limit == 0 {
-                    return Some(self.add(
-                        PlanOp::TopK {
-                            input: cur,
-                            keys,
-                            limit,
-                        },
-                        scope,
-                    ));
-                }
-                if let Some(topk_lim) = limit.checked_add(off_n)
-                    && topk_lim <= 65_536
-                {
-                    cur = self.add(
-                        PlanOp::TopK {
-                            input: cur,
-                            keys,
-                            limit: topk_lim,
-                        },
-                        scope,
-                    );
-                } else {
-                    cur = self.add(PlanOp::Sort { input: cur, keys }, scope);
-                }
-            } else {
-                cur = self.add(PlanOp::Sort { input: cur, keys }, scope);
-            }
+        let mut keys = Vec::with_capacity(order_by.len());
+        for ok in order_by {
+            let eid = lower_key(self, &ok.expr)?;
+            keys.push(SortKey {
+                col: self.as_col(eid)?,
+                descending: ok.desc,
+                nulls_first: ok.nulls_first.unwrap_or(false),
+            });
         }
-        if lim_n.is_some() || off_n > 0 {
-            cur = self.add(
-                PlanOp::Limit {
-                    input: cur,
-                    limit: lim_n,
-                    offset: off_n,
-                },
-                scope,
-            );
-        }
+        cur = crate::lang::emit_order_limit(cur, keys, lim_n, off_n, |op| self.add(op, scope));
         Some(cur)
     }
 
@@ -1240,45 +1180,26 @@ fn rewrite_group_aggs(
     pre_scope: &RelScope,
     post_scope: &RelScope,
 ) -> Expr {
-    if let Some(sig) = recognize_group_agg_sig(e, rows_name, nested_alias, pre_scope)
-        && post_scope.direct_cols.contains_key(&sig)
-    {
-        return Expr::new(ExprKind::Ident(sig), e.span);
+    fn rewrite_in_place(
+        e: &mut Expr,
+        rows_name: &str,
+        nested_alias: Option<&str>,
+        pre_scope: &RelScope,
+        post_scope: &RelScope,
+    ) {
+        if let Some(sig) = recognize_group_agg_sig(e, rows_name, nested_alias, pre_scope)
+            && post_scope.direct_cols.contains_key(&sig)
+        {
+            e.kind = ExprKind::Ident(sig);
+            return;
+        }
+        e.for_each_child_mut(&mut |sub| {
+            rewrite_in_place(sub, rows_name, nested_alias, pre_scope, post_scope);
+        });
     }
-    let rw = |sub: &Expr| rewrite_group_aggs(sub, rows_name, nested_alias, pre_scope, post_scope);
-    let kind = match &e.kind {
-        ExprKind::Unary { op, expr } => ExprKind::Unary {
-            op: *op,
-            expr: alloc::boxed::Box::new(rw(expr)),
-        },
-        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
-            op: *op,
-            lhs: alloc::boxed::Box::new(rw(lhs)),
-            rhs: alloc::boxed::Box::new(rw(rhs)),
-        },
-        ExprKind::Call { callee, args } => ExprKind::Call {
-            callee: callee.clone(),
-            args: args.iter().map(rw).collect(),
-        },
-        ExprKind::If { branches, else_br } => ExprKind::If {
-            branches: branches.iter().map(|(c, b)| (rw(c), rw(b))).collect(),
-            else_br: else_br.as_deref().map(|eb| alloc::boxed::Box::new(rw(eb))),
-        },
-        ExprKind::Object(items) => ExprKind::Object(
-            items
-                .iter()
-                .map(|it| match it {
-                    ObjectItem::KeyVal { key, value } => ObjectItem::KeyVal {
-                        key: key.clone(),
-                        value: rw(value),
-                    },
-                    other => other.clone(),
-                })
-                .collect(),
-        ),
-        _ => return e.clone(),
-    };
-    Expr::new(kind, e.span)
+    let mut out = e.clone();
+    rewrite_in_place(&mut out, rows_name, nested_alias, pre_scope, post_scope);
+    out
 }
 
 fn recognize_group_agg_sig(
@@ -1435,36 +1356,21 @@ impl AggCollector<'_> {
                     }
                     return Some(());
                 }
-                for a in args {
-                    self.collect(a)?;
-                }
-                Some(())
+                args.iter().try_for_each(|a| self.collect(a))
             }
-            ExprKind::Object(items) => {
-                for it in items {
-                    let ObjectItem::KeyVal { value, .. } = it else {
-                        return None;
-                    };
-                    self.collect(value)?;
-                }
-                Some(())
+            ExprKind::Object(items) => items.iter().try_for_each(|it| match it {
+                ObjectItem::KeyVal { value, .. } => self.collect(value),
+                _ => None,
+            }),
+            _ => {
+                let mut ok = true;
+                e.for_each_child(&mut |c| {
+                    if ok && self.collect(c).is_none() {
+                        ok = false;
+                    }
+                });
+                ok.then_some(())
             }
-            ExprKind::Binary { lhs, rhs, .. } => {
-                self.collect(lhs)?;
-                self.collect(rhs)
-            }
-            ExprKind::Unary { expr: inner, .. } => self.collect(inner),
-            ExprKind::If { branches, else_br } => {
-                for (c, b) in branches {
-                    self.collect(c)?;
-                    self.collect(b)?;
-                }
-                if let Some(eb) = else_br {
-                    self.collect(eb)?;
-                }
-                Some(())
-            }
-            _ => Some(()),
         }
     }
 }

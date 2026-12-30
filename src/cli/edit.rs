@@ -1694,166 +1694,20 @@ pub(crate) fn validate_edit_lang(o: &CliOptions) -> Result<(String, String), E> 
 mod tests {
     use super::*;
     use crate::cli::args::ReportFormat;
+    use crate::cli::test_util::TempDir;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "stury_edit_ci_{tag}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn edit_and_patch_check_ci_report_and_baseline() {
-        let dir = tmp_dir("reports");
-        let clean = dir.join("clean.json");
-        let dirty = dir.join("dirty.json");
-        let sarif_out = dir.join("edit.sarif");
-        let junit_out = dir.join("edit.xml");
-        let gh_out = dir.join("patch.github");
-        let bl_path = dir.join("baseline.json");
-        fs::write(&clean, "{\"v\": 2}\n").unwrap();
-        fs::write(&dirty, "{\"v\": 1}\n").unwrap();
-
-        let clean_s = clean.to_string_lossy().into_owned();
-        let dirty_s = dirty.to_string_lossy().into_owned();
-        let root_s = dir.to_string_lossy().into_owned();
-
-        // 1. Plain --check without --report preserves clean=0 / dirty=1 exit status.
-        let o_clean = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            files: vec![clean_s.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_clean, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_OK)
-        );
-        let o_dirty = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            files: vec![clean_s.clone(), dirty_s.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_dirty, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_FALSE_OR_DIRTY)
-        );
-
-        // 2. edit --check --report sarif emits SARIF v2.1.0 with edit.modified rule.
-        let o_sarif = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            report: Some(ReportFormat::Sarif),
-            baseline_root: Some(root_s.clone()),
-            output_file: Some(sarif_out.to_string_lossy().into_owned()),
-            files: vec![clean_s.clone(), dirty_s.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_sarif, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_FALSE_OR_DIRTY)
-        );
-        let sarif = fs::read_to_string(&sarif_out).unwrap();
-        assert!(sarif.contains("\"version\": \"2.1.0\""), "{sarif}");
-        assert!(sarif.contains("\"ruleId\": \"edit.modified\""), "{sarif}");
-        assert!(sarif.contains("\"uri\": \"dirty.json\""), "{sarif}");
-        assert!(!sarif.contains("clean.json"), "{sarif}");
-
-        // 3. edit --check --report junit includes both passing and failing targets.
-        let o_junit = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            report: Some(ReportFormat::Junit),
-            baseline_root: Some(root_s.clone()),
-            output_file: Some(junit_out.to_string_lossy().into_owned()),
-            files: vec![clean_s.clone(), dirty_s.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_junit, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_FALSE_OR_DIRTY)
-        );
-        let xml = fs::read_to_string(&junit_out).unwrap();
-        assert!(xml.contains("tests=\"2\" failures=\"1\""), "{xml}");
-        assert!(xml.contains("name=\"clean.json\"/>"), "{xml}");
-        assert!(xml.contains("type=\"edit.modified\""), "{xml}");
-
-        // 4. patch --check --report github emits ::error with patch.modified.
-        let o_patch = CliOptions {
-            subcommand: Subcommand::Patch,
-            check: true,
-            filter: Some(r#"[{"op":"replace","path":"/v","value":2}]"#.into()),
-            report: Some(ReportFormat::Github),
-            baseline_root: Some(root_s.clone()),
-            output_file: Some(gh_out.to_string_lossy().into_owned()),
-            files: vec![dirty_s.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_patch(&o_patch, None).unwrap(),
-            RunExit::Code(EXIT_FALSE_OR_DIRTY)
-        );
-        let gh = fs::read_to_string(&gh_out).unwrap();
-        assert!(
-            gh.starts_with("::error file=dirty.json,title=patch.modified::would modify:"),
-            "{gh}"
-        );
-
-        // 5. Baseline create -> suppress returns EXIT_OK.
-        let o_upd = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            update_baseline: Some(bl_path.to_string_lossy().into_owned()),
-            baseline_root: Some(root_s.clone()),
-            files: vec![clean_s.clone(), dirty_s.clone()],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_upd, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_OK)
-        );
-        let o_bl = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            baseline: Some(bl_path.to_string_lossy().into_owned()),
-            baseline_root: Some(root_s),
-            report: Some(ReportFormat::Json),
-            output_file: Some(dir.join("bl_out.json").to_string_lossy().into_owned()),
-            files: vec![clean_s, dirty_s],
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_bl, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_OK)
-        );
-
-        // 6. Empty walked directory with --check --report json emits clean empty report.
-        let empty_json = dir.join("empty.json");
-        let o_empty = CliOptions {
-            subcommand: Subcommand::Edit,
-            check: true,
-            walked: true,
-            report: Some(ReportFormat::Json),
-            output_file: Some(empty_json.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        assert_eq!(
-            run_edit_cst_ops(&o_empty, ".v = 2", None).unwrap(),
-            RunExit::Code(EXIT_OK)
-        );
-        let empty_rep = fs::read_to_string(&empty_json).unwrap();
-        assert!(empty_rep.contains("\"errors\": 0"), "{empty_rep}");
-
-        let _ = fs::remove_dir_all(&dir);
+    fn mk_staged(label: &str, path: String, format: F, orig: &[u8], new: &[u8]) -> StagedEdit {
+        StagedEdit {
+            label: label.into(),
+            target_path: path,
+            format,
+            orig_bytes: orig.to_vec(),
+            new_bytes: new.to_vec(),
+            dirty: true,
+            diff_old: None,
+            diff_new: None,
+        }
     }
 
     fn has_temp_files(dir: &Path) -> bool {
@@ -1864,69 +1718,218 @@ mod tests {
     }
 
     #[test]
-    fn atomic_edit_verify_schema_rollback_and_commit() {
-        let dir = tmp_dir("atomic_schema");
-        let f1 = dir.join("a.json");
-        let f2 = dir.join("b.json");
-        let schema = dir.join("schema.json");
-        let orig1 = "{\"name\":\"alpha\",\"port\":8080}\n";
-        let orig2 = "{\"name\":\"beta\",\"port\":9000}\n";
-        fs::write(&f1, orig1).unwrap();
-        fs::write(&f2, orig2).unwrap();
-        fs::write(
-            &schema,
-            r#"{"type":"object","required":["name","port"],"properties":{"name":{"type":"string"},"port":{"type":"integer","minimum":1024}}}"#,
-        )
-        .unwrap();
+    fn edit_and_patch_check_ci_report_and_baseline() {
+        let dir = TempDir::new("edit_reports");
+        dir.write("clean.json", "{\"v\": 2}\n");
+        dir.write("dirty.json", "{\"v\": 1}\n");
+        let (clean_s, dirty_s, root_s) = (
+            dir.path_str("clean.json"),
+            dir.path_str("dirty.json"),
+            dir.0.to_string_lossy().into_owned(),
+        );
+        let both = vec![clean_s.clone(), dirty_s.clone()];
 
-        // Fail case: file #2 ends up with port 80 (< 1024) -> rollback, ZERO files modified.
-        let o_fail = CliOptions {
-            subcommand: Subcommand::Edit,
-            atomic: true,
-            verify_schema: Some(schema.to_string_lossy().into_owned()),
-            diff_preview: false,
-            files: vec![
-                f1.to_string_lossy().into_owned(),
-                f2.to_string_lossy().into_owned(),
-            ],
+        // 1. Plain --check without --report preserves clean=0 / dirty=1 exit status.
+        for (files, want) in [
+            (vec![clean_s.clone()], EXIT_OK),
+            (both.clone(), EXIT_FALSE_OR_DIRTY),
+        ] {
+            let o = CliOptions {
+                subcommand: Subcommand::Edit,
+                check: true,
+                files,
+                ..Default::default()
+            };
+            assert_eq!(
+                run_edit_cst_ops(&o, ".v = 2", None).unwrap(),
+                RunExit::Code(want)
+            );
+        }
+
+        // 2 & 3. edit --check --report sarif / junit.
+        for (fmt, out_rel, must_have, must_not) in [
+            (
+                ReportFormat::Sarif,
+                "edit.sarif",
+                &[
+                    "\"version\": \"2.1.0\"",
+                    "\"ruleId\": \"edit.modified\"",
+                    "\"uri\": \"dirty.json\"",
+                ][..],
+                Some("clean.json"),
+            ),
+            (
+                ReportFormat::Junit,
+                "edit.xml",
+                &[
+                    "tests=\"2\" failures=\"1\"",
+                    "name=\"clean.json\"/>",
+                    "type=\"edit.modified\"",
+                ],
+                None,
+            ),
+        ] {
+            let o = CliOptions {
+                subcommand: Subcommand::Edit,
+                check: true,
+                report: Some(fmt),
+                baseline_root: Some(root_s.clone()),
+                output_file: Some(dir.path_str(out_rel)),
+                files: both.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                run_edit_cst_ops(&o, ".v = 2", None).unwrap(),
+                RunExit::Code(EXIT_FALSE_OR_DIRTY)
+            );
+            let body = fs::read_to_string(dir.join(out_rel)).unwrap();
+            for s in must_have {
+                assert!(body.contains(s), "{body}");
+            }
+            if let Some(ban) = must_not {
+                assert!(!body.contains(ban), "{body}");
+            }
+        }
+
+        // 4. patch --check --report github emits ::error with patch.modified.
+        let o_patch = CliOptions {
+            subcommand: Subcommand::Patch,
+            check: true,
+            filter: Some(r#"[{"op":"replace","path":"/v","value":2}]"#.into()),
+            report: Some(ReportFormat::Github),
+            baseline_root: Some(root_s.clone()),
+            output_file: Some(dir.path_str("patch.github")),
+            files: vec![dirty_s],
             ..Default::default()
         };
-        // Setting port = 80 fails schema minimum (1024); rollback leaves all files untouched.
-        let err = run_edit_cst_ops(&o_fail, ".port = 80", None).unwrap_err();
+        assert_eq!(
+            run_patch(&o_patch, None).unwrap(),
+            RunExit::Code(EXIT_FALSE_OR_DIRTY)
+        );
+        let gh = fs::read_to_string(dir.join("patch.github")).unwrap();
         assert!(
-            err.message.contains("verification failed"),
+            gh.starts_with("::error file=dirty.json,title=patch.modified::would modify:"),
+            "{gh}"
+        );
+
+        // 5. Baseline create -> suppress returns EXIT_OK.
+        let bl = dir.path_str("baseline.json");
+        let o_upd = CliOptions {
+            subcommand: Subcommand::Edit,
+            check: true,
+            update_baseline: Some(bl.clone()),
+            baseline_root: Some(root_s.clone()),
+            files: both.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_edit_cst_ops(&o_upd, ".v = 2", None).unwrap(),
+            RunExit::Code(EXIT_OK)
+        );
+        let o_bl = CliOptions {
+            subcommand: Subcommand::Edit,
+            check: true,
+            baseline: Some(bl),
+            baseline_root: Some(root_s),
+            report: Some(ReportFormat::Json),
+            output_file: Some(dir.path_str("bl_out.json")),
+            files: both,
+            ..Default::default()
+        };
+        assert_eq!(
+            run_edit_cst_ops(&o_bl, ".v = 2", None).unwrap(),
+            RunExit::Code(EXIT_OK)
+        );
+
+        // 6. Empty walked directory with --check --report json emits clean empty report.
+        let o_empty = CliOptions {
+            subcommand: Subcommand::Edit,
+            check: true,
+            walked: true,
+            report: Some(ReportFormat::Json),
+            output_file: Some(dir.path_str("empty.json")),
+            ..Default::default()
+        };
+        assert_eq!(
+            run_edit_cst_ops(&o_empty, ".v = 2", None).unwrap(),
+            RunExit::Code(EXIT_OK)
+        );
+        let empty_rep = fs::read_to_string(dir.join("empty.json")).unwrap();
+        assert!(empty_rep.contains("\"errors\": 0"), "{empty_rep}");
+    }
+
+    #[test]
+    fn atomic_edit_verify_schema_rollback_and_commit() {
+        let dir = TempDir::new("atomic_schema");
+        let orig1 = "{\"name\":\"alpha\",\"port\":8080}\n";
+        let orig2 = "{\"name\":\"beta\",\"port\":9000}\n";
+        let f1 = dir.write("a.json", orig1);
+        let f2 = dir.write("b.json", orig2);
+        dir.write(
+            "schema.json",
+            r#"{"type":"object","required":["name","port"],"properties":{"name":{"type":"string"},"port":{"type":"integer","minimum":1024}}}"#,
+        );
+        let files = vec![dir.path_str("a.json"), dir.path_str("b.json")];
+        let schema_s = dir.path_str("schema.json");
+
+        // Fail case: port = 80 fails schema minimum (1024) -> rollback, ZERO files modified.
+        let err = run_edit_cst_ops(
+            &CliOptions {
+                subcommand: Subcommand::Edit,
+                atomic: true,
+                verify_schema: Some(schema_s.clone()),
+                files: files.clone(),
+                ..Default::default()
+            },
+            ".port = 80",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("verification failed") && err.message.contains("a.json"),
             "{}",
             err.message
         );
-        assert!(err.message.contains("a.json"), "{}", err.message);
-        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
-        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+        assert_eq!(
+            (
+                fs::read_to_string(&f1).unwrap().as_str(),
+                fs::read_to_string(&f2).unwrap().as_str()
+            ),
+            (orig1, orig2)
+        );
         assert!(!has_temp_files(&dir));
 
-        // Asymmetric failure: f1 has {"name":"alpha","port":8080,"ok":true}, f2 has {"name":"beta","port":9000,"ok":false}.
-        let orig1_asym = "{\"name\":\"alpha\",\"port\":8080,\"ok\":true}\n";
-        let orig2_asym = "{\"name\":\"beta\",\"port\":9000,\"ok\":false}\n";
-        fs::write(&f1, orig1_asym).unwrap();
-        fs::write(&f2, orig2_asym).unwrap();
+        // Asymmetric query failure: only b.json fails -> both untouched.
+        let (asym1, asym2) = (
+            "{\"name\":\"alpha\",\"port\":8080,\"ok\":true}\n",
+            "{\"name\":\"beta\",\"port\":9000,\"ok\":false}\n",
+        );
+        fs::write(&f1, asym1).unwrap();
+        fs::write(&f2, asym2).unwrap();
         let err_q = run_edit_cst_ops(
             &CliOptions {
                 subcommand: Subcommand::Edit,
                 atomic: true,
                 verify_query: Some(".ok and .port >= 1024".into()),
-                files: vec![
-                    f1.to_string_lossy().into_owned(),
-                    f2.to_string_lossy().into_owned(),
-                ],
+                files: files.clone(),
                 ..Default::default()
             },
             ".port = 4000",
             None,
         )
         .unwrap_err();
-        assert!(err_q.message.contains("b.json"), "{}", err_q.message);
-        assert!(!err_q.message.contains("a.json:"), "{}", err_q.message);
-        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1_asym);
-        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2_asym);
+        assert!(
+            err_q.message.contains("b.json") && !err_q.message.contains("a.json:"),
+            "{}",
+            err_q.message
+        );
+        assert_eq!(
+            (
+                fs::read_to_string(&f1).unwrap().as_str(),
+                fs::read_to_string(&f2).unwrap().as_str()
+            ),
+            (asym1, asym2)
+        );
         assert!(!has_temp_files(&dir));
 
         // Happy path: both pass schema and query verification -> both committed cleanly.
@@ -1935,12 +1938,9 @@ mod tests {
             &CliOptions {
                 subcommand: Subcommand::Edit,
                 atomic: true,
-                verify_schema: Some(schema.to_string_lossy().into_owned()),
+                verify_schema: Some(schema_s),
                 verify_query: Some(".ok and .port >= 1024".into()),
-                files: vec![
-                    f1.to_string_lossy().into_owned(),
-                    f2.to_string_lossy().into_owned(),
-                ],
+                files,
                 ..Default::default()
             },
             ".port = 4000",
@@ -1951,26 +1951,19 @@ mod tests {
         assert!(fs::read_to_string(&f1).unwrap().contains("4000"));
         assert!(fs::read_to_string(&f2).unwrap().contains("4000"));
         assert!(!has_temp_files(&dir));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn atomic_edit_rejects_duplicate_targets_and_verifies_multidoc_and_depth() {
-        let dir = tmp_dir("atomic_guards");
-        let f1 = dir.join("dup.json");
-        let f1_alias = dir.join("./dup.json");
-        fs::write(&f1, "{\"port\":8080}\n").unwrap();
+        let dir = TempDir::new("atomic_guards");
+        let f1 = dir.write("dup.json", "{\"port\":8080}\n");
 
         // Duplicate canonical path rejected before touching file.
         let dup_err = run_edit_cst_ops(
             &CliOptions {
                 subcommand: Subcommand::Edit,
                 atomic: true,
-                files: vec![
-                    f1.to_string_lossy().into_owned(),
-                    f1_alias.to_string_lossy().into_owned(),
-                ],
+                files: vec![dir.path_str("dup.json"), dir.path_str("./dup.json")],
                 ..Default::default()
             },
             ".port = 9000",
@@ -1985,64 +1978,43 @@ mod tests {
         assert_eq!(fs::read_to_string(&f1).unwrap(), "{\"port\":8080}\n");
 
         // Multi-doc YAML schema verification catches invalid doc #2.
-        let yaml_path = dir.join("multi.yaml");
-        let yaml_schema = dir.join("item.schema.json");
-        fs::write(
-            &yaml_path,
-            "name: ok\nport: 8080\n---\nname: bad\nport: 80\n",
-        )
-        .unwrap();
-        fs::write(
-            &yaml_schema,
-            r#"{"type":"object","required":["name","port"],"properties":{"port":{"type":"integer","minimum":1024}}}"#,
-        )
-        .unwrap();
-        let staged = [StagedEdit {
-            label: "multi.yaml".into(),
-            target_path: yaml_path.to_string_lossy().into_owned(),
-            format: F::Yaml,
-            orig_bytes: fs::read(&yaml_path).unwrap(),
-            new_bytes: fs::read(&yaml_path).unwrap(),
-            dirty: true,
-            diff_old: None,
-            diff_new: None,
-        }];
+        let yaml_bytes = b"name: ok\nport: 8080\n---\nname: bad\nport: 80\n";
+        let yaml_path = dir.write("multi.yaml", yaml_bytes);
+        let schema_bytes = br#"{"type":"object","required":["name","port"],"properties":{"port":{"type":"integer","minimum":1024}}}"#;
         let doc = compile_verify_schema_bytes(
-            &fs::read(&yaml_schema).unwrap(),
+            schema_bytes,
             "item.schema.json",
             None,
             &CliOptions::default(),
         )
         .unwrap();
+        let multi_staged = mk_staged(
+            "multi.yaml",
+            yaml_path.to_string_lossy().into_owned(),
+            F::Yaml,
+            yaml_bytes,
+            yaml_bytes,
+        );
         let vcfg = EditVerifyConfig {
             schema: Some((&doc, "item.schema.json")),
             ..Default::default()
         };
-        let multi_err = verify_staged_edit(&staged[0], &vcfg).unwrap_err();
+        let multi_err = verify_staged_edit(&multi_staged, &vcfg).unwrap_err();
         assert!(multi_err.contains("doc #2"), "{multi_err}");
 
         // `--max-depth` applies to `--verify-schema` even when `--verify-query` is unset.
-        let deep_json = br#"{"a":{"b":{"c":{"d":1}}}}"#;
-        let deep_staged = StagedEdit {
-            label: "deep.json".into(),
-            target_path: String::new(),
-            format: F::Json,
-            orig_bytes: deep_json.to_vec(),
-            new_bytes: deep_json.to_vec(),
-            dirty: true,
-            diff_old: None,
-            diff_new: None,
-        };
+        let deep = br#"{"a":{"b":{"c":{"d":1}}}}"#;
+        let deep_staged = mk_staged("deep.json", String::new(), F::Json, deep, deep);
         let deep_cfg = EditVerifyConfig {
             schema: Some((&doc, "item.schema.json")),
             max_depth: Some(2),
             max_errors: Some(1),
             ..Default::default()
         };
-        let deep_err = verify_staged_edit(&deep_staged, &deep_cfg).unwrap_err();
         assert!(
-            deep_err.contains("schema verification failed"),
-            "{deep_err}"
+            verify_staged_edit(&deep_staged, &deep_cfg)
+                .unwrap_err()
+                .contains("schema verification failed")
         );
 
         // XML DTD verification strips `<!DOCTYPE ...>` consistently with `schema.rs` / `serve.rs` / `lsp.rs`.
@@ -2050,50 +2022,31 @@ mod tests {
         let dtd_doc =
             compile_verify_schema_bytes(dtd, "note.dtd", Some("dtd"), &CliOptions::default())
                 .unwrap();
-        let xml_bytes = br#"<!DOCTYPE note [<!ELEMENT note (to,body)>]><note><to>Ada</to><body>Hi</body></note>"#;
-        let xml_staged = StagedEdit {
-            label: "note.xml".into(),
-            target_path: String::new(),
-            format: F::Xml,
-            orig_bytes: xml_bytes.to_vec(),
-            new_bytes: xml_bytes.to_vec(),
-            dirty: true,
-            diff_old: None,
-            diff_new: None,
-        };
+        let xml = br#"<!DOCTYPE note [<!ELEMENT note (to,body)>]><note><to>Ada</to><body>Hi</body></note>"#;
+        let xml_staged = mk_staged("note.xml", String::new(), F::Xml, xml, xml);
         let xml_cfg = EditVerifyConfig {
             schema: Some((&dtd_doc, "note.dtd")),
             ..Default::default()
         };
         assert!(verify_staged_edit(&xml_staged, &xml_cfg).is_ok());
 
-        // Partial rename failure rolls back already-committed target via rollback_one_file.
-        let a = dir.join("r1.json");
-        let b = dir.join("r2.json");
-        fs::write(&a, "{\"v\":1}\n").unwrap();
-        fs::write(&b, "{\"v\":1}\n").unwrap();
-        let missing_dir = dir.join("no_such_dir").join("r2.json");
+        // Partial rename failure rolls back already-committed target.
+        let a = dir.write("r1.json", "{\"v\":1}\n");
         let staged_rb = vec![
-            StagedEdit {
-                label: "r1.json".into(),
-                target_path: a.to_string_lossy().into_owned(),
-                format: F::Json,
-                orig_bytes: b"{\"v\":1}\n".to_vec(),
-                new_bytes: b"{\"v\":2}\n".to_vec(),
-                dirty: true,
-                diff_old: None,
-                diff_new: None,
-            },
-            StagedEdit {
-                label: "r2.json".into(),
-                target_path: missing_dir.to_string_lossy().into_owned(),
-                format: F::Json,
-                orig_bytes: b"{\"v\":1}\n".to_vec(),
-                new_bytes: b"{\"v\":2}\n".to_vec(),
-                dirty: true,
-                diff_old: None,
-                diff_new: None,
-            },
+            mk_staged(
+                "r1.json",
+                dir.path_str("r1.json"),
+                F::Json,
+                b"{\"v\":1}\n",
+                b"{\"v\":2}\n",
+            ),
+            mk_staged(
+                "r2.json",
+                dir.path_str("no_such_dir/r2.json"),
+                F::Json,
+                b"{\"v\":1}\n",
+                b"{\"v\":2}\n",
+            ),
         ];
         let rb_err =
             verify_and_commit_atomic(&staged_rb, &EditVerifyConfig::default(), true, false, false)
@@ -2102,33 +2055,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "{\"v\":1}\n");
         assert!(!has_temp_files(&dir));
 
-        // Phase 3 partial rename failure: file 0 IS committed, file 1 fails -> file 0 rolled back.
-        let rb_dir = tmp_dir("phase3_rb");
-        let p1 = rb_dir.join("p1.json");
-        let p2 = rb_dir.join("p2.json");
-        fs::write(&p1, "{\"v\":1}\n").unwrap();
-        fs::write(&p2, "{\"v\":1}\n").unwrap();
+        // Phase 3 partial rename failure: file 0 committed, file 1 fails -> file 0 rolled back.
+        let rb_dir = TempDir::new("phase3_rb");
+        let p1 = rb_dir.write("p1.json", "{\"v\":1}\n");
+        let p2 = rb_dir.write("p2.json", "{\"v\":1}\n");
         let staged_p3 = vec![
-            StagedEdit {
-                label: "p1.json".into(),
-                target_path: p1.to_string_lossy().into_owned(),
-                format: F::Json,
-                orig_bytes: b"{\"v\":1}\n".to_vec(),
-                new_bytes: b"{\"v\":2}\n".to_vec(),
-                dirty: true,
-                diff_old: None,
-                diff_new: None,
-            },
-            StagedEdit {
-                label: "p2.json".into(),
-                target_path: p2.to_string_lossy().into_owned(),
-                format: F::Json,
-                orig_bytes: b"{\"v\":1}\n".to_vec(),
-                new_bytes: b"{\"v\":2}\n".to_vec(),
-                dirty: true,
-                diff_old: None,
-                diff_new: None,
-            },
+            mk_staged(
+                "p1.json",
+                rb_dir.path_str("p1.json"),
+                F::Json,
+                b"{\"v\":1}\n",
+                b"{\"v\":2}\n",
+            ),
+            mk_staged(
+                "p2.json",
+                rb_dir.path_str("p2.json"),
+                F::Json,
+                b"{\"v\":1}\n",
+                b"{\"v\":2}\n",
+            ),
         ];
         let mut saw_p1_written = false;
         let p3_err = commit_staged_with(
@@ -2164,7 +2109,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&p2).unwrap(), "{\"v\":1}\n");
         assert!(!has_temp_files(&rb_dir));
 
-        // Phase 3 rollback failure reporting when p1 is deleted/replaced with a dir before rollback.
+        // Phase 3 rollback failure reporting when p1 is replaced with a dir before rollback.
         let p3_rb_fail = commit_staged_with(
             &staged_p3,
             &EditVerifyConfig::default(),
@@ -2188,8 +2133,5 @@ mod tests {
             "{}",
             p3_rb_fail.message
         );
-        let _ = fs::remove_dir_all(&rb_dir);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

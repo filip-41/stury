@@ -6,7 +6,6 @@
 use std::io::{self, IsTerminal};
 
 use stury::model::format::FormatId as F;
-use stury::model::write::write_json_escaped_str;
 use stury::ops::outline::{
     BYTES_PER_TOKEN, DEFAULT_BUDGET_BYTES, DEFAULT_MAX_SAMPLE_ROWS, OutlineOptions, PathStyle,
     outline_bytes, outline_read_at, outline_table_source, truncate_to_utf8_budget,
@@ -40,12 +39,6 @@ pub(crate) fn outline_options_from_cli(o: &CliOptions) -> OutlineOptions {
         path_style: o.outline_path_style.unwrap_or(PathStyle::Jq),
         json: want_json,
     }
-}
-
-fn json_quoted(s: &str) -> String {
-    let mut buf = Vec::with_capacity(s.len() + 2);
-    write_json_escaped_str(s.as_bytes(), false, &mut buf);
-    String::from_utf8(buf).unwrap_or_else(|_| String::from("\"\""))
 }
 
 pub(crate) fn fit_multi_output(mut out: String, budget: usize, json: bool) -> String {
@@ -85,7 +78,7 @@ pub(crate) fn outline_single_with_meta(
             let body = if opts.json {
                 format!(
                     "{{\"format\":\"dbsty\",\"path\":{},\"tables\":[]}}",
-                    json_quoted(path)
+                    super::io::json_quote(path)
                 )
             } else {
                 format!("dbsty ({path}, 0 tables)")

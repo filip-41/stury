@@ -5,6 +5,7 @@
 use super::ir::{
     ArraySpec, Decimal128, NodeKind, NumSpec, ObjectSpec, PropEntry, SchemaDoc, SchemaLiteral,
     SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, WhiteSpaceMode, push_json_pointer_seg,
+    xml_elem_bounds, xml_for_each_attr,
 };
 use super::validate::{ValidateOptions, ValidateScratch, validate_json_bytes};
 use super::{SchemaDialect, SchemaError};
@@ -328,6 +329,7 @@ impl PathStats {
         }
     }
     /// Returns the estimated distinct string cardinality from the embedded [`UltraLogLog`] sketch.
+    #[cfg(test)]
     #[must_use]
     pub fn estimated_distinct_strings(&self) -> f64 {
         if self.type_counts[4] == 0 {
@@ -339,6 +341,7 @@ impl PathStats {
         }
     }
     /// Returns the approximate numeric quantile `q in [0.0, 1.0]` from the embedded sketches.
+    #[cfg(test)]
     #[must_use]
     pub fn numeric_quantile(&self, q: f64) -> Option<f64> {
         self.num_dd
@@ -681,24 +684,24 @@ impl SchemaInferrer {
             collapsed_paths: 0,
         }
     }
-    /// Returns the number of currently tracked distinct structural paths.
+    #[cfg(test)]
     #[must_use]
-    pub fn active_path_count(&self) -> usize {
+    pub(crate) fn active_path_count(&self) -> usize {
         self.paths.len()
     }
-    /// Returns the approximate heap memory usage in bytes across all tracked paths.
+    #[cfg(test)]
     #[must_use]
-    pub fn estimated_bytes(&self) -> usize {
+    pub(crate) fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
     }
-    /// Returns the number of paths collapsed into wildcard map entries due to budget ceilings.
+    #[cfg(test)]
     #[must_use]
-    pub const fn collapsed_path_count(&self) -> u64 {
+    pub(crate) const fn collapsed_path_count(&self) -> u64 {
         self.collapsed_paths
     }
-    /// Looks up [`PathStats`] by canonical pointer path (e.g. `""`, `"/a/b"`, `"/items/*"`).
+    #[cfg(test)]
     #[must_use]
-    pub fn path_stats(&self, path: &str) -> Option<&PathStats> {
+    pub(crate) fn path_stats(&self, path: &str) -> Option<&PathStats> {
         let key: PathKey = parse_ptr_segs(path)
             .into_iter()
             .map(|r| match r.as_str() {
@@ -783,11 +786,24 @@ impl SchemaInferrer {
             }
         }
     }
-    fn pick_prop_victim(&self, active_parent: Option<&[PathSeg]>) -> Option<PathKey> {
+    fn pick_prop_victim(
+        &self,
+        active_parent: Option<&[PathSeg]>,
+        direct_parent: Option<&[PathSeg]>,
+    ) -> Option<PathKey> {
         let pick = |exact_last: bool| -> Option<PathKey> {
             let mut best: Option<(PathKey, u64)> = None;
             for (k, st) in &self.paths {
-                let pref = if exact_last {
+                let pref = if let Some(dp) = direct_parent {
+                    if k.len() != dp.len() + 1
+                        || !k.starts_with(dp)
+                        || !matches!(k.last(), Some(PathSeg::Prop(_)))
+                        || st.total_count == 0
+                    {
+                        continue;
+                    }
+                    k.as_slice()
+                } else if exact_last {
                     if !matches!(k.last(), Some(PathSeg::Prop(_))) {
                         continue;
                     }
@@ -803,54 +819,31 @@ impl SchemaInferrer {
                 {
                     continue;
                 }
-                let take = match &best {
-                    None => true,
-                    Some((bk, bc)) => {
-                        st.total_count < *bc
-                            || (st.total_count == *bc
-                                && (pref.len() < bk.len()
-                                    || (pref.len() == bk.len() && pref > bk.as_slice())))
-                    }
-                };
-                if take {
+                if best.as_ref().is_none_or(|(bk, bc)| {
+                    st.total_count < *bc
+                        || (st.total_count == *bc
+                            && (pref.len() < bk.len()
+                                || (pref.len() == bk.len() && pref > bk.as_slice())))
+                }) {
                     best = Some((pref.to_vec(), st.total_count));
                 }
             }
             best.map(|(k, _)| k)
         };
-        pick(true).or_else(|| pick(false))
+        if direct_parent.is_some() {
+            pick(true)
+        } else {
+            pick(true).or_else(|| pick(false))
+        }
     }
     fn make_room_for_map(&mut self, parent: &[PathSeg], wc: &[PathSeg]) -> bool {
-        // Prefer collapsing a closed Prop sibling directly under `parent`, which creates `wc`
-        // in-place without growing path count or memory.
-        let sib = self
-            .paths
-            .iter()
-            .filter(|(k, st)| {
-                k.len() == parent.len() + 1
-                    && k.starts_with(parent)
-                    && matches!(k.last(), Some(PathSeg::Prop(_)))
-                    && st.total_count > 0
-            })
-            .min_by(|(ka, va), (kb, vb)| {
-                va.total_count.cmp(&vb.total_count).then_with(|| kb.cmp(ka))
-            })
-            .map(|(k, _)| k.clone());
-        if let Some(vk) = sib {
-            self.collapse_prop_prefix(&vk);
-            if self.paths.contains_key(wc) {
-                return true;
-            }
-        }
-        if self.under_budget() {
-            self.ensure_path(wc.to_vec());
-            return true;
-        }
-        // Try collapsing one closed global Prop victim to make room for `wc`.
-        if let Some(vk) = self.pick_prop_victim(Some(parent)) {
-            self.collapse_prop_prefix(&vk);
-            if self.paths.contains_key(wc) {
-                return true;
+        // First try collapsing a direct sibling under `parent`, then a closed global victim.
+        for (ap, dp) in [(None, Some(parent)), (Some(parent), None)] {
+            if let Some(vk) = self.pick_prop_victim(ap, dp) {
+                self.collapse_prop_prefix(&vk);
+                if self.paths.contains_key(wc) {
+                    return true;
+                }
             }
             if self.under_budget() {
                 self.ensure_path(wc.to_vec());
@@ -863,7 +856,7 @@ impl SchemaInferrer {
         while self.paths.len() > self.opts.max_active_paths
             || self.estimated_bytes > self.opts.max_bytes
         {
-            let Some(vk) = self.pick_prop_victim(None) else {
+            let Some(vk) = self.pick_prop_victim(None, None) else {
                 break;
             };
             self.collapse_prop_prefix(&vk);
@@ -1523,27 +1516,26 @@ fn feed_tape_element(
     sc: &mut Vec<u8>,
 ) {
     let nodes = tape.nodes();
-    let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
-    let mut attrs: Vec<(String, String)> = Vec::new();
-    let mut children: Vec<(String, Vec<usize>)> = Vec::new();
-    let mut all_text = String::new();
-    let mut non_ws_text = String::new();
-    let mut cur = idx + 2;
+    let (end, first_content) = xml_elem_bounds(tape, idx);
+    let (mut attrs, mut children, mut all_text, mut non_ws_text) = (
+        Vec::new(),
+        Vec::<(String, Vec<usize>)>::new(),
+        String::new(),
+        String::new(),
+    );
+    xml_for_each_attr(tape, idx, end, first_content, |ki, vi| {
+        let mut k = String::from("@");
+        k.push_str(&tape.decode_string_lossy(nodes[ki], sc));
+        let v = tape
+            .raw_bytes(nodes[vi])
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        attrs.push((k, v));
+    });
+    let mut cur = first_content;
     while cur < end {
         let cn = nodes[cur];
         match cn.kind() {
-            Some(TapeKind::String) if cn.role() == Some(NodeRole::Key) => {
-                if cur + 1 < end && nodes[cur + 1].kind() == Some(TapeKind::Attr) {
-                    let mut k = String::from("@");
-                    k.push_str(&tape.decode_string_lossy(cn, sc));
-                    let v = tape
-                        .raw_bytes(nodes[cur + 1])
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
-                    attrs.push((k, v));
-                }
-                cur += 2;
-            }
             Some(TapeKind::Element) => {
                 let tag = nodes
                     .get(cur + 1)
@@ -1674,11 +1666,6 @@ fn feed_ts64(obs: &mut StreamObs<'_>, ticks: i64, unit: crate::model::columnar::
     obs.scalar(ObsScalar::Str(&s));
 }
 #[cfg(feature = "__columnar")]
-fn feed_str_bytes(obs: &mut StreamObs<'_>, b: &[u8]) {
-    let s = String::from_utf8_lossy(b);
-    obs.scalar(ObsScalar::Str(&s));
-}
-#[cfg(feature = "__columnar")]
 fn feed_variant_ref(obs: &mut StreamObs<'_>, vref: VariantRef<'_>, depth: usize) {
     if depth > MAX_DEPTH {
         return;
@@ -1696,22 +1683,20 @@ fn feed_variant_ref(obs: &mut StreamObs<'_>, vref: VariantRef<'_>, depth: usize)
         VariantRef::Decimal16 { value, scale } => observe_decimal128(obs, value, scale),
         VariantRef::Date32(d) => feed_date32(obs, d),
         VariantRef::Timestamp64 { ticks, unit, tz_id } => feed_ts64(obs, ticks, unit, tz_id),
-        VariantRef::Str(b) => feed_str_bytes(obs, b),
+        VariantRef::Str(b) => obs.scalar(ObsScalar::Str(&String::from_utf8_lossy(b))),
         VariantRef::Binary(_) => obs.scalar(ObsScalar::Binary),
         VariantRef::Array(arr) => obs.with_container(false, depth, |obs| {
-            for i in 0..arr.len() {
-                if let Some(el) = arr.get(i) {
-                    feed_variant_ref(obs, el, depth + 1);
-                }
-            }
+            (0..arr.len())
+                .filter_map(|i| arr.get(i))
+                .for_each(|el| feed_variant_ref(obs, el, depth + 1));
         }),
         VariantRef::Object(obj) => obs.with_container(true, depth, |obs| {
-            for i in 0..obj.len() {
-                if let Some((kb, val)) = obj.get_at(i) {
+            (0..obj.len())
+                .filter_map(|i| obj.get_at(i))
+                .for_each(|(kb, val)| {
                     obs.set_key_str(&String::from_utf8_lossy(kb));
                     feed_variant_ref(obs, val, depth + 1);
-                }
-            }
+                });
         }),
     }
 }
@@ -1753,28 +1738,23 @@ fn feed_value_view(obs: &mut StreamObs<'_>, vv: ValueView<'_>, depth: usize) {
         }
         ValueView::Date32(d) => feed_date32(obs, d),
         ValueView::Timestamp64 { ticks, unit, tz_id } => feed_ts64(obs, ticks, unit, tz_id),
-        ValueView::Utf8(b) => feed_str_bytes(obs, b),
+        ValueView::Utf8(b) => obs.scalar(ObsScalar::Str(&String::from_utf8_lossy(b))),
         ValueView::Binary(_) => obs.scalar(ObsScalar::Binary),
         ValueView::Variant(raw) => {
-            if let Some((meta, val)) = decode_variant_framed(raw)
-                && let Some(vref) = VariantRef::decode(meta, val)
-            {
-                feed_variant_ref(obs, vref, depth);
-            } else {
-                obs.scalar(ObsScalar::Null);
+            match decode_variant_framed(raw).and_then(|(meta, val)| VariantRef::decode(meta, val)) {
+                Some(vref) => feed_variant_ref(obs, vref, depth),
+                None => obs.scalar(ObsScalar::Null),
             }
         }
         ValueView::List(items) => obs.with_container(false, depth, |obs| {
-            for item in items {
-                feed_value_view(obs, item.as_view(), depth + 1);
-            }
+            items
+                .iter()
+                .for_each(|it| feed_value_view(obs, it.as_view(), depth + 1));
         }),
         ValueView::Struct(fields) => obs.with_container(true, depth, |obs| {
-            for (name, val) in fields {
-                if !val.is_absent() {
-                    obs.set_key_str(name);
-                    feed_value_view(obs, val.as_view(), depth + 1);
-                }
+            for (name, val) in fields.iter().filter(|(_, v)| !v.is_absent()) {
+                obs.set_key_str(name);
+                feed_value_view(obs, val.as_view(), depth + 1);
             }
         }),
     }
@@ -2129,11 +2109,17 @@ impl Builder<'_> {
         Ok(Some(self.doc.push_list_node(nk, ST::OBJECT, &br)?))
     }
 }
+fn infer_with(
+    opts: InferOptions,
+    feed: impl FnOnce(&mut SchemaInferrer) -> Result<(), SchemaError>,
+) -> Result<SchemaDoc, SchemaError> {
+    let mut inf = SchemaInferrer::new(opts);
+    feed(&mut inf)?;
+    inf.finish()
+}
 /// Convenience helper inferring a compiled [`SchemaDoc`] directly from JSON bytes.
 pub fn infer_json(src: &[u8], opts: InferOptions) -> Result<SchemaDoc, SchemaError> {
-    let mut inf = SchemaInferrer::new(opts);
-    inf.observe_json(src)?;
-    inf.finish()
+    infer_with(opts, |inf| inf.observe_json(src))
 }
 /// Infers a [`SchemaDoc`] from JSON bytes with two-pass validation widening.
 pub fn infer_json_two_pass(
@@ -2164,9 +2150,7 @@ pub fn infer_ndjson_two_pass(
 }
 /// Convenience helper inferring a compiled [`SchemaDoc`] from a [`TreeTape`].
 pub fn infer_tape(tape: &TreeTape<'_>, opts: InferOptions) -> Result<SchemaDoc, SchemaError> {
-    let mut inf = SchemaInferrer::new(opts);
-    inf.observe_tape(tape)?;
-    inf.finish()
+    infer_with(opts, |inf| inf.observe_tape(tape))
 }
 /// Convenience helper inferring a compiled [`SchemaDoc`] from columnar [`VectorBatch`]es.
 #[cfg(feature = "__columnar")]
@@ -2175,11 +2159,11 @@ pub fn infer_batches(
     col_names: &[&str],
     opts: InferOptions,
 ) -> Result<SchemaDoc, SchemaError> {
-    let mut inf = SchemaInferrer::new(opts);
-    for b in batches {
-        inf.observe_batch(b, col_names)?;
-    }
-    inf.finish()
+    infer_with(opts, |inf| {
+        batches
+            .iter()
+            .try_for_each(|b| inf.observe_batch(b, col_names))
+    })
 }
 // MDL math, clustering, pointer parsing, and format detectors.
 fn format_path_key(key: &[PathSeg]) -> String {
@@ -2364,9 +2348,32 @@ fn best_format(mask: u16) -> Option<StringFormat> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
     use crate::ops::schema::Constraint;
     use alloc::vec;
+
+    fn inf_recs(recs: &[&[u8]]) -> SchemaInferrer {
+        let mut inf = SchemaInferrer::new(InferOptions::default());
+        for r in recs {
+            inf.observe_json(r).unwrap();
+        }
+        inf
+    }
+    fn prop(doc: &SchemaDoc, obj: &ObjectSpec, name: &str) -> SchemaNodeId {
+        obj.find_prop(doc.symbols.lookup(name).unwrap())
+            .unwrap()
+            .schema
+    }
+    fn obj_kv(n: usize, k_pfx: &str, v_fmt: impl Fn(usize) -> String) -> String {
+        format!(
+            "{{{}}}",
+            (0..n)
+                .map(|i| format!(r#""{k_pfx}{i}":{}"#, v_fmt(i)))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
 
     #[test]
     fn path_stats_merge_associative_and_commutative_parity() {
@@ -2378,44 +2385,40 @@ mod tests {
             br#"{"id":5,"status":"open","score":5.0,"tags":[]}"#,
             br#"{"id":6,"status":"closed","score":6.5,"tags":["b"]}"#,
         ];
-        let opts = InferOptions::default();
-        let mut single = SchemaInferrer::new(opts.clone());
-        for r in records {
-            single.observe_json(r).unwrap();
-        }
-        let (mut a, mut b, mut c) = (
-            SchemaInferrer::new(opts.clone()),
-            SchemaInferrer::new(opts.clone()),
-            SchemaInferrer::new(opts),
+        let (single, a, b, c) = (
+            inf_recs(records),
+            inf_recs(&records[0..2]),
+            inf_recs(&records[2..4]),
+            inf_recs(&records[4..6]),
         );
-        for r in &records[0..2] {
-            a.observe_json(r).unwrap();
-        }
-        for r in &records[2..4] {
-            b.observe_json(r).unwrap();
-        }
-        for r in &records[4..6] {
-            c.observe_json(r).unwrap();
-        }
-        let mut ab_c = a.clone();
+        let (mut ab_c, mut bc, mut a_bc, mut rev) = (a.clone(), b.clone(), a.clone(), c.clone());
         ab_c.merge(&b);
         ab_c.merge(&c);
-        let mut bc = b.clone();
         bc.merge(&c);
-        let mut a_bc = a.clone();
         a_bc.merge(&bc);
-        let mut rev = c.clone();
         rev.merge(&b);
         rev.merge(&a);
         for key in ["", "/id", "/status", "/score", "/tags", "/tags/*"] {
             let s0 = single.path_stats(key).unwrap();
             for other in [&ab_c, &a_bc, &rev] {
                 let s1 = other.path_stats(key).unwrap();
-                assert_eq!(s0.total_count, s1.total_count, "path={key}");
-                assert_eq!(s0.type_counts, s1.type_counts, "path={key}");
-                assert_eq!(s0.int_bounds, s1.int_bounds, "path={key}");
-                assert_eq!(s0.num_bounds, s1.num_bounds, "path={key}");
-                assert_eq!(s0.lens, s1.lens, "path={key}");
+                assert_eq!(
+                    (
+                        s0.total_count,
+                        s0.type_counts,
+                        s0.int_bounds,
+                        s0.num_bounds,
+                        s0.lens
+                    ),
+                    (
+                        s1.total_count,
+                        s1.type_counts,
+                        s1.int_bounds,
+                        s1.num_bounds,
+                        s1.lens
+                    ),
+                    "path={key}"
+                );
                 assert_eq!(s0.str_top_k, s1.str_top_k, "path={key}");
             }
         }
@@ -2453,17 +2456,11 @@ mod tests {
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected root object");
         };
-        let prop = |name: &str| {
-            obj.find_prop(doc.symbols.lookup(name).unwrap())
-                .unwrap()
-                .schema
-        };
-        match doc.constraint(prop("status")) {
-            Constraint::Enum(lits) => assert_eq!(lits.len(), 3),
-            other => panic!("expected Enum for status, got {other:?}"),
-        }
+        assert!(
+            matches!(doc.constraint(prop(&doc, obj, "status")), Constraint::Enum(l) if l.len() == 3)
+        );
         assert!(matches!(
-            doc.constraint(prop("unique")),
+            doc.constraint(prop(&doc, obj, "unique")),
             Constraint::String(_)
         ));
         for (field, expected) in [
@@ -2475,12 +2472,10 @@ mod tests {
             ("mail", StringFormat::Email),
             ("url", StringFormat::Uri),
         ] {
-            match doc.constraint(prop(field)) {
-                Constraint::String(spec) => {
-                    assert_eq!(spec.format, Some(expected as u16), "{field}")
-                }
-                other => panic!("expected formatted String for {field}, got {other:?}"),
-            }
+            assert!(
+                matches!(doc.constraint(prop(&doc, obj, field)), Constraint::String(sp) if sp.format == Some(expected as u16)),
+                "{field}"
+            );
         }
     }
 
@@ -2496,31 +2491,36 @@ mod tests {
             .unwrap();
         }
         let doc = inf.finish().unwrap();
-        match doc.constraint(doc.root) {
-            Constraint::OneOf(branches) => assert_eq!(branches.len(), 2),
-            other => panic!("expected OneOf, got {other:?}"),
-        }
+        assert!(matches!(doc.constraint(doc.root), Constraint::OneOf(b) if b.len() == 2));
     }
 
     #[test]
     fn dynamic_map_vs_fixed_object() {
         let mut inf = SchemaInferrer::new(InferOptions::default());
         for i in 0..10 {
-            let line = format!(
-                r#"{{"user_{}": {i}, "user_{}": {}}}"#,
-                i * 2,
-                i * 2 + 1,
-                i + 10
-            );
-            inf.observe_json(line.as_bytes()).unwrap();
+            inf.observe_json(
+                format!(
+                    r#"{{"user_{}": {i}, "user_{}": {}}}"#,
+                    i * 2,
+                    i * 2 + 1,
+                    i + 10
+                )
+                .as_bytes(),
+            )
+            .unwrap();
         }
         let doc = inf.finish().unwrap();
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected root object");
         };
-        assert!(obj.props.is_empty());
-        let val_id = obj.additional_props.expect("expected additionalProperties");
-        assert!(doc.node(val_id).unwrap().types.contains(ST::SEMANTIC_INT));
+        assert!(
+            obj.props.is_empty()
+                && doc
+                    .node(obj.additional_props.unwrap())
+                    .unwrap()
+                    .types
+                    .contains(ST::SEMANTIC_INT)
+        );
     }
 
     #[test]
@@ -2536,39 +2536,24 @@ mod tests {
         };
         let prefix = doc.prefix_items(arr);
         assert_eq!(prefix.len(), 3);
-        assert!(doc.node(prefix[0]).unwrap().types.contains(ST::STRING));
-        assert!(
-            doc.node(prefix[1])
-                .unwrap()
-                .types
-                .contains(ST::SEMANTIC_INT)
-        );
-        assert!(doc.node(prefix[2]).unwrap().types.contains(ST::BOOL));
+        for (i, ty) in [(0, ST::STRING), (1, ST::SEMANTIC_INT), (2, ST::BOOL)] {
+            assert!(doc.node(prefix[i]).unwrap().types.contains(ty));
+        }
     }
 
     #[test]
     fn active_path_cap_collapses_tail_cleanly() {
-        let opts = InferOptions {
+        let mut inf = SchemaInferrer::new(InferOptions {
             max_active_paths: 32,
             ..InferOptions::default()
-        };
-        let mut inf = SchemaInferrer::new(opts);
-        let mut obj = String::from("{");
-        for i in 0..120 {
-            if i > 0 {
-                obj.push(',');
-            }
-            obj.push_str(&format!(r#""k{i}":{i}"#));
-        }
-        obj.push('}');
-        inf.observe_json(obj.as_bytes()).unwrap();
-        assert!(inf.active_path_count() <= 33);
-        assert!(inf.collapsed_path_count() > 0);
+        });
+        inf.observe_json(obj_kv(120, "k", |i| format!("{i}")).as_bytes())
+            .unwrap();
+        assert!(inf.active_path_count() <= 33 && inf.collapsed_path_count() > 0);
         let doc = inf.finish().unwrap();
-        let Constraint::Object(spec) = doc.constraint(doc.root) else {
-            panic!("expected root object");
-        };
-        assert!(spec.additional_props.is_some());
+        assert!(
+            matches!(doc.constraint(doc.root), Constraint::Object(spec) if spec.additional_props.is_some())
+        );
     }
 
     #[test]
@@ -2580,13 +2565,13 @@ mod tests {
         }
         let doc1 = inf.finish().unwrap();
         let Constraint::Object(obj1) = doc1.constraint(doc1.root) else {
-            panic!("expected object");
+            panic!();
         };
-        let cs1 = doc1.symbols.lookup("code").unwrap();
         assert!(matches!(
-            doc1.constraint(obj1.find_prop(cs1).unwrap().schema),
+            doc1.constraint(prop(&doc1, obj1, "code")),
             Constraint::Const(_)
         ));
+
         let mut pass = 0usize;
         let doc2 = inf
             .finish_two_pass_with(|d| -> Result<Vec<String>, ()> {
@@ -2594,24 +2579,21 @@ mod tests {
                 let Constraint::Object(o) = d.constraint(d.root) else {
                     return Ok(Vec::new());
                 };
-                let cs = d.symbols.lookup("code").unwrap();
-                if matches!(
-                    d.constraint(o.find_prop(cs).unwrap().schema),
-                    Constraint::Const(_)
-                ) {
-                    Ok(vec![String::from("/code")])
-                } else {
-                    Ok(Vec::new())
-                }
+                Ok(
+                    if matches!(d.constraint(prop(d, o, "code")), Constraint::Const(_)) {
+                        vec!["/code".into()]
+                    } else {
+                        Vec::new()
+                    },
+                )
             })
             .unwrap();
         assert_eq!(pass, 2);
         let Constraint::Object(obj2) = doc2.constraint(doc2.root) else {
-            panic!("expected object");
+            panic!();
         };
-        let cs2 = doc2.symbols.lookup("code").unwrap();
         assert!(matches!(
-            doc2.constraint(obj2.find_prop(cs2).unwrap().schema),
+            doc2.constraint(prop(&doc2, obj2, "code")),
             Constraint::TypeOnly(ST::STRING)
         ));
 
@@ -2619,13 +2601,15 @@ mod tests {
         assert_eq!(nd.observe_ndjson(b"{\"a\":1}\n{\"a\":2.5}\n").unwrap(), 2);
         let nd_doc = nd.finish().unwrap();
         let Constraint::Object(no) = nd_doc.constraint(nd_doc.root) else {
-            panic!("expected object");
+            panic!();
         };
-        let a_id = no
-            .find_prop(nd_doc.symbols.lookup("a").unwrap())
-            .unwrap()
-            .schema;
-        assert!(nd_doc.node(a_id).unwrap().types.contains(ST::JSON_NUM));
+        assert!(
+            nd_doc
+                .node(prop(&nd_doc, no, "a"))
+                .unwrap()
+                .types
+                .contains(ST::JSON_NUM)
+        );
         assert!(
             infer_json(br#"{"x":1}"#, InferOptions::default())
                 .unwrap()
@@ -2637,109 +2621,70 @@ mod tests {
     #[cfg(feature = "__columnar")]
     #[test]
     fn infer_columnar_vector_batch() {
-        use crate::model::columnar::{BufferBackingList, LogicalType, StringView};
-        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Utf8], 4);
-        batch.columns[0] = ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![10, 20, 30, 40]),
+        let batch = VectorBatch::dense(
+            vec![
+                tu::col_i64(vec![10, 20, 30, 40]),
+                tu::col_sv(&["red", "blue", "red", "blue"]),
+            ],
+            4,
+            0,
         );
-        let views = vec![
-            StringView::new_inline(b"red"),
-            StringView::new_inline(b"blue"),
-            StringView::new_inline(b"red"),
-            StringView::new_inline(b"blue"),
-        ];
-        batch.columns[1] = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views,
-                buffers: BufferBackingList::Empty,
-            },
-        );
-        batch.raw_len = 4;
         let doc = infer_batches(&[batch], &["count", "color"], InferOptions::default()).unwrap();
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected object");
+            panic!();
         };
-        assert_eq!(obj.props.len(), 2);
-        assert_eq!(obj.required.len(), 2);
+        assert_eq!((obj.props.len(), obj.required.len()), (2, 2));
     }
 
     #[test]
     fn depth_key_and_byte_budget_caps() {
-        // Deep nesting (> MAX_DEPTH) stays bounded without quadratic PathKey allocation.
-        let mut deep = String::new();
-        for _ in 0..200 {
-            deep.push('[');
-        }
-        deep.push('1');
-        for _ in 0..200 {
-            deep.push(']');
-        }
-        let mut inf_deep = SchemaInferrer::new(InferOptions::default());
-        inf_deep.observe_json(deep.as_bytes()).unwrap();
-        assert!(inf_deep.active_path_count() <= 2 * MAX_DEPTH + 2);
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert!(inf_recs(&[deep.as_bytes()]).active_path_count() <= 2 * MAX_DEPTH + 2);
 
-        // Single object with >128 keys + >256B key caps FrameKind::Obj and sets overflow flags.
         let long_key = "k".repeat(300);
-        let mut wide = format!(r#"{{"{long_key}":0"#);
-        for i in 0..160 {
-            wide.push_str(&format!(r#","f{i}":{i}"#));
-        }
-        wide.push('}');
-        let mut inf_wide = SchemaInferrer::new(InferOptions::default());
-        inf_wide.observe_json(wide.as_bytes()).unwrap();
-        let root_st = inf_wide.path_stats("").unwrap();
-        assert_ne!(root_st.flags & F_PROP_OVF, 0);
-        assert_ne!(root_st.flags & F_SHAPE_OVF, 0);
-        assert_eq!(root_st.lens[2], (161, 161));
-        let doc_wide = inf_wide.finish().unwrap();
-        assert!(
-            validate_json_bytes(
-                &doc_wide,
-                wide.as_bytes(),
-                &ValidateOptions::default(),
-                &mut ValidateScratch::new()
-            )
-            .valid
+        let wide = format!(
+            r#"{{"{long_key}":0,{}}}"#,
+            (0..160)
+                .map(|i| format!(r#""f{i}":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",")
         );
+        let inf_wide = inf_recs(&[wide.as_bytes()]);
+        let root_st = inf_wide.path_stats("").unwrap();
+        assert!(
+            root_st.flags & F_PROP_OVF != 0
+                && root_st.flags & F_SHAPE_OVF != 0
+                && root_st.lens[2] == (161, 161)
+        );
+        assert!(tu::check_json(&inf_wide.finish().unwrap(), wide.as_bytes()).valid);
 
-        // Strict active_path_count <= max_active_paths (never +1) and real string-capacity bytes.
-        let mut short_s = SchemaInferrer::new(InferOptions::default());
-        let mut long_s = SchemaInferrer::new(InferOptions::default());
-        short_s.observe_json(br#"{"s":"a"}"#).unwrap();
+        let short_s = inf_recs(&[br#"{"s":"a"}"#]);
         let big = format!(r#"{{"s":"{}"}}"#, "x".repeat(200));
-        long_s.observe_json(big.as_bytes()).unwrap();
+        let long_s = inf_recs(&[big.as_bytes()]);
         assert!(
             long_s.path_stats("/s").unwrap().estimated_bytes()
                 > short_s.path_stats("/s").unwrap().estimated_bytes() + 100
         );
 
-        let opts = InferOptions {
+        let mut capped = SchemaInferrer::new(InferOptions {
             max_active_paths: 16,
             ..InferOptions::default()
-        };
-        let mut capped = SchemaInferrer::new(opts);
-        let mut obj = String::from("{");
-        for i in 0..40 {
-            if i > 0 {
-                obj.push(',');
-            }
-            obj.push_str(&format!(r#""k{i}":{i}"#));
-        }
-        obj.push('}');
-        capped.observe_json(obj.as_bytes()).unwrap();
+        });
+        capped
+            .observe_json(obj_kv(40, "k", |i| format!("{i}")).as_bytes())
+            .unwrap();
         assert!(capped.active_path_count() <= 16);
 
-        // Byte budget enforced mid-document and in merge.
         let bopts = InferOptions {
             max_active_paths: 4096,
             max_bytes: 8_000,
             ..InferOptions::default()
         };
-        let mut a = SchemaInferrer::new(bopts.clone());
-        let mut b = SchemaInferrer::new(bopts);
-        let val = "v".repeat(200);
+        let (mut a, mut b, val) = (
+            SchemaInferrer::new(bopts.clone()),
+            SchemaInferrer::new(bopts),
+            "v".repeat(200),
+        );
         for i in 0..25 {
             a.observe_json(format!(r#"{{"a{i}":"{val}"}}"#).as_bytes())
                 .unwrap();
@@ -2754,128 +2699,95 @@ mod tests {
 
     #[test]
     fn collapsed_containers_keep_descendants_separate() {
-        let opts = InferOptions {
+        let mut inf = SchemaInferrer::new(InferOptions {
             max_active_paths: 6,
             ..InferOptions::default()
-        };
-        let mut inf = SchemaInferrer::new(opts);
-        let mut obj = String::from("{");
-        for i in 0..12 {
-            if i > 0 {
-                obj.push(',');
-            }
-            obj.push_str(&format!(r#""k{i}":{{"x":{i}}}"#));
-        }
-        obj.push('}');
+        });
+        let obj = obj_kv(12, "k", |i| format!(r#"{{"x":{i}}}"#));
         inf.observe_json(obj.as_bytes()).unwrap();
         assert!(inf.active_path_count() <= 6);
         let mv = inf.path_stats("/{*}").expect("expected collapsed MapVal");
-        assert!(mv.type_counts[6] > 0, "MapVal should record objects");
-        assert_eq!(
-            mv.type_counts[2], 0,
-            "grandchild Int must NOT mix into parent MapVal"
-        );
-        let doc = inf.finish().unwrap();
-        assert!(
-            validate_json_bytes(
-                &doc,
-                obj.as_bytes(),
-                &ValidateOptions::default(),
-                &mut ValidateScratch::new()
-            )
-            .valid
-        );
+        assert!(mv.type_counts[6] > 0 && mv.type_counts[2] == 0);
+        assert!(tu::check_json(&inf.finish().unwrap(), obj.as_bytes()).valid);
     }
 
     #[test]
     fn tuple_with_nested_containers_validates_observed_inputs() {
-        let mut sc = ValidateScratch::new();
-        let vopts = ValidateOptions::default();
-
-        // Mixed object + null in slot 1 triggers tuple mode and must not drop object observation.
-        let recs1: &[&[u8]] = &[br#"["a",{"x":1}]"#, br#"["b",null]"#, br#"["c",null]"#];
-        let mut inf1 = SchemaInferrer::new(InferOptions::default());
-        for r in recs1 {
-            inf1.observe_json(r).unwrap();
-        }
-        let doc1 = inf1.finish().unwrap();
-        let Constraint::Array(arr1) = doc1.constraint(doc1.root) else {
-            panic!("expected tuple array for recs1");
-        };
-        assert_eq!(doc1.prefix_items(arr1).len(), 2);
-        for r in recs1 {
-            assert!(
-                validate_json_bytes(&doc1, r, &vopts, &mut sc).valid,
-                "failed for {}",
-                String::from_utf8_lossy(r)
-            );
-        }
-
-        // Consistent object in slot 1 preserves object schema (not degraded to True).
-        let recs2: &[&[u8]] = &[
-            br#"["a",{"x":1}]"#,
-            br#"["b",{"x":2}]"#,
-            br#"["c",{"x":3}]"#,
-        ];
-        let mut inf2 = SchemaInferrer::new(InferOptions::default());
-        for r in recs2 {
-            inf2.observe_json(r).unwrap();
-        }
-        let doc2 = inf2.finish().unwrap();
-        let Constraint::Array(arr) = doc2.constraint(doc2.root) else {
-            panic!("expected tuple array");
-        };
-        let pref = doc2.prefix_items(arr);
-        assert_eq!(pref.len(), 2);
-        assert!(matches!(doc2.constraint(pref[1]), Constraint::Object(_)));
-        for r in recs2 {
-            assert!(validate_json_bytes(&doc2, r, &vopts, &mut sc).valid);
-        }
-
-        // Nested array in slot 1 validates cleanly.
-        let recs3: &[&[u8]] = &[br#"["a",[1,2]]"#, br#"["b",[3,4]]"#, br#"["c",[5,6]]"#];
-        let mut inf3 = SchemaInferrer::new(InferOptions::default());
-        for r in recs3 {
-            inf3.observe_json(r).unwrap();
-        }
-        let doc3 = inf3.finish().unwrap();
-        for r in recs3 {
-            assert!(validate_json_bytes(&doc3, r, &vopts, &mut sc).valid);
+        for (recs, expect_obj_slot1) in [
+            (
+                &[
+                    br#"["a",{"x":1}]"#.as_slice(),
+                    br#"["b",null]"#,
+                    br#"["c",null]"#,
+                ][..],
+                false,
+            ),
+            (
+                &[
+                    br#"["a",{"x":1}]"#,
+                    br#"["b",{"x":2}]"#,
+                    br#"["c",{"x":3}]"#,
+                ],
+                true,
+            ),
+            (
+                &[br#"["a",[1,2]]"#, br#"["b",[3,4]]"#, br#"["c",[5,6]]"#],
+                false,
+            ),
+        ] {
+            let doc = inf_recs(recs).finish().unwrap();
+            if expect_obj_slot1 {
+                let Constraint::Array(arr) = doc.constraint(doc.root) else {
+                    panic!();
+                };
+                let pref = doc.prefix_items(arr);
+                assert!(
+                    pref.len() == 2 && matches!(doc.constraint(pref[1]), Constraint::Object(_))
+                );
+            }
+            for r in recs {
+                assert!(
+                    tu::check_json(&doc, r).valid,
+                    "failed for {}",
+                    String::from_utf8_lossy(r)
+                );
+            }
         }
     }
 
     #[test]
     fn format_detection_strict_validator_parity() {
         let long_local = format!("{}@example.com", "a".repeat(65));
-        let bogus: &[(&str, String)] = &[
-            ("d1", "2026-02-31".into()),
-            ("d2", "2025-02-29".into()),
-            ("dt", "2026-05-01T12:00:60Z".into()),
-            ("e1", ".a@b.c".into()),
-            ("e2", "a..b@c.d".into()),
-            ("e3", "a@b@c.d".into()),
-            ("e4", "a@-b.c".into()),
-            ("e5", long_local),
-            ("u1", "http://a<b>c".into()),
-            ("u2", "http://foo%ZZ".into()),
-            ("u3", "http://café".into()),
+        let bogus = [
+            ("d1", "2026-02-31"),
+            ("d2", "2025-02-29"),
+            ("dt", "2026-05-01T12:00:60Z"),
+            ("e1", ".a@b.c"),
+            ("e2", "a..b@c.d"),
+            ("e3", "a@b@c.d"),
+            ("e4", "a@-b.c"),
+            ("e5", long_local.as_str()),
+            ("u1", "http://a<b>c"),
+            ("u2", "http://foo%ZZ"),
+            ("u3", "http://café"),
         ];
-        let mut inf = SchemaInferrer::new(InferOptions::default());
-        let mut rec = String::from("{");
-        for (i, (k, v)) in bogus.iter().enumerate() {
-            if i > 0 {
-                rec.push(',');
-            }
-            rec.push_str(&format!(r#""{k}":"{v}""#));
-        }
-        rec.push('}');
-        inf.observe_json(rec.as_bytes()).unwrap();
-        let doc = inf.finish().unwrap();
-        let vopts = ValidateOptions {
-            assert_format: Some(true),
-            ..ValidateOptions::default()
-        };
-        let rep = validate_json_bytes(&doc, rec.as_bytes(), &vopts, &mut ValidateScratch::new());
+        let rec = format!(
+            "{{{}}}",
+            bogus
+                .iter()
+                .map(|(k, v)| format!(r#""{k}":"{v}""#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let doc = inf_recs(&[rec.as_bytes()]).finish().unwrap();
+        let rep = tu::check_json_opts(
+            &doc,
+            rec.as_bytes(),
+            &ValidateOptions {
+                assert_format: Some(true),
+                ..ValidateOptions::default()
+            },
+        );
         assert!(
             rep.valid,
             "bogus formats must not be asserted: {:?}",
@@ -2885,144 +2797,107 @@ mod tests {
 
     #[test]
     fn exact_decimal128_bounds_for_large_int_and_float() {
-        let mut sc = ValidateScratch::new();
-        let vopts = ValidateOptions::default();
-
-        // 2^53 + 1 mixed with float must preserve exact maximum 9007199254740993.
         let recs: &[&[u8]] = &[br#"{"v":9007199254740993}"#, br#"{"v":1.5}"#];
-        let mut inf = SchemaInferrer::new(InferOptions::default());
+        let doc = inf_recs(recs).finish().unwrap();
         for r in recs {
-            inf.observe_json(r).unwrap();
-        }
-        let doc = inf.finish().unwrap();
-        for r in recs {
-            assert!(
-                validate_json_bytes(&doc, r, &vopts, &mut sc).valid,
-                "failed for {}",
-                String::from_utf8_lossy(r)
-            );
+            assert!(tu::check_json(&doc, r).valid);
         }
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected object");
+            panic!();
         };
-        let vid = obj
-            .find_prop(doc.symbols.lookup("v").unwrap())
-            .unwrap()
-            .schema;
-        let Constraint::Numeric(ns) = doc.constraint(vid) else {
-            panic!("expected numeric bounds");
-        };
-        assert_eq!(ns.max, Some(Decimal128::from_i128(9_007_199_254_740_993)));
+        assert!(
+            matches!(doc.constraint(prop(&doc, obj, "v")), Constraint::Numeric(ns) if ns.max == Some(Decimal128::from_i128(9_007_199_254_740_993)))
+        );
 
-        // Out-of-range float (1e100) omits bounds safely rather than rejecting observed records.
         let recs2: &[&[u8]] = &[br#"{"v":1e100}"#, br#"{"v":1.5}"#];
-        let mut inf2 = SchemaInferrer::new(InferOptions::default());
+        let doc2 = inf_recs(recs2).finish().unwrap();
         for r in recs2 {
-            inf2.observe_json(r).unwrap();
-        }
-        let doc2 = inf2.finish().unwrap();
-        for r in recs2 {
-            assert!(validate_json_bytes(&doc2, r, &vopts, &mut sc).valid);
+            assert!(tu::check_json(&doc2, r).valid);
         }
     }
 
     #[test]
     fn dynamic_map_folds_nested_objects_and_arrays() {
-        let mut sc = ValidateScratch::new();
-        let vopts = ValidateOptions::default();
-
-        // Map of objects across 8 records with disjoint keys.
-        let mut inf = SchemaInferrer::new(InferOptions::default());
-        let mut recs = Vec::new();
-        for i in 0..8 {
-            let s = format!(
-                r#"{{"u{}":{{"age":{}}},"u{}":{{"age":{}}}}}"#,
-                i * 2,
-                10 + i,
-                i * 2 + 1,
-                20 + i
-            );
-            inf.observe_json(s.as_bytes()).unwrap();
-            recs.push(s);
-        }
-        let doc = inf.finish().unwrap();
+        let recs: Vec<String> = (0..8)
+            .map(|i| {
+                format!(
+                    r#"{{"u{}":{{"age":{}}},"u{}":{{"age":{}}}}}"#,
+                    i * 2,
+                    10 + i,
+                    i * 2 + 1,
+                    20 + i
+                )
+            })
+            .collect();
+        let refs: Vec<&[u8]> = recs.iter().map(|s| s.as_bytes()).collect();
+        let doc = inf_recs(&refs).finish().unwrap();
         let Constraint::Object(root) = doc.constraint(doc.root) else {
-            panic!("expected dynamic map object");
+            panic!();
         };
         assert!(root.props.is_empty());
-        let ap = root
-            .additional_props
-            .expect("expected additionalProperties");
-        let Constraint::Object(val_obj) = doc.constraint(ap) else {
-            panic!("expected nested object schema in additionalProperties");
+        let Constraint::Object(val_obj) = doc.constraint(root.additional_props.unwrap()) else {
+            panic!();
         };
-        let age_sym = doc.symbols.lookup("age").expect("expected age prop");
-        assert!(val_obj.find_prop(age_sym).is_some());
-        for r in &recs {
-            assert!(validate_json_bytes(&doc, r.as_bytes(), &vopts, &mut sc).valid);
-        }
         assert!(
-            !validate_json_bytes(&doc, br#"{"u99":{"age":"nope"}}"#, &vopts, &mut sc).valid,
-            "nested object schema must reject wrong field type"
+            val_obj
+                .find_prop(doc.symbols.lookup("age").unwrap())
+                .is_some()
         );
+        for r in &refs {
+            assert!(tu::check_json(&doc, r).valid);
+        }
+        assert!(!tu::check_json(&doc, br#"{"u99":{"age":"nope"}}"#).valid);
 
-        // Partial collapse on map of objects must merge both collapsed and uncollapsed descendants.
         let mut inf_p = SchemaInferrer::new(InferOptions {
             max_active_paths: 10,
             ..InferOptions::default()
         });
-        for r in &recs {
-            inf_p.observe_json(r.as_bytes()).unwrap();
-        }
+        refs.iter().for_each(|r| inf_p.observe_json(r).unwrap());
         let doc_p = inf_p.finish().unwrap();
-        for r in &recs {
-            assert!(validate_json_bytes(&doc_p, r.as_bytes(), &vopts, &mut sc).valid);
+        for r in &refs {
+            assert!(tu::check_json(&doc_p, r).valid);
         }
 
-        // Map of arrays preserves element schema.
-        let mut inf_a = SchemaInferrer::new(InferOptions::default());
-        let mut arecs = Vec::new();
-        for i in 0..6 {
-            let s = format!(
-                r#"{{"k{}":[{},{}],"k{}":[{}]}}"#,
-                i * 2,
-                i,
-                i + 1,
-                i * 2 + 1,
-                i + 2
-            );
-            inf_a.observe_json(s.as_bytes()).unwrap();
-            arecs.push(s);
-        }
-        let doc_a = inf_a.finish().unwrap();
+        let arecs: Vec<String> = (0..6)
+            .map(|i| {
+                format!(
+                    r#"{{"k{}":[{},{}],"k{}":[{}]}}"#,
+                    i * 2,
+                    i,
+                    i + 1,
+                    i * 2 + 1,
+                    i + 2
+                )
+            })
+            .collect();
+        let arefs: Vec<&[u8]> = arecs.iter().map(|s| s.as_bytes()).collect();
+        let doc_a = inf_recs(&arefs).finish().unwrap();
         let Constraint::Object(ra) = doc_a.constraint(doc_a.root) else {
-            panic!("expected object");
+            panic!();
         };
-        let apa = ra.additional_props.expect("expected additionalProperties");
-        assert!(matches!(doc_a.constraint(apa), Constraint::Array(_)));
-        for r in &arecs {
-            assert!(validate_json_bytes(&doc_a, r.as_bytes(), &vopts, &mut sc).valid);
+        assert!(matches!(
+            doc_a.constraint(ra.additional_props.unwrap()),
+            Constraint::Array(_)
+        ));
+        for r in &arefs {
+            assert!(tu::check_json(&doc_a, r).valid);
         }
-        assert!(!validate_json_bytes(&doc_a, br#"{"k99":["bad"]}"#, &vopts, &mut sc).valid);
+        assert!(!tu::check_json(&doc_a, br#"{"k99":["bad"]}"#).valid);
     }
 
     #[test]
     fn monoid_commutativity_shapes_overflow_and_relocation() {
-        // Shape cluster merge must not evict shared cluster before summing counts.
         let opts = InferOptions {
             max_shape_clusters: 2,
             ..InferOptions::default()
         };
-        let mut a = SchemaInferrer::new(opts.clone());
-        let mut b = SchemaInferrer::new(opts);
+        let (mut a, mut b) = (SchemaInferrer::new(opts.clone()), SchemaInferrer::new(opts));
         for _ in 0..2 {
             a.observe_json(br#"{"a":1}"#).unwrap();
-        }
-        a.observe_json(br#"{"shared":1}"#).unwrap();
-        for _ in 0..2 {
             b.observe_json(br#"{"b":1}"#).unwrap();
             b.observe_json(br#"{"shared":1}"#).unwrap();
         }
+        a.observe_json(br#"{"shared":1}"#).unwrap();
         let (mut ab, mut ba) = (a.clone(), b.clone());
         ab.merge(&b);
         ba.merge(&a);
@@ -3032,11 +2907,11 @@ mod tests {
         );
         assert_eq!(ab.path_stats("").unwrap().shapes[0].count, 3);
 
-        // Saturating counts on u64::MAX must not overflow/panic.
-        let mut s1 = PathStats::new(&InferOptions::default());
-        let mut s2 = PathStats::new(&InferOptions::default());
-        s1.total_count = 1;
-        s2.total_count = 1;
+        let (mut s1, mut s2) = (
+            PathStats::new(&InferOptions::default()),
+            PathStats::new(&InferOptions::default()),
+        );
+        (s1.total_count, s2.total_count) = (1, 1);
         s1.str_top_k.insert("x".into(), u64::MAX);
         s2.str_top_k.insert("x".into(), 5);
         let mut c1 = ShapeCluster {
@@ -3044,23 +2919,25 @@ mod tests {
             count: u64::MAX,
             const_strs: BTreeMap::new(),
         };
-        let c2 = ShapeCluster {
+        c1.merge_with(&ShapeCluster {
             key_counts: BTreeMap::from([("k".into(), 5)]),
             count: 5,
             const_strs: BTreeMap::new(),
-        };
-        c1.merge_with(&c2);
-        assert_eq!(c1.key_counts["k"], u64::MAX);
+        });
         s1.merge(&s2, DEFAULT_INFER_SEED);
-        assert_eq!(s1.str_top_k["x"], u64::MAX);
+        assert_eq!(
+            (c1.key_counts["k"], s1.str_top_k["x"]),
+            (u64::MAX, u64::MAX)
+        );
 
-        // Symmetric merge under tight path cap relocates descendants (no orphans).
         let mopts = InferOptions {
             max_active_paths: 6,
             ..InferOptions::default()
         };
-        let mut ma = SchemaInferrer::new(mopts.clone());
-        let mut mb = SchemaInferrer::new(mopts);
+        let (mut ma, mut mb) = (
+            SchemaInferrer::new(mopts.clone()),
+            SchemaInferrer::new(mopts),
+        );
         ma.observe_json(br#"{"a":{"x":1},"b":{"x":2}}"#).unwrap();
         mb.observe_json(br#"{"c":{"x":3},"d":{"x":4}}"#).unwrap();
         let (mut mab, mut mba) = (ma.clone(), mb.clone());
@@ -3070,35 +2947,27 @@ mod tests {
             mab.paths.keys().collect::<Vec<_>>(),
             mba.paths.keys().collect::<Vec<_>>()
         );
-        assert!(mab.active_path_count() <= 6);
-        assert!(mab.path_stats("/{*}/x").is_some());
-        for k in mab.paths.keys() {
-            if k.len() > 1 {
-                assert!(
-                    mab.paths.contains_key(&k[..k.len() - 1]),
-                    "orphaned path: {k:?}"
-                );
-            }
-        }
+        assert!(mab.active_path_count() <= 6 && mab.path_stats("/{*}/x").is_some());
+        assert!(
+            mab.paths
+                .keys()
+                .filter(|k| k.len() > 1)
+                .all(|k| mab.paths.contains_key(&k[..k.len() - 1]))
+        );
     }
 
     #[test]
     fn feed_tape_depth_cap_bytes_and_xml() {
-        // Deep TreeTape does not overflow the call stack.
-        let mut deep = String::new();
-        for _ in 0..200 {
-            deep.push('[');
-        }
-        deep.push('1');
-        for _ in 0..200 {
-            deep.push(']');
-        }
-        let tape = json::build(deep.as_bytes()).unwrap();
-        let mut inf = SchemaInferrer::new(InferOptions::default());
-        inf.observe_tape(&tape).unwrap();
-        assert!(inf.finish().unwrap().compiled);
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        assert!(
+            infer_tape(
+                &json::build(deep.as_bytes()).unwrap(),
+                InferOptions::default()
+            )
+            .unwrap()
+            .compiled
+        );
 
-        // TapeKind::Bytes infers ST::BINARY and validates cleanly.
         let raw = b"\x01\x02\x03\x04";
         let bytes_tape = TreeTape::from_parallel_parts(
             raw,
@@ -3114,27 +2983,20 @@ mod tests {
             raw.len() as u64,
         );
         let bdoc = infer_tape(&bytes_tape, InferOptions::default()).unwrap();
-        assert!(bdoc.node(bdoc.root).unwrap().types.contains(ST::BINARY));
         assert!(
-            super::super::validate::validate_tape(
-                &bdoc,
-                &bytes_tape,
-                &ValidateOptions::default(),
-                &mut ValidateScratch::new()
-            )
-            .valid
+            bdoc.node(bdoc.root).unwrap().types.contains(ST::BINARY)
+                && tu::check_tape(&bdoc, &bytes_tape).valid
         );
 
         #[cfg(feature = "fmt-xml")]
         {
-            let xml = br#"<order id="42"><item>apple</item><item>banana</item></order>"#;
-            let (xtape, _) = crate::formats::xml::parse_xml_to_tape(xml).unwrap();
+            let (xtape, _) = crate::formats::xml::parse_xml_to_tape(
+                br#"<order id="42"><item>apple</item><item>banana</item></order>"#,
+            )
+            .unwrap();
             let xdoc = infer_tape(&xtape, InferOptions::default()).unwrap();
             let Constraint::Object(obj) = xdoc.constraint(xdoc.root) else {
-                panic!(
-                    "expected XML root object, got {:?}",
-                    xdoc.constraint(xdoc.root)
-                );
+                panic!();
             };
             assert!(
                 xdoc.symbols
@@ -3142,11 +3004,10 @@ mod tests {
                     .and_then(|s| obj.find_prop(s))
                     .is_some()
             );
-            let item_id = obj
-                .find_prop(xdoc.symbols.lookup("item").unwrap())
-                .unwrap()
-                .schema;
-            assert!(matches!(xdoc.constraint(item_id), Constraint::Array(_)));
+            assert!(matches!(
+                xdoc.constraint(prop(&xdoc, obj, "item")),
+                Constraint::Array(_)
+            ));
         }
     }
 
@@ -3157,126 +3018,91 @@ mod tests {
             BufferBacking, BufferBackingList, DictKeys, LogicalType, StringView, TimeUnit,
             VariantColumn, encode_variant_metadata, variant_enc,
         };
-        use alloc::boxed::Box;
-        use alloc::sync::Arc;
+        use alloc::{boxed::Box, sync::Arc};
 
-        let mut batch = VectorBatch::new_with_schema(
-            &[
-                LogicalType::Decimal {
-                    precision: 10,
-                    scale: -2,
-                },
-                LogicalType::Date32,
-                LogicalType::Timestamp64 {
-                    unit: TimeUnit::Millisecond,
-                    tz_id: 1,
-                },
-                LogicalType::Binary,
-            ],
-            3,
-        );
-        batch.columns[0] = ColumnVector::new(
-            LogicalType::Decimal {
-                precision: 10,
-                scale: -2,
-            },
-            ColumnData::FlatI128(vec![5, 7, 9]),
-        );
-        batch.columns[1] = ColumnVector::new(
-            LogicalType::Date32,
-            ColumnData::FlatI32(vec![19_723, 19_724, 19_725]),
-        );
-        batch.columns[2] = ColumnVector::new(
-            LogicalType::Timestamp64 {
-                unit: TimeUnit::Millisecond,
-                tz_id: 1,
-            },
-            ColumnData::FlatI64(vec![
-                1_704_067_200_000,
-                1_704_153_600_000,
-                1_704_240_000_000,
-            ]),
-        );
-        batch.columns[3] = ColumnVector::new(
-            LogicalType::Binary,
-            ColumnData::StringView {
-                views: vec![
-                    StringView::new_inline(b"\xde\xad"),
-                    StringView::new_inline(b"\xbe\xef"),
-                    StringView::new_inline(b"\xca\xfe"),
-                ],
-                buffers: BufferBackingList::Empty,
-            },
-        );
-
-        // Dictionary-encoded Struct column.
         let dict_struct_vals = ColumnVector::new(
             LogicalType::Struct(Arc::from([(Box::from("n"), LogicalType::Int64)])),
             ColumnData::Struct {
-                fields: vec![(
-                    Box::from("n"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
-                )],
+                fields: vec![(Box::from("n"), tu::col_i64(vec![10, 20]))],
                 len: 2,
             },
         );
-        batch.columns.push(ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 16,
-                value_type: Box::new(dict_struct_vals.logical_type.clone()),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(vec![0, 1, 0]),
-                values: Arc::new(dict_struct_vals),
-            },
-        ));
-
-        // Dictionary-encoded List column.
         let dict_list_vals = ColumnVector::new(
             LogicalType::List(Box::new(LogicalType::Int64)),
             ColumnData::List {
                 offsets: vec![0, 2, 3],
-                values: Box::new(ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![1, 2, 3]),
-                )),
+                values: Box::new(tu::col_i64(vec![1, 2, 3])),
             },
         );
-        batch.columns.push(ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 16,
-                value_type: Box::new(dict_list_vals.logical_type.clone()),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(vec![0, 1, 0]),
-                values: Arc::new(dict_list_vals),
-            },
-        ));
-
-        // Container Variant column holding `{"k": 1}`.
+        let mk_dict = |vals: ColumnVector<'static>| {
+            ColumnVector::new(
+                LogicalType::Dict {
+                    key_bits: 16,
+                    value_type: Box::new(vals.logical_type.clone()),
+                },
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(vec![0, 1, 0]),
+                    values: Arc::new(vals),
+                },
+            )
+        };
         let meta = encode_variant_metadata(&[b"k"]);
-        let mut vviews = Vec::new();
-        let mut vbufs = BufferBackingList::Empty;
+        let (mut vviews, mut vbufs) = (Vec::new(), BufferBackingList::Empty);
         for v in [1i64, 2, 3] {
-            let mut fv = Vec::new();
+            let (mut fv, mut obj_bytes) = (Vec::new(), Vec::new());
             variant_enc::encode_i64(&mut fv, v);
-            let mut obj_bytes = Vec::new();
             variant_enc::encode_object(&mut obj_bytes, &[(0, fv.as_slice())]);
-            let sv = StringView::try_new_inline(&obj_bytes).unwrap_or_else(|| {
+            vviews.push(StringView::try_new_inline(&obj_bytes).unwrap_or_else(|| {
                 let len = obj_bytes.len();
                 let bi = vbufs.push(BufferBacking::from_vec(obj_bytes));
                 StringView::new_outline(&vbufs.as_slice()[bi as usize].as_slice()[..len], bi, 0)
-            });
-            vviews.push(sv);
+            }));
         }
-        let vcol = VariantColumn::from_parts(meta, vviews, vbufs);
-        batch.columns.push(ColumnVector::new(
-            LogicalType::Variant,
-            ColumnData::Variant(Box::new(vcol)),
-        ));
-        batch.raw_len = 3;
-
-        // Mark row 2 as an outlier with raw JSON introducing an extra field.
+        let mut batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Decimal {
+                        precision: 10,
+                        scale: -2,
+                    },
+                    ColumnData::FlatI128(vec![5, 7, 9]),
+                ),
+                ColumnVector::new(
+                    LogicalType::Date32,
+                    ColumnData::FlatI32(vec![19_723, 19_724, 19_725]),
+                ),
+                ColumnVector::new(
+                    LogicalType::Timestamp64 {
+                        unit: TimeUnit::Millisecond,
+                        tz_id: 1,
+                    },
+                    ColumnData::FlatI64(vec![
+                        1_704_067_200_000,
+                        1_704_153_600_000,
+                        1_704_240_000_000,
+                    ]),
+                ),
+                ColumnVector::new(
+                    LogicalType::Binary,
+                    ColumnData::StringView {
+                        views: vec![
+                            StringView::new_inline(b"\xde\xad"),
+                            StringView::new_inline(b"\xbe\xef"),
+                            StringView::new_inline(b"\xca\xfe"),
+                        ],
+                        buffers: BufferBackingList::Empty,
+                    },
+                ),
+                mk_dict(dict_struct_vals),
+                mk_dict(dict_list_vals),
+                ColumnVector::new(
+                    LogicalType::Variant,
+                    ColumnData::Variant(Box::new(VariantColumn::from_parts(meta, vviews, vbufs))),
+                ),
+            ],
+            3,
+            0,
+        );
         let outlier_raw: &[u8] =
             br#"{"dec":900,"day":"2024-01-03","ts":"2024-01-03T00:00:00Z","extra":"ok"}"#;
         batch.mark_outlier(2);
@@ -3285,60 +3111,62 @@ mod tests {
         let mut inf = SchemaInferrer::new(InferOptions::default());
         inf.observe_batch(&batch, &["dec", "day", "ts", "bin", "ds", "dl", "var"])
             .unwrap();
-        assert_eq!(inf.path_stats("/dec").unwrap().int_bounds, Some((500, 900)));
-        assert!(inf.path_stats("/extra").is_some());
+        assert!(
+            inf.path_stats("/dec").unwrap().int_bounds == Some((500, 900))
+                && inf.path_stats("/extra").is_some()
+        );
 
         let doc = inf.finish().unwrap();
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected root object");
+            panic!();
         };
-        let prop = |name: &str| {
-            obj.find_prop(doc.symbols.lookup(name).unwrap())
+        assert!(
+            matches!(doc.constraint(prop(&doc, obj, "day")), Constraint::String(sp) if sp.format == Some(StringFormat::Date as u16))
+        );
+        assert!(
+            matches!(doc.constraint(prop(&doc, obj, "ts")), Constraint::String(sp) if sp.format == Some(StringFormat::DateTime as u16))
+        );
+        assert!(
+            doc.node(prop(&doc, obj, "bin"))
                 .unwrap()
-                .schema
-        };
-        match doc.constraint(prop("day")) {
-            Constraint::String(sp) => assert_eq!(sp.format, Some(StringFormat::Date as u16)),
-            other => panic!("expected Date string, got {other:?}"),
-        }
-        match doc.constraint(prop("ts")) {
-            Constraint::String(sp) => assert_eq!(sp.format, Some(StringFormat::DateTime as u16)),
-            other => panic!("expected DateTime string, got {other:?}"),
-        }
-        assert!(doc.node(prop("bin")).unwrap().types.contains(ST::BINARY));
-        assert!(matches!(doc.constraint(prop("ds")), Constraint::Object(_)));
-        assert!(matches!(doc.constraint(prop("dl")), Constraint::Array(_)));
-        assert!(matches!(doc.constraint(prop("var")), Constraint::Object(_)));
+                .types
+                .contains(ST::BINARY)
+        );
+        assert!(matches!(
+            doc.constraint(prop(&doc, obj, "ds")),
+            Constraint::Object(_)
+        ));
+        assert!(matches!(
+            doc.constraint(prop(&doc, obj, "dl")),
+            Constraint::Array(_)
+        ));
+        assert!(matches!(
+            doc.constraint(prop(&doc, obj, "var")),
+            Constraint::Object(_)
+        ));
     }
 
     #[test]
     fn single_16_field_object_stays_fixed_struct() {
-        let mut s = String::from("{");
-        for i in 0..20 {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&format!(r#""field_{i}":{i}"#));
-        }
-        s.push('}');
-        let doc = infer_json(s.as_bytes(), InferOptions::default()).unwrap();
+        let doc = infer_json(
+            obj_kv(20, "field_", |i| format!("{i}")).as_bytes(),
+            InferOptions::default(),
+        )
+        .unwrap();
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected fixed root object");
+            panic!();
         };
-        assert_eq!(obj.props.len(), 20);
-        assert!(obj.additional_props.is_none());
+        assert!(obj.props.len() == 20 && obj.additional_props.is_none());
     }
 
     #[test]
     fn widen_dedup_and_ancestor_container_constraints() {
-        // Duplicate pointers only advance one widening stage per call.
-        let mut inf = SchemaInferrer::new(InferOptions::default());
-        inf.observe_json(br#"{"a":"x"}"#).unwrap();
-        inf.observe_json(br#"{"a":"x"}"#).unwrap();
-        assert_eq!(inf.widen_for_failures(&["/a", "/a", "/a"]), 1);
-        assert_eq!(inf.path_stats("/a").unwrap().flags & W_TYP, 0);
+        let mut inf = inf_recs(&[br#"{"a":"x"}"#, br#"{"a":"x"}"#]);
+        assert!(
+            inf.widen_for_failures(&["/a", "/a", "/a"]) == 1
+                && (inf.path_stats("/a").unwrap().flags & W_TYP) == 0
+        );
 
-        // Parent constraints (/obj/extra and /arr/2) widen parent container, not root to True.
         let mut inf2 = SchemaInferrer::new(InferOptions::default());
         for i in 0..4 {
             inf2.observe_json(
@@ -3355,19 +3183,8 @@ mod tests {
             .finish_two_pass_json(&[extra], &ValidateOptions::default())
             .unwrap();
         assert!(
-            matches!(doc.constraint(doc.root), Constraint::Object(_)),
-            "root must remain Object, got {:?}, root flags={:#x}",
-            doc.constraint(doc.root),
-            inf2.path_stats("").unwrap().flags
-        );
-        assert!(
-            validate_json_bytes(
-                &doc,
-                extra,
-                &ValidateOptions::default(),
-                &mut ValidateScratch::new()
-            )
-            .valid
+            matches!(doc.constraint(doc.root), Constraint::Object(_))
+                && tu::check_json(&doc, extra).valid
         );
     }
 }

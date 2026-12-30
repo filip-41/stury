@@ -1,49 +1,16 @@
 //! End-to-end CLI integration tests for `--every` / `--follow --every` streaming window
 //! aggregates and clean `SIGTERM` (exit 143) termination.
 
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use stury::formats::json as fjson;
 use stury::model::columnar::ScalarValue;
 
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("stury-cli-win-{tag}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self, rel: &str) -> PathBuf {
-        self.0.join(rel)
-    }
-
-    fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
-        let p = self.path(rel);
-        fs::write(&p, data).expect("write temp file");
-        p
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::common::cli::stury_bin as bin;
+use crate::common::mocks::TempDir;
 
 fn parse_json_line(line: &str) -> ScalarValue {
     let tape = fjson::build(line.as_bytes()).expect("valid JSON line");

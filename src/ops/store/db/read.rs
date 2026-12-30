@@ -921,6 +921,24 @@ impl MvccRowCursor {
             }
         }
     }
+    fn pull_chunk(
+        &mut self,
+        view: &PublishedView,
+        ctx: &StoreRead<'_>,
+        read_seq: CommitSeq,
+        take: usize,
+        out: &mut Vec<(Vec<u8>, RowSrc)>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, DbError> {
+        while out.len() < take {
+            ensure!(!cancel.is_cancelled(), DbError::Cancelled);
+            let Some(entry) = self.next_live(view, ctx, read_seq)? else {
+                return Ok(true);
+            };
+            out.push(entry);
+        }
+        Ok(false)
+    }
 }
 
 impl ReadTx {
@@ -932,8 +950,7 @@ impl ReadTx {
         limit: Option<usize>,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
-        let vfs = self.engine.vfs.as_ref();
-        let ctx = self.view.ctx(vfs);
+        let ctx = self.view.ctx(self.engine.vfs.as_ref());
         let mut out = Vec::new();
         let mut chunk = Vec::with_capacity(BATCH_SIZE);
         let mut remaining = limit;
@@ -942,33 +959,21 @@ impl ReadTx {
             ensure!(!cancel.is_cancelled(), DbError::Cancelled);
             chunk.clear();
             let take = remaining.map_or(BATCH_SIZE, |r| r.min(BATCH_SIZE));
-            while chunk.len() < take {
-                ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-                let Some(entry) = cursor.next_live(&self.view, &ctx, self.read_seq)? else {
-                    break;
-                };
-                chunk.push(entry);
-            }
+            let exhausted =
+                cursor.pull_chunk(&self.view, &ctx, self.read_seq, take, &mut chunk, cancel)?;
             if chunk.is_empty() {
                 break;
             }
             let cnt = chunk.len();
-            if proj_vec.is_empty() {
-                out.push(VectorBatch::dense(Vec::new(), cnt, batch_seq));
+            let mut batches =
+                self.materialize_batch_lookup(def, core::mem::take(&mut chunk), proj_vec, cancel)?;
+            for b in &mut batches {
+                b.batch_seq = batch_seq;
                 batch_seq += 1;
-            } else {
-                let mut batches = self.view.materialize_batches(
-                    vfs,
-                    def,
-                    core::mem::take(&mut chunk),
-                    proj_vec,
-                    cancel,
-                )?;
-                for b in &mut batches {
-                    b.batch_seq = batch_seq;
-                    batch_seq += 1;
-                }
-                out.extend(batches);
+            }
+            out.extend(batches);
+            if exhausted {
+                break;
             }
             if let Some(rem) = remaining.as_mut() {
                 *rem = rem.saturating_sub(cnt);
@@ -1098,7 +1103,6 @@ impl ReadTx {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
     fn materialize_batch_lookup(
         &self,
         def: &TableDef,
@@ -1117,6 +1121,35 @@ impl ReadTx {
             .materialize_batches(self.engine.vfs.as_ref(), def, surviving, proj, cancel)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn scan_range_inner(
+        &self,
+        table: &str,
+        index_name: Option<&str>,
+        lo: Bound<&[ScalarValue]>,
+        hi: Bound<&[ScalarValue]>,
+        proj: Option<&[usize]>,
+        limit: Option<usize>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, DbError> {
+        let def = self.table_req(table)?;
+        let Some(cursor) = self.build_range_cursor(
+            def,
+            index_name,
+            lo,
+            hi,
+            "scan_index_range requires Unique or Secondary index",
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let proj_vec = resolve_proj(def, proj)?;
+        self.drain_mvcc_range(def, cursor, &proj_vec, limit, cancel)
+    }
+
     /// Scans visible rows in `table` whose primary key (or leading prefix) falls within `[lo, hi]`.
     pub fn scan_pk_range(
         &self,
@@ -1127,15 +1160,7 @@ impl ReadTx {
         limit: Option<usize>,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
-        let def = self.table_req(table)?;
-        let Some(cursor) = self.build_range_cursor(def, None, lo, hi, "")? else {
-            return Ok(Vec::new());
-        };
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
-        let proj_vec = resolve_proj(def, proj)?;
-        self.drain_mvcc_range(def, cursor, &proj_vec, limit, cancel)
+        self.scan_range_inner(table, None, lo, hi, proj, limit, cancel)
     }
 
     /// Scans visible rows in `table` via `Unique` or `Secondary` index `index_name` whose key
@@ -1151,22 +1176,7 @@ impl ReadTx {
         limit: Option<usize>,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
-        let def = self.table_req(table)?;
-        let Some(cursor) = self.build_range_cursor(
-            def,
-            Some(index_name),
-            lo,
-            hi,
-            "scan_index_range requires Unique or Secondary index",
-        )?
-        else {
-            return Ok(Vec::new());
-        };
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
-        let proj_vec = resolve_proj(def, proj)?;
-        self.drain_mvcc_range(def, cursor, &proj_vec, limit, cancel)
+        self.scan_range_inner(table, Some(index_name), lo, hi, proj, limit, cancel)
     }
 
     fn validate_bound_slice(
@@ -1699,36 +1709,10 @@ impl ReadTx {
 
     #[cfg(feature = "query-core")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_pk_range_stream(
+    pub(crate) fn open_range_stream(
         self: &Arc<Self>,
         table: &str,
-        lo: Bound<&[ScalarValue]>,
-        hi: Bound<&[ScalarValue]>,
-        proj: &[usize],
-        predicates: Vec<crate::model::columnar::ScanPredicate>,
-        dynamic_filter: Option<Arc<crate::model::columnar::DynamicFilterSlot>>,
-        limit: Option<usize>,
-    ) -> Result<Option<MvccMergedMorselSource>, DbError> {
-        let def = self.table_req(table)?.clone();
-        let Some(cursor) = self.build_range_cursor(&def, None, lo, hi, "")? else {
-            return Ok(None);
-        };
-        Ok(Some(self.make_range_stream(
-            def,
-            cursor,
-            proj,
-            predicates,
-            dynamic_filter,
-            limit,
-        )))
-    }
-
-    #[cfg(feature = "query-core")]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_index_range_stream(
-        self: &Arc<Self>,
-        table: &str,
-        index_name: &str,
+        index_name: Option<&str>,
         lo: Bound<&[ScalarValue]>,
         hi: Bound<&[ScalarValue]>,
         proj: &[usize],
@@ -1739,10 +1723,10 @@ impl ReadTx {
         let def = self.table_req(table)?.clone();
         let Some(cursor) = self.build_range_cursor(
             &def,
-            Some(index_name),
+            index_name,
             lo,
             hi,
-            "open_index_range_stream requires Unique or Secondary index",
+            "open_range_stream requires Unique or Secondary index",
         )?
         else {
             return Ok(None);
@@ -1802,40 +1786,48 @@ struct MvccStreamCursor<'a> {
     dyn_filters: Option<Arc<[Arc<crate::model::columnar::DynamicFilter>]>>,
     dyn_pred: Option<Arc<crate::model::columnar::ColumnPredicate>>,
     dyn_gates: Vec<crate::model::columnar::SelectivityGate>,
+    always_false: bool,
 }
 
 #[cfg(feature = "query-core")]
 impl MvccStreamCursor<'_> {
+    #[inline(always)]
     fn apply_post_filters_and_limit(&mut self, batch: &mut OwnedBatch) -> bool {
-        crate::model::columnar::apply_scan_predicates(&self.src.predicates, batch, &mut self.sel);
-        if batch.is_empty() {
-            return false;
-        }
-        if let Some(slot) = self.src.dynamic_filter.as_deref() {
-            if slot.is_always_false() {
+        if !self.src.predicates.is_empty() {
+            crate::model::columnar::apply_scan_predicates(
+                &self.src.predicates,
+                batch,
+                &mut self.sel,
+            );
+            if batch.is_empty() {
                 return false;
             }
-            let g = slot.generation();
-            if g != 0 {
-                if g != self.dyn_gen {
-                    (self.dyn_filters, self.dyn_pred, self.dyn_gen) =
-                        (slot.filters_snapshot(), slot.snapshot(), g);
-                    self.dyn_gates.clear();
-                }
-                if let Some(ref filters) = self.dyn_filters {
-                    crate::model::columnar::apply_dynamic_filters_to_batch(
-                        filters,
-                        batch,
-                        &mut self.sel,
-                        &mut self.dyn_gates,
-                    );
-                } else if let Some(ref pred) = self.dyn_pred {
-                    crate::model::columnar::apply_scan_predicates(
-                        pred.predicates(),
-                        batch,
-                        &mut self.sel,
-                    );
-                }
+        }
+        if let Some(slot) = self.src.dynamic_filter.as_deref() {
+            if slot.refresh_all(
+                &mut self.dyn_gen,
+                &mut self.dyn_pred,
+                &mut self.dyn_filters,
+                &mut self.always_false,
+            ) {
+                self.dyn_gates.clear();
+            }
+            if self.always_false {
+                return false;
+            }
+            if let Some(ref filters) = self.dyn_filters {
+                crate::model::columnar::apply_dynamic_filters_to_batch(
+                    filters,
+                    batch,
+                    &mut self.sel,
+                    &mut self.dyn_gates,
+                );
+            } else if let Some(ref pred) = self.dyn_pred {
+                crate::model::columnar::apply_scan_predicates(
+                    pred.predicates(),
+                    batch,
+                    &mut self.sel,
+                );
             }
             if batch.is_empty() {
                 return false;
@@ -1939,16 +1931,16 @@ impl crate::model::columnar::DynMorselCursor<'static> for MvccStreamCursor<'_> {
                         return Ok((Vec::new(), st.next_seq));
                     }
                     let mut buf = Vec::with_capacity(take);
-                    while buf.len() < take {
-                        ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-                        let Some(entry) =
-                            st.cursor
-                                .next_live(&self.src.tx.view, &ctx, self.src.tx.read_seq)?
-                        else {
-                            st.done = true;
-                            break;
-                        };
-                        buf.push(entry);
+                    let exhausted = st.cursor.pull_chunk(
+                        &self.src.tx.view,
+                        &ctx,
+                        self.src.tx.read_seq,
+                        take,
+                        &mut buf,
+                        cancel,
+                    )?;
+                    if exhausted {
+                        st.done = true;
                     }
                     if buf.is_empty() {
                         st.done = true;
@@ -1962,49 +1954,36 @@ impl crate::model::columnar::DynMorselCursor<'static> for MvccStreamCursor<'_> {
             if chunk.is_empty() {
                 return Ok(false);
             }
-            let mut batch = if self.src.proj.is_empty() {
-                VectorBatch::dense(Vec::new(), chunk.len(), seq)
-            } else {
-                let bs = self
-                    .src
-                    .tx
-                    .view
-                    .materialize_batches(
-                        self.src.tx.engine.vfs.as_ref(),
-                        &self.src.def,
-                        core::mem::take(&mut chunk),
-                        &self.src.proj,
-                        cancel,
-                    )
-                    .map_err(map_err)?;
-                if bs.is_empty() {
-                    continue;
-                }
-                let mut it = bs.into_iter();
-                let mut first = it.next().unwrap();
-                first.batch_seq = seq;
-                let rest: Vec<_> = it.collect();
-                if !rest.is_empty() {
-                    self.src.state.with(|st| {
-                        for mut b in rest {
-                            b.batch_seq = st.next_seq;
-                            st.next_seq += 1;
-                            st.overflow.push_back(b);
-                        }
-                    });
-                }
-                first
+            let bs = self
+                .src
+                .tx
+                .materialize_batch_lookup(
+                    &self.src.def,
+                    core::mem::take(&mut chunk),
+                    &self.src.proj,
+                    cancel,
+                )
+                .map_err(map_err)?;
+            let mut it = bs.into_iter();
+            let Some(mut batch) = it.next() else {
+                continue;
             };
+            batch.batch_seq = seq;
+            let rest: Vec<_> = it.collect();
+            if !rest.is_empty() {
+                self.src.state.with(|st| {
+                    for mut b in rest {
+                        b.batch_seq = st.next_seq;
+                        st.next_seq += 1;
+                        st.overflow.push_back(b);
+                    }
+                });
+            }
             if self.apply_post_filters_and_limit(&mut batch) {
                 *out = batch;
                 return Ok(true);
             }
-            if self
-                .src
-                .dynamic_filter
-                .as_ref()
-                .is_some_and(|s| s.is_always_false())
-            {
+            if self.always_false {
                 return Ok(false);
             }
         }
@@ -2030,6 +2009,7 @@ impl crate::engine::DynMorselSource<'static> for MvccMergedMorselSource {
             dyn_filters: None,
             dyn_pred: None,
             dyn_gates: Vec::new(),
+            always_false: false,
         })
     }
 }

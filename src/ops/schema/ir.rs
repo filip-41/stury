@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -530,13 +529,168 @@ pub(crate) fn splitmix64_bytes(bytes: &[u8]) -> u64 {
             splitmix64(h ^ u64::from(b))
         })
 }
-#[inline]
-pub(crate) fn escape_json_pointer_seg(seg: &str) -> Cow<'_, str> {
-    crate::model::pointer::encode_seg(seg)
+pub(crate) use crate::model::pointer::{
+    encode_seg as escape_json_pointer_seg, push_seg as push_json_pointer_seg,
+};
+pub(crate) struct JsonObjSink<'a> {
+    sink: crate::model::write::JsonSink<'a>,
+    first: bool,
 }
-#[inline]
-pub(crate) fn push_json_pointer_seg(out: &mut String, seg: &str) {
-    crate::model::pointer::push_seg(out, seg);
+impl<'a> JsonObjSink<'a> {
+    fn comma(&mut self) {
+        if !self.first {
+            let _ = self.sink.push_byte(b',');
+        }
+        self.first = false;
+    }
+    fn key(&mut self, k: &str) {
+        self.comma();
+        let _ = self.sink.push_byte(b'"');
+        let _ = self.sink.push_bytes(k.as_bytes());
+        let _ = self.sink.push_bytes(b"\":");
+    }
+    pub(crate) fn str_field(&mut self, k: &str, v: &str) {
+        self.key(k);
+        let _ = self
+            .sink
+            .push_json_str(v.as_bytes(), crate::model::write::C_STR);
+    }
+    pub(crate) fn bool_field(&mut self, k: &str, v: bool) {
+        self.key(k);
+        let _ = self.sink.push_bytes(if v { b"true" } else { b"false" });
+    }
+    pub(crate) fn array_field(&mut self, k: &str, f: impl FnOnce(&mut Self)) {
+        self.key(k);
+        let _ = self.sink.push_byte(b'[');
+        let prev = core::mem::replace(&mut self.first, true);
+        f(self);
+        self.first = prev;
+        let _ = self.sink.push_byte(b']');
+    }
+    pub(crate) fn elem_obj(&mut self, f: impl FnOnce(&mut Self)) {
+        self.comma();
+        let _ = self.sink.push_byte(b'{');
+        let prev = core::mem::replace(&mut self.first, true);
+        f(self);
+        self.first = prev;
+        let _ = self.sink.push_byte(b'}');
+    }
+}
+pub(crate) fn json_object_string(f: impl FnOnce(&mut JsonObjSink<'_>)) -> String {
+    let mut buf = Vec::new();
+    {
+        let mut w = JsonObjSink {
+            sink: crate::model::write::JsonSink::compact_direct(&mut buf),
+            first: true,
+        };
+        let _ = w.sink.push_byte(b'{');
+        f(&mut w);
+        let _ = w.sink.push_byte(b'}');
+        let _ = w.sink.flush_buf();
+    }
+    String::from_utf8(buf).unwrap_or_default()
+}
+#[cfg(feature = "fmt-xml")]
+pub(crate) fn tape_str<'a>(tape: &'a crate::model::TreeTape<'_>, idx: usize) -> &'a str {
+    tape.nodes()
+        .get(idx)
+        .and_then(|&n| tape.raw_bytes(n))
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("")
+}
+#[cfg(any(feature = "fmt-xml", feature = "schema-tools"))]
+pub(crate) fn xml_elem_bounds(tape: &crate::model::TreeTape<'_>, idx: usize) -> (usize, usize) {
+    let nodes = tape.nodes();
+    (
+        idx.saturating_add((nodes[idx].n() as usize).max(1))
+            .min(nodes.len()),
+        tape.first_content(u32::try_from(idx).unwrap_or(u32::MAX)),
+    )
+}
+#[cfg(any(feature = "fmt-xml", feature = "schema-tools"))]
+pub(crate) fn xml_for_each_attr(
+    tape: &crate::model::TreeTape<'_>,
+    ei: usize,
+    end: usize,
+    first_content: usize,
+    mut f: impl FnMut(usize, usize),
+) {
+    let (nodes, lim, mut c) = (tape.nodes(), first_content.min(end), ei + 2);
+    while c + 1 < lim
+        && nodes[c].role() == Some(crate::model::NodeRole::Key)
+        && nodes[c + 1].kind() == Some(crate::model::NodeKind::Attr)
+    {
+        f(c, c + 1);
+        c += 2;
+    }
+}
+#[cfg(feature = "fmt-xml")]
+pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+#[cfg(feature = "fmt-xml")]
+pub(crate) fn xml_split_qname<'a>(
+    raw: &'a str,
+    is_attr: bool,
+    lookup: impl FnOnce(&str) -> &'a str,
+) -> (&'a str, &'a str) {
+    match raw.split_once(':') {
+        Some(("xml", l)) => (XML_NS, l),
+        Some((p, l)) => (lookup(p), l),
+        None => (if is_attr { "" } else { lookup("") }, raw),
+    }
+}
+#[cfg(feature = "fmt-xml")]
+pub(crate) fn xml_resolve_qname<'a>(
+    tape: &'a crate::model::TreeTape<'_>,
+    ei: usize,
+    raw: &'a str,
+    is_attr: bool,
+) -> (&'a str, &'a str) {
+    xml_split_qname(raw, is_attr, |want| {
+        let (Ok(e32), Some(sc)) = (u32::try_from(ei), tape.ns_scopes()) else {
+            return "";
+        };
+        let mut hit = "";
+        for (pid, uid) in sc.in_scope_namespaces(e32) {
+            if sc
+                .prefix_bytes(pid)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                == Some(want)
+            {
+                hit = sc
+                    .uri_bytes(uid)
+                    .and_then(|b| core::str::from_utf8(b).ok())
+                    .unwrap_or("");
+            }
+        }
+        hit
+    })
+}
+#[cfg(feature = "schema-tools")]
+pub(crate) fn sql_str_type(
+    fmt: Option<StringFormat>,
+    max_len: Option<u32>,
+    cap_varchar: bool,
+) -> String {
+    if let Some(f) = fmt {
+        return String::from(match f {
+            StringFormat::DateTime => "TIMESTAMP",
+            StringFormat::Date => "DATE",
+            StringFormat::Time => "TIME",
+            StringFormat::Uuid => "UUID",
+            _ => "TEXT",
+        });
+    }
+    match max_len {
+        Some(n) if !cap_varchar || (n > 0 && n <= 65_535) => format!("VARCHAR({n})"),
+        _ => String::from("TEXT"),
+    }
+}
+#[cfg(feature = "schema-tools")]
+pub(crate) fn sql_decimal_type(precision: Option<u8>, scale: Option<u8>) -> String {
+    match precision {
+        Some(p) => format!("NUMERIC({p}, {})", scale.unwrap_or(0)),
+        None => String::from("NUMERIC"),
+    }
 }
 #[cfg(feature = "schema-tools")]
 pub(crate) fn sql_quote_ident(id: &str) -> String {
@@ -1533,14 +1687,135 @@ impl SchemaDoc {
         XsdComplexSpec,
         NodeKind::XsdComplex
     );
-    pub(crate) fn push_str(
+    push_side!(push_str, str_specs, StrSpec, NodeKind::String);
+    push_side!(push_const, literals, SchemaLiteral, NodeKind::Const);
+    pub(crate) fn push_str_format(
         &mut self,
         types: SchemaType,
-        spec: StrSpec,
+        fmt: StringFormat,
+        whitespace: WhiteSpaceMode,
     ) -> Result<SchemaNodeId, SchemaError> {
-        let idx = to_u32(self.str_specs.len(), "str_specs overflow")?;
-        self.str_specs.push(spec);
-        self.push_node(SchemaNode::new(NodeKind::String, types, idx, 0))
+        self.push_str(
+            types,
+            StrSpec {
+                format: Some(fmt as u16),
+                assert_format: true,
+                whitespace,
+                ..StrSpec::default()
+            },
+        )
+    }
+    pub(crate) fn push_decimal_spec(
+        &mut self,
+        precision: Option<u8>,
+        scale: u8,
+    ) -> Result<SchemaNodeId, SchemaError> {
+        let mut spec = NumSpec {
+            multiple_of: Decimal128::new(1, scale),
+            max_total_digits: precision,
+            max_fraction_digits: Some(scale),
+            ..NumSpec::default()
+        };
+        if let Some(p) = precision
+            && (1..=38).contains(&p)
+        {
+            let lim = (POW10_U128[usize::from(p)] - 1) as i128;
+            (spec.min, spec.max) = (Decimal128::new(-lim, scale), Decimal128::new(lim, scale));
+        }
+        self.push_num(SchemaType::JSON_NUM, spec)
+    }
+    pub(crate) fn set_named_meta(
+        &mut self,
+        id: SchemaNodeId,
+        name: &str,
+        title: Option<&str>,
+        description: Option<&str>,
+        default_literal: Option<u32>,
+    ) {
+        let name_hint = Some(self.intern(name));
+        let title = title.map(|t| self.intern(t));
+        let description = description.map(|d| self.intern(d));
+        self.meta.insert(
+            id,
+            NodeMeta {
+                title,
+                description,
+                default_literal,
+                name_hint,
+                ..NodeMeta::default()
+            },
+        );
+    }
+    #[cfg(any(all(feature = "schema-tools", feature = "cst"), feature = "__columnar"))]
+    pub(crate) fn root_object_node(
+        &self,
+        only_opaque_siblings: bool,
+    ) -> Option<(SchemaNodeId, u32)> {
+        let rid = self.deref_static(self.root);
+        let rnode = self.node(rid)?;
+        let as_obj = |id: SchemaNodeId| {
+            let d = if only_opaque_siblings {
+                id
+            } else {
+                self.deref_static(id)
+            };
+            self.node(d)
+                .filter(|n| {
+                    n.kind == NodeKind::Object
+                        && (!only_opaque_siblings || n.types.contains(SchemaType::OBJECT))
+                })
+                .map(|n| (d, n.payload_a))
+        };
+        if let Some(hit) = as_obj(rid) {
+            return Some(hit);
+        }
+        if rnode.kind == NodeKind::AllOf {
+            let list = self.node_list(*rnode);
+            if only_opaque_siblings {
+                let [f, rest @ ..] = list else { return None };
+                return rest
+                    .iter()
+                    .all(|&c| {
+                        self.node(c)
+                            .is_some_and(|n| n.kind == NodeKind::OpaqueCheck)
+                    })
+                    .then(|| as_obj(*f))
+                    .flatten();
+            }
+            return list.iter().find_map(|&cid| as_obj(cid));
+        }
+        None
+    }
+    #[cfg(all(feature = "schema-tools", feature = "cst"))]
+    pub(crate) fn infer_sql_type(&self, id: SchemaNodeId, json_ty: &str) -> String {
+        let id = self.deref_static(id);
+        let Some(node) = self.node(id) else {
+            return String::from(json_ty);
+        };
+        let nn = node.types.without(SchemaType::NULL);
+        if nn == SchemaType::BOOL {
+            String::from("BOOLEAN")
+        } else if !nn.is_empty() && nn.without(SchemaType::SEMANTIC_INT).is_empty() {
+            String::from("BIGINT")
+        } else if !nn.is_empty() && nn.without(SchemaType::JSON_NUM).is_empty() {
+            match self.constraint(id) {
+                Constraint::Numeric(ns)
+                    if ns.max_total_digits.is_some() && ns.max_fraction_digits.is_some() =>
+                {
+                    sql_decimal_type(ns.max_total_digits, ns.max_fraction_digits)
+                }
+                _ => String::from("DOUBLE PRECISION"),
+            }
+        } else if nn == SchemaType::STRING {
+            match self.constraint(id) {
+                Constraint::String(ss) => sql_str_type(None, ss.max_len_chars, false),
+                _ => String::from("TEXT"),
+            }
+        } else if nn == SchemaType::BINARY {
+            String::from("BYTEA")
+        } else {
+            String::from(json_ty)
+        }
     }
     pub(crate) fn push_list_node(
         &mut self,
@@ -1550,15 +1825,6 @@ impl SchemaDoc {
     ) -> Result<SchemaNodeId, SchemaError> {
         let (s, l) = self.push_node_list(items)?;
         self.push_node(SchemaNode::new(kind, types, s, l))
-    }
-    pub(crate) fn push_const(
-        &mut self,
-        types: SchemaType,
-        lit: SchemaLiteral,
-    ) -> Result<SchemaNodeId, SchemaError> {
-        let id = to_u32(self.literals.len(), "literals overflow")?;
-        self.literals.push(lit);
-        self.push_node(SchemaNode::new(NodeKind::Const, types, id, 0))
     }
     pub(crate) fn push_enum(
         &mut self,
@@ -3143,6 +3409,11 @@ mod tests {
     use regex_automata::dfa::Automaton;
     use regex_automata::{Anchored, Input};
 
+    fn compile_pat(raw: &str, dialect: RegexDialect, esc: Option<char>) -> NormalizedPattern {
+        let mut p = normalize_pattern(raw, dialect, esc).unwrap();
+        p.compile_automaton().unwrap();
+        p
+    }
     fn dfa_matches(pat: &NormalizedPattern, s: &str) -> bool {
         let dfa = pat.dfa.as_ref().expect("compiled dense DFA");
         let input = if pat.anchored {
@@ -3152,94 +3423,64 @@ mod tests {
         };
         dfa.try_search_fwd(&input).unwrap().is_some()
     }
+    fn dec(s: &str) -> Decimal128 {
+        Decimal128::from_str_exact(s).unwrap()
+    }
 
     #[test]
     fn decimal128_exact_parse_order_and_multiple_of() {
-        let a = Decimal128::from_str_exact("1.00").unwrap();
-        let b = Decimal128::from_str_exact("1").unwrap();
-        assert_eq!(a, b);
-        assert!(a.is_integer());
+        let (a, b, q) = (dec("1.00"), dec("1"), dec("0.1"));
+        assert!(a == b && a.is_integer());
+        assert_eq!(dec("1e2"), Decimal128::from_i64(100));
+        assert_eq!(dec("-0.00"), Decimal128::ZERO);
         assert_eq!(
-            Decimal128::from_str_exact("1e2").unwrap(),
-            Decimal128::from_i64(100)
+            (dec("0.3").is_multiple_of(q), dec("0.35").is_multiple_of(q)),
+            (Some(true), Some(false))
         );
+        assert!(dec("-1.5") < dec("-1.25"));
         assert_eq!(
-            Decimal128::from_str_exact("-0.00").unwrap(),
-            Decimal128::ZERO
-        );
-        let (p, q) = (
-            Decimal128::from_str_exact("0.3").unwrap(),
-            Decimal128::from_str_exact("0.1").unwrap(),
-        );
-        assert_eq!(p.is_multiple_of(q), Some(true));
-        assert_eq!(
-            Decimal128::from_str_exact("0.35")
-                .unwrap()
-                .is_multiple_of(q),
-            Some(false)
-        );
-        assert!(
-            Decimal128::from_str_exact("-1.5").unwrap()
-                < Decimal128::from_str_exact("-1.25").unwrap()
-        );
-        assert_eq!(
-            Decimal128::from_str_exact("12.340").unwrap().total_digits(),
-            4
-        );
-        assert_eq!(
-            Decimal128::from_str_exact("12.340")
-                .unwrap()
-                .fraction_digits(),
-            2
+            (
+                dec("12.340").total_digits(),
+                dec("12.340").fraction_digits()
+            ),
+            (4, 2)
         );
     }
 
     #[test]
     fn xsd10_char_class_negation_nested_subtraction_and_xml_names() {
-        let mut pat = normalize_pattern("[^abc-[ad]]", RegexDialect::Xsd10, None).unwrap();
+        let pat = compile_pat("[^abc-[ad]]", RegexDialect::Xsd10, None);
         assert_eq!(pat.normalized, r"\A(?:[[^abc]--[ad]])\z");
-        pat.compile_automaton().unwrap();
         for ch in ["a", "b", "c", "d"] {
             assert!(!dfa_matches(&pat, ch));
         }
         assert!(dfa_matches(&pat, "e"));
-
-        let mut nested = normalize_pattern("[a-z-[d-f-[e]]]", RegexDialect::Xsd10, None).unwrap();
-        nested.compile_automaton().unwrap();
-        assert!(dfa_matches(&nested, "e"));
-        assert!(!dfa_matches(&nested, "d"));
-        assert!(!dfa_matches(&nested, "f"));
-
-        let mut name = normalize_pattern(r"\i\c*", RegexDialect::Xsd10, None).unwrap();
-        name.compile_automaton().unwrap();
-        assert!(dfa_matches(&name, "ns:tag-1.0"));
-        assert!(!dfa_matches(&name, "1bad"));
+        let nested = compile_pat("[a-z-[d-f-[e]]]", RegexDialect::Xsd10, None);
+        assert!(
+            dfa_matches(&nested, "e") && !dfa_matches(&nested, "d") && !dfa_matches(&nested, "f")
+        );
+        let name = compile_pat(r"\i\c*", RegexDialect::Xsd10, None);
+        assert!(dfa_matches(&name, "ns:tag-1.0") && !dfa_matches(&name, "1bad"));
     }
 
     #[test]
     fn regex_norm_all_dialects() {
-        let mut ecma = normalize_pattern(r"^\d{3}-\w+$", RegexDialect::Ecma262, None).unwrap();
-        assert!(ecma.anchored);
-        ecma.compile_automaton().unwrap();
-        assert!(dfa_matches(&ecma, "123-abc_9"));
-        assert!(!dfa_matches(&ecma, "12-abc"));
-
-        let nonreg = normalize_pattern(r"(?=foo)foobar", RegexDialect::Ecma262, None).unwrap();
-        assert_eq!(nonreg.capability, RegexCapability::NonRegular);
-
-        let mut like = normalize_pattern("foo_%!%", RegexDialect::SqlLike, Some('!')).unwrap();
-        like.compile_automaton().unwrap();
-        assert!(dfa_matches(&like, "fooXanything%"));
-        assert!(!dfa_matches(&like, "foo%"));
-
-        let mut ilike = normalize_pattern("abc%", RegexDialect::SqlILike, None).unwrap();
-        ilike.compile_automaton().unwrap();
-        assert!(dfa_matches(&ilike, "AbCdef"));
-
-        let mut sim = normalize_pattern("(a|b)+_%", RegexDialect::SqlSimilarTo, None).unwrap();
-        sim.compile_automaton().unwrap();
-        assert!(dfa_matches(&sim, "abbaXrest"));
-        assert!(!dfa_matches(&sim, "cX"));
+        let ecma = compile_pat(r"^\d{3}-\w+$", RegexDialect::Ecma262, None);
+        assert!(ecma.anchored && dfa_matches(&ecma, "123-abc_9") && !dfa_matches(&ecma, "12-abc"));
+        assert_eq!(
+            normalize_pattern(r"(?=foo)foobar", RegexDialect::Ecma262, None)
+                .unwrap()
+                .capability,
+            RegexCapability::NonRegular
+        );
+        let like = compile_pat("foo_%!%", RegexDialect::SqlLike, Some('!'));
+        assert!(dfa_matches(&like, "fooXanything%") && !dfa_matches(&like, "foo%"));
+        assert!(dfa_matches(
+            &compile_pat("abc%", RegexDialect::SqlILike, None),
+            "AbCdef"
+        ));
+        let sim = compile_pat("(a|b)+_%", RegexDialect::SqlSimilarTo, None);
+        assert!(dfa_matches(&sim, "abbaXrest") && !dfa_matches(&sim, "cX"));
     }
 
     #[test]
@@ -3259,7 +3500,6 @@ mod tests {
             .push_list_node(NodeKind::AnyOf, SchemaType::ANY_JSON, &[null_g, num_node])
             .unwrap();
 
-        // Cyclic StaticRef pair over Tier 1 nodes must stay Tier 1!
         let cyc_a = doc.push_true().unwrap();
         let cyc_b = doc
             .push_node(SchemaNode::new(
@@ -3272,75 +3512,66 @@ mod tests {
         doc.nodes[cyc_a.0 as usize] =
             SchemaNode::new(NodeKind::StaticRef, SchemaType::ANY_JSON, cyc_b.0, u32::MAX);
 
-        // Outer Tier 1 object holding a Tier 3 child property must STAY Tier 1!
-        let dyn_idx = doc.dyn_refs.len() as u32;
         let anchor_sym = doc.intern("node");
-        doc.dyn_refs.push(DynRefSpec {
-            init_res: 0,
-            fallback: nullable_num,
-            anchor: anchor_sym,
-            bookended: true,
-        });
         let dyn_node = doc
-            .push_node(SchemaNode::new(
-                NodeKind::DynamicRef,
+            .push_dyn_ref(
                 SchemaType::ANY_JSON,
-                dyn_idx,
-                0,
-            ))
+                DynRefSpec {
+                    init_res: 0,
+                    fallback: nullable_num,
+                    anchor: anchor_sym,
+                    bookended: true,
+                },
+            )
             .unwrap();
         let (k_a, k_b) = (doc.intern("a"), doc.intern("b"));
-        let obj_idx = doc.obj_specs.len() as u32;
-        doc.obj_specs.push(ObjectSpec {
-            props: vec![
-                PropEntry {
-                    name: k_b,
-                    schema: dyn_node,
-                },
-                PropEntry {
-                    name: k_a,
-                    schema: nullable_num,
-                },
-            ],
-            required: vec![k_a],
-            ..ObjectSpec::default()
-        });
         let root = doc
-            .push_node(SchemaNode::new(
-                NodeKind::Object,
+            .push_obj(
                 SchemaType::OBJECT,
-                obj_idx,
-                0,
-            ))
+                ObjectSpec {
+                    props: vec![
+                        PropEntry {
+                            name: k_b,
+                            schema: dyn_node,
+                        },
+                        PropEntry {
+                            name: k_a,
+                            schema: nullable_num,
+                        },
+                    ],
+                    required: vec![k_a],
+                    ..ObjectSpec::default()
+                },
+            )
             .unwrap();
         doc.root = root;
         doc.compile().unwrap();
 
-        assert_eq!(doc.node(nullable_num).unwrap().kind, NodeKind::Numeric);
         assert!(
-            doc.node(nullable_num)
-                .unwrap()
-                .types
-                .contains(SchemaType::NULL)
+            doc.node(nullable_num).unwrap().kind == NodeKind::Numeric
+                && doc
+                    .node(nullable_num)
+                    .unwrap()
+                    .types
+                    .contains(SchemaType::NULL)
         );
-        assert_eq!(doc.node_tier(nullable_num), ExecTier::Tier1Stream);
-        assert_eq!(doc.node_tier(cyc_a), ExecTier::Tier1Stream);
-        assert_eq!(doc.node_tier(cyc_b), ExecTier::Tier1Stream);
-        assert_eq!(doc.node_tier(dyn_node), ExecTier::Tier3Dynamic);
-        assert_eq!(doc.node_tier(root), ExecTier::Tier1Stream);
-        assert_eq!(doc.max_tier(), ExecTier::Tier3Dynamic);
+        for id in [nullable_num, cyc_a, cyc_b, root] {
+            assert_eq!(doc.node_tier(id), ExecTier::Tier1Stream);
+        }
+        assert_eq!(
+            (doc.node_tier(dyn_node), doc.max_tier()),
+            (ExecTier::Tier3Dynamic, ExecTier::Tier3Dynamic)
+        );
     }
 
     #[test]
     fn decimal128_extreme_exponents_and_zero_folding() {
-        let tiny_one = format!("0.{}1e10001", "0".repeat(10_000));
         assert_eq!(
-            Decimal128::from_str_exact(&tiny_one),
+            Decimal128::from_str_exact(&format!("0.{}1e10001", "0".repeat(10_000))),
             Some(Decimal128::from_i64(1))
         );
-        let big_one = format!("1{}e-10001", "0".repeat(10_001));
         assert_eq!(
-            Decimal128::from_str_exact(&big_one),
+            Decimal128::from_str_exact(&format!("1{}e-10001", "0".repeat(10_001))),
             Some(Decimal128::from_i64(1))
         );
         assert_eq!(
@@ -3351,22 +3582,21 @@ mod tests {
             Decimal128::from_str_exact("-0.000e-99999999999999999999"),
             Some(Decimal128::ZERO)
         );
-        assert_eq!(Decimal128::from_str_exact("1e99999999999999999999"), None);
-        assert_eq!(Decimal128::from_str_exact("0e"), None);
-        assert_eq!(Decimal128::from_str_exact("0e+"), None);
-        // Normalized `a.scale > b.scale` is never a multiple.
+        for bad in ["1e99999999999999999999", "0e", "0e+"] {
+            assert_eq!(Decimal128::from_str_exact(bad), None);
+        }
         assert_eq!(
-            Decimal128::from_str_exact("1.5")
-                .unwrap()
-                .is_multiple_of(Decimal128::from_i64(1)),
+            dec("1.5").is_multiple_of(Decimal128::from_i64(1)),
             Some(false)
         );
-        // Out-of-invariant scale never panics in cmp_exact.
-        let weird = Decimal128 {
-            mantissa: 1,
-            scale: 50,
-        };
-        assert_eq!(weird.cmp_exact(Decimal128::from_i64(1)), Ordering::Less);
+        assert_eq!(
+            Decimal128 {
+                mantissa: 1,
+                scale: 50
+            }
+            .cmp_exact(Decimal128::from_i64(1)),
+            Ordering::Less
+        );
     }
 
     #[test]
@@ -3428,8 +3658,6 @@ mod tests {
                 )])],
             )
             .unwrap();
-        // Resource root with dynamic_anchors (even if root itself has no HAS_DYNAMIC_ANCHOR)
-        // must be promoted to Tier3Dynamic when doc has dyn_refs.
         let anc_sym = doc.intern("n");
         let target = doc.push_type(SchemaType::STRING).unwrap();
         let dyn_ref = doc
@@ -3458,69 +3686,51 @@ mod tests {
         doc.root = res_root;
         doc.compile().unwrap();
 
-        assert_eq!(doc.node_tier(str_nr), ExecTier::Tier2TapeVec);
-        assert_eq!(doc.node_tier(pp_obj), ExecTier::Tier2TapeVec);
-        assert_eq!(doc.node_tier(uniq_arr), ExecTier::Tier2TapeVec);
-        assert_eq!(doc.node_tier(comp_const), ExecTier::Tier2TapeVec);
+        for id in [str_nr, pp_obj, uniq_arr, comp_const, comp_enum] {
+            assert_eq!(doc.node_tier(id), ExecTier::Tier2TapeVec);
+        }
         assert_eq!(doc.node_tier(scalar_const), ExecTier::Tier1Stream);
-        assert_eq!(doc.node_tier(comp_enum), ExecTier::Tier2TapeVec);
-        assert_eq!(doc.node_tier(dyn_ref), ExecTier::Tier3Dynamic);
-        assert_eq!(doc.node_tier(res_root), ExecTier::Tier3Dynamic);
+        assert_eq!(
+            (doc.node_tier(dyn_ref), doc.node_tier(res_root)),
+            (ExecTier::Tier3Dynamic, ExecTier::Tier3Dynamic)
+        );
     }
 
     #[test]
     fn ecma262_and_sql_similar_to_normalization() {
-        // ECMA-262 dot excludes \n, \r, \u{2028}, \u{2029}
-        let mut dot = normalize_pattern("^.$", RegexDialect::Ecma262, None).unwrap();
-        dot.compile_automaton().unwrap();
-        assert!(dfa_matches(&dot, "a"));
-        for lt in ["\n", "\r", "\u{2028}", "\u{2029}"] {
-            assert!(!dfa_matches(&dot, lt), "dot must reject {lt:?}");
+        for (raw, yes, no) in [
+            ("^.$", &["a"][..], &["\n", "\r", "\u{2028}", "\u{2029}"][..]),
+            (r"^\s$", &["\u{2028}", "\u{2029}"], &[]),
+            ("^[a[b]$", &["["], &[]),
+            ("^[a&&b]$", &["a", "&", "b"], &[]),
+            ("^[a~~b]$", &["~"], &[]),
+            (r"^\0$", &["\0"], &[]),
+            ("^[]$", &[], &["a", ""]),
+            ("^[^]$", &["\n", "x"], &[]),
+        ] {
+            let p = compile_pat(raw, RegexDialect::Ecma262, None);
+            for s in yes {
+                assert!(dfa_matches(&p, s), "{raw} should match {s:?}");
+            }
+            for s in no {
+                assert!(!dfa_matches(&p, s), "{raw} should reject {s:?}");
+            }
         }
-        // ECMA-262 \s includes \u{2028}, \u{2029}
-        let mut ws = normalize_pattern(r"^\s$", RegexDialect::Ecma262, None).unwrap();
-        ws.compile_automaton().unwrap();
-        assert!(dfa_matches(&ws, "\u{2028}"));
-        assert!(dfa_matches(&ws, "\u{2029}"));
-        // ECMA-262 char class escaping of [, &&, ~~, --, \0, [], [^]
-        let mut lbr = normalize_pattern("^[a[b]$", RegexDialect::Ecma262, None).unwrap();
-        lbr.compile_automaton().unwrap();
-        assert!(dfa_matches(&lbr, "["));
-        let mut amp = normalize_pattern("^[a&&b]$", RegexDialect::Ecma262, None).unwrap();
-        amp.compile_automaton().unwrap();
-        assert!(dfa_matches(&amp, "a"));
-        assert!(dfa_matches(&amp, "&"));
-        assert!(dfa_matches(&amp, "b"));
-        let mut til = normalize_pattern("^[a~~b]$", RegexDialect::Ecma262, None).unwrap();
-        til.compile_automaton().unwrap();
-        assert!(dfa_matches(&til, "~"));
-        let mut nul = normalize_pattern(r"^\0$", RegexDialect::Ecma262, None).unwrap();
-        nul.compile_automaton().unwrap();
-        assert!(dfa_matches(&nul, "\0"));
-        let mut empty_cls = normalize_pattern("^[]$", RegexDialect::Ecma262, None).unwrap();
-        empty_cls.compile_automaton().unwrap();
-        assert!(!dfa_matches(&empty_cls, "a"));
-        assert!(!dfa_matches(&empty_cls, ""));
-        let mut any_cls = normalize_pattern("^[^]$", RegexDialect::Ecma262, None).unwrap();
-        any_cls.compile_automaton().unwrap();
-        assert!(dfa_matches(&any_cls, "\n"));
-        assert!(dfa_matches(&any_cls, "x"));
-        // [a--b] must NOT silently act as set difference (invalid range in ECMA-262)
-        let mut bad_dash = normalize_pattern("^[a--b]$", RegexDialect::Ecma262, None).unwrap();
-        assert!(bad_dash.compile_automaton().is_err());
+        assert!(
+            normalize_pattern("^[a--b]$", RegexDialect::Ecma262, None)
+                .unwrap()
+                .compile_automaton()
+                .is_err()
+        );
 
-        // SQL SIMILAR TO char-class escaping
-        let mut sim_dash =
-            normalize_pattern("[a!-z]", RegexDialect::SqlSimilarTo, Some('!')).unwrap();
-        sim_dash.compile_automaton().unwrap();
-        assert!(dfa_matches(&sim_dash, "a"));
-        assert!(dfa_matches(&sim_dash, "-"));
-        assert!(dfa_matches(&sim_dash, "z"));
-        assert!(!dfa_matches(&sim_dash, "m"));
-
-        let mut sim_ops =
-            normalize_pattern(r"[a&&b~~c[d\e]", RegexDialect::SqlSimilarTo, None).unwrap();
-        sim_ops.compile_automaton().unwrap();
+        let sim_dash = compile_pat("[a!-z]", RegexDialect::SqlSimilarTo, Some('!'));
+        assert!(
+            ["a", "-", "z"]
+                .into_iter()
+                .all(|s| dfa_matches(&sim_dash, s))
+                && !dfa_matches(&sim_dash, "m")
+        );
+        let sim_ops = compile_pat(r"[a&&b~~c[d\e]", RegexDialect::SqlSimilarTo, None);
         for ch in ["a", "&", "b", "~", "c", "[", "d", "\\", "e"] {
             assert!(dfa_matches(&sim_ops, ch), "SIMILAR TO must match {ch:?}");
         }
@@ -3529,10 +3739,9 @@ mod tests {
     #[test]
     fn intern_qname_indexed_dedup() {
         let mut doc = SchemaDoc::new(SchemaDialect::Xsd10);
-        let mut ids = Vec::new();
-        for i in 0..500 {
-            ids.push(doc.intern_qname("urn:ns", &format!("e{i}")));
-        }
+        let ids: Vec<_> = (0..500)
+            .map(|i| doc.intern_qname("urn:ns", &format!("e{i}")))
+            .collect();
         assert_eq!(doc.qnames.len(), 500);
         for (i, &id) in ids.iter().enumerate() {
             assert_eq!(doc.intern_qname("urn:ns", &format!("e{i}")), id);

@@ -149,28 +149,24 @@ impl ExtractState {
         self.index_by_key.insert(key, idx);
     }
 
+    fn visit_exprs<'a>(&mut self, iter: impl IntoIterator<Item = &'a SqlExpr>) {
+        for e in iter {
+            self.visit_expr(e);
+        }
+    }
+
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::With { ctes, body, .. } => {
-                for c in ctes {
-                    self.visit_stmt(&c.body);
-                }
+                ctes.iter().for_each(|c| self.visit_stmt(&c.body));
                 self.visit_stmt(body);
             }
             Stmt::Select(sel) => self.visit_select(sel),
-            Stmt::Values(rows) => {
-                for row in rows {
-                    for e in row {
-                        self.visit_expr(e);
-                    }
-                }
-            }
+            Stmt::Values(rows) => self.visit_exprs(rows.iter().flatten()),
             Stmt::SetOp(so) => {
                 self.visit_stmt(&so.left);
                 self.visit_stmt(&so.right);
-                for ob in &so.order_by {
-                    self.visit_expr(&ob.expr);
-                }
+                self.visit_exprs(so.order_by.iter().map(|ob| &ob.expr));
             }
             Stmt::Pivot(p) => self.visit_pivot(p),
             Stmt::Unpivot(u) => self.visit_table_ref(&u.input),
@@ -183,12 +179,7 @@ impl ExtractState {
     fn visit_pivot(&mut self, p: &PivotStmt) {
         self.visit_table_ref(&p.input);
         self.visit_expr(&p.on_expr);
-        for (e, _) in &p.aggs {
-            self.visit_expr(e);
-        }
-        for e in &p.group_by {
-            self.visit_expr(e);
-        }
+        self.visit_exprs(p.aggs.iter().map(|(e, _)| e).chain(&p.group_by));
     }
 
     fn visit_select(&mut self, sel: &SelectStmt) {
@@ -218,59 +209,39 @@ impl ExtractState {
             match item {
                 SelectItem::Expr(e, _) => self.visit_expr(e),
                 SelectItem::Wildcard { replace, .. } => {
-                    for (e, _) in replace {
-                        self.visit_expr(e);
-                    }
+                    self.visit_exprs(replace.iter().map(|(e, _)| e));
                 }
             }
         }
-        if let Some(w) = &sel.where_expr {
-            self.visit_expr(w);
-        }
+        self.visit_exprs(
+            [
+                sel.where_expr.as_ref(),
+                sel.having.as_ref(),
+                sel.qualify.as_ref(),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         if let GroupByClause::Items(items) = &sel.group_by {
             for item in items {
                 match item {
                     GroupByItem::Expr(e) => self.visit_expr(e),
-                    GroupByItem::Rollup(es) | GroupByItem::Cube(es) => {
-                        for e in es {
-                            self.visit_expr(e);
-                        }
-                    }
-                    GroupByItem::GroupingSets(sets) => {
-                        for set in sets {
-                            for e in set {
-                                self.visit_expr(e);
-                            }
-                        }
-                    }
+                    GroupByItem::Rollup(es) | GroupByItem::Cube(es) => self.visit_exprs(es),
+                    GroupByItem::GroupingSets(sets) => self.visit_exprs(sets.iter().flatten()),
                 }
             }
         }
-        if let Some(h) = &sel.having {
-            self.visit_expr(h);
-        }
         for nw in &sel.windows {
-            self.visit_window_clause(&nw.spec);
+            self.visit_exprs(
+                nw.spec
+                    .partition_by
+                    .iter()
+                    .chain(nw.spec.order_by.iter().map(|ob| &ob.expr)),
+            );
         }
-        if let Some(q) = &sel.qualify {
-            self.visit_expr(q);
-        }
-        for ob in &sel.order_by {
-            self.visit_expr(&ob.expr);
-        }
+        self.visit_exprs(sel.order_by.iter().map(|ob| &ob.expr));
         if let DistinctClause::On(es) = &sel.distinct {
-            for e in es {
-                self.visit_expr(e);
-            }
-        }
-    }
-
-    fn visit_window_clause(&mut self, w: &WindowClause) {
-        for e in &w.partition_by {
-            self.visit_expr(e);
-        }
-        for ob in &w.order_by {
-            self.visit_expr(&ob.expr);
+            self.visit_exprs(es);
         }
     }
 
@@ -282,18 +253,8 @@ impl ExtractState {
                 }
                 TableFactor::Table(..) => {}
                 TableFactor::Subquery(sub, _) => self.visit_stmt(sub),
-                TableFactor::Values(rows) => {
-                    for row in rows {
-                        for e in row {
-                            self.visit_expr(e);
-                        }
-                    }
-                }
-                TableFactor::GenerateSeries(args) => {
-                    for a in args {
-                        self.visit_expr(a);
-                    }
-                }
+                TableFactor::Values(rows) => self.visit_exprs(rows.iter().flatten()),
+                TableFactor::GenerateSeries(args) => self.visit_exprs(args),
                 TableFactor::Unnest(e, _) => self.visit_expr(e),
                 TableFactor::Embed(_, _, target) => {
                     if let Some(t) = target {
@@ -312,12 +273,7 @@ impl ExtractState {
             } => {
                 self.visit_table_ref(left);
                 self.visit_table_ref(right);
-                if let Some(e) = on {
-                    self.visit_expr(e);
-                }
-                if let Some(t) = asof_tolerance {
-                    self.visit_expr(t);
-                }
+                self.visit_exprs(on.iter().chain(asof_tolerance));
             }
         }
     }

@@ -3,14 +3,14 @@
 use std::io::Read;
 use std::sync::Arc;
 
-use arbitrary::{Arbitrary, Unstructured};
+use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 use stury::formats::arrow::{
     ArrowBatchWriter, ArrowCompression, ArrowFileSource, ArrowFormat, ArrowReadOptions,
     ArrowWorkerState, ArrowWriteOptions, read_arrow_file, read_arrow_stream,
 };
 use stury::formats::cbor::{
-    self, CborOptions, CborWriteOptions, CborWriter, parse as parse_cbor,
+    self, CborDocument, CborOptions, CborWriteOptions, CborWriter, parse as parse_cbor,
     parse_stream as parse_cbor_stream, validate as validate_cbor,
 };
 use stury::formats::detect::{DEFAULT_PEEK_BYTES, PeekReader, sniff_bytes, sniff_bytes_with_eof};
@@ -18,171 +18,20 @@ use stury::formats::msgpack::{
     self, MsgPackOptions, MsgPackWriteOptions, MsgPackWriter, parse as parse_msgpack,
     parse_stream as parse_msgpack_stream, validate as validate_msgpack,
 };
-use stury::host::{ByteRead, InlineExecutor, IoError, NeverCancel, OwnedReadAt};
-use stury::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType,
-    MorselSource, ScalarValue, StringView, TimeUnit, ValidityBitmap, VectorBatch,
-};
+use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt};
+use stury::model::columnar::{LogicalType, MorselSource, ScalarValue, VectorBatch};
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
+use stury_fuzz::{ChunkedReader, FuzzBatchConfig, build_fuzz_batch, build_scalar};
 
 const MAX_FUZZ_INPUT: usize = 32_768;
 const MAX_DECODE_BYTES: usize = 128 * 1024;
 const MAX_ARROW_BUFFER_BYTES: usize = 256 * 1024;
 
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
-    if s.len() > max_bytes {
-        let mut end = max_bytes;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-}
-
-/// In-memory `std::io::Read` returning at most `max_read` bytes per `read` call.
-struct ChunkedStdReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    max_read: usize,
-}
-
-impl<'a> ChunkedStdReader<'a> {
-    fn new(data: &'a [u8], max_read: usize) -> Self {
-        Self {
-            data,
-            pos: 0,
-            max_read: max_read.max(1),
-        }
-    }
-}
-
-impl Read for ChunkedStdReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos >= self.data.len() || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = (self.data.len() - self.pos)
-            .min(buf.len())
-            .min(self.max_read);
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-/// In-memory `stury::host::ByteRead` returning at most `max_read` bytes per `read` call.
-struct ChunkedByteRead<'a> {
-    data: &'a [u8],
-    pos: usize,
-    max_read: usize,
-}
-
-impl<'a> ChunkedByteRead<'a> {
-    fn new(data: &'a [u8], max_read: usize) -> Self {
-        Self {
-            data,
-            pos: 0,
-            max_read: max_read.max(1),
-        }
-    }
-}
-
-impl ByteRead for ChunkedByteRead<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        if self.pos >= self.data.len() || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = (self.data.len() - self.pos)
-            .min(buf.len())
-            .min(self.max_read);
-        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
-        self.pos += n;
-        Ok(n)
-    }
-}
-
-fn build_scalar(u: &mut Unstructured<'_>, depth: usize, budget: &mut usize) -> ScalarValue {
-    if *budget == 0 {
-        return ScalarValue::Null;
-    }
-    *budget -= 1;
-    let tag = u8::arbitrary(u).unwrap_or(0);
-    let max_tag = if depth >= 4 { 12 } else { 14 };
-    match tag % max_tag {
-        0 => ScalarValue::Null,
-        1 => ScalarValue::Bool(bool::arbitrary(u).unwrap_or(false)),
-        2 => ScalarValue::Int32(i32::arbitrary(u).unwrap_or(0)),
-        3 => ScalarValue::Int64(i64::arbitrary(u).unwrap_or(0)),
-        4 => ScalarValue::UInt64(u64::arbitrary(u).unwrap_or(0)),
-        5 => ScalarValue::Int128(i128::from(i64::arbitrary(u).unwrap_or(0)) * 1_000_000_007),
-        6 => ScalarValue::Decimal128 {
-            value: i128::from(i64::arbitrary(u).unwrap_or(0)),
-            precision: 18,
-            scale: (i8::arbitrary(u).unwrap_or(0)).clamp(-6, 6),
-        },
-        7 => {
-            let f = match u8::arbitrary(u).unwrap_or(0) % 7 {
-                0 => 0.0,
-                1 => -0.0,
-                2 => f64::NAN,
-                3 => f64::INFINITY,
-                4 => f64::NEG_INFINITY,
-                5 => f64::from(i16::arbitrary(u).unwrap_or(0)) * 0.25,
-                _ => f64::from(i32::arbitrary(u).unwrap_or(0)) / 3.0,
-            };
-            ScalarValue::Float64(f)
-        }
-        8 => {
-            let mut s = String::arbitrary(u).unwrap_or_default();
-            truncate_utf8(&mut s, 32);
-            ScalarValue::Utf8(s)
-        }
-        9 => {
-            let mut b = Vec::<u8>::arbitrary(u).unwrap_or_default();
-            b.truncate(24);
-            ScalarValue::Binary(b)
-        }
-        10 => ScalarValue::Date32(i32::from(i16::arbitrary(u).unwrap_or(0))),
-        11 => {
-            let unit = match u8::arbitrary(u).unwrap_or(0) % 4 {
-                0 => TimeUnit::Second,
-                1 => TimeUnit::Millisecond,
-                2 => TimeUnit::Microsecond,
-                _ => TimeUnit::Nanosecond,
-            };
-            ScalarValue::Timestamp64 {
-                ticks: i64::from(i32::arbitrary(u).unwrap_or(0)),
-                unit,
-                tz_id: u16::from(bool::arbitrary(u).unwrap_or(true)),
-            }
-        }
-        12 => {
-            let len = usize::from(u8::arbitrary(u).unwrap_or(0) % 5);
-            let mut items = Vec::with_capacity(len);
-            for _ in 0..len {
-                if *budget == 0 {
-                    break;
-                }
-                items.push(build_scalar(u, depth + 1, budget));
-            }
-            ScalarValue::List(items)
-        }
-        _ => {
-            let len = usize::from(u8::arbitrary(u).unwrap_or(0) % 5);
-            let mut fields = Vec::with_capacity(len);
-            for i in 0..len {
-                if *budget == 0 {
-                    break;
-                }
-                // Prefix with index so keys remain unique for deterministic CBOR encoding.
-                let mut suffix = String::arbitrary(u).unwrap_or_default();
-                truncate_utf8(&mut suffix, 10);
-                let name = format!("k{i}_{suffix}");
-                fields.push((name.into_boxed_str(), build_scalar(u, depth + 1, budget)));
-            }
-            ScalarValue::Struct(fields)
-        }
-    }
+fn encode_cbor_doc(doc: &CborDocument<'_>, opts: CborWriteOptions) -> Option<Vec<u8>> {
+    let mut w = CborWriter::new(opts);
+    let mut out = Vec::new();
+    (w.write_tree(&doc.tape, Some(&doc.facts), &mut out).is_ok() && w.finish(&mut out).is_ok())
+        .then_some(out)
 }
 
 fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
@@ -225,17 +74,12 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         );
 
         // Non-deterministic CborWriter round-trip.
-        let mut nd_writer = CborWriter::new(CborWriteOptions {
+        let nd_opts = CborWriteOptions {
             deterministic: false,
             legacy_length_first_keys: false,
             max_depth: 64,
-        });
-        let mut nd_out = Vec::new();
-        if nd_writer
-            .write_tree(&doc.tape, Some(&doc.facts), &mut nd_out)
-            .is_ok()
-            && nd_writer.finish(&mut nd_out).is_ok()
-        {
+        };
+        if let Some(nd_out) = encode_cbor_doc(&doc, nd_opts) {
             parse_cbor(&nd_out).expect("non-deterministic CborWriter output must re-parse");
         }
 
@@ -245,22 +89,10 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
             legacy_length_first_keys: (flags & 4) != 0,
             max_depth: 64,
         };
-        let mut det_writer = CborWriter::new(det_opts);
-        let mut det1 = Vec::new();
-        if det_writer
-            .write_tree(&doc.tape, Some(&doc.facts), &mut det1)
-            .is_ok()
-            && det_writer.finish(&mut det1).is_ok()
-        {
+        if let Some(det1) = encode_cbor_doc(&doc, det_opts) {
             let doc2 =
                 parse_cbor(&det1).expect("deterministic CborWriter output must parse cleanly");
-            let mut det_writer2 = CborWriter::new(det_opts);
-            let mut det2 = Vec::new();
-            if det_writer2
-                .write_tree(&doc2.tape, Some(&doc2.facts), &mut det2)
-                .is_ok()
-                && det_writer2.finish(&mut det2).is_ok()
-            {
+            if let Some(det2) = encode_cbor_doc(&doc2, det_opts) {
                 assert_eq!(
                     det1, det2,
                     "deterministic CborWriter must be idempotent across parse -> write"
@@ -289,22 +121,10 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     if det_w1.write_scalar(scalar, &mut det1).is_ok() && det_w1.finish(&mut det1).is_ok() {
         let reparsed1 = parse_cbor(&det1)
             .expect("deterministic CborWriter::write_scalar output must parse cleanly");
-        let mut det_w2 = CborWriter::new(det_opts);
-        let mut det2 = Vec::new();
-        if det_w2
-            .write_tree(&reparsed1.tape, Some(&reparsed1.facts), &mut det2)
-            .is_ok()
-            && det_w2.finish(&mut det2).is_ok()
-        {
+        if let Some(det2) = encode_cbor_doc(&reparsed1, det_opts) {
             let reparsed2 = parse_cbor(&det2)
                 .expect("second deterministic CBOR scalar re-encode must parse cleanly");
-            let mut det_w3 = CborWriter::new(det_opts);
-            let mut det3 = Vec::new();
-            if det_w3
-                .write_tree(&reparsed2.tape, Some(&reparsed2.facts), &mut det3)
-                .is_ok()
-                && det_w3.finish(&mut det3).is_ok()
-            {
+            if let Some(det3) = encode_cbor_doc(&reparsed2, det_opts) {
                 assert_eq!(
                     det2, det3,
                     "deterministic CBOR tree re-encode after scalar round-trip must be idempotent"
@@ -389,274 +209,6 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     }
 }
 
-fn build_arrow_batch(
-    u: &mut Unstructured<'_>,
-    schema: &[LogicalType],
-    dict_words: &[&[u8]],
-    batch_seq: u64,
-) -> VectorBatch<'static> {
-    let nrows = usize::from(u8::arbitrary(u).unwrap_or(1) % 16) + 1;
-
-    let mut bools = Vec::with_capacity(nrows);
-    let mut i32s = Vec::with_capacity(nrows);
-    let mut i64s = Vec::with_capacity(nrows);
-    let mut u64s = Vec::with_capacity(nrows);
-    let mut f64s = Vec::with_capacity(nrows);
-    let mut s_views = Vec::with_capacity(nrows);
-    let mut s_buf = Vec::new();
-    let mut b_views = Vec::with_capacity(nrows);
-    let mut b_buf = Vec::new();
-    let mut dates = Vec::with_capacity(nrows);
-    let mut ts = Vec::with_capacity(nrows);
-    let mut decs = Vec::with_capacity(nrows);
-    let mut dict_keys = Vec::with_capacity(nrows);
-    let mut list_offsets = Vec::with_capacity(nrows + 1);
-    let mut list_vals = Vec::new();
-    let mut struct_a = Vec::with_capacity(nrows);
-    let mut struct_b_views = Vec::with_capacity(nrows);
-    let mut struct_b_buf = Vec::new();
-
-    list_offsets.push(0u32);
-
-    let mut null_map = ValidityBitmap::all_valid(nrows);
-    let mut any_null = false;
-
-    for r in 0..nrows {
-        if u8::arbitrary(u).unwrap_or(1) % 5 == 0 {
-            null_map.set_null(r);
-            any_null = true;
-        }
-        bools.push(u8::from(bool::arbitrary(u).unwrap_or(false)));
-        i32s.push(i32::arbitrary(u).unwrap_or(0));
-        i64s.push(i64::arbitrary(u).unwrap_or(0));
-        u64s.push(u64::arbitrary(u).unwrap_or(0));
-        let f = match u8::arbitrary(u).unwrap_or(0) % 6 {
-            0 => 0.0,
-            1 => -0.0,
-            2 => f64::NAN,
-            3 => f64::INFINITY,
-            _ => f64::from(i16::arbitrary(u).unwrap_or(0)) * 0.5,
-        };
-        f64s.push(f);
-
-        let mut s = String::arbitrary(u).unwrap_or_default();
-        truncate_utf8(&mut s, 24);
-        let sb = s.as_bytes();
-        if let Some(sv) = StringView::try_new_inline(sb) {
-            s_views.push(sv);
-        } else {
-            let off = s_buf.len() as u32;
-            s_buf.extend_from_slice(sb);
-            s_views.push(StringView::new_outline(sb, 0, off));
-        }
-
-        let mut raw = Vec::<u8>::arbitrary(u).unwrap_or_default();
-        raw.truncate(20);
-        if let Some(bv) = StringView::try_new_inline(&raw) {
-            b_views.push(bv);
-        } else {
-            let off = b_buf.len() as u32;
-            b_buf.extend_from_slice(&raw);
-            b_views.push(StringView::new_outline(&raw, 0, off));
-        }
-
-        dates.push(i32::from(i16::arbitrary(u).unwrap_or(0)));
-        ts.push(i64::from(i32::arbitrary(u).unwrap_or(0)) * 1_000);
-        decs.push(i128::from(i32::arbitrary(u).unwrap_or(0)));
-        dict_keys.push((usize::from(u8::arbitrary(u).unwrap_or(0)) % dict_words.len()) as u16);
-
-        let item_count = usize::from(u8::arbitrary(u).unwrap_or(0) % 4);
-        for _ in 0..item_count {
-            list_vals.push(i32::from(i16::arbitrary(u).unwrap_or(0)));
-        }
-        list_offsets.push(list_vals.len() as u32);
-
-        struct_a.push(i32::from(i16::arbitrary(u).unwrap_or(0)));
-        let mut st_s = String::arbitrary(u).unwrap_or_default();
-        truncate_utf8(&mut st_s, 18);
-        let stb = st_s.as_bytes();
-        if let Some(sv) = StringView::try_new_inline(stb) {
-            struct_b_views.push(sv);
-        } else {
-            let off = struct_b_buf.len() as u32;
-            struct_b_buf.extend_from_slice(stb);
-            struct_b_views.push(StringView::new_outline(stb, 0, off));
-        }
-    }
-
-    let s_backing = if s_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(s_buf))
-    };
-    let b_backing = if b_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(b_buf))
-    };
-    let st_b_backing = if struct_b_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(struct_b_buf))
-    };
-    let val_opt = any_null.then_some(null_map);
-
-    let mut d_views = Vec::with_capacity(dict_words.len());
-    let mut d_buf = Vec::new();
-    for &w in dict_words {
-        if let Some(sv) = StringView::try_new_inline(w) {
-            d_views.push(sv);
-        } else {
-            let off = d_buf.len() as u32;
-            d_buf.extend_from_slice(w);
-            d_views.push(StringView::new_outline(w, 0, off));
-        }
-    }
-    let d_backing = if d_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(d_buf))
-    };
-    let dict_values = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: d_views,
-            buffers: d_backing,
-        },
-    ));
-
-    let list_col = ColumnVector::with_validity(
-        schema[11].clone(),
-        ColumnData::List {
-            offsets: list_offsets,
-            values: Box::new(ColumnVector::new(
-                LogicalType::Int32,
-                ColumnData::FlatI32(list_vals),
-            )),
-        },
-        val_opt.clone(),
-    );
-
-    let struct_col = ColumnVector::with_validity(
-        schema[12].clone(),
-        ColumnData::Struct {
-            fields: vec![
-                (
-                    Box::from("a"),
-                    ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(struct_a)),
-                ),
-                (
-                    Box::from("b"),
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views: struct_b_views,
-                            buffers: st_b_backing,
-                        },
-                    ),
-                ),
-            ],
-            len: nrows,
-        },
-        val_opt.clone(),
-    );
-
-    let columns = vec![
-        ColumnVector::with_validity(
-            LogicalType::Bool,
-            ColumnData::FlatBool(bools),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Int32,
-            ColumnData::FlatI32(i32s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Int64,
-            ColumnData::FlatI64(i64s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::UInt64,
-            ColumnData::FlatU64(u64s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Float64,
-            ColumnData::FlatF64(f64s),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: s_views,
-                buffers: s_backing,
-            },
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Binary,
-            ColumnData::StringView {
-                views: b_views,
-                buffers: b_backing,
-            },
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            LogicalType::Date32,
-            ColumnData::FlatI32(dates),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(schema[8].clone(), ColumnData::FlatI64(ts), val_opt.clone()),
-        ColumnVector::with_validity(
-            schema[9].clone(),
-            ColumnData::FlatI128(decs),
-            val_opt.clone(),
-        ),
-        ColumnVector::with_validity(
-            schema[10].clone(),
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(dict_keys),
-                values: dict_values,
-            },
-            val_opt,
-        ),
-        list_col,
-        struct_col,
-        ColumnVector::new(
-            LogicalType::Null,
-            ColumnData::Constant {
-                value: ScalarValue::Null,
-                len: nrows,
-            },
-        ),
-    ];
-
-    let use_sel = bool::arbitrary(u).unwrap_or(false) && nrows > 1;
-    let sel = if use_sel {
-        let mut idx = Vec::new();
-        for r in 0..nrows {
-            if (r & 1) == 0 {
-                idx.push(r as u32);
-            }
-        }
-        Some(idx)
-    } else {
-        None
-    };
-
-    VectorBatch {
-        columns,
-        sel,
-        raw_len: nrows,
-        batch_seq,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
-}
-
 fn drain_file_source(
     src: &ArrowFileSource,
     max_morsels: usize,
@@ -678,6 +230,22 @@ fn drain_file_source(
         count += 1;
     }
     Ok(total_rows)
+}
+
+fn write_arrow_batches(
+    opts: ArrowWriteOptions,
+    names: &[&str],
+    schema: &[LogicalType],
+    batch1: &VectorBatch<'_>,
+    batch2: Option<&VectorBatch<'_>>,
+) -> Option<Vec<u8>> {
+    let mut w = ArrowBatchWriter::new(opts);
+    let mut out = Vec::new();
+    (w.begin(names, schema, &mut out).is_ok()
+        && w.write_batch(batch1, &mut out).is_ok()
+        && batch2.is_none_or(|b2| w.write_batch(b2, &mut out).is_ok())
+        && w.finish(&mut out).is_ok())
+    .then_some(out)
 }
 
 fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) {
@@ -707,45 +275,9 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
     if let Ok(src) = ArrowFileSource::from_shared(shared_raw, proj_opts) {
         let _ = drain_file_source(&src, 16);
     }
-    let _ = read_arrow_stream(ChunkedByteRead::new(payload, chunk_size), read_opts.clone());
+    let _ = read_arrow_stream(ChunkedReader::new(payload, chunk_size), read_opts.clone());
 
     // 2. Structured ArrowBatchWriter round-trip (File + Stream, None/Lz4Frame/Zstd, dict/delta).
-    let names = [
-        "c_bool", "c_i32", "c_i64", "c_u64", "c_f64", "c_str", "c_bin", "c_date", "c_ts", "c_dec",
-        "c_dict", "c_list", "c_struct", "c_null",
-    ];
-    let schema = vec![
-        LogicalType::Bool,
-        LogicalType::Int32,
-        LogicalType::Int64,
-        LogicalType::UInt64,
-        LogicalType::Float64,
-        LogicalType::Utf8,
-        LogicalType::Binary,
-        LogicalType::Date32,
-        LogicalType::Timestamp64 {
-            unit: TimeUnit::Microsecond,
-            tz_id: 1,
-        },
-        LogicalType::Decimal {
-            precision: 18,
-            scale: 4,
-        },
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        LogicalType::List(Box::new(LogicalType::Int32)),
-        LogicalType::Struct(
-            vec![
-                (Box::from("a"), LogicalType::Int32),
-                (Box::from("b"), LogicalType::Utf8),
-            ]
-            .into(),
-        ),
-        LogicalType::Null,
-    ];
-
     let dict1: &[&[u8]] = &[b"alpha", b"beta", b"gamma_long_outline_dict_entry"];
     let dict2_grow: &[&[u8]] = &[
         b"alpha",
@@ -756,18 +288,32 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
     ];
     let dict2_replace: &[&[u8]] = &[b"omega", b"sigma"];
 
-    let batch1 = build_arrow_batch(u, &schema, dict1, 0);
-    let send_second = (b0 & 1) != 0;
-    let batch2 = if send_second {
+    let (names, schema, batch1) = build_fuzz_batch(
+        u,
+        &FuzzBatchConfig {
+            max_rows: 16,
+            dict_words: dict1,
+            extended: true,
+            batch_seq: 0,
+        },
+    );
+    let batch2 = ((b0 & 1) != 0).then(|| {
         let d2 = if (b0 & 2) != 0 {
             dict2_grow
         } else {
             dict2_replace
         };
-        Some(build_arrow_batch(u, &schema, d2, 1))
-    } else {
-        None
-    };
+        build_fuzz_batch(
+            u,
+            &FuzzBatchConfig {
+                max_rows: 16,
+                dict_words: d2,
+                extended: true,
+                batch_seq: 1,
+            },
+        )
+        .2
+    });
 
     let expected_rows = batch1.len() + batch2.as_ref().map_or(0, VectorBatch::len);
     let compression = match b0 % 3 {
@@ -786,14 +332,8 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         use_string_view,
         ..ArrowWriteOptions::default()
     };
-    let mut fw = ArrowBatchWriter::new(file_opts);
-    let mut file_bytes = Vec::new();
-    if fw.begin(&names, &schema, &mut file_bytes).is_ok()
-        && fw.write_batch(&batch1, &mut file_bytes).is_ok()
-        && batch2
-            .as_ref()
-            .is_none_or(|b2| fw.write_batch(b2, &mut file_bytes).is_ok())
-        && fw.finish(&mut file_bytes).is_ok()
+    if let Some(mut file_bytes) =
+        write_arrow_batches(file_opts, &names, &schema, &batch1, batch2.as_ref())
     {
         let shared: Arc<[u8]> = Arc::from(file_bytes.as_slice());
         let (rd_schema, batches) = read_arrow_file(
@@ -854,17 +394,11 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         use_string_view,
         ..ArrowWriteOptions::default()
     };
-    let mut sw = ArrowBatchWriter::new(stream_opts);
-    let mut stream_bytes = Vec::new();
-    if sw.begin(&names, &schema, &mut stream_bytes).is_ok()
-        && sw.write_batch(&batch1, &mut stream_bytes).is_ok()
-        && batch2
-            .as_ref()
-            .is_none_or(|b2| sw.write_batch(b2, &mut stream_bytes).is_ok())
-        && sw.finish(&mut stream_bytes).is_ok()
+    if let Some(mut stream_bytes) =
+        write_arrow_batches(stream_opts, &names, &schema, &batch1, batch2.as_ref())
     {
         let (rd_schema, batches) = read_arrow_stream(
-            ChunkedByteRead::new(&stream_bytes, chunk_size),
+            ChunkedReader::new(&stream_bytes, chunk_size),
             read_opts.clone(),
         )
         .expect("read_arrow_stream must read back valid ArrowBatchWriter Stream output");
@@ -879,7 +413,7 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         if !stream_bytes.is_empty() {
             let idx = (usize::from(b1) * 17 + usize::from(b2)) % stream_bytes.len();
             stream_bytes[idx] ^= b1.max(1);
-            let _ = read_arrow_stream(ChunkedByteRead::new(&stream_bytes, chunk_size), read_opts);
+            let _ = read_arrow_stream(ChunkedReader::new(&stream_bytes, chunk_size), read_opts);
         }
     }
 }
@@ -906,7 +440,7 @@ fn fuzz_detect(payload: &[u8], b0: u8, b1: u8, b2: u8) {
     let peek_a = usize::from(b2 >> 4) * 8 + 1;
     let peek_b = usize::from(b0) * 4 + usize::from(b1 & 3);
 
-    let mut pr = PeekReader::with_limit(ChunkedStdReader::new(payload, in_chunk), max_peek);
+    let mut pr = PeekReader::with_limit(ChunkedReader::new(payload, in_chunk), max_peek);
 
     let p1 = pr.peek(peek_a).expect("in-memory PeekReader::peek failed");
     assert_eq!(
@@ -953,7 +487,7 @@ fn fuzz_detect(payload: &[u8], b0: u8, b1: u8, b2: u8) {
     );
 
     // Also test default PeekReader::new + sniff parity when strictly under DEFAULT_PEEK_BYTES.
-    let mut pr_def = PeekReader::new(ChunkedStdReader::new(payload, in_chunk));
+    let mut pr_def = PeekReader::new(ChunkedReader::new(payload, in_chunk));
     let def_sniff = pr_def.sniff().expect("default PeekReader::sniff failed");
     if payload.len() < DEFAULT_PEEK_BYTES {
         assert_eq!(
@@ -983,7 +517,7 @@ fuzz_target!(|data: &[u8]| {
 
     let mut u = Unstructured::new(payload);
     let mut scalar_budget = 40usize;
-    let scalar = build_scalar(&mut u, 0, &mut scalar_budget);
+    let scalar = build_scalar(&mut u, 0, &mut scalar_budget, true);
 
     fuzz_cbor(payload, b0, &scalar);
     fuzz_msgpack(payload, b1, &scalar);

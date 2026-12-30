@@ -25,28 +25,17 @@ use super::spec::HookTables;
 #[pyclass(frozen, module = "stury")]
 pub struct _CompiledModel {
     pub(crate) plan: Arc<ModelPlan>,
-    validators: Mutex<Vec<Py<PyAny>>>,
-    serializers: Mutex<Vec<Py<PyAny>>>,
-    computed: Mutex<Vec<Py<PyAny>>>,
-    enum_classes: Mutex<Vec<Py<PyAny>>>,
-    default_values: Mutex<Vec<Py<PyAny>>>,
-    default_factories: Mutex<Vec<Py<PyAny>>>,
-    model_classes: Mutex<Vec<Py<PyAny>>>,
+    hooks: Mutex<HookTables>,
     field_keys: Box<[CompiledField]>,
 }
 
 impl _CompiledModel {
-    pub fn new(plan: Arc<ModelPlan>, hooks: HookTables) -> Self {
+    pub fn new(plan: Arc<ModelPlan>, mut hooks: HookTables) -> Self {
+        let field_keys = std::mem::take(&mut hooks.field_keys).into_boxed_slice();
         Self {
             plan,
-            validators: Mutex::new(hooks.validators),
-            serializers: Mutex::new(hooks.serializers),
-            computed: Mutex::new(hooks.computed),
-            enum_classes: Mutex::new(hooks.enum_classes),
-            default_values: Mutex::new(hooks.default_values),
-            default_factories: Mutex::new(hooks.default_factories),
-            model_classes: Mutex::new(hooks.model_classes),
-            field_keys: hooks.field_keys.into_boxed_slice(),
+            hooks: Mutex::new(hooks),
+            field_keys,
         }
     }
 
@@ -60,53 +49,44 @@ impl _CompiledModel {
         &self.plan
     }
 
-    pub fn validator(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.validators
+    fn lookup(
+        &self,
+        py: Python<'_>,
+        id: u32,
+        pick: fn(&HookTables) -> &[Py<PyAny>],
+    ) -> Option<Py<PyAny>> {
+        self.hooks
             .lock()
             .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+            .and_then(|h| pick(&h).get(id as usize).map(|o| o.clone_ref(py)))
+    }
+
+    pub fn validator(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
+        self.lookup(py, id, |h| &h.validators)
     }
 
     pub fn serializer(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.serializers
-            .lock()
-            .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+        self.lookup(py, id, |h| &h.serializers)
     }
 
     pub fn computed_fn(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.computed
-            .lock()
-            .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+        self.lookup(py, id, |h| &h.computed)
     }
 
     pub fn enum_class(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.enum_classes
-            .lock()
-            .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+        self.lookup(py, id, |h| &h.enum_classes)
     }
 
     pub fn default_value(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.default_values
-            .lock()
-            .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+        self.lookup(py, id, |h| &h.default_values)
     }
 
     pub fn default_factory(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.default_factories
-            .lock()
-            .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+        self.lookup(py, id, |h| &h.default_factories)
     }
 
     pub fn model_class(&self, py: Python<'_>, id: u32) -> Option<Py<PyAny>> {
-        self.model_classes
-            .lock()
-            .ok()
-            .and_then(|v| v.get(id as usize).map(|o| o.clone_ref(py)))
+        self.lookup(py, id, |h| &h.model_classes)
     }
 }
 
@@ -117,17 +97,9 @@ impl _CompiledModel {
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        for tbl in [
-            &self.validators,
-            &self.serializers,
-            &self.computed,
-            &self.enum_classes,
-            &self.default_values,
-            &self.default_factories,
-            &self.model_classes,
-        ] {
-            if let Ok(guard) = tbl.try_lock() {
-                for item in guard.iter() {
+        if let Ok(guard) = self.hooks.try_lock() {
+            for tbl in guard.py_tables() {
+                for item in tbl {
                     visit.call(item)?;
                 }
             }
@@ -136,43 +108,9 @@ impl _CompiledModel {
     }
 
     fn __clear__(&self) {
-        let old_v = self
-            .validators
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        let old_s = self
-            .serializers
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        let old_c = self
-            .computed
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        let old_e = self
-            .enum_classes
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        let old_dv = self
-            .default_values
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        let old_df = self
-            .default_factories
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        let old_mc = self
-            .model_classes
-            .lock()
-            .ok()
-            .map(|mut g| std::mem::take(&mut *g));
-        // Drop displaced Python references strictly AFTER releasing all leaf locks.
-        drop((old_v, old_s, old_c, old_e, old_dv, old_df, old_mc));
+        let old = self.hooks.lock().ok().map(|mut g| std::mem::take(&mut *g));
+        // Drop displaced Python references strictly AFTER releasing the leaf lock.
+        drop(old);
     }
 }
 

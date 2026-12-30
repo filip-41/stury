@@ -568,113 +568,52 @@ fn hoist_detached_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::cst::source::{SourceBuf, SpanRef};
-    use crate::model::cst::tree::CstBuilder;
+    use crate::model::cst::tree::TestCst;
     use crate::model::cst::{FormatId, SyntaxKind};
+    use TriviaKind as TK;
 
     #[test]
     fn delimited_flow_zone3_comma_splice_and_last_delete() {
-        let raw =
-            b"{\n  \"a\": 1, // keep a\n  // detached\n\n  // attached\n  \"b\": 2\n}".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Jsonc, src);
-        let obj = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Jsonc);
+        let obj = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok_t(TokenKind::PUNCT, &[], b"{", &[(TK::Newline, b"\n")]);
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok_t(TokenKind::STRING, &[(TK::Space, b"  ")], b"\"a\"", &[]);
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok(TokenKind::NUMBER, b"1");
+        c.tok_t(
             TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
             &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 1, 1).unwrap()],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            0,
-            SpanRef::source(4, 3).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 2, 2).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(7, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 8, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(9, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(10, 1).unwrap(),
-            &[],
+            b",",
             &[
-                TriviaPiece::new(TriviaKind::Space, false, 11, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 12, 9).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 21, 1).unwrap(),
+                (TK::Space, b" "),
+                (TK::LineComment, b"// keep a"),
+                (TK::Newline, b"\n"),
             ],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
+        );
+        c.end();
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok_t(
             TokenKind::STRING,
-            0,
-            SpanRef::source(53, 3).unwrap(),
             &[
-                TriviaPiece::new(TriviaKind::Space, false, 22, 2).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 24, 11).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 35, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 36, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Space, false, 37, 2).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 39, 11).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 50, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Space, false, 51, 2).unwrap(),
+                (TK::Space, b"  "),
+                (TK::LineComment, b"// detached"),
+                (TK::Newline, b"\n"),
+                (TK::Newline, b"\n"),
+                (TK::Space, b"  "),
+                (TK::LineComment, b"// attached"),
+                (TK::Newline, b"\n"),
+                (TK::Space, b"  "),
             ],
+            b"\"b\"",
             &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(56, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 57, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(58, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 59, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(60, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        );
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(TokenKind::NUMBER, &[], b"2", &[(TK::Newline, b"\n")]);
+        c.end();
+        c.tok(TokenKind::PUNCT, b"}");
+        c.end();
+        let (mut tree, _) = c.finish();
 
         let mut ed = BatchEditor::new(&mut tree);
         DelimitedFlow::delete_item(&mut ed, obj, 2, CommentPolicy::PreserveDetached).unwrap();
@@ -687,86 +626,34 @@ mod tests {
 
     #[test]
     fn indented_block_delta_shift_and_flow_clamp() {
-        let raw = b"  a: 1\n  b: [\n    2\n  ]\n".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Yaml, src);
-        let map = b
-            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(2, 0))
-            .unwrap();
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::SCALAR,
-            0,
-            SpanRef::source(2, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Indent, false, 0, 2).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(3, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 4, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Yaml);
+        let map = c.start(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(2, 0));
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok_t(TokenKind::SCALAR, &[(TK::Indent, b"  ")], b"a", &[]);
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(TokenKind::NUMBER, &[], b"1", &[(TK::Newline, b"\n")]);
+        c.end();
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok_t(TokenKind::SCALAR, &[(TK::Indent, b"  ")], b"b", &[]);
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.start(SyntaxKind::SEQUENCE, node_flags::FLOW, 0);
+        c.tok_t(TokenKind::PUNCT, &[], b"[", &[(TK::Newline, b"\n")]);
+        c.tok_t(
             TokenKind::NUMBER,
-            0,
-            SpanRef::source(5, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 6, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::SCALAR,
-            0,
-            SpanRef::source(9, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Indent, false, 7, 2).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
+            &[(TK::Space, b"    ")],
+            b"2",
+            &[(TK::Newline, b"\n")],
+        );
+        c.tok_t(
             TokenKind::PUNCT,
-            0,
-            SpanRef::source(10, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 11, 1).unwrap()],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::SEQUENCE, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(12, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 13, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(18, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 14, 4).unwrap()],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 19, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(22, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 20, 2).unwrap()],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 23, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+            &[(TK::Space, b"  ")],
+            b"]",
+            &[(TK::Newline, b"\n")],
+        );
+        c.end();
+        c.end();
+        c.end();
+        let (mut tree, _) = c.finish();
 
         let mut ed = BatchEditor::new(&mut tree);
         let at_start = IndentedBlock::subtree_starts_at_line_start(ed.tree(), map);
@@ -797,68 +684,32 @@ mod tests {
 
     #[test]
     fn delimited_flow_insert_before_zone3_and_reorder() {
-        let raw = b"{\n  \"a\": 1 // keep\n}".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Jsonc, src);
-        let obj = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 1, 1).unwrap()],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            0,
-            SpanRef::source(4, 3).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 2, 2).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(7, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 8, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Jsonc);
+        let obj = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok_t(TokenKind::PUNCT, &[], b"{", &[(TK::Newline, b"\n")]);
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok_t(TokenKind::STRING, &[(TK::Space, b"  ")], b"\"a\"", &[]);
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(
             TokenKind::NUMBER,
-            0,
-            SpanRef::source(9, 1).unwrap(),
             &[],
+            b"1",
             &[
-                TriviaPiece::new(TriviaKind::Space, false, 10, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 11, 7).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 18, 1).unwrap(),
+                (TK::Space, b" "),
+                (TK::LineComment, b"// keep"),
+                (TK::Newline, b"\n"),
             ],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(19, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        );
+        c.end();
+        c.tok(TokenKind::PUNCT, b"}");
+        c.end();
+        let (mut tree, _) = c.finish();
 
         {
             let mut ed = BatchEditor::new(&mut tree);
-            let ind = ed.make_synth_trivia(TriviaKind::Space, b"  ").unwrap();
-            let sp = ed.make_synth_trivia(TriviaKind::Space, b" ").unwrap();
-            let nl = ed.make_synth_trivia(TriviaKind::Newline, b"\n").unwrap();
+            let ind = ed.make_synth_trivia(TK::Space, b"  ").unwrap();
+            let sp = ed.make_synth_trivia(TK::Space, b" ").unwrap();
+            let nl = ed.make_synth_trivia(TK::Newline, b"\n").unwrap();
             let k = ed
                 .alloc_synth_token(TokenKind::STRING, 0, b"\"b\"", &[ind], &[])
                 .unwrap();
@@ -901,42 +752,17 @@ mod tests {
 
     #[test]
     fn indented_block_empty_guard() {
-        let raw = b"a: 1\n".to_vec();
-        let src = SourceBuf::from_utf8(raw).unwrap();
-        let mut b = CstBuilder::new(FormatId::Yaml, src);
-        b.start_node(SyntaxKind::YAML_DOCUMENT, 0, 0).unwrap();
-        let nested = b
-            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(0, 0))
-            .unwrap();
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::SCALAR,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(1, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 2, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(3, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 4, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let tree = b.finish().unwrap();
+        let mut c = TestCst::new(FormatId::Yaml);
+        c.start(SyntaxKind::YAML_DOCUMENT, 0, 0);
+        let nested = c.start(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(0, 0));
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok(TokenKind::SCALAR, b"a");
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(TokenKind::NUMBER, &[], b"1", &[(TK::Newline, b"\n")]);
+        c.end();
+        c.end();
+        c.end();
+        let (tree, _) = c.finish();
         assert_eq!(
             IndentedBlock::check_non_empty_block(&tree, nested, 1),
             Err(EditError::LayoutConflict)
@@ -946,97 +772,44 @@ mod tests {
     #[test]
     fn indented_block_shift_comments_blank_indent_block_scalar_and_atomicity() {
         // Multi-line comments + blank NEWLINE token + load-bearing INDENT + BLOCK_SCALAR + inline value.
-        let raw = b"  # c1\n\n  # c2\n  k: |\n    line1\n\n    line2\n\n  m: 1\n".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Yaml, src);
-        let map = b
-            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(2, 0))
-            .unwrap();
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        // Leading trivia: `  # c1\n\n  # c2\n  ` before `k`
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Yaml);
+        let map = c.start(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(2, 0));
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok_t(
             TokenKind::SCALAR,
-            0,
-            SpanRef::source(17, 1).unwrap(),
             &[
-                TriviaPiece::new(TriviaKind::Indent, false, 0, 2).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 2, 4).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 6, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 7, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Indent, false, 8, 2).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 10, 4).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 14, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Indent, false, 15, 2).unwrap(),
+                (TK::Indent, b"  "),
+                (TK::LineComment, b"# c1"),
+                (TK::Newline, b"\n"),
+                (TK::Newline, b"\n"),
+                (TK::Indent, b"  "),
+                (TK::LineComment, b"# c2"),
+                (TK::Newline, b"\n"),
+                (TK::Indent, b"  "),
             ],
+            b"k",
             &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(18, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 19, 1).unwrap()],
-        )
-        .unwrap();
-        let bs_node = b.start_node(SyntaxKind::SCALAR, 0, 0).unwrap();
-        b.push_token(
+        );
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        let bs_node = c.start(SyntaxKind::SCALAR, 0, 0);
+        c.tok_ft(
             TokenKind::SCALAR,
             token_flags::BLOCK_SCALAR,
-            SpanRef::source(20, 23).unwrap(), // `|\n    line1\n\n    line2\n`
             &[],
+            b"|\n    line1\n\n    line2\n",
             &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        // Standalone blank NEWLINE token
-        b.push_token(
-            TokenKind::NEWLINE,
-            0,
-            SpanRef::source(43, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        // Entry with load-bearing INDENT token
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::INDENT,
-            0,
-            SpanRef::source(44, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::SCALAR,
-            0,
-            SpanRef::source(46, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(47, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 48, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(49, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 50, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        );
+        c.end();
+        c.end();
+        c.tok(TokenKind::NEWLINE, b"\n");
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok(TokenKind::INDENT, b"  ");
+        c.tok(TokenKind::SCALAR, b"m");
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(TokenKind::NUMBER, &[], b"1", &[(TK::Newline, b"\n")]);
+        c.end();
+        c.end();
+        let (mut tree, _) = c.finish();
 
         // `bs_node` follows `: `, so it does NOT start at line start; shifting it by -2 must
         // keep `|` flush after `: ` without failing `LayoutConflict` on col 0.
@@ -1063,8 +836,7 @@ mod tests {
         }
         assert!(tree.is_clean());
 
-        // Shifting by +2 shifts comments, key, INDENT token, and BLOCK_SCALAR interior,
-        // without adding spaces to blank lines!
+        // Shifting by +2 shifts comments, key, INDENT token, and BLOCK_SCALAR interior without touching blank lines.
         {
             let mut ed = BatchEditor::new(&mut tree);
             IndentedBlock::shift_indent_delta(&mut ed, map, 2, 0, true).unwrap();
@@ -1079,7 +851,7 @@ mod tests {
             4
         );
 
-        // Shifting back by -4 succeeds cleanly down to column 0 (blank lines do not fail!).
+        // Shifting back by -4 succeeds cleanly down to column 0.
         {
             let mut ed = BatchEditor::new(&mut tree);
             IndentedBlock::shift_indent_delta(&mut ed, map, -4, 0, true).unwrap();
@@ -1097,76 +869,32 @@ mod tests {
 
     #[test]
     fn yaml_delimiterless_hoist_detached_comment_to_eof() {
-        let raw = b"a: 1\n# detached\n\nb: 2\n".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Yaml, src);
-        b.start_node(SyntaxKind::YAML_DOCUMENT, 0, 0).unwrap();
-        let map = b
-            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(0, 0))
-            .unwrap();
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Yaml);
+        c.start(SyntaxKind::YAML_DOCUMENT, 0, 0);
+        let map = c.start(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(0, 0));
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok(TokenKind::SCALAR, b"a");
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(TokenKind::NUMBER, &[], b"1", &[(TK::Newline, b"\n")]);
+        c.end();
+        c.start(SyntaxKind::ENTRY, 0, 0);
+        c.tok_t(
             TokenKind::SCALAR,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(1, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 2, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(3, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 4, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::SCALAR,
-            0,
-            SpanRef::source(17, 1).unwrap(),
             &[
-                TriviaPiece::new(TriviaKind::LineComment, false, 5, 10).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 15, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 16, 1).unwrap(),
+                (TK::LineComment, b"# detached"),
+                (TK::Newline, b"\n"),
+                (TK::Newline, b"\n"),
             ],
+            b"b",
             &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(18, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 19, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(20, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 21, 1).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        // Trailing EOF token on YAML_DOCUMENT root.
-        b.push_token(TokenKind::EOF, 0, SpanRef::source(22, 0).unwrap(), &[], &[])
-            .unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        );
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok_t(TokenKind::NUMBER, &[], b"2", &[(TK::Newline, b"\n")]);
+        c.end();
+        c.end();
+        c.tok(TokenKind::EOF, b"");
+        c.end();
+        let (mut tree, _) = c.finish();
 
         let mut ed = BatchEditor::new(&mut tree);
         IndentedBlock::delete_item(&mut ed, map, 1, CommentPolicy::PreserveDetached).unwrap();

@@ -1314,23 +1314,9 @@ mod tests {
     }
 
     #[test]
-    fn sbbf256_merge_and_parallel_build_preserve_zero_false_negatives() {
-        let (mut a, mut b) = (Sbbf256::with_ndv(1000), Sbbf256::with_ndv(1000));
-        let ha: Vec<u64> = (0..500).map(|i| hash_numeric_i64(i, 7)).collect();
-        let hb: Vec<u64> = (500..1000).map(|i| hash_numeric_i64(i, 7)).collect();
-        for &h in &ha {
-            a.insert_hash(h);
-        }
-        for &h in &hb {
-            b.insert_hash(h);
-        }
-        a.merge_or(&b);
-        for &h in ha.iter().chain(&hb) {
-            assert!(a.contains_hash(h));
-        }
-
+    fn sbbf256_parallel_build_preserves_zero_false_negatives() {
         let big: Vec<u64> = (0..25_000).map(|i| hash_numeric_i64(i, 19)).collect();
-        let seq = Sbbf256::from_hashes(&big);
+        let seq = Sbbf256::from_hashes_parallel(&big, None);
         #[cfg(feature = "std")]
         {
             let exec = crate::host::ThreadPoolExecutor::new(4);
@@ -1653,7 +1639,7 @@ mod tests {
             .collect();
         let keys: Vec<i64> = (0i64..16_384).map(|i| i * 17 - 100_000).collect();
         let seed = 0x517c_c1b7_2722_0a95;
-        let expected_h = Sbbf256::from_hashes(&hashes);
+        let expected_h = Sbbf256::from_hashes_parallel(&hashes, None);
         let expected_i = Sbbf256::from_i64_parallel(&keys, seed, None);
 
         let actives: &[usize] = if cfg!(miri) { &[1] } else { &[1, 2] };

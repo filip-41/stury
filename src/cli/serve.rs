@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use stury::formats::detect::sniff_bytes_with_eof;
 use stury::formats::dispatch::validate_bytes;
 use stury::formats::json as fjson;
-use stury::host::{CancelToken, InlineExecutor, MonotonicClock};
+use stury::host::{CancelToken, FileReadAt, InlineExecutor, MonotonicClock, ReadAt};
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteOptions;
@@ -24,6 +24,10 @@ use stury::ops::diff::{
     apply_patch_to_session, diff_to_json_patch, diff_values, merge_cst, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession};
+use stury::ops::inspect::{
+    InspectError, InspectOptions, InspectScalarStyle, format_has_detail, inspect_bytes,
+    inspect_read_at, inspect_scalar_shape,
+};
 use stury::ops::outline::{
     BYTES_PER_TOKEN, DEFAULT_BUDGET_BYTES, DEFAULT_MAX_SAMPLE_ROWS, OutlineOptions, PathStyle,
     outline_bytes, outline_table_source,
@@ -32,7 +36,7 @@ use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
     CompatMode, CompatVerdict, EmptyResolver, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
-    SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact, load_schema,
+    SubsumptionVerdict, ValidateScratch, analyze_impact, load_schema,
 };
 use stury::ops::store::{
     DbEngine, DbTableSource, SearchOptions, attach_db_tables, decode_key_scalar, decode_row_scalar,
@@ -51,14 +55,15 @@ use super::edit::{
 };
 use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes,
-    eval_compiled_with_cancel, infer_schema_str, parse_json_tape, parse_query_lang,
-    write_scalars_to_format,
+    eval_compiled_with_cancel, infer_schema_str, parse_json_tape, write_scalars_to_format,
 };
 use super::input::{
     Obj, ReadLineOutcome, Res, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb, sf,
     ss, su,
 };
-use super::io::{detect_format_from_path, has_sensitive_component, write_in_place_atomic};
+use super::io::{
+    detect_format_from_path, has_sensitive_component, percent_decode_utf8, write_in_place_atomic,
+};
 use super::jail::{JailError, JailPolicy, JailedWorkspace};
 use super::jsonrpc::{
     MAX_RPC_HEADERS as MAX_MCP_HEADERS, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
@@ -243,6 +248,49 @@ fn mcp_text(id: SV, text: String, is_err: bool) -> String {
             .b("isError", is_err)
             .build(),
     )
+}
+
+fn cancel_op_err() -> OpError {
+    if cancel::is_cancelled() {
+        OpError::rt("cancelled")
+    } else {
+        OpError::timeout()
+    }
+}
+
+fn check_cancel_op(tok: &dyn CancelToken) -> Result<(), OpError> {
+    if tok.is_cancelled() {
+        Err(cancel_op_err())
+    } else {
+        Ok(())
+    }
+}
+
+fn commit_cst_edit(
+    raw: &[u8],
+    fmt: F,
+    eo: EditOptions,
+    mutate: impl FnOnce(&mut EditSession) -> Result<(), OpError>,
+) -> Result<Vec<u8>, OpError> {
+    let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
+    sess.set_edit_anchors(eo.edit_anchors);
+    mutate(&mut sess)?;
+    Ok(sess.commit(eo).map_err(OpError::rt)?.bytes)
+}
+
+fn parse_req_lang(p: &SV, field: &str, default_lang: QueryLang) -> Result<QueryLang, OpError> {
+    match s_str(p, field) {
+        Some(ls) => QueryLang::from_query_name(ls).ok_or_else(|| {
+            OpError::invalid(format!(
+                "unsupported {field} '{ls}' (expected jq, sq, sql, jsonpath, xpath, css)"
+            ))
+        }),
+        None => Ok(default_lang),
+    }
+}
+
+fn req_str_param<'a>(p: &'a SV, k: &str) -> Result<&'a str, OpError> {
+    s_str(p, k).ok_or_else(|| OpError::invalid(format!("missing required string field '{k}'")))
 }
 
 fn edit_dirty_and_summaries(
@@ -458,6 +506,54 @@ impl ServerState {
             .map_err(Self::map_jail_err)
     }
 
+    fn open_jailed_read_at(&self, raw: &str) -> Result<(PathBuf, Arc<dyn ReadAt>), OpError> {
+        let canon = self.resolve_jailed_path(raw)?;
+        let pre_meta = match fs::symlink_metadata(&canon) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(OpError::rt(format!("path '{raw}' not found")));
+            }
+            Err(e) => return Err(OpError::rt(format!("cannot stat '{raw}': {e}"))),
+        };
+        if pre_meta.file_type().is_symlink() {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' changed to a symlink before open"
+            )));
+        }
+        if !pre_meta.is_file() {
+            return Err(OpError::invalid(format!(
+                "path '{raw}' is not a regular file"
+            )));
+        }
+        let f = match fs::File::open(&canon) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(OpError::rt(format!("path '{raw}' not found")));
+            }
+            Err(e) => return Err(OpError::rt(format!("cannot open '{raw}': {e}"))),
+        };
+        let post_meta = f
+            .metadata()
+            .map_err(|e| OpError::rt(format!("cannot stat '{raw}': {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !post_meta.is_file()
+                || post_meta.dev() != pre_meta.dev()
+                || post_meta.ino() != pre_meta.ino()
+            {
+                return Err(OpError::invalid(format!(
+                    "path '{raw}' changed during open (possible symlink swap)"
+                )));
+            }
+        }
+        let ra: Arc<dyn ReadAt> = Arc::new(
+            FileReadAt::from_file(f)
+                .map_err(|e| OpError::rt(format!("cannot open '{raw}': {e}")))?,
+        );
+        Ok((canon, ra))
+    }
+
     fn resolve_doc_input(
         &self,
         p: &SV,
@@ -565,7 +661,7 @@ impl ServerState {
             "edit.batch" => self.op_edit_batch(p, &tok),
             "patch" => self.op_patch(p),
             "merge" => self.op_merge(p),
-            "inspect" => self.op_inspect(p),
+            "inspect" => self.op_inspect(p, &tok),
             "outline" => self.op_outline(p),
             "schema.check" => self.op_schema_check(p, &tok),
             "schema.infer" => self.op_schema_infer(p),
@@ -589,24 +685,14 @@ impl ServerState {
     }
 
     fn op_query(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        if tok.is_cancelled() {
-            return Err(if cancel::is_cancelled() {
-                OpError::rt("cancelled")
-            } else {
-                OpError::timeout()
-            });
-        }
-        let filter = s_str(p, "filter")
-            .ok_or_else(|| OpError::invalid("missing required string field 'filter'"))?;
-        let lang = match s_str(p, "lang") {
-            Some(ls) => parse_query_lang(ls).ok_or_else(|| {
-                OpError::invalid(format!(
-                    "unsupported lang '{ls}' (expected jq, sq, sql, jsonpath, xpath, css)"
-                ))
-            })?,
-            None if self.opts.lang != QueryLang::Peg => self.opts.lang,
-            None => QueryLang::Jq,
+        check_cancel_op(tok)?;
+        let filter = req_str_param(p, "filter")?;
+        let def_lang = if self.opts.lang != QueryLang::Peg {
+            self.opts.lang
+        } else {
+            QueryLang::Jq
         };
+        let lang = parse_req_lang(p, "lang", def_lang)?;
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, true)?;
         let mut custom_ns: Vec<(String, String)> = Vec::new();
         if let Some(ns_val) = s_get(p, "xpath_ns") {
@@ -656,13 +742,7 @@ impl ServerState {
         let vals =
             eval_compiled_with_cancel(&compiled, inp, opts_ref, &eng, &clk, tok).map_err(|e| {
                 match e {
-                    EvalError::Cancelled => {
-                        if cancel::is_cancelled() {
-                            OpError::rt("cancelled")
-                        } else {
-                            OpError::timeout()
-                        }
-                    }
+                    EvalError::Cancelled => cancel_op_err(),
                     other => OpError::from_eval(other),
                 }
             })?;
@@ -679,13 +759,7 @@ impl ServerState {
     }
 
     fn op_validate(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        if tok.is_cancelled() {
-            return Err(if cancel::is_cancelled() {
-                OpError::rt("cancelled")
-            } else {
-                OpError::timeout()
-            });
-        }
+        check_cancel_op(tok)?;
         if s_get(p, "schema").is_some() || s_str(p, "schema_path").is_some() {
             return self.op_schema_check(p, tok);
         }
@@ -694,11 +768,7 @@ impl ServerState {
         let mut fs = vec![sb("valid", true), ss("format", fmt.name())];
         if let Err(e) = validate_bytes(&raw, fmt, &ro, &InlineExecutor, tok) {
             if cancel::is_source_cancelled(&e) || tok.is_cancelled() {
-                return Err(if cancel::is_cancelled() {
-                    OpError::rt("cancelled")
-                } else {
-                    OpError::timeout()
-                });
+                return Err(cancel_op_err());
             }
             fs[0] = sb("valid", false);
             fs.push(ss("error", e.to_string()));
@@ -853,10 +923,9 @@ impl ServerState {
                 )
                 .map_err(|e| OpError::rt(e.message));
             }
-            let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
-            sess.set_edit_anchors(eo.edit_anchors);
-            apply_patch_to_session(&mut sess, &ops).map_err(OpError::rt)?;
-            return Ok(sess.commit(eo).map_err(OpError::rt)?.bytes);
+            return commit_cst_edit(raw, fmt, eo, |sess| {
+                apply_patch_to_session(sess, &ops).map_err(OpError::rt)
+            });
         }
         if let Some(mp) = s_get(p, "merge_patch") {
             if is_sheet {
@@ -868,15 +937,11 @@ impl ServerState {
             let tape = fjson::build(mp_str.as_bytes())
                 .map_err(|e| OpError::compile(format!("invalid JSON Merge Patch: {e}")))?;
             let patch_val = DiffValue::from_tape(&tape, 0);
-            let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
-            sess.set_edit_anchors(eo.edit_anchors);
-            let cur = {
+            return commit_cst_edit(raw, fmt, eo, |sess| {
                 let (t, _, _) = sess.project_tape().map_err(OpError::rt)?;
-                DiffValue::from_tape(&t, 0)
-            };
-            let ops = merge_patch_to_diff_ops(&cur, &patch_val);
-            apply_patch_to_session(&mut sess, &ops).map_err(OpError::rt)?;
-            return Ok(sess.commit(eo).map_err(OpError::rt)?.bytes);
+                let ops = merge_patch_to_diff_ops(&DiffValue::from_tape(&t, 0), &patch_val);
+                apply_patch_to_session(sess, &ops).map_err(OpError::rt)
+            });
         }
         Err(OpError::invalid(
             "patch requires either 'patch' (RFC 6902 JSON Patch) or 'merge_patch' (RFC 7396 JSON Merge Patch)",
@@ -940,16 +1005,15 @@ impl ServerState {
                 patch_sheet_with_script(raw, label, filter, s_str(p, "sheet"), self.opts.max_memory)
                     .map_err(|e| OpError::rt(e.message))
             } else if is_dot_edit_script(filter) {
-                let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
-                sess.set_edit_anchors(eo.edit_anchors);
-                apply_edit_script_to_session(
-                    &mut sess,
-                    label,
-                    filter,
-                    s_bool(p, "create").unwrap_or(false),
-                )
-                .map_err(|e| OpError::rt(e.message))?;
-                Ok(sess.commit(eo).map_err(OpError::rt)?.bytes)
+                commit_cst_edit(raw, fmt, eo, |sess| {
+                    apply_edit_script_to_session(
+                        sess,
+                        label,
+                        filter,
+                        s_bool(p, "create").unwrap_or(false),
+                    )
+                    .map_err(|e| OpError::rt(e.message))
+                })
             } else {
                 let clk = MonotonicClock::new();
                 let mut ro = SqRunOptions {
@@ -1024,14 +1088,7 @@ impl ServerState {
             };
 
         let compiled_query = if let Some(expr) = verify_query_expr {
-            let lang = match verify_lang_str {
-                Some(ls) => parse_query_lang(ls).ok_or_else(|| {
-                    OpError::invalid(format!(
-                        "unsupported verify_lang '{ls}' (expected jq, sq, sql, jsonpath, xpath, css)"
-                    ))
-                })?,
-                None => QueryLang::Jq,
-            };
+            let lang = parse_req_lang(p, "verify_lang", QueryLang::Jq)?;
             let c = compile_verify_query(expr, lang, &self.opts)
                 .map_err(|e| OpError::compile(e.message))?;
             Some((c, expr.to_owned()))
@@ -1283,56 +1340,113 @@ impl ServerState {
             .build())
     }
 
-    fn op_inspect(&self, p: &SV) -> Result<SV, OpError> {
-        let (raw, fmt) = if s_str(p, "path").is_some() {
-            let (bytes, f, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
-            (bytes, f)
-        } else {
-            let dv = Self::req_data(p)?;
-            if s_get(p, "format").is_some() {
-                let f = Self::parse_fmt(p, "format", F::Json)?;
-                (Self::extract_bytes(p, dv, f, false), f)
-            } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
-                let f = sniff_bytes_with_eof(s.as_bytes(), true)
-                    .format
-                    .unwrap_or(F::Json);
-                (s.as_bytes().to_vec(), f)
-            } else if let SV::Utf8(s) = dv
-                && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
-                    .format
-                    .filter(|&f| f != F::Json)
-            {
-                (s.as_bytes().to_vec(), f)
-            } else {
-                (compact_json_scalar(dv).into_bytes(), F::Json)
+    fn op_inspect(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        const CSV_EXACT_LEN_MAX_BYTES: u64 = 32 * 1024;
+        check_cancel_op(tok)?;
+        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::rt(e.message))?;
+        let iopts = InspectOptions {
+            read: ro,
+            max_bytes: Some(self.max_file_bytes),
+            ..Default::default()
+        };
+        let map_err = |e: InspectError| match e {
+            InspectError::Cancelled => cancel_op_err(),
+            other => OpError::rt(other),
+        };
+        let enrich_tabular = |sv: &mut SV, fmt: F, small_csv: Option<&[u8]>| {
+            let SV::Struct(fs) = sv else { return };
+            if let Some(n) = fs.iter().find_map(|(k, v)| match (k.as_ref(), v) {
+                ("rows", SV::UInt64(n)) => Some(*n),
+                _ => None,
+            }) {
+                fs.push(ss("root_kind", "array"));
+                fs.push(su("len", n));
+            } else if matches!(fmt, F::Csv | F::Tsv) {
+                fs.push(ss("root_kind", "array"));
+                if let Some(bytes) = small_csv
+                    && let Ok((SV::List(rows), _)) = decode_doc_bytes(bytes, fmt, &self.opts)
+                {
+                    fs.push(su("len", rows.len() as u64));
+                }
             }
         };
-        let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
-        let (kind, len) = match &sc {
-            SV::Struct(fs) => ("object", Some(fs.len() as u64)),
-            SV::List(xs) => ("array", Some(xs.len() as u64)),
-            SV::Utf8(_) => ("string", None),
-            SV::Int64(_) | SV::UInt64(_) | SV::Float64(_) => ("number", None),
-            SV::Bool(_) => ("boolean", None),
-            SV::Null => ("null", None),
-            _ => ("other", None),
+
+        if let Some(path_str) = s_str(p, "path") {
+            let (_canon, ra) = self.open_jailed_read_at(path_str)?;
+            let fmt = if s_get(p, "format").is_some() {
+                Self::parse_fmt(p, "format", F::Json)?
+            } else {
+                detect_format_from_path(Some(path_str))
+                    .or_else(|| {
+                        let mut head = [0u8; 4096];
+                        let n = (ra.len() as usize).min(head.len());
+                        if n > 0 && ra.read_exact_at(0, &mut head[..n]).is_ok() {
+                            sniff_bytes_with_eof(&head[..n], (n as u64) >= ra.len()).format
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(F::Json)
+            };
+            if format_has_detail(fmt) {
+                let mut sv =
+                    inspect_read_at(Arc::clone(&ra), fmt, &iopts, InspectScalarStyle::Full, tok)
+                        .map_err(map_err)?;
+                let small_csv = (matches!(fmt, F::Csv | F::Tsv)
+                    && ra.len() <= CSV_EXACT_LEN_MAX_BYTES)
+                    .then(|| {
+                        let mut buf = vec![0u8; ra.len() as usize];
+                        (buf.is_empty() || ra.read_exact_at(0, &mut buf).is_ok()).then_some(buf)
+                    })
+                    .flatten();
+                enrich_tabular(&mut sv, fmt, small_csv.as_deref());
+                return Ok(sv);
+            }
+            if ra.len() > self.max_file_bytes as u64 {
+                return Err(OpError::rt(format!(
+                    "file '{path_str}' exceeds max file size ({} bytes)",
+                    self.max_file_bytes
+                )));
+            }
+            let len = usize::try_from(ra.len())
+                .map_err(|_| OpError::rt("file exceeds addressable memory"))?;
+            let mut raw = vec![0u8; len];
+            if len > 0 {
+                ra.read_exact_at(0, &mut raw).map_err(OpError::rt)?;
+            }
+            let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
+            return Ok(inspect_scalar_shape(&sc, fmt, raw.len() as u64));
+        }
+
+        let dv = Self::req_data(p)?;
+        let (raw, fmt) = if s_get(p, "format").is_some() {
+            let f = Self::parse_fmt(p, "format", F::Json)?;
+            (Self::extract_bytes(p, dv, f, false), f)
+        } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
+            let f = sniff_bytes_with_eof(s.as_bytes(), true)
+                .format
+                .unwrap_or(F::Json);
+            (s.as_bytes().to_vec(), f)
+        } else if let SV::Utf8(s) = dv
+            && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
+                .format
+                .filter(|&f| f != F::Json)
+        {
+            (s.as_bytes().to_vec(), f)
+        } else {
+            (compact_json_scalar(dv).into_bytes(), F::Json)
         };
-        let mut fs = vec![
-            ss("format", fmt.name()),
-            su("bytes", raw.len() as u64),
-            ss("root_kind", kind),
-        ];
-        if let Some(n) = len {
-            fs.push(su("len", n));
+        if format_has_detail(fmt) {
+            let mut sv =
+                inspect_bytes(&raw, fmt, &iopts, InspectScalarStyle::Full, tok).map_err(map_err)?;
+            let small_csv = (matches!(fmt, F::Csv | F::Tsv)
+                && (raw.len() as u64) <= CSV_EXACT_LEN_MAX_BYTES)
+                .then_some(raw.as_slice());
+            enrich_tabular(&mut sv, fmt, small_csv);
+            return Ok(sv);
         }
-        if let SV::Struct(kvs) = &sc {
-            let ks: Vec<_> = kvs
-                .iter()
-                .map(|(k, _)| SV::Utf8(k.as_ref().into()))
-                .collect();
-            fs.push(sf("keys", SV::List(ks)));
-        }
-        Ok(s_obj(fs))
+        let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
+        Ok(inspect_scalar_shape(&sc, fmt, raw.len() as u64))
     }
 
     fn op_outline(&self, p: &SV) -> Result<SV, OpError> {
@@ -1476,36 +1590,17 @@ impl ServerState {
     }
 
     fn op_schema_check(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        if tok.is_cancelled() {
-            return Err(if cancel::is_cancelled() {
-                OpError::rt("cancelled")
-            } else {
-                OpError::timeout()
-            });
-        }
+        check_cancel_op(tok)?;
         let dialect = Self::parse_dialect(p, true)?;
         let (doc, cached) =
             self.load_schema_from_param(p, "schema", None, "schema_path", dialect)?;
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
-        let mut vo = ValidateOptions::default();
-        vo.assert_format = self.opts.schema_format_assert;
-        vo.max_depth = self.opts.max_depth.unwrap_or(vo.max_depth);
-        vo.max_nodes = self.opts.max_nodes;
-        vo.max_steps = self
-            .opts
-            .max_steps
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(vo.max_steps);
-        vo.max_errors = self.opts.max_errors.unwrap_or(vo.max_errors);
+        let vo = super::schema::validate_opts(&self.opts);
         let mut sc = ValidateScratch::new();
         let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
         let rep = super::schema::validate_doc_bytes(&doc, fmt, &raw, &vo, &ro, &mut sc, Some(tok));
         if rep.cancelled {
-            return Err(if cancel::is_cancelled() {
-                OpError::rt("cancelled")
-            } else {
-                OpError::timeout()
-            });
+            return Err(cancel_op_err());
         }
         let findings = &rep.result.findings;
         let errs: Vec<SV> = rep
@@ -1704,8 +1799,7 @@ fn op_db_query(
 }
 
 fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
-    let table = s_str(p, "table")
-        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let table = req_str_param(p, "table")?;
     let tx = db.begin_read().map_err(OpError::rt)?;
     let def = tx
         .table_def(table)
@@ -1725,8 +1819,7 @@ fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
 }
 
 fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
-    let table = s_str(p, "table")
-        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let table = req_str_param(p, "table")?;
     let row_field = s_get(p, "row");
     let rows_field = s_get(p, "rows");
     if row_field.is_some() && rows_field.is_some() {
@@ -1772,8 +1865,7 @@ fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
 }
 
 fn op_db_delete(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
-    let table = s_str(p, "table")
-        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
+    let table = req_str_param(p, "table")?;
     let mut tx = db.begin_write().map_err(OpError::rt)?;
     let def = tx
         .table_def(table)
@@ -1795,12 +1887,11 @@ fn op_db_delete(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
 }
 
 fn op_db_search(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
-    let table = s_str(p, "table")
-        .ok_or_else(|| OpError::invalid("missing required string field 'table'"))?;
-    let index = s_str(p, "index")
-        .ok_or_else(|| OpError::invalid("missing required string field 'index'"))?;
-    let query = s_str(p, "query")
-        .ok_or_else(|| OpError::invalid("missing required string field 'query'"))?;
+    let (table, index, query) = (
+        req_str_param(p, "table")?,
+        req_str_param(p, "index")?,
+        req_str_param(p, "query")?,
+    );
     let mut sopts = SearchOptions::default();
     if let Some(lim) = s_u64(p, "limit")? {
         sopts.limit =
@@ -2311,35 +2402,6 @@ fn percent_encode_uri_path(raw: &str) -> String {
     out
 }
 
-fn percent_decode_uri_path(raw: &str) -> Result<String, &'static str> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0 {
-            return Err("file URI contains NUL byte");
-        }
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("invalid percent-encoding in file URI");
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "invalid percent-encoding in file URI")?;
-            let b =
-                u8::from_str_radix(hex, 16).map_err(|_| "invalid percent-encoding in file URI")?;
-            if b == 0 {
-                return Err("file URI contains NUL byte (%00)");
-            }
-            out.push(b);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "file URI is not valid UTF-8")
-}
-
 fn mime_for_path(path: &Path) -> &'static str {
     match detect_format_from_path(path.to_str()) {
         Some(F::Json | F::Jsonc | F::Json5) => "application/json",
@@ -2497,7 +2559,7 @@ fn handle_mcp_resources_read(srv: &ServerState, id: SV, params: &SV) -> String {
             &format!("Unknown resource URI '{uri}'"),
         );
     };
-    let decoded_path = match percent_decode_uri_path(raw_path) {
+    let decoded_path = match percent_decode_utf8(raw_path, true) {
         Ok(p) => p,
         Err(msg) => return rpc_err(id, RPC_INVALID_PARAMS, msg),
     };
@@ -2557,74 +2619,45 @@ fn handle_mcp_prompts_get(id: SV, params: &SV) -> String {
             )),
         }
     };
-    let (desc, text) = match name {
+    let res: Result<(&'static str, String), String> = (|| match name {
         "inspect_and_query" => {
-            let path = match req_arg("path") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let goal = match opt_arg("goal") {
-                Ok(g) => g.unwrap_or("summarize the top-level structure and key values"),
-                Err(e) => return e,
-            };
-            (
+            let path = req_arg("path")?;
+            let goal =
+                opt_arg("goal")?.unwrap_or("summarize the top-level structure and key values");
+            Ok((
                 "Inspect a file and run a targeted read-only query.",
                 format!(
                     "1. Call `stury_inspect` with `{{\"path\": \"{path}\"}}` to confirm format, size, and root keys.\n\
                      2. Call `stury_query` with `{{\"path\": \"{path}\", \"lang\": \"jq\", \"filter\": \"...\"}}` (or `sql`/`sq`/`xpath`) to {goal}.\n\
                      3. Report exact results without modifying the file."
                 ),
-            )
+            ))
         }
         "safe_edit" => {
-            let path = match req_arg("path") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let change = match req_arg("change") {
-                Ok(c) => c,
-                Err(e) => return e,
-            };
-            (
+            let (path, change) = (req_arg("path")?, req_arg("change")?);
+            Ok((
                 "Preview and apply a lossless CST edit safely.",
                 format!(
                     "1. Call `stury_inspect` on `{path}` to confirm its format and current structure.\n\
                      2. Call `stury_edit` with `{{\"path\": \"{path}\", \"dry_run\": true, \"verify\": true, ...}}` to preview the minimal unified diff for: {change}\n\
                      3. Inspect the returned diff carefully and only then re-run `stury_edit` with `\"in_place\": true, \"verify\": true`."
                 ),
-            )
+            ))
         }
         "schema_validate_and_check" => {
-            let path = match req_arg("path") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let schema_path = match req_arg("schema_path") {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            (
+            let (path, schema_path) = (req_arg("path")?, req_arg("schema_path")?);
+            Ok((
                 "Validate a document against a workspace schema.",
                 format!(
                     "1. Call `stury_schema_check` with `{{\"path\": \"{path}\", \"schema_path\": \"{schema_path}\"}}`.\n\
                      2. If invalid, list every `instance_path`, `rule`, and `message`.\n\
                      3. If comparing schema revisions, call `stury_schema_impact` with `old_path` and `new_path` to surface breaking-change witnesses."
                 ),
-            )
+            ))
         }
         "diff_and_merge" => {
-            let ours = match req_arg("ours_path") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let theirs = match req_arg("theirs_path") {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let text = if let Some(base) = match opt_arg("base_path") {
-                Ok(b) => b,
-                Err(e) => return e,
-            } {
+            let (ours, theirs) = (req_arg("ours_path")?, req_arg("theirs_path")?);
+            let text = if let Some(base) = opt_arg("base_path")? {
                 format!(
                     "1. Call `stury_merge` with `{{\"base_path\": \"{base}\", \"ours_path\": \"{ours}\", \"theirs_path\": \"{theirs}\", \"strategy\": \"strict\", \"dry_run\": true}}`.\n\
                      2. Review `clean`, `conflicts`, and `diff` before deciding whether to apply with `in_place: true`."
@@ -2635,11 +2668,17 @@ fn handle_mcp_prompts_get(id: SV, params: &SV) -> String {
                      2. Summarize structural changes and highlight any risky removals or type changes."
                 )
             };
-            ("Compare revisions or preview a 3-way CST merge.", text)
+            Ok(("Compare revisions or preview a 3-way CST merge.", text))
         }
-        other => {
-            return rpc_err(id, RPC_INVALID_PARAMS, &format!("unknown prompt '{other}'"));
-        }
+        other => Err(rpc_err(
+            id.clone(),
+            RPC_INVALID_PARAMS,
+            &format!("unknown prompt '{other}'"),
+        )),
+    })();
+    let (desc, text) = match res {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let msg = obj([
         ss("role", "user"),
@@ -3154,24 +3193,52 @@ pub(crate) fn run_mcp(o: &CliOptions) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_util::{TempDir, parse_cli_res};
+
+    struct CancelOnSecond(AtomicUsize);
+    impl CancelToken for CancelOnSecond {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) >= 1
+        }
+    }
+
+    fn run_stream(srv: &Mutex<ServerState>, input: &[u8], limits: ServeLimits) -> String {
+        let mut out = Vec::new();
+        serve_stream_loop(srv, input, &mut out, limits, |_| {}).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn send_http(srv: &Mutex<ServerState>, raw: &[u8]) -> String {
+        let mut out = Vec::new();
+        handle_mcp_http_io(srv, raw, &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    fn call_mcp_sv(s: &mut ServerState, json: &str) -> SV {
+        let out = handle_mcp_message(s, json.as_bytes()).expect("response");
+        fjson::build(out.as_bytes()).unwrap().to_scalar(0)
+    }
 
     #[test]
     fn serve_limits_default_and_conn_limiter() {
         let def = ServeLimits::default();
-        assert_eq!(def.conn_timeout, None);
-        assert_eq!(def.idle_timeout, Some(DEFAULT_SOCKET_TIMEOUT));
-        assert_eq!(def.request_timeout, None);
-        assert_eq!(def.max_conns, DEFAULT_MAX_CONNS);
-
-        let active = Arc::new(AtomicUsize::new(0));
-        let g1 = try_acquire_conn(&active, 2).expect("slot 1");
-        let g2 = try_acquire_conn(&active, 2).expect("slot 2");
-        assert!(
-            try_acquire_conn(&active, 2).is_none(),
-            "slot 3 must be rejected"
+        assert_eq!(
+            (
+                def.conn_timeout,
+                def.idle_timeout,
+                def.request_timeout,
+                def.max_conns
+            ),
+            (None, Some(DEFAULT_SOCKET_TIMEOUT), None, DEFAULT_MAX_CONNS)
         );
+        let active = Arc::new(AtomicUsize::new(0));
+        let (g1, g2) = (
+            try_acquire_conn(&active, 2).unwrap(),
+            try_acquire_conn(&active, 2).unwrap(),
+        );
+        assert!(try_acquire_conn(&active, 2).is_none());
         drop(g1);
-        let g3 = try_acquire_conn(&active, 2).expect("slot freed after drop");
+        let g3 = try_acquire_conn(&active, 2).unwrap();
         drop((g2, g3));
         assert_eq!(active.load(Ordering::Acquire), 0);
 
@@ -3182,41 +3249,45 @@ mod tests {
         );
         let http = format_overload_reply(true);
         assert!(
-            http.starts_with("HTTP/1.1 503 Service Unavailable"),
+            http.starts_with("HTTP/1.1 503 Service Unavailable") && http.contains("-32000"),
             "{http}"
         );
-        assert!(http.contains("-32000"), "{http}");
     }
 
     #[test]
     fn serve_request_and_conn_timeout_enforcement() {
         let opts = CliOptions::default();
         let srv = Mutex::new(ServerState::new(&opts));
-
         let req =
             b"{\"id\":1,\"op\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n";
-        let mut out = Vec::new();
-        let limits = ServeLimits {
-            request_timeout: Some(Duration::ZERO),
-            ..Default::default()
-        };
-        serve_stream_loop(&srv, &req[..], &mut out, limits, |_| {}).unwrap();
-        let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("REQUEST_TIMEOUT") && s.contains("-32001"), "{s}");
 
-        let mut out2 = Vec::new();
-        let conn_lim = ServeLimits {
-            conn_timeout: Some(Duration::ZERO),
-            ..Default::default()
-        };
-        serve_stream_loop(&srv, &req[..], &mut out2, conn_lim, |_| {}).unwrap();
-        assert!(out2.is_empty());
+        let s = run_stream(
+            &srv,
+            req,
+            ServeLimits {
+                request_timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        );
+        assert!(s.contains("REQUEST_TIMEOUT") && s.contains("-32001"), "{s}");
+        assert!(
+            run_stream(
+                &srv,
+                req,
+                ServeLimits {
+                    conn_timeout: Some(Duration::ZERO),
+                    ..Default::default()
+                }
+            )
+            .is_empty()
+        );
 
         let soon = Instant::now() + Duration::from_millis(50);
-        let eff = effective_io_timeout(Some(Duration::from_secs(30)), Some(soon)).unwrap();
-        assert!(eff <= Duration::from_millis(60), "{eff:?}");
+        assert!(
+            effective_io_timeout(Some(Duration::from_secs(30)), Some(soon)).unwrap()
+                <= Duration::from_millis(60)
+        );
 
-        // op_schema_check wires CancelToken into validate_doc_bytes and surfaces timeout.
         let mut st = ServerState::new(&opts);
         let params = obj([
             ss(
@@ -3225,121 +3296,85 @@ mod tests {
             ),
             ss("data", r#"{"a":1}"#),
         ]);
-        let expired = DeadlineToken(Some(Instant::now()));
-        let err = st
-            .op_schema_check(&params, &expired)
-            .expect_err("expired deadline must cancel op_schema_check");
-        assert_eq!(err.0, "REQUEST_TIMEOUT");
-        assert_eq!(err.1, RPC_REQUEST_TIMEOUT);
-        let err_val = st
-            .op_validate(&params, &expired)
-            .expect_err("expired deadline must cancel schema op_validate");
-        assert_eq!(err_val.0, "REQUEST_TIMEOUT");
-        assert_eq!(err_val.1, RPC_REQUEST_TIMEOUT);
-
-        // op_schema_check aborts upfront before reading files or compiling uncached schemas.
-        let missing_schema_params = obj([
+        let missing = obj([
             ss("schema_path", "nonexistent-schema.json"),
             ss("data", r#"{"a":1}"#),
         ]);
-        let err_upfront = st
-            .op_schema_check(&missing_schema_params, &expired)
-            .expect_err("expired deadline must abort op_schema_check before loading schema_path");
-        assert_eq!(err_upfront.0, "REQUEST_TIMEOUT");
-        assert_eq!(err_upfront.1, RPC_REQUEST_TIMEOUT);
+        let plain = obj([ss("data", r#"{"a":1}"#), ss("format", "json")]);
+        let expired = DeadlineToken(Some(Instant::now()));
 
-        // Non-schema op_validate must surface timeout rather than Ok({"valid": false, ...}),
-        // both when expired upfront and when cancelled inside validate_bytes.
-        let plain_params = obj([ss("data", r#"{"a":1}"#), ss("format", "json")]);
-        let err_plain = st
-            .op_validate(&plain_params, &expired)
-            .expect_err("expired deadline must cancel non-schema op_validate");
-        assert_eq!(err_plain.0, "REQUEST_TIMEOUT");
-        assert_eq!(err_plain.1, RPC_REQUEST_TIMEOUT);
+        for err in [
+            st.op_schema_check(&params, &expired).unwrap_err(),
+            st.op_validate(&params, &expired).unwrap_err(),
+            st.op_schema_check(&missing, &expired).unwrap_err(),
+            st.op_validate(&plain, &expired).unwrap_err(),
+            st.op_validate(&plain, &CancelOnSecond(AtomicUsize::new(0)))
+                .unwrap_err(),
+        ] {
+            assert_eq!((err.0, err.1), ("REQUEST_TIMEOUT", RPC_REQUEST_TIMEOUT));
+        }
 
-        struct CancelOnSecond(std::sync::atomic::AtomicUsize);
-        impl CancelToken for CancelOnSecond {
-            fn is_cancelled(&self) -> bool {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1
+        // Global process cancellation surfaces OpError::rt("cancelled") (distinct from REQUEST_TIMEOUT).
+        struct GlobalCancelGuard;
+        impl Drop for GlobalCancelGuard {
+            fn drop(&mut self) {
+                cancel::token().reset();
             }
         }
-        let mid_tok = CancelOnSecond(std::sync::atomic::AtomicUsize::new(0));
-        let err_mid = st
-            .op_validate(&plain_params, &mid_tok)
-            .expect_err("cancellation inside validate_bytes must return timeout error");
-        assert_eq!(err_mid.0, "REQUEST_TIMEOUT");
-        assert_eq!(err_mid.1, RPC_REQUEST_TIMEOUT);
-
-        // Global process cancellation surfaces OpError::rt("cancelled") (distinct from
-        // REQUEST_TIMEOUT) in both op_validate and op_schema_check (upfront and mid-operation).
-        {
-            struct GlobalCancelGuard;
-            impl Drop for GlobalCancelGuard {
-                fn drop(&mut self) {
-                    cancel::token().reset();
+        struct TripGlobalOnSecond(AtomicUsize);
+        impl CancelToken for TripGlobalOnSecond {
+            fn is_cancelled(&self) -> bool {
+                if self.0.fetch_add(1, Ordering::Relaxed) >= 1 {
+                    cancel::token().cancel();
+                    true
+                } else {
+                    false
                 }
             }
-            struct TripGlobalOnSecond(std::sync::atomic::AtomicUsize);
-            impl CancelToken for TripGlobalOnSecond {
-                fn is_cancelled(&self) -> bool {
-                    if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1 {
-                        cancel::token().cancel();
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
+        }
 
-            let _guard = GlobalCancelGuard;
-            let no_deadline = DeadlineToken(None);
-
-            cancel::token().cancel();
-            let err_val_cancel = st
-                .op_validate(&plain_params, &no_deadline)
-                .expect_err("global cancel must abort op_validate");
-            assert_eq!(err_val_cancel.0, "RUNTIME_ERROR");
-            assert_eq!(err_val_cancel.1, RPC_INTERNAL_ERROR);
-            assert_eq!(err_val_cancel.2, "cancelled");
-
-            let err_sc_cancel = st
-                .op_schema_check(&params, &no_deadline)
-                .expect_err("global cancel must abort op_schema_check");
-            assert_eq!(err_sc_cancel.0, "RUNTIME_ERROR");
-            assert_eq!(err_sc_cancel.1, RPC_INTERNAL_ERROR);
-            assert_eq!(err_sc_cancel.2, "cancelled");
-            cancel::token().reset();
-
-            let mid_val = TripGlobalOnSecond(std::sync::atomic::AtomicUsize::new(0));
-            let err_val_mid = st
-                .op_validate(&plain_params, &mid_val)
-                .expect_err("mid-op global cancel must abort op_validate");
-            assert_eq!(err_val_mid.0, "RUNTIME_ERROR");
-            assert_eq!(err_val_mid.1, RPC_INTERNAL_ERROR);
-            assert_eq!(err_val_mid.2, "cancelled");
-            cancel::token().reset();
-
-            let mid_sc = TripGlobalOnSecond(std::sync::atomic::AtomicUsize::new(0));
-            let err_sc_mid = st
-                .op_schema_check(&params, &mid_sc)
-                .expect_err("mid-op global cancel must abort op_schema_check");
-            assert_eq!(err_sc_mid.0, "RUNTIME_ERROR");
-            assert_eq!(err_sc_mid.1, RPC_INTERNAL_ERROR);
-            assert_eq!(err_sc_mid.2, "cancelled");
+        let _guard = GlobalCancelGuard;
+        let no_dl = DeadlineToken(None);
+        cancel::token().cancel();
+        for err in [
+            st.op_validate(&plain, &no_dl).unwrap_err(),
+            st.op_schema_check(&params, &no_dl).unwrap_err(),
+        ] {
+            assert_eq!(
+                (err.0, err.1, err.2.as_str()),
+                ("RUNTIME_ERROR", RPC_INTERNAL_ERROR, "cancelled")
+            );
+        }
+        cancel::token().reset();
+        for err in [
+            st.op_validate(&plain, &TripGlobalOnSecond(AtomicUsize::new(0)))
+                .unwrap_err(),
+            {
+                cancel::token().reset();
+                st.op_schema_check(&params, &TripGlobalOnSecond(AtomicUsize::new(0)))
+                    .unwrap_err()
+            },
+        ] {
+            assert_eq!(
+                (err.0, err.1, err.2.as_str()),
+                ("RUNTIME_ERROR", RPC_INTERNAL_ERROR, "cancelled")
+            );
         }
     }
 
     #[test]
     fn serve_db_stdio_roundtrip() {
-        use stury::host::{OsStoreVfs, os_seed};
+        use stury::host::OsStoreVfs;
         use stury::model::columnar::LogicalType;
         use stury::ops::store::{ColumnSpec, DbOptions, IndexKind};
 
-        let base = std::env::temp_dir().join(format!("stury-serve-db-{:016x}", os_seed()));
-        std::fs::create_dir_all(&base).unwrap();
+        let base = TempDir::new("serve-db");
         {
-            let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-            let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+            let db = DbEngine::open(
+                Arc::new(OsStoreVfs::new(base.0.clone())),
+                DbOptions::read_write(),
+            )
+            .unwrap();
             let mut w = db.begin_write().unwrap();
             w.create_table(
                 "docs",
@@ -3369,12 +3404,9 @@ mod tests {
             db.close().unwrap();
         }
 
-        let db_str = base.to_string_lossy().into_owned();
-        let opts = CliOptions::default();
-        let mut state = ServerState::new(&opts);
-        state.open_warm_db(&db_str).unwrap();
+        let mut state = ServerState::new(&CliOptions::default());
+        state.open_warm_db(&base.0.to_string_lossy()).unwrap();
         let srv = Mutex::new(state);
-
         let requests = concat!(
             r#"{"id":1,"op":"db_put","table":"docs","row":{"id":1,"title":"Rust guide","body":"zero unsafe storage engine"}}"#,
             "\n",
@@ -3395,96 +3427,79 @@ mod tests {
             r#"{"id":9,"op":"db_status"}"#,
             "\n",
         );
-        let mut out = Vec::new();
-        serve_stream_loop(
-            &srv,
-            requests.as_bytes(),
-            &mut out,
-            ServeLimits::default(),
-            |_| {},
-        )
-        .unwrap();
+        let text = run_stream(&srv, requests.as_bytes(), ServeLimits::default());
         drop(srv);
-
-        let text = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 9, "got: {text}");
         for (i, line) in lines.iter().enumerate() {
             assert!(line.contains("\"ok\":true"), "line {i} failed: {line}");
         }
-        assert!(
-            lines[2].contains("\"found\":true") && lines[2].contains("Rust guide"),
-            "{}",
-            lines[2]
-        );
-        assert!(
-            lines[3].contains("\"row_count\":1") && lines[3].contains("SQL manual"),
-            "{}",
-            lines[3]
-        );
-        assert!(
-            lines[4].contains("\"count\":1") && lines[4].contains("Rust guide"),
-            "{}",
-            lines[4]
-        );
-        assert!(lines[6].contains("\"found\":false"), "{}", lines[6]);
-        assert!(
-            lines[8].contains("\"live_rows_estimate\":1") && lines[8].contains("\"docs\""),
-            "{}",
-            lines[8]
-        );
-
-        // Reopen cleanly to verify ServerState::drop called db.close() properly.
-        let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-        let ro = DbEngine::open_read_only(vfs, DbOptions::read_only()).unwrap();
+        for (idx, needles) in [
+            (2, &["\"found\":true", "Rust guide"][..]),
+            (3, &["\"row_count\":1", "SQL manual"]),
+            (4, &["\"count\":1", "Rust guide"]),
+            (6, &["\"found\":false"]),
+            (8, &["\"live_rows_estimate\":1", "\"docs\""]),
+        ] {
+            for n in needles {
+                assert!(
+                    lines[idx].contains(n),
+                    "line {idx} missing {n}: {}",
+                    lines[idx]
+                );
+            }
+        }
+        let ro = DbEngine::open_read_only(
+            Arc::new(OsStoreVfs::new(base.0.clone())),
+            DbOptions::read_only(),
+        )
+        .unwrap();
         assert_eq!(ro.verify().unwrap().live_tables, 1);
         ro.close().unwrap();
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn serve_db_flag_validation() {
-        use crate::cli::args::{parse_args_from, validate_option_matrix};
         let parse = |args: &[&str]| {
-            let mut o = parse_args_from(lexopt::Parser::from_iter(args.iter().copied()))?;
-            validate_option_matrix(&mut o)?;
+            let mut o = parse_cli_res(args)?;
+            crate::cli::args::validate_option_matrix(&mut o)?;
             Ok::<_, E>(o)
         };
-        let ok = parse(&["stury", "serve", "--stdio", "--db", "/tmp/x.dbsty"]).unwrap();
-        assert_eq!(ok.serve_db.as_deref(), Some("/tmp/x.dbsty"));
-        assert!(parse(&["stury", "mcp", "--db", "/tmp/x.dbsty"]).is_err());
-        assert!(parse(&["stury", "--db", "/tmp/x.dbsty", "."]).is_err());
+        assert_eq!(
+            parse(&["serve", "--stdio", "--db", "/tmp/x.dbsty"])
+                .unwrap()
+                .serve_db
+                .as_deref(),
+            Some("/tmp/x.dbsty")
+        );
+        assert!(parse(&["mcp", "--db", "/tmp/x.dbsty"]).is_err());
+        assert!(parse(&["--db", "/tmp/x.dbsty", "."]).is_err());
     }
 
     #[test]
     fn serve_db_error_paths() {
-        use stury::host::{OsStoreVfs, os_seed};
+        use stury::host::OsStoreVfs;
         use stury::model::columnar::LogicalType;
         use stury::ops::store::{ColumnSpec, DbOptions};
 
-        // db_* without --db returns INVALID_REQUEST.
-        let no_db_srv = Mutex::new(ServerState::new(&CliOptions::default()));
-        let mut out0 = Vec::new();
-        serve_stream_loop(
-            &no_db_srv,
-            br#"{"id":1,"op":"db_status"}"#.as_slice(),
-            &mut out0,
+        let no_db = Mutex::new(ServerState::new(&CliOptions::default()));
+        let s0 = run_stream(
+            &no_db,
+            br#"{"id":1,"op":"db_status"}"#,
             ServeLimits::default(),
-            |_| {},
-        )
-        .unwrap();
-        let s0 = String::from_utf8(out0).unwrap();
+        );
         assert!(
             s0.contains("\"ok\":false") && s0.contains("no database attached"),
             "{s0}"
         );
 
-        let base = std::env::temp_dir().join(format!("stury-serve-err-{:016x}", os_seed()));
-        std::fs::create_dir_all(&base).unwrap();
+        let base = TempDir::new("serve-db-err");
         {
-            let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-            let db = DbEngine::open(vfs, DbOptions::read_write()).unwrap();
+            let db = DbEngine::open(
+                Arc::new(OsStoreVfs::new(base.0.clone())),
+                DbOptions::read_write(),
+            )
+            .unwrap();
             let mut w = db.begin_write().unwrap();
             w.create_table(
                 "pair",
@@ -3511,15 +3526,13 @@ mod tests {
             w.commit().unwrap();
             db.close().unwrap();
         }
-        let opts = CliOptions {
+        let mut state = ServerState::new(&CliOptions {
             max_memory: Some(1024),
             ..Default::default()
-        };
-        let mut state = ServerState::new(&opts);
-        state.open_warm_db(&base.to_string_lossy()).unwrap();
+        });
+        state.open_warm_db(&base.0.to_string_lossy()).unwrap();
         let srv = Mutex::new(state);
-
-        let big_val = "a".repeat(700);
+        let big = "a".repeat(700);
         let reqs = format!(
             concat!(
                 r#"{{"id":1,"op":"db_query","sql":"SELECT * FROM pair","params":[1,2]}}"#,
@@ -3534,175 +3547,124 @@ mod tests {
                 "\n",
                 r#"{{"id":6,"op":"db_put","table":"pair","rows":[]}}"#,
                 "\n",
-                r#"{{"id":7,"op":"db_put","table":"pair","row":{{"k1":1,"k2":2,"val":"{}"}}}}"#,
+                r#"{{"id":7,"op":"db_put","table":"pair","row":{{"k1":1,"k2":2,"val":"{big}"}}}}"#,
                 "\n",
-                r#"{{"id":8,"op":"db_put","table":"pair","row":{{"k1":1,"k2":3,"val":"{}"}}}}"#,
+                r#"{{"id":8,"op":"db_put","table":"pair","row":{{"k1":1,"k2":3,"val":"{big}"}}}}"#,
                 "\n",
                 r#"{{"id":9,"op":"db_query","sql":"SELECT * FROM pair"}}"#,
                 "\n",
             ),
-            big_val, big_val
+            big = big,
         );
-        let mut out = Vec::new();
-        serve_stream_loop(
-            &srv,
-            reqs.as_bytes(),
-            &mut out,
-            ServeLimits::default(),
-            |_| {},
-        )
-        .unwrap();
-        drop(srv);
-        let text = String::from_utf8(out).unwrap();
+        let text = run_stream(&srv, reqs.as_bytes(), ServeLimits::default());
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 9, "{text}");
-        assert!(
-            lines[0].contains("\"ok\":false") && lines[0].contains("params"),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            lines[1].contains("\"ok\":false") && lines[1].contains("key length"),
-            "{}",
-            lines[1]
-        );
-        assert!(
-            lines[2].contains("\"ok\":false") && lines[2].contains("non-nullable"),
-            "{}",
-            lines[2]
-        );
-        assert!(
-            lines[3].contains("\"ok\":false") && lines[3].contains("JSON array"),
-            "{}",
-            lines[3]
-        );
-        assert!(
-            lines[4].contains("\"ok\":false") && lines[4].contains("not both"),
-            "{}",
-            lines[4]
-        );
-        assert!(
-            lines[5].contains("\"ok\":true") && lines[5].contains("\"written\":0"),
-            "{}",
-            lines[5]
-        );
-        assert!(
-            lines[6].contains("\"ok\":true") && lines[6].contains("\"written\":1"),
-            "{}",
-            lines[6]
-        );
-        assert!(
-            lines[7].contains("\"ok\":true") && lines[7].contains("\"written\":1"),
-            "{}",
-            lines[7]
-        );
-        assert!(
-            lines[8].contains("\"ok\":false") && lines[8].contains("exceeds max response size"),
-            "{}",
-            lines[8]
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
+        let expects = [
+            ("\"ok\":false", "params"),
+            ("\"ok\":false", "key length"),
+            ("\"ok\":false", "non-nullable"),
+            ("\"ok\":false", "JSON array"),
+            ("\"ok\":false", "not both"),
+            ("\"ok\":true", "\"written\":0"),
+            ("\"ok\":true", "\"written\":1"),
+            ("\"ok\":true", "\"written\":1"),
+            ("\"ok\":false", "exceeds max response size"),
+        ];
+        for (i, (a, b)) in expects.into_iter().enumerate() {
+            assert!(
+                lines[i].contains(a) && lines[i].contains(b),
+                "line {i}: {}",
+                lines[i]
+            );
+        }
     }
 
     #[test]
     fn mcp_outline_and_edit_batch_roundtrip() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("stury_mcp_batch_{}_{}", std::process::id(), nanos));
-        fs::create_dir_all(&dir).unwrap();
-        let f1 = dir.join("one.json");
-        let f2 = dir.join("two.json");
-        let orig1 = "{\"port\":8080,\"ok\":true}\n";
-        let orig2 = "{\"port\":9000,\"ok\":false}\n";
-        fs::write(&f1, orig1).unwrap();
-        fs::write(&f2, orig2).unwrap();
-
-        let opts = CliOptions {
-            baseline_root: Some(dir.to_string_lossy().into_owned()),
+        let dir = TempDir::new("mcp-batch");
+        let (orig1, orig2) = (
+            "{\"port\":8080,\"ok\":true}\n",
+            "{\"port\":9000,\"ok\":false}\n",
+        );
+        let (f1, f2) = (dir.write("one.json", orig1), dir.write("two.json", orig2));
+        let mut srv = ServerState::new(&CliOptions {
+            baseline_root: Some(dir.0.to_string_lossy().into_owned()),
             ..Default::default()
-        };
-        let mut srv = ServerState::new(&opts);
+        });
 
-        // 1. tools/list advertises stury_outline and stury_edit_batch.
-        let list_resp = handle_mcp_message(
+        let list_r = handle_mcp_message(
             &mut srv,
             br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
         )
         .unwrap();
-        assert!(list_resp.contains("stury_outline"), "{list_resp}");
-        assert!(list_resp.contains("stury_edit_batch"), "{list_resp}");
-
-        // 2. stury_outline via MCP over workspace file.
-        let out_req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_outline","arguments":{"path":"one.json","budget_bytes":256,"output":"json"}}}"#;
-        let out_resp = handle_mcp_message(&mut srv, out_req).unwrap();
-        assert!(out_resp.contains("\"isError\":false"), "{out_resp}");
-        assert!(out_resp.contains(".port"), "{out_resp}");
-
-        // 3. stury_edit_batch rolls back when file #2 fails verify_query.
-        let fail_req = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","two.json"],"filter":".port = 4000","verify_query":".ok"}}}"#;
-        let fail_resp = handle_mcp_message(&mut srv, fail_req).unwrap();
-        assert!(fail_resp.contains("\"isError\":true"), "{fail_resp}");
-        assert!(fail_resp.contains("two.json"), "{fail_resp}");
-        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
-        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
-
-        // 4. stury_edit_batch commits both files when all pass verify_schema + verify_query.
-        fs::write(&f2, "{\"port\":9000,\"ok\":true}\n").unwrap();
-        let ok_req = br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","two.json"],"filter":".port = 4000","verify_schema":{"type":"object","required":["port","ok"],"properties":{"port":{"type":"integer","minimum":1024}}},"verify_query":".ok"}}}"#;
-        let ok_resp = handle_mcp_message(&mut srv, ok_req).unwrap();
-        assert!(ok_resp.contains("\"isError\":false"), "{ok_resp}");
-        assert!(fs::read_to_string(&f1).unwrap().contains("4000"));
-        assert!(fs::read_to_string(&f2).unwrap().contains("4000"));
-
-        // 5. Per-file create:false overrides top-level create:true.
-        let override_req = br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"create":true,"dry_run":true,"files":[{"path":"one.json","filter":".missing = 1","create":false}]}}}"#;
-        let override_resp = handle_mcp_message(&mut srv, override_req).unwrap();
         assert!(
-            override_resp.contains("\"isError\":true"),
-            "{override_resp}"
+            list_r.contains("stury_outline") && list_r.contains("stury_edit_batch"),
+            "{list_r}"
         );
 
-        // 6. Strict param typing & duplicate path rejection in stury_edit_batch.
+        let out_r = handle_mcp_message(&mut srv, br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_outline","arguments":{"path":"one.json","budget_bytes":256,"output":"json"}}}"#).unwrap();
+        assert!(
+            out_r.contains("\"isError\":false") && out_r.contains(".port"),
+            "{out_r}"
+        );
+
+        let fail_r = handle_mcp_message(&mut srv, br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","two.json"],"filter":".port = 4000","verify_query":".ok"}}}"#).unwrap();
+        assert!(
+            fail_r.contains("\"isError\":true") && fail_r.contains("two.json"),
+            "{fail_r}"
+        );
+        assert_eq!(
+            (
+                fs::read_to_string(&f1).unwrap(),
+                fs::read_to_string(&f2).unwrap()
+            ),
+            (orig1.into(), orig2.into())
+        );
+
+        fs::write(&f2, "{\"port\":9000,\"ok\":true}\n").unwrap();
+        let ok_r = handle_mcp_message(&mut srv, br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","two.json"],"filter":".port = 4000","verify_schema":{"type":"object","required":["port","ok"],"properties":{"port":{"type":"integer","minimum":1024}}},"verify_query":".ok"}}}"#).unwrap();
+        assert!(ok_r.contains("\"isError\":false"), "{ok_r}");
+        assert!(
+            fs::read_to_string(&f1).unwrap().contains("4000")
+                && fs::read_to_string(&f2).unwrap().contains("4000")
+        );
+
+        let ov_r = handle_mcp_message(&mut srv, br#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"create":true,"dry_run":true,"files":[{"path":"one.json","filter":".missing = 1","create":false}]}}}"#).unwrap();
+        assert!(ov_r.contains("\"isError\":true"), "{ov_r}");
+
         for bad_req in [
             br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","dry_run":"yes"}}}"#.as_slice(),
-            br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","verify_schema_path":123}}}"#.as_slice(),
-            br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","verify_query":".ok","verify_lang":99}}}"#.as_slice(),
-            br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","./one.json"],"filter":".port = 1"}}}"#.as_slice(),
-            br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"stury_outline","arguments":{"path":"one.json","budget_bytes":0}}}"#.as_slice(),
-            br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["../outside.json"],"filter":".port = 1"}}}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","verify_schema_path":123}}}"#,
+            br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json"],"filter":".port = 1","verify_query":".ok","verify_lang":99}}}"#,
+            br#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["one.json","./one.json"],"filter":".port = 1"}}}"#,
+            br#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"stury_outline","arguments":{"path":"one.json","budget_bytes":0}}}"#,
+            br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["../outside.json"],"filter":".port = 1"}}}"#,
         ] {
             let resp = handle_mcp_message(&mut srv, bad_req).unwrap();
             assert!(resp.contains("\"error\"") && resp.contains("-32602"), "{resp}");
         }
 
-        // Verify outer MCP `truncated: true` matches inner JSON truncation on tight budget.
-        let ten_key = br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"stury_outline","arguments":{"data":{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9},"budget_bytes":64,"output":"json"}}}"#;
-        let trunc_resp = handle_mcp_message(&mut srv, ten_key).unwrap();
+        let trunc_r = handle_mcp_message(&mut srv, br#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"stury_outline","arguments":{"data":{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9},"budget_bytes":64,"output":"json"}}}"#).unwrap();
+        assert!(trunc_r.contains("\\\"truncated\\\":true"), "{trunc_r}");
         assert!(
-            trunc_resp.contains("\\\"truncated\\\":true"),
-            "{trunc_resp}"
+            !fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".stury.tmp."))
         );
-
-        // Verify zero leftover temp files.
-        let has_tmp = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().contains(".stury.tmp."));
-        assert!(!has_tmp);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn mcp_loopback_addr_and_origin_validation() {
-        assert!(parse_loopback_addr("127.0.0.1:8080").is_ok());
-        assert!(parse_loopback_addr("127.0.0.2:0").is_ok());
-        assert!(parse_loopback_addr("[::1]:9090").is_ok());
-        assert!(parse_loopback_addr("localhost:3000").is_ok());
-        assert!(parse_loopback_addr("LOCALHOST:3000").is_ok());
+        for ok in [
+            "127.0.0.1:8080",
+            "127.0.0.2:0",
+            "[::1]:9090",
+            "localhost:3000",
+            "LOCALHOST:3000",
+        ] {
+            assert!(parse_loopback_addr(ok).is_ok(), "{ok}");
+        }
         for bad in [
             "0.0.0.0:8080",
             "[::]:8080",
@@ -3711,12 +3673,8 @@ mod tests {
             "127.0.0.1",
             "127.0.0.1:99999",
         ] {
-            assert!(
-                parse_loopback_addr(bad).is_err(),
-                "expected non-loopback/invalid addr to be rejected: {bad}"
-            );
+            assert!(parse_loopback_addr(bad).is_err(), "{bad}");
         }
-
         for ok in [
             "http://localhost",
             "http://localhost:3000",
@@ -3724,7 +3682,7 @@ mod tests {
             "http://[::1]:5173",
             "https://127.0.0.1/path",
         ] {
-            assert!(is_loopback_origin(ok), "expected loopback origin: {ok}");
+            assert!(is_loopback_origin(ok), "{ok}");
         }
         for bad in [
             "null",
@@ -3735,48 +3693,35 @@ mod tests {
             "http://0.0.0.0:8080",
             "http://[::]:8080",
         ] {
-            assert!(
-                !is_loopback_origin(bad),
-                "expected origin to be rejected: {bad}"
-            );
+            assert!(!is_loopback_origin(bad), "{bad}");
         }
     }
 
     #[test]
     fn mcp_negotiation_resources_and_prompts() {
-        let dir = std::env::temp_dir().join(format!("stury-mcp-unit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("app.json"), r#"{"ok":true}"#).unwrap();
-        fs::create_dir_all(dir.join(".ssh")).unwrap();
-        fs::write(dir.join(".ssh/id_rsa"), "secret").unwrap();
-
-        let opts = CliOptions {
-            baseline_root: Some(dir.to_string_lossy().into_owned()),
+        let dir = TempDir::new("mcp-unit");
+        dir.write("app.json", r#"{"ok":true}"#);
+        dir.write(".ssh/id_rsa", "secret");
+        let mut srv = ServerState::new(&CliOptions {
+            baseline_root: Some(dir.0.to_string_lossy().into_owned()),
             ..Default::default()
-        };
-        let mut srv = ServerState::new(&opts);
+        });
 
-        let call = |s: &mut ServerState, json: &str| -> SV {
-            let out = handle_mcp_message(s, json.as_bytes()).expect("response");
-            fjson::build(out.as_bytes()).unwrap().to_scalar(0)
-        };
-
-        // Unknown/newer protocol version negotiates to latest supported (2025-11-25).
-        let init_new = call(
+        let init = call_mcp_sv(
             &mut srv,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
         );
-        let res = s_get(&init_new, "result").unwrap();
+        let res = s_get(&init, "result").unwrap();
         assert_eq!(s_str(res, "protocolVersion"), Some("2025-11-25"));
         let caps = s_get(res, "capabilities").unwrap();
-        assert!(s_get(caps, "tools").is_some());
-        assert!(s_get(caps, "resources").is_some());
-        assert!(s_get(caps, "prompts").is_some());
+        assert!(
+            ["tools", "resources", "prompts"]
+                .iter()
+                .all(|k| s_get(caps, k).is_some())
+        );
 
-        // Supported older versions are echoed verbatim.
         for ver in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
-            let r = call(
+            let r = call_mcp_sv(
                 &mut srv,
                 &format!(
                     r#"{{"jsonrpc":"2.0","id":2,"method":"initialize","params":{{"protocolVersion":"{ver}"}}}}"#
@@ -3788,175 +3733,135 @@ mod tests {
             );
         }
 
-        // resources/list includes built-ins and workspace file, excludes .ssh.
-        let rlist = call(
+        let list_s = compact_json_scalar(&call_mcp_sv(
             &mut srv,
             r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#,
-        );
-        let list_s = compact_json_scalar(&rlist);
-        assert!(list_s.contains("stury://formats"), "{list_s}");
-        assert!(list_s.contains("stury://languages"), "{list_s}");
-        assert!(list_s.contains("stury://help/jq"), "{list_s}");
-        assert!(list_s.contains("file://app.json"), "{list_s}");
+        ));
+        for n in [
+            "stury://formats",
+            "stury://languages",
+            "stury://help/jq",
+            "file://app.json",
+        ] {
+            assert!(list_s.contains(n), "{list_s}");
+        }
         assert!(!list_s.contains("id_rsa"), "{list_s}");
 
-        // resources/read built-in and jailed workspace file.
-        let rfmt = call(
-            &mut srv,
-            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"stury://formats"}}"#,
-        );
-        assert!(compact_json_scalar(&rfmt).contains("json"), "{rfmt:?}");
-        let rhelp = call(
-            &mut srv,
-            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"stury://help/sql"}}"#,
-        );
-        assert!(compact_json_scalar(&rhelp).contains("SELECT"), "{rhelp:?}");
-        let rfile = call(
-            &mut srv,
-            r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"file://app.json"}}"#,
-        );
-        assert!(compact_json_scalar(&rfile).contains("ok"), "{rfile:?}");
+        for (uri, want) in [
+            ("stury://formats", "json"),
+            ("stury://help/sql", "SELECT"),
+            ("file://app.json", "ok"),
+        ] {
+            let r = call_mcp_sv(
+                &mut srv,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+                ),
+            );
+            assert!(compact_json_scalar(&r).contains(want), "{uri}: {r:?}");
+        }
+        for (uri, want_code) in [
+            ("file://../etc/passwd", None),
+            ("file://.ssh/id_rsa", None),
+            ("stury://workspace/app.json", Some(RPC_RESOURCE_NOT_FOUND)),
+        ] {
+            let r = call_mcp_sv(
+                &mut srv,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+                ),
+            );
+            let err = s_get(&r, "error").expect("expected error");
+            if let Some(code) = want_code {
+                assert_eq!(s_get(err, "code"), Some(&SV::Int64(code)));
+            }
+        }
 
-        // Jail blocks traversal and sensitive dir reads.
-        let rtrav = call(
-            &mut srv,
-            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"file://../etc/passwd"}}"#,
-        );
-        assert!(s_get(&rtrav, "error").is_some(), "{rtrav:?}");
-        let rssh = call(
-            &mut srv,
-            r#"{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"file://.ssh/id_rsa"}}"#,
-        );
-        assert!(s_get(&rssh, "error").is_some(), "{rssh:?}");
-
-        // prompts/list and prompts/get.
-        let plist = call(
+        let plist_s = compact_json_scalar(&call_mcp_sv(
             &mut srv,
             r#"{"jsonrpc":"2.0","id":9,"method":"prompts/list"}"#,
-        );
-        let plist_s = compact_json_scalar(&plist);
+        ));
         for name in [
             "inspect_and_query",
             "safe_edit",
             "schema_validate_and_check",
             "diff_and_merge",
         ] {
-            assert!(plist_s.contains(name), "missing prompt {name}: {plist_s}");
+            assert!(plist_s.contains(name), "{plist_s}");
         }
-        let pget = call(
+        let pget = call_mcp_sv(
             &mut srv,
             r#"{"jsonrpc":"2.0","id":10,"method":"prompts/get","params":{"name":"safe_edit","arguments":{"path":"app.json","change":"set ok to false"}}}"#,
         );
         assert!(compact_json_scalar(&pget).contains("dry_run"), "{pget:?}");
-        let pbad = call(
-            &mut srv,
+        for bad_prompt in [
             r#"{"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":"safe_edit","arguments":{"path":"app.json"}}}"#,
-        );
-        assert!(s_get(&pbad, "error").is_some(), "{pbad:?}");
-        let pbad_opt = call(
-            &mut srv,
             r#"{"jsonrpc":"2.0","id":12,"method":"prompts/get","params":{"name":"inspect_and_query","arguments":{"path":"app.json","goal":123}}}"#,
-        );
-        assert_eq!(
-            s_get(s_get(&pbad_opt, "error").unwrap(), "code"),
-            Some(&SV::Int64(RPC_INVALID_PARAMS))
-        );
-        let pbad_base = call(
-            &mut srv,
             r#"{"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"diff_and_merge","arguments":{"ours_path":"a","theirs_path":"b","base_path":true}}}"#,
-        );
-        assert_eq!(
-            s_get(s_get(&pbad_base, "error").unwrap(), "code"),
-            Some(&SV::Int64(RPC_INVALID_PARAMS))
-        );
-
-        // Undocumented stury://workspace/ alias is not accepted.
-        let ralias = call(
-            &mut srv,
-            r#"{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{"uri":"stury://workspace/app.json"}}"#,
-        );
-        assert_eq!(
-            s_get(s_get(&ralias, "error").unwrap(), "code"),
-            Some(&SV::Int64(RPC_RESOURCE_NOT_FOUND))
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+        ] {
+            let r = call_mcp_sv(&mut srv, bad_prompt);
+            assert_eq!(
+                s_get(s_get(&r, "error").unwrap(), "code"),
+                Some(&SV::Int64(RPC_INVALID_PARAMS))
+            );
+        }
     }
 
     #[test]
-    fn mcp_http_host_te_204_and_negotiated_header() {
+    fn mcp_http_host_te_204_smuggling_and_negotiated_header() {
         let srv = Mutex::new(ServerState::new(&CliOptions::default()));
-        let send = |raw: &str| -> String {
-            let mut out = Vec::new();
-            handle_mcp_http_io(&srv, raw.as_bytes(), &mut out);
-            String::from_utf8(out).unwrap()
-        };
-
-        // Missing Host -> 400.
-        let r_no_host = send("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+        for (req, prefix) in [
+            (b"POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}".as_slice(), "HTTP/1.1 400 Bad Request"),
+            (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: localhost:8080\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 400 Bad Request"),
+            (b"POST /mcp HTTP/1.1\r\nHost: evil.example:8080\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 403 Forbidden"),
+            (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 501 Not Implemented"),
+            (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 403 Forbidden"),
+            (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}", "HTTP/1.1 400 Bad Request"),
+            (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 999999999999999999999999\r\n\r\n{}", "HTTP/1.1 400 Bad Request"),
+        ] {
+            let r = send_http(&srv, req);
+            assert!(r.starts_with(prefix), "got: {r}");
+        }
+        let r_cl_te = send_http(&srv, b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}");
         assert!(
-            r_no_host.starts_with("HTTP/1.1 400 Bad Request"),
-            "{r_no_host}"
+            r_cl_te.starts_with("HTTP/1.1 400 Bad Request")
+                || r_cl_te.starts_with("HTTP/1.1 501 Not Implemented"),
+            "{r_cl_te}"
         );
-
-        // Conflicting duplicate Host -> 400.
-        let r_dup_host = send(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: localhost:8080\r\nContent-Length: 2\r\n\r\n{}",
-        );
+        let r_utf8 = send_http(&srv, b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc");
         assert!(
-            r_dup_host.starts_with("HTTP/1.1 400 Bad Request"),
-            "{r_dup_host}"
-        );
-
-        // Non-loopback Host -> 403 (even without Origin).
-        let r_evil_host =
-            send("POST /mcp HTTP/1.1\r\nHost: evil.example:8080\r\nContent-Length: 2\r\n\r\n{}");
-        assert!(
-            r_evil_host.starts_with("HTTP/1.1 403 Forbidden"),
-            "{r_evil_host}"
+            r_utf8.starts_with("HTTP/1.1 400 Bad Request") || r_utf8.contains("-32700"),
+            "{r_utf8}"
         );
 
-        // Non-chunked Transfer-Encoding: gzip -> 501.
-        let r_gzip = send(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}",
+        let r_opt = send_http(
+            &srv,
+            b"OPTIONS /mcp HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
         );
         assert!(
-            r_gzip.starts_with("HTTP/1.1 501 Not Implemented"),
-            "{r_gzip}"
-        );
-
-        // OPTIONS /mcp -> 204 without Content-Length header.
-        let r_opt = send("OPTIONS /mcp HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
-        assert!(r_opt.starts_with("HTTP/1.1 204 No Content"), "{r_opt}");
-        assert!(
-            !r_opt.to_ascii_lowercase().contains("content-length"),
+            r_opt.starts_with("HTTP/1.1 204 No Content")
+                && !r_opt.to_ascii_lowercase().contains("content-length"),
             "{r_opt}"
         );
 
-        // Initialize with 2024-11-05 negotiates and echoes MCP-Protocol-Version: 2024-11-05.
         let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#;
-        let r_init = send(&format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: {}\r\n\r\n{init_body}",
-            init_body.len()
-        ));
-        assert!(r_init.starts_with("HTTP/1.1 200 OK"), "{r_init}");
-        assert!(
-            r_init.contains("MCP-Protocol-Version: 2024-11-05\r\n"),
-            "{r_init}"
-        );
-
         let ping_body = r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#;
-        let r_ping = send(&format!(
-            "POST /mcp HTTP/1.1\r\nHost: [::1]:8080\r\nContent-Length: {}\r\n\r\n{ping_body}",
-            ping_body.len()
-        ));
-        assert!(r_ping.starts_with("HTTP/1.1 200 OK"), "{r_ping}");
-        assert!(
-            r_ping.contains("MCP-Protocol-Version: 2024-11-05\r\n"),
-            "{r_ping}"
-        );
+        for (host, body) in [("127.0.0.1:8080", init_body), ("[::1]:8080", ping_body)] {
+            let r = send_http(
+                &srv,
+                format!(
+                    "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            assert!(
+                r.starts_with("HTTP/1.1 200 OK")
+                    && r.contains("MCP-Protocol-Version: 2024-11-05\r\n"),
+                "{r}"
+            );
+        }
 
-        // Verify server.json MCP Registry description length <= 100.
         let manifest = fs::read_to_string("server.json").expect("read server.json");
         let parsed = fjson::build(manifest.as_bytes()).unwrap().to_scalar(0);
         let desc = s_str(&parsed, "description").expect("description field");
@@ -3968,59 +3873,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_http_rejects_smuggling_overflow_and_bad_origin() {
-        let srv = Mutex::new(ServerState::new(&CliOptions::default()));
-        let send = |raw: &[u8]| -> String {
-            let mut out = Vec::new();
-            handle_mcp_http_io(&srv, raw, &mut out);
-            String::from_utf8(out).unwrap()
-        };
-
-        // Cross-origin Origin header must be rejected with 403.
-        let r_origin = send(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
-        );
-        assert!(r_origin.starts_with("HTTP/1.1 403 Forbidden"), "{r_origin}");
-
-        // Conflicting Content-Length headers must be rejected with 400.
-        let r_dup_cl = send(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}",
-        );
-        assert!(
-            r_dup_cl.starts_with("HTTP/1.1 400 Bad Request"),
-            "{r_dup_cl}"
-        );
-
-        // Overflowing Content-Length must be rejected with 400.
-        let r_ovf = send(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 999999999999999999999999\r\n\r\n{}",
-        );
-        assert!(r_ovf.starts_with("HTTP/1.1 400 Bad Request"), "{r_ovf}");
-
-        // Transfer-Encoding: chunked combined with Content-Length must be rejected (request smuggling).
-        let r_cl_te = send(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
-        );
-        assert!(
-            r_cl_te.starts_with("HTTP/1.1 400 Bad Request")
-                || r_cl_te.starts_with("HTTP/1.1 501 Not Implemented"),
-            "{r_cl_te}"
-        );
-
-        // Invalid UTF-8 JSON body must fail cleanly without panicking.
-        let r_utf8 = send(
-            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\n\xff\xfe\xfd\xfc",
-        );
-        assert!(
-            r_utf8.starts_with("HTTP/1.1 400 Bad Request") || r_utf8.contains("-32700"),
-            "{r_utf8}"
-        );
-    }
-
-    #[test]
     fn serve_query_timeout_mcp_timeouts_and_percent_decoded_resources() {
-        use stury::host::os_seed;
-
         let opts = CliOptions::default();
         let mut st = ServerState::new(&opts);
         let q_params = obj([
@@ -4028,37 +3881,21 @@ mod tests {
             ss("data", r#"{"a":42}"#),
             ss("format", "json"),
         ]);
-
-        // 1. op_query with expired DeadlineToken returns REQUEST_TIMEOUT.
-        let expired = DeadlineToken(Some(Instant::now()));
-        let err = st
-            .op_query(&q_params, &expired)
-            .expect_err("expired deadline must cancel op_query");
-        assert_eq!(err.0, "REQUEST_TIMEOUT");
-        assert_eq!(err.1, RPC_REQUEST_TIMEOUT);
-
-        // Mid-query cancellation inside eval_compiled_with_cancel maps to REQUEST_TIMEOUT.
-        struct CancelOnSecond(std::sync::atomic::AtomicUsize);
-        impl CancelToken for CancelOnSecond {
-            fn is_cancelled(&self) -> bool {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1
-            }
+        for tok in [
+            &DeadlineToken(Some(Instant::now())) as &dyn CancelToken,
+            &CancelOnSecond(AtomicUsize::new(0)),
+        ] {
+            let err = st.op_query(&q_params, tok).unwrap_err();
+            assert_eq!((err.0, err.1), ("REQUEST_TIMEOUT", RPC_REQUEST_TIMEOUT));
         }
-        let mid = CancelOnSecond(std::sync::atomic::AtomicUsize::new(0));
-        let err_mid = st
-            .op_query(&q_params, &mid)
-            .expect_err("mid-query cancellation must return timeout error");
-        assert_eq!(err_mid.0, "REQUEST_TIMEOUT");
-        assert_eq!(err_mid.1, RPC_REQUEST_TIMEOUT);
 
-        // 2. MCP stdio respects request_timeout and conn_timeout.
         let call_req = concat!(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","#,
             r#""arguments":{"filter":".a","data":"{\"a\":1}"}}}"#,
             "\n"
         );
-        let mut out_to = Vec::new();
         let mut st_mcp = ServerState::new(&opts);
+        let mut out_to = Vec::new();
         run_mcp_stdio_io(
             &mut st_mcp,
             call_req.as_bytes(),
@@ -4074,7 +3911,6 @@ mod tests {
             out_to_s.contains("timed out") && out_to_s.contains("\"isError\":true"),
             "{out_to_s}"
         );
-
         let mut out_conn = Vec::new();
         run_mcp_stdio_io(
             &mut st_mcp,
@@ -4086,50 +3922,92 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(out_conn.is_empty(), "expired conn_timeout must stop loop");
+        assert!(out_conn.is_empty());
 
-        // 3. MCP resources/list & resources/read percent-decode URIs and reject %00 / traversal.
-        let dir = std::env::temp_dir().join(format!("stury-mcp-uri-{:016x}", os_seed()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("my file.json"), r#"{"ok":true}"#).unwrap();
-
-        let o_ws = CliOptions {
-            baseline_root: Some(dir.to_string_lossy().into_owned()),
+        let dir = TempDir::new("mcp-uri");
+        dir.write("my file.json", r#"{"ok":true}"#);
+        let mut st_ws = ServerState::new(&CliOptions {
+            baseline_root: Some(dir.0.to_string_lossy().into_owned()),
             ..CliOptions::default()
-        };
-        let mut st_ws = ServerState::new(&o_ws);
-
-        let list_r = handle_mcp_message(
-            &mut st_ws,
-            br#"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{}}"#,
-        )
-        .unwrap();
+        });
         assert!(
-            list_r.contains("file://my%20file.json"),
-            "expected percent-encoded URI in resources/list: {list_r}"
+            handle_mcp_message(
+                &mut st_ws,
+                br#"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{}}"#
+            )
+            .unwrap()
+            .contains("file://my%20file.json")
+        );
+        assert!(handle_mcp_message(&mut st_ws, br#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"file://my%20file.json"}}"#).unwrap().contains(r#"{\"ok\":true}"#));
+        assert!(handle_mcp_message(&mut st_ws, br#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file://my%00file.json"}}"#).unwrap().contains("-32602"));
+        assert!(handle_mcp_message(&mut st_ws, br#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"file://..%2Fetc%2Fpasswd"}}"#).unwrap().contains("\"error\""));
+    }
+
+    #[test]
+    fn op_inspect_uses_o1_metadata_for_parquet_and_csv() {
+        let dir = TempDir::new("serve-inspect-o1");
+        let mut big_csv = String::from("id,name,score\n");
+        for i in 0..2500 {
+            big_csv.push_str(&format!("{i},row_{i:04},{}.5\n", i % 100));
+        }
+        assert!(big_csv.len() > 32 * 1024);
+        dir.write("big.csv", &big_csv);
+
+        let pq_bytes = {
+            use stury::formats::parquet::ParquetBatchWriter;
+            use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, OwnedBatch};
+            use stury::model::write::FormatBatchWriter;
+            let mut out = Vec::new();
+            let mut pw = ParquetBatchWriter::new(WriteOptions::default()).unwrap();
+            let batch = OwnedBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![10, 20, 30]),
+                )],
+                3,
+                0,
+            );
+            pw.begin(&["n"], &[LogicalType::Int64], &mut out).unwrap();
+            pw.write_batch(&batch, &mut out).unwrap();
+            pw.finish(&mut out).unwrap();
+            out
+        };
+        fs::write(dir.0.join("sample.parquet"), &pq_bytes).unwrap();
+
+        let mut st = ServerState::new(&CliOptions {
+            baseline_root: Some(dir.0.to_string_lossy().into_owned()),
+            ..CliOptions::default()
+        });
+        // Tiny max_file_bytes proves O(1) ReadAt metadata inspect never materializes the whole file.
+        st.max_file_bytes = 128;
+
+        let pq_res = st
+            .op_inspect(
+                &obj([ss("path", "sample.parquet")]),
+                &stury::host::NeverCancel,
+            )
+            .unwrap_or_else(|e| panic!("pq inspect failed: {}", e.2));
+        let pq_json = compact_json_scalar(&pq_res);
+        assert!(
+            pq_json.contains("\"format\":\"parquet\"")
+                && pq_json.contains("\"rows\":3")
+                && pq_json.contains("\"len\":3")
+                && pq_json.contains("\"row_groups\":1")
+                && pq_json.contains("\"columns\""),
+            "pq_json={pq_json}"
         );
 
-        let read_ok = handle_mcp_message(
-            &mut st_ws,
-            br#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"file://my%20file.json"}}"#,
-        )
-        .unwrap();
-        assert!(read_ok.contains(r#"{\"ok\":true}"#), "{read_ok}");
-
-        let read_nul = handle_mcp_message(
-            &mut st_ws,
-            br#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file://my%00file.json"}}"#,
-        )
-        .unwrap();
-        assert!(read_nul.contains("-32602"), "{read_nul}");
-
-        let read_esc = handle_mcp_message(
-            &mut st_ws,
-            br#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"file://..%2Fetc%2Fpasswd"}}"#,
-        )
-        .unwrap();
-        assert!(read_esc.contains("\"error\""), "{read_esc}");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let csv_res = st
+            .op_inspect(&obj([ss("path", "big.csv")]), &stury::host::NeverCancel)
+            .unwrap_or_else(|e| panic!("csv inspect failed: {}", e.2));
+        let csv_json = compact_json_scalar(&csv_res);
+        assert!(
+            csv_json.contains("\"format\":\"csv\"")
+                && csv_json.contains("\"has_header\":true")
+                && csv_json.contains("\"delimiter\":\",\"")
+                && csv_json.contains("\"name\":\"score\"")
+                && !csv_json.contains("\"len\":"),
+            "csv_json={csv_json}"
+        );
     }
 }

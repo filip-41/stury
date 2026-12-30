@@ -13,10 +13,10 @@
 //!   (`ORDER BY ... DESC NULLS LAST LIMIT 25`).
 //! - Exact 4-thread `ThreadPoolExecutor` vs `InlineExecutor` parity on every query.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb_null};
+use crate::common::parquet_fixture::build_indexed_i64_parquet;
 
 use stury::engine::{EngineConfig, PipelineGraph, Sink};
 use stury::formats::csv::{CsvOptions, CsvSource, sniff_csv};
@@ -30,65 +30,8 @@ use stury::ir::{
 };
 use stury::model::columnar::{OwnedBatch, ScalarValue};
 
-fn duckdb_bin() -> Option<PathBuf> {
-    let brew = Path::new("/opt/homebrew/bin/duckdb");
-    if brew.exists() {
-        return Some(brew.to_path_buf());
-    }
-    if Command::new("duckdb")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
-        return Some(PathBuf::from("duckdb"));
-    }
-    assert!(
-        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
-        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
-    );
-    None
-}
-
-struct TempFileGuard(PathBuf);
-
-impl TempFileGuard {
-    fn new(tag: &str, ext: &str) -> Self {
-        let pid = std::process::id();
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("stury_engine_{tag}_{pid}_{seq}.{ext}"));
-        let _ = std::fs::remove_file(&path);
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn run_duckdb(sql: &str) -> String {
-    let bin = duckdb_bin().expect("duckdb binary must be present");
-    let out = Command::new(bin)
-        .arg("-csv")
-        .arg("-noheader")
-        .arg("-nullvalue")
-        .arg("__NULL__")
-        .arg("-c")
-        .arg(sql)
-        .output()
-        .expect("failed to execute duckdb");
-    assert!(
-        out.status.success(),
-        "duckdb failed:\nSQL: {sql}\nstderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("duckdb utf8 stdout")
+    run_duckdb_null(sql, "__NULL__")
 }
 
 fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
@@ -1177,271 +1120,16 @@ fn shared_budget_pool_between_parquet_source_and_hash_aggregate() {
 // Pure-Rust deterministic CI conformance suite (runs unconditionally without DuckDB!)
 // ============================================================================
 
-struct MinimalThriftWriter(Vec<u8>);
-
-impl MinimalThriftWriter {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-    fn uleb(&mut self, mut v: u64) {
-        loop {
-            let mut b = (v & 0x7F) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            self.0.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
-    fn zigzag_i32(&mut self, v: i32) {
-        self.uleb(((v << 1) ^ (v >> 31)) as u32 as u64);
-    }
-    fn zigzag_i64(&mut self, v: i64) {
-        self.uleb(((v << 1) ^ (v >> 63)) as u64);
-    }
-    fn field(&mut self, last: &mut i16, id: i16, ty: u8) {
-        let delta = id - *last;
-        assert!(delta > 0 && delta <= 15);
-        self.0.push(((delta as u8) << 4) | (ty & 0x0F));
-        *last = id;
-    }
-    fn field_i32(&mut self, last: &mut i16, id: i16, v: i32) {
-        self.field(last, id, 5);
-        self.zigzag_i32(v);
-    }
-    fn field_i64(&mut self, last: &mut i16, id: i16, v: i64) {
-        self.field(last, id, 6);
-        self.zigzag_i64(v);
-    }
-    fn field_bytes(&mut self, last: &mut i16, id: i16, b: &[u8]) {
-        self.field(last, id, 8);
-        self.uleb(b.len() as u64);
-        self.0.extend_from_slice(b);
-    }
-    fn list_hdr(&mut self, elem_ty: u8, len: usize) {
-        if len < 15 {
-            self.0.push(((len as u8) << 4) | (elem_ty & 0x0F));
-        } else {
-            self.0.push(0xF0 | (elem_ty & 0x0F));
-            self.uleb(len as u64);
-        }
-    }
-    fn stop(&mut self) {
-        self.0.push(0);
-    }
-}
-
 /// Builds a pure-Rust Parquet file with 2 REQUIRED INT64 columns (`ts`, `val`), `n_pages` sorted
 /// data pages of `rows_per_page` rows, and Thrift Compact `ColumnIndex` + `OffsetIndex`.
 fn build_pure_rust_indexed_parquet(n_pages: usize, rows_per_page: usize) -> Vec<u8> {
-    let mut file = Vec::new();
-    file.extend_from_slice(b"PAR1");
-    let total_rows = (n_pages * rows_per_page) as i64;
-
-    struct ColBuild {
-        data_offset: i64,
-        total_bytes: i64,
-        locs: Vec<(i64, i32, i64)>,
-        mins: Vec<Vec<u8>>,
-        maxs: Vec<Vec<u8>>,
-        ci_offset: i64,
-        ci_len: i32,
-        oi_offset: i64,
-        oi_len: i32,
-        rg_min: Vec<u8>,
-        rg_max: Vec<u8>,
-    }
-
-    let mut cols = Vec::new();
-    for col_id in 0..2 {
-        let data_offset = file.len() as i64;
-        let (mut locs, mut mins, mut maxs) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut rg_min, mut rg_max) = (i64::MAX, i64::MIN);
-        for p in 0..n_pages {
-            let first_row = (p * rows_per_page) as i64;
-            let mut payload = Vec::with_capacity(rows_per_page * 8);
-            let (mut pmin, mut pmax) = (i64::MAX, i64::MIN);
-            for r in 0..rows_per_page {
-                let row = first_row + r as i64;
-                let v = if col_id == 0 {
-                    row * 10
-                } else {
-                    (row * 7) % 1000
-                };
-                pmin = pmin.min(v);
-                pmax = pmax.max(v);
-                payload.extend_from_slice(&v.to_le_bytes());
-            }
-            rg_min = rg_min.min(pmin);
-            rg_max = rg_max.max(pmax);
-
-            let page_offset = file.len() as i64;
-            let mut ph = MinimalThriftWriter::new();
-            let mut last = 0i16;
-            ph.field_i32(&mut last, 1, 0); // DATA_PAGE
-            ph.field_i32(&mut last, 2, payload.len() as i32);
-            ph.field_i32(&mut last, 3, payload.len() as i32);
-            ph.field(&mut last, 5, 12);
-            {
-                let mut dl = 0i16;
-                ph.field_i32(&mut dl, 1, rows_per_page as i32);
-                ph.field_i32(&mut dl, 2, 0); // PLAIN
-                ph.field_i32(&mut dl, 3, 3); // RLE
-                ph.field_i32(&mut dl, 4, 3); // RLE
-                ph.stop();
-            }
-            ph.stop();
-            let page_bytes = (ph.0.len() + payload.len()) as i32;
-            file.extend_from_slice(&ph.0);
-            file.extend_from_slice(&payload);
-            locs.push((page_offset, page_bytes, first_row));
-            mins.push(pmin.to_le_bytes().to_vec());
-            maxs.push(pmax.to_le_bytes().to_vec());
+    build_indexed_i64_parquet(["ts", "val"], 1, n_pages, rows_per_page, |col_id, row| {
+        if col_id == 0 {
+            row * 10
+        } else {
+            (row * 7) % 1000
         }
-        let total_bytes = file.len() as i64 - data_offset;
-        cols.push(ColBuild {
-            data_offset,
-            total_bytes,
-            locs,
-            mins,
-            maxs,
-            ci_offset: 0,
-            ci_len: 0,
-            oi_offset: 0,
-            oi_len: 0,
-            rg_min: rg_min.to_le_bytes().to_vec(),
-            rg_max: rg_max.to_le_bytes().to_vec(),
-        });
-    }
-
-    for col in &mut cols {
-        let mut ci = MinimalThriftWriter::new();
-        let mut last = 0i16;
-        ci.field(&mut last, 1, 9);
-        ci.list_hdr(2, col.locs.len());
-        for _ in 0..col.locs.len() {
-            ci.0.push(2); // CT_BOOL_FALSE
-        }
-        ci.field(&mut last, 2, 9);
-        ci.list_hdr(8, col.mins.len());
-        for m in &col.mins {
-            ci.uleb(m.len() as u64);
-            ci.0.extend_from_slice(m);
-        }
-        ci.field(&mut last, 3, 9);
-        ci.list_hdr(8, col.maxs.len());
-        for m in &col.maxs {
-            ci.uleb(m.len() as u64);
-            ci.0.extend_from_slice(m);
-        }
-        ci.field_i32(&mut last, 4, 1);
-        ci.field(&mut last, 5, 9);
-        ci.list_hdr(6, col.locs.len());
-        for _ in 0..col.locs.len() {
-            ci.zigzag_i64(0);
-        }
-        ci.stop();
-        col.ci_offset = file.len() as i64;
-        col.ci_len = ci.0.len() as i32;
-        file.extend_from_slice(&ci.0);
-
-        let mut oi = MinimalThriftWriter::new();
-        let mut ol = 0i16;
-        oi.field(&mut ol, 1, 9);
-        oi.list_hdr(12, col.locs.len());
-        for &(off, sz, first_row) in &col.locs {
-            let mut pl = 0i16;
-            oi.field_i64(&mut pl, 1, off);
-            oi.field_i32(&mut pl, 2, sz);
-            oi.field_i64(&mut pl, 3, first_row);
-            oi.stop();
-        }
-        oi.stop();
-        col.oi_offset = file.len() as i64;
-        col.oi_len = oi.0.len() as i32;
-        file.extend_from_slice(&oi.0);
-    }
-
-    let mut fm = MinimalThriftWriter::new();
-    let mut fl = 0i16;
-    fm.field_i32(&mut fl, 1, 2);
-    fm.field(&mut fl, 2, 9);
-    fm.list_hdr(12, 3);
-    {
-        let mut sl = 0i16;
-        fm.field_bytes(&mut sl, 4, b"schema");
-        fm.field_i32(&mut sl, 5, 2);
-        fm.stop();
-    }
-    for name in [b"ts".as_slice(), b"val".as_slice()] {
-        let mut sl = 0i16;
-        fm.field_i32(&mut sl, 1, 2); // INT64
-        fm.field_i32(&mut sl, 3, 0); // REQUIRED
-        fm.field_bytes(&mut sl, 4, name);
-        fm.stop();
-    }
-    fm.field_i64(&mut fl, 3, total_rows);
-    fm.field(&mut fl, 4, 9);
-    fm.list_hdr(12, 1);
-    {
-        let mut rgl = 0i16;
-        fm.field(&mut rgl, 1, 9);
-        fm.list_hdr(12, 2);
-        for (idx, col) in cols.iter().enumerate() {
-            let cname = if idx == 0 {
-                b"ts".as_slice()
-            } else {
-                b"val".as_slice()
-            };
-            let mut ccl = 0i16;
-            fm.field_i64(&mut ccl, 2, col.data_offset);
-            fm.field(&mut ccl, 3, 12);
-            {
-                let mut ml = 0i16;
-                fm.field_i32(&mut ml, 1, 2);
-                fm.field(&mut ml, 2, 9);
-                fm.list_hdr(5, 1);
-                fm.zigzag_i32(0);
-                fm.field(&mut ml, 3, 9);
-                fm.list_hdr(8, 1);
-                fm.uleb(cname.len() as u64);
-                fm.0.extend_from_slice(cname);
-                fm.field_i32(&mut ml, 4, 0);
-                fm.field_i64(&mut ml, 5, total_rows);
-                fm.field_i64(&mut ml, 6, col.total_bytes);
-                fm.field_i64(&mut ml, 7, col.total_bytes);
-                fm.field_i64(&mut ml, 9, col.data_offset);
-                fm.field(&mut ml, 12, 12);
-                {
-                    let mut stl = 0i16;
-                    fm.field_i64(&mut stl, 3, 0);
-                    fm.field_bytes(&mut stl, 5, &col.rg_max);
-                    fm.field_bytes(&mut stl, 6, &col.rg_min);
-                    fm.stop();
-                }
-                fm.stop();
-            }
-            fm.field_i64(&mut ccl, 4, col.oi_offset);
-            fm.field_i32(&mut ccl, 5, col.oi_len);
-            fm.field_i64(&mut ccl, 6, col.ci_offset);
-            fm.field_i32(&mut ccl, 7, col.ci_len);
-            fm.stop();
-        }
-        let total_rg_bytes: i64 = cols.iter().map(|c| c.total_bytes).sum();
-        fm.field_i64(&mut rgl, 2, total_rg_bytes);
-        fm.field_i64(&mut rgl, 3, total_rows);
-        fm.stop();
-    }
-    fm.stop();
-
-    let footer_len = fm.0.len() as u32;
-    file.extend_from_slice(&fm.0);
-    file.extend_from_slice(&footer_len.to_le_bytes());
-    file.extend_from_slice(b"PAR1");
-    file
+    })
 }
 
 #[test]
@@ -1955,14 +1643,8 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
         precision: 38,
         scale: 20,
     };
-    let mk_batch = |columns: Vec<ColumnVector<'static>>, raw_len: usize| VectorBatch {
-        columns,
-        sel: None,
-        raw_len,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
+    let mk_batch = |columns: Vec<ColumnVector<'static>>, raw_len: usize| {
+        VectorBatch::dense(columns, raw_len, 0)
     };
     let batch = mk_batch(
         vec![
@@ -2312,14 +1994,8 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
         ValidityBitmap, VariantColumn, VariantRef, VariantSubtreeEncoder, VectorBatch, variant_enc,
     };
 
-    let mk_batch = |columns: Vec<ColumnVector<'static>>, raw_len: usize| VectorBatch {
-        columns,
-        sel: None,
-        raw_len,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
+    let mk_batch = |columns: Vec<ColumnVector<'static>>, raw_len: usize| {
+        VectorBatch::dense(columns, raw_len, 0)
     };
 
     // 1. Struct column (row 0 valid with all fields, row 1 null struct, row 2 valid with null field).
@@ -2512,18 +2188,14 @@ fn unary_neg_constant_variant_null_yields_null() {
         ColumnData, ColumnVector, LogicalType, VARIANT_EMPTY_METADATA, VectorBatch,
     };
 
-    let batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![1, 2, 3]),
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     let framed_null = ScalarValue::variant(&VARIANT_EMPTY_METADATA, &[0x00]);
     let mut a = ExprArena::new();
     let c0 = a.col(ColId(0));

@@ -213,6 +213,51 @@ pub fn dump_model_to_py<'py>(
     dump_model_to_py_inner(py, obj, opts, 0, &mut active)
 }
 
+fn with_cycle_guard<R>(
+    active: &mut HashSet<usize>,
+    ptr_id: usize,
+    body: impl FnOnce(&mut HashSet<usize>) -> PyResult<R>,
+) -> PyResult<R> {
+    if !active.insert(ptr_id) {
+        return Err(SturyError::new_err(
+            "circular reference detected during model serialization",
+        ));
+    }
+    let res = body(active);
+    active.remove(&ptr_id);
+    res
+}
+
+fn try_json_str_coercion(py: Python<'_>, val: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+    if let Ok(dt_mod) = cached_import(py, &DATETIME_MOD, "datetime", None) {
+        // Check datetime BEFORE date (datetime is a subclass of date).
+        let dt_cls = dt_mod.getattr("datetime")?;
+        let date_cls = dt_mod.getattr("date")?;
+        let time_cls = dt_mod.getattr("time")?;
+        let td_cls = dt_mod.getattr("timedelta")?;
+        if val.is_instance(&dt_cls)? || val.is_instance(&date_cls)? || val.is_instance(&time_cls)? {
+            return Ok(Some(
+                val.call_method0("isoformat")?.str()?.to_cow()?.into_owned(),
+            ));
+        }
+        if val.is_instance(&td_cls)? {
+            let secs: f64 = val.call_method0("total_seconds")?.extract()?;
+            return Ok(Some(format_timedelta_iso(secs)));
+        }
+    }
+    if let Ok(uuid_cls) = cached_import(py, &UUID_CLS, "uuid", Some("UUID"))
+        && val.is_instance(&uuid_cls)?
+    {
+        return Ok(Some(val.str()?.to_cow()?.into_owned()));
+    }
+    if let Ok(path_cls) = cached_import(py, &PURE_PATH_CLS, "pathlib", Some("PurePath"))
+        && val.is_instance(&path_cls)?
+    {
+        return Ok(Some(val.str()?.to_cow()?.into_owned()));
+    }
+    Ok(None)
+}
+
 fn dump_model_to_py_inner<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -223,15 +268,9 @@ fn dump_model_to_py_inner<'py>(
     if depth > MAX_MODEL_DEPTH {
         return Err(SturyError::new_err("max serialization depth exceeded"));
     }
-    let ptr_id = obj.as_ptr() as usize;
-    if !active.insert(ptr_id) {
-        return Err(SturyError::new_err(
-            "circular reference detected during model serialization",
-        ));
-    }
-    let res = dump_model_to_py_body(py, obj, opts, depth, active);
-    active.remove(&ptr_id);
-    res
+    with_cycle_guard(active, obj.as_ptr() as usize, |active| {
+        dump_model_to_py_body(py, obj, opts, depth, active)
+    })
 }
 
 /// Dumps `obj` assuming the caller has already enforced `depth <= MAX_MODEL_DEPTH`
@@ -440,23 +479,6 @@ fn dump_value_to_py_inner<'py>(
             }
             return Ok(val);
         }
-        if let Ok(dt_mod) = cached_import(py, &DATETIME_MOD, "datetime", None) {
-            // Check datetime BEFORE date (datetime is a subclass of date).
-            let dt_cls = dt_mod.getattr("datetime")?;
-            let date_cls = dt_mod.getattr("date")?;
-            let time_cls = dt_mod.getattr("time")?;
-            let td_cls = dt_mod.getattr("timedelta")?;
-            if val.is_instance(&dt_cls)?
-                || val.is_instance(&date_cls)?
-                || val.is_instance(&time_cls)?
-            {
-                return val.call_method0("isoformat");
-            }
-            if val.is_instance(&td_cls)? {
-                let secs: f64 = val.call_method0("total_seconds")?.extract()?;
-                return Ok(format_timedelta_iso(secs).into_pyobject(py)?.into_any());
-            }
-        }
         if let Ok(dec_cls) = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))
             && val.is_instance(&dec_cls)?
         {
@@ -466,15 +488,8 @@ fn dump_value_to_py_inner<'py>(
             // Emit `str(obj)` directly — NEVER unbounded `__format__("f")`!
             return val.str().map(|s| s.into_any());
         }
-        if let Ok(uuid_cls) = cached_import(py, &UUID_CLS, "uuid", Some("UUID"))
-            && val.is_instance(&uuid_cls)?
-        {
-            return val.str().map(|s| s.into_any());
-        }
-        if let Ok(path_cls) = cached_import(py, &PURE_PATH_CLS, "pathlib", Some("PurePath"))
-            && val.is_instance(&path_cls)?
-        {
-            return val.str().map(|s| s.into_any());
+        if let Some(s) = try_json_str_coercion(py, &val)? {
+            return Ok(s.into_pyobject(py)?.into_any());
         }
         if let Ok(b) = val.cast::<PyBytes>() {
             return Ok(String::from_utf8_lossy(b.as_bytes())
@@ -483,80 +498,47 @@ fn dump_value_to_py_inner<'py>(
                 .into_any());
         }
     }
-    if let Ok(list) = val.cast::<PyList>() {
-        let pid = list.as_ptr() as usize;
-        if !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let out = PyList::empty(py);
-        let res = (|| -> PyResult<()> {
-            for it in list.iter() {
-                out.append(dump_value_to_py_inner(py, it, opts, depth + 1, active)?)?;
+    let is_list = val.is_instance_of::<PyList>();
+    let is_tuple = !is_list && val.is_instance_of::<PyTuple>();
+    let is_set = !is_list && !is_tuple && val.is_instance_of::<PySet>();
+    let is_fset = !is_list && !is_tuple && !is_set && val.is_instance_of::<PyFrozenSet>();
+    if is_list || is_tuple || is_set || is_fset {
+        let dump_seq = |active: &mut HashSet<usize>| -> PyResult<Vec<Bound<'py, PyAny>>> {
+            let mut items = Vec::with_capacity(val.len().unwrap_or(0));
+            for it in val.try_iter()? {
+                items.push(dump_value_to_py_inner(py, it?, opts, depth + 1, active)?);
             }
-            Ok(())
-        })();
-        active.remove(&pid);
-        res?;
-        return Ok(out.into_any());
-    }
-    if let Ok(tup) = val.cast::<PyTuple>() {
-        let mut items = Vec::with_capacity(tup.len());
-        for it in tup.iter() {
-            items.push(dump_value_to_py_inner(py, it, opts, depth + 1, active)?);
+            Ok(items)
+        };
+        let items = if is_list || is_set {
+            with_cycle_guard(active, val.as_ptr() as usize, dump_seq)?
+        } else {
+            dump_seq(active)?
+        };
+        if is_list || opts.json_mode {
+            return Ok(PyList::new(py, &items)?.into_any());
         }
-        if opts.json_mode {
-            return Ok(PyList::new(py, items)?.into_any());
+        if is_tuple {
+            return Ok(PyTuple::new(py, &items)?.into_any());
         }
-        return Ok(PyTuple::new(py, items)?.into_any());
-    }
-    if let Ok(set) = val.cast::<PySet>() {
-        let out = PyList::empty(py);
-        for it in set.iter() {
-            out.append(dump_value_to_py_inner(py, it, opts, depth + 1, active)?)?;
+        if is_set {
+            return Ok(PySet::new(py, &items)?.into_any());
         }
-        if opts.json_mode {
-            return Ok(out.into_any());
-        }
-        return Ok(PySet::new(py, out.iter())?.into_any());
-    }
-    if let Ok(fset) = val.cast::<PyFrozenSet>() {
-        let out = PyList::empty(py);
-        for it in fset.iter() {
-            out.append(dump_value_to_py_inner(py, it, opts, depth + 1, active)?)?;
-        }
-        if opts.json_mode {
-            return Ok(out.into_any());
-        }
-        return Ok(PyFrozenSet::new(py, out.iter())?.into_any());
+        return Ok(PyFrozenSet::new(py, &items)?.into_any());
     }
     if let Ok(dict) = val.cast::<PyDict>() {
-        let pid = dict.as_ptr() as usize;
-        if !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let out = PyDict::new(py);
-        let res = (|| -> PyResult<()> {
+        return with_cycle_guard(active, dict.as_ptr() as usize, |active| {
+            let out = PyDict::new(py);
             for (k, v) in dict.iter() {
-                let dk = if opts.json_mode {
-                    if k.cast::<PyString>().is_ok() {
-                        k
-                    } else {
-                        k.str()?.into_any()
-                    }
+                let dk = if opts.json_mode && k.cast::<PyString>().is_err() {
+                    k.str()?.into_any()
                 } else {
                     k
                 };
                 out.set_item(dk, dump_value_to_py_inner(py, v, opts, depth + 1, active)?)?;
             }
-            Ok(())
-        })();
-        active.remove(&pid);
-        res?;
-        return Ok(out.into_any());
+            Ok(out.into_any())
+        });
     }
     Ok(val)
 }
@@ -922,33 +904,8 @@ fn emit_json_depth(
         out.extend_from_slice(s.to_cow()?.as_bytes());
         return Ok(());
     }
-    if let Ok(dt_mod) = cached_import(py, &DATETIME_MOD, "datetime", None) {
-        // Check datetime BEFORE date.
-        let dt_cls = dt_mod.getattr("datetime")?;
-        let date_cls = dt_mod.getattr("date")?;
-        let time_cls = dt_mod.getattr("time")?;
-        let td_cls = dt_mod.getattr("timedelta")?;
-        if obj.is_instance(&dt_cls)? || obj.is_instance(&date_cls)? || obj.is_instance(&time_cls)? {
-            let iso = obj.call_method0("isoformat")?.str()?;
-            write_json_str_bytes(&iso.to_cow()?, out);
-            return Ok(());
-        }
-        if obj.is_instance(&td_cls)? {
-            let secs: f64 = obj.call_method0("total_seconds")?.extract()?;
-            write_json_str_bytes(&format_timedelta_iso(secs), out);
-            return Ok(());
-        }
-    }
-    if let Ok(uuid_cls) = cached_import(py, &UUID_CLS, "uuid", Some("UUID"))
-        && obj.is_instance(&uuid_cls)?
-    {
-        write_json_str_bytes(&obj.str()?.to_cow()?, out);
-        return Ok(());
-    }
-    if let Ok(path_cls) = cached_import(py, &PURE_PATH_CLS, "pathlib", Some("PurePath"))
-        && obj.is_instance(&path_cls)?
-    {
-        write_json_str_bytes(&obj.str()?.to_cow()?, out);
+    if let Some(s) = try_json_str_coercion(py, obj)? {
+        write_json_str_bytes(&s, out);
         return Ok(());
     }
     if obj.is_instance_of::<PyList>()
@@ -956,64 +913,34 @@ fn emit_json_depth(
         || obj.is_instance_of::<PySet>()
         || obj.is_instance_of::<PyFrozenSet>()
     {
-        let track_cycle = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PySet>();
-        let pid = obj.as_ptr() as usize;
-        if track_cycle && !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let res = (|| -> PyResult<()> {
+        let mut emit_seq = |active: &mut HashSet<usize>| -> PyResult<()> {
             out.push(b'[');
             let mut first = true;
-            macro_rules! emit_item {
-                ($item:expr) => {{
-                    if !first {
-                        out.push(b',');
-                    }
-                    first = false;
-                    if let Some(d) = next_indent {
-                        write_json_indent(out, d);
-                    }
-                    emit_json_depth(py, &$item, opts, out, depth + 1, next_indent, active)?;
-                }};
-            }
-            if let Ok(list) = obj.cast::<PyList>() {
-                for item in list.iter() {
-                    emit_item!(item);
+            for item in obj.try_iter()? {
+                let item = item?;
+                if !first {
+                    out.push(b',');
                 }
-            } else if let Ok(tup) = obj.cast::<PyTuple>() {
-                for item in tup.iter() {
-                    emit_item!(item);
+                first = false;
+                if let Some(d) = next_indent {
+                    write_json_indent(out, d);
                 }
-            } else if let Ok(set) = obj.cast::<PySet>() {
-                for item in set.iter() {
-                    emit_item!(item);
-                }
-            } else if let Ok(fset) = obj.cast::<PyFrozenSet>() {
-                for item in fset.iter() {
-                    emit_item!(item);
-                }
+                emit_json_depth(py, &item, opts, out, depth + 1, next_indent, active)?;
             }
             if !first && let Some(d) = indent_depth {
                 write_json_indent(out, d);
             }
             out.push(b']');
             Ok(())
-        })();
-        if track_cycle {
-            active.remove(&pid);
-        }
-        return res;
+        };
+        return if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PySet>() {
+            with_cycle_guard(active, obj.as_ptr() as usize, emit_seq)
+        } else {
+            emit_seq(active)
+        };
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let pid = dict.as_ptr() as usize;
-        if !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let res = (|| -> PyResult<()> {
+        return with_cycle_guard(active, dict.as_ptr() as usize, |active| {
             out.push(b'{');
             let mut first = true;
             for (k, v) in dict.iter() {
@@ -1037,9 +964,7 @@ fn emit_json_depth(
             }
             out.push(b'}');
             Ok(())
-        })();
-        active.remove(&pid);
-        return res;
+        });
     }
     Err(SturyTypeError::new_err(format!(
         "value of type `{}` is not JSON serializable",
@@ -1056,30 +981,21 @@ pub fn dump_to_bytes(
 ) -> PyResult<Vec<u8>> {
     let fmt = parse_format(format)?;
     match fmt {
-        FormatId::Json => {
+        FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464 => {
             let mut out = Vec::with_capacity(128);
-            emit_json_bytes(py, obj, opts, &mut out)?;
-            Ok(out)
-        }
-        FormatId::Ndjson => {
-            let mut out = Vec::with_capacity(128);
-            let line_opts = DumpOptions {
-                compact: true,
-                ..opts.clone()
-            };
-            emit_json_bytes(py, obj, &line_opts, &mut out)?;
-            out.push(b'\n');
-            Ok(out)
-        }
-        FormatId::Rfc7464 => {
-            let mut out = Vec::with_capacity(128);
-            out.push(0x1E);
-            let line_opts = DumpOptions {
-                compact: true,
-                ..opts.clone()
-            };
-            emit_json_bytes(py, obj, &line_opts, &mut out)?;
-            out.push(b'\n');
+            if fmt == FormatId::Rfc7464 {
+                out.push(0x1E);
+            }
+            if fmt == FormatId::Json {
+                emit_json_bytes(py, obj, opts, &mut out)?;
+            } else {
+                let line_opts = DumpOptions {
+                    compact: true,
+                    ..opts.clone()
+                };
+                emit_json_bytes(py, obj, &line_opts, &mut out)?;
+                out.push(b'\n');
+            }
             Ok(out)
         }
         other => {

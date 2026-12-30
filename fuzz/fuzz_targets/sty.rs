@@ -1,7 +1,6 @@
 #![no_main]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::sty::{
@@ -9,63 +8,17 @@ use stury::formats::sty::{
 };
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{
-    BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnPredicate,
-    ColumnVector, DynamicFilterSlot, LogicalType, OwnedBatch, PredicateOp, ScalarValue,
-    ScanPredicate, StringView, TimeUnit, ValidityBitmap, VectorBatch, eval_column_predicate,
+    BudgetAccount, CmpOp, ColumnData, ColumnPredicate, ColumnVector, DynamicFilterSlot,
+    LogicalType, OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit,
+    ValidityBitmap, VectorBatch, eval_column_predicate,
 };
 use stury::ops::query::{StyTableSource, TableSource};
+use stury_fuzz::{TrackingBudget, backing_from_vec, push_string_view};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const FUZZ_BUDGET_BYTES: usize = 256 * 1024;
 const FUZZ_MAX_PAGE_BYTES: usize = 64 * 1024;
 const FUZZ_MAX_FOOTER_BYTES: usize = 128 * 1024;
-
-struct TrackingBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl TrackingBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-
-    fn net_reserved(&self) -> usize {
-        self.used.load(Ordering::SeqCst)
-    }
-}
-
-impl BudgetAccount for TrackingBudget {
-    fn try_reserve(&self, bytes: usize) -> bool {
-        let mut cur = self.used.load(Ordering::SeqCst);
-        loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.limit {
-                return false;
-            }
-            match self
-                .used
-                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    fn release(&self, bytes: usize) {
-        let prev = self.used.fetch_sub(bytes, Ordering::SeqCst);
-        assert!(
-            prev >= bytes,
-            "BudgetAccount::release underflow: prev={prev}, bytes={bytes}"
-        );
-    }
-}
 
 fn rich_predicate(seed: u8, col: usize, ty: &LogicalType) -> ScanPredicate {
     let v = i32::from(seed as i8);
@@ -269,23 +222,13 @@ fn fuzz_differential_pruning(data: &[u8]) {
             str_views.push(StringView::EMPTY);
         } else {
             let s = format!("k{}", b & 7);
-            let sb = s.as_bytes();
-            let sv = StringView::try_new_inline(sb).unwrap_or_else(|| {
-                let off = str_buf.len() as u32;
-                str_buf.extend_from_slice(sb);
-                StringView::new_outline(sb, 0, off)
-            });
-            str_views.push(sv);
+            push_string_view(&mut str_views, &mut str_buf, s.as_bytes());
         }
         dec_vals.push(i64::from(b as i8) * 25);
         ts_vals.push(i64::from(b2 as i8) * 1_000);
     }
 
-    let str_bufs = if str_buf.is_empty() {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(str_buf))
-    };
+    let str_bufs = backing_from_vec(str_buf);
     let schema = [
         LogicalType::Int64,
         LogicalType::Float64,

@@ -1247,30 +1247,22 @@ fn jq_frontend_split_stream_embed_invariants() {
 
         // Params forwarded to residual_tail + true JqExitCode + $__loc__ line numbers + batch_seq sort.
         let s2 = TableSchema::from_pairs([("x", LogicalType::Int64)]);
-        let mut b1 = OwnedBatch {
-            columns: vec![ColumnVector::new(
+        let mut b1 = OwnedBatch::dense(
+            vec![ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vec![20]),
             )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 2,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        let b0 = OwnedBatch {
-            columns: vec![ColumnVector::new(
+            1,
+            2,
+        );
+        let b0 = OwnedBatch::dense(
+            vec![ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64(vec![10]),
             )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 1,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+            1,
+            1,
+        );
         b1.batch_seq = 2;
         let ord_src = Arc::new(BatchTableSource::new(s2, vec![b1, b0]));
         let ord_eng = QueryEngine::new()
@@ -1441,18 +1433,14 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
     let h_a = store.alloc_owned_str(b"apple");
     let h_b = store.alloc_owned_str(b"banana");
     let mut vm_op = VectorVmOperator::from_program(&c_ext.program, store);
-    let in_batch = OwnedBatch {
-        columns: vec![ColumnVector::new(
+    let in_batch = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![100, 200]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     vm_op.push_input(in_batch, vec![h_a, h_b]);
     let out_ext = vm_op.get_output().unwrap().unwrap();
     assert_eq!(out_ext.len(), 2);
@@ -2537,30 +2525,22 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
     // 2. Multi-batch overflow on batch 1 after clean batch 0: zero partial output corruption,
     //    transparent VM BigInt fallback.
     let ovf_schema = TableSchema::from_pairs([("x", LogicalType::Int64)]);
-    let b0 = OwnedBatch {
-        columns: vec![ColumnVector::new(
+    let b0 = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![10]),
         )],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let b1 = OwnedBatch {
-        columns: vec![ColumnVector::new(
+        1,
+        0,
+    );
+    let b1 = OwnedBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![i64::MAX]),
         )],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 1,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        1,
+    );
     let ovf_eng = QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(
         ovf_schema,
         vec![b1.clone(), b0.clone()],

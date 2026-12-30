@@ -466,14 +466,18 @@ fn try_add_or_sub_numbers(
     let Some((na, nb)) = as_vm_num(lhs, store).zip(as_vm_num(rhs, store)) else {
         return Ok(None);
     };
+    let f64_add_sub = |a: f64, b: f64| VH::from_f64(if sub { a - b } else { a + b });
     if matches!(na, VmNum::Float(_)) || matches!(nb, VmNum::Float(_)) {
-        let f = if sub {
-            na.to_f64() - nb.to_f64()
-        } else {
-            na.to_f64() + nb.to_f64()
-        };
-        return Ok(Some(VH::from_f64(f)));
+        return Ok(Some(f64_add_sub(na.to_f64(), nb.to_f64())));
     }
+    let bi_add_sub = |a: &BigIntVal, b: &BigIntVal| {
+        if sub {
+            a.try_add_exact(&b.negate())
+        } else {
+            a.try_add_exact(b)
+        }
+        .map_err(|_| EngineError::Overflow)
+    };
     let big = match (na, nb) {
         (VmNum::Decimal(va, pa, sa), VmNum::Decimal(vb, pb, sb)) => {
             let ts = sa.max(sb);
@@ -515,61 +519,26 @@ fn try_add_or_sub_numbers(
             if ts != 0 || !allow_bi {
                 return Err(EngineError::Overflow);
             }
-            if sub {
-                dec_to_bigint(va, sa)
-                    .try_add_exact(&dec_to_bigint(vb, sb).negate())
-                    .map_err(|_| EngineError::Overflow)?
-            } else {
-                dec_to_bigint(va, sa)
-                    .try_add_exact(&dec_to_bigint(vb, sb))
-                    .map_err(|_| EngineError::Overflow)?
-            }
+            bi_add_sub(&dec_to_bigint(va, sa), &dec_to_bigint(vb, sb))?
         }
-        (VmNum::BigInt(a), VmNum::BigInt(b)) if allow_bi => if sub {
-            a.try_add_exact(&b.negate())
-        } else {
-            a.try_add_exact(b)
-        }
-        .map_err(|_| EngineError::Overflow)?,
+        (VmNum::BigInt(a), VmNum::BigInt(b)) if allow_bi => bi_add_sub(a, b)?,
         (VmNum::BigInt(a), VmNum::Decimal(vb, _, sb)) => {
             if sb > 0 {
-                let f = if sub {
-                    a.to_f64() - decimal_to_f64(vb, sb)
-                } else {
-                    a.to_f64() + decimal_to_f64(vb, sb)
-                };
-                return Ok(Some(VH::from_f64(f)));
+                return Ok(Some(f64_add_sub(a.to_f64(), decimal_to_f64(vb, sb))));
             }
             if !allow_bi {
                 return Err(EngineError::Overflow);
             }
-            let rhs_bi = dec_to_bigint(vb, sb);
-            if sub {
-                a.try_add_exact(&rhs_bi.negate())
-            } else {
-                a.try_add_exact(&rhs_bi)
-            }
-            .map_err(|_| EngineError::Overflow)?
+            bi_add_sub(a, &dec_to_bigint(vb, sb))?
         }
         (VmNum::Decimal(va, _, sa), VmNum::BigInt(b)) => {
             if sa > 0 {
-                let f = if sub {
-                    decimal_to_f64(va, sa) - b.to_f64()
-                } else {
-                    decimal_to_f64(va, sa) + b.to_f64()
-                };
-                return Ok(Some(VH::from_f64(f)));
+                return Ok(Some(f64_add_sub(decimal_to_f64(va, sa), b.to_f64())));
             }
             if !allow_bi {
                 return Err(EngineError::Overflow);
             }
-            let lhs_bi = dec_to_bigint(va, sa);
-            if sub {
-                lhs_bi.try_add_exact(&b.negate())
-            } else {
-                lhs_bi.try_add_exact(b)
-            }
-            .map_err(|_| EngineError::Overflow)?
+            bi_add_sub(&dec_to_bigint(va, sa), b)?
         }
         _ => return Err(EngineError::Overflow),
     };

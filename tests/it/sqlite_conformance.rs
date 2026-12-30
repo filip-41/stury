@@ -24,27 +24,7 @@ fn run_py_sqlite(script: &str) -> Vec<u8> {
     out.stdout
 }
 
-struct TempDirGuard(std::path::PathBuf);
-
-impl TempDirGuard {
-    fn new(tag: &str) -> Self {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("stury_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::common::mocks::TempDir as TempDirGuard;
 
 #[test]
 fn reads_real_sqlite_multitable_without_rowid_and_overflow() {
@@ -185,7 +165,7 @@ sys.stdout.buffer.write(con.serialize())
 #[test]
 fn detects_wal_mode_header_flag() {
     let dir = TempDirGuard::new("wal_test");
-    let db_path = dir.path().join("test.sqlite");
+    let db_path = dir.root().join("test.sqlite");
     let script = format!(
         r#"
 import sqlite3
@@ -380,7 +360,7 @@ sys.stdout.buffer.write(con.serialize())
 #[test]
 fn streams_via_file_read_at_and_promotes_multibatch_and_duplicate_projections() {
     let dir = TempDirGuard::new("sqlite_file_it");
-    let db_path = dir.path().join("app.sqlite");
+    let db_path = dir.root().join("app.sqlite");
     let script = format!(
         r#"
 import sqlite3
@@ -514,7 +494,7 @@ sys.stdout.buffer.write(con.serialize())
 #[test]
 fn cli_sqlite_join_sheet_from_csv_and_wal_warning() {
     let dir = TempDirGuard::new("sqlite_cli_bin");
-    let db_path = dir.path().join("shop.sqlite");
+    let db_path = dir.root().join("shop.sqlite");
     let script = format!(
         r#"
 import sqlite3
@@ -820,7 +800,7 @@ sys.stdout.buffer.write(con.serialize())
 #[test]
 fn cli_sq_attaches_multiple_sqlite_tables() {
     let dir = TempDirGuard::new("sqlite_sq_multi");
-    let db_path = dir.path().join("shop.sqlite");
+    let db_path = dir.root().join("shop.sqlite");
     let script = format!(
         r#"
 import sqlite3
@@ -956,7 +936,7 @@ fn sqlite_writer_passes_python_sqlite3_integrity_all_types_overflow_and_12k_rows
         SqliteWriteOptions::default(),
     )
     .unwrap();
-    let empty_path = tmp.path().join("empty.sqlite");
+    let empty_path = tmp.root().join("empty.sqlite");
     std::fs::write(&empty_path, &empty_db).unwrap();
     verify_sqlite_with_python(
         &empty_path,
@@ -1053,7 +1033,7 @@ assert cols == ["id", "label"], cols
         },
     )
     .unwrap();
-    let typed_path = tmp.path().join("all_types.sqlite");
+    let typed_path = tmp.root().join("all_types.sqlite");
     std::fs::write(&typed_path, &typed_db).unwrap();
     verify_sqlite_with_python(
         &typed_path,
@@ -1116,7 +1096,7 @@ assert rows[1][10] == '{"nested":true}'
             },
         )
         .unwrap();
-        let p = tmp.path().join(format!("rows12k_{ps}.sqlite"));
+        let p = tmp.root().join(format!("rows12k_{ps}.sqlite"));
         std::fs::write(&p, &big_db).unwrap();
         verify_sqlite_with_python(
             &p,
@@ -1135,7 +1115,7 @@ assert con.execute("SELECT label FROM rows12k WHERE id = 7777").fetchone() == ("
 #[test]
 fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
     let tmp = TempDirGuard::new("cli_to_sqlite");
-    let csv_path = tmp.path().join("sales.csv");
+    let csv_path = tmp.root().join("sales.csv");
     std::fs::write(
         &csv_path,
         "id,region,amount\n1,us,10.5\n2,eu,25.0\n3,us,14.5\n",
@@ -1143,7 +1123,7 @@ fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
     .unwrap();
 
     // 1. stury fmt --to sqlite
-    let out_fmt = tmp.path().join("sales_fmt.sqlite");
+    let out_fmt = tmp.root().join("sales_fmt.sqlite");
     let st = Command::new(stury_bin())
         .args([
             "fmt",
@@ -1172,7 +1152,7 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
     );
 
     // 2. stury --sql '...' --to sqlite --out-sheet summary
-    let out_sql = tmp.path().join("summary.sqlite");
+    let out_sql = tmp.root().join("summary.sqlite");
     let st2 = Command::new(stury_bin())
         .args([
             "--sql",
@@ -1208,7 +1188,7 @@ assert rows == [("eu", 25.0), ("us", 25.0)], rows
 #[test]
 fn cli_pipeline_end_to_end_sql_anonymize_check_sqlite_and_partitioned() {
     let tmp = TempDirGuard::new("cli_pipeline_e2e");
-    let dir = tmp.path();
+    let dir = tmp.root();
 
     // Source CSV + join lookup CSV
     std::fs::write(
@@ -1529,7 +1509,7 @@ fn sqlite_writer_wide_schema_zero_col_nonempty_and_nul_col_regression() {
         SqliteWriteOptions::default(),
     )
     .expect("250-col 4KiB write");
-    let p_250 = tmp.path().join("wide_250.sqlite");
+    let p_250 = tmp.root().join("wide_250.sqlite");
     std::fs::write(&p_250, &db_250).unwrap();
     verify_sqlite_with_python(
         &p_250,
@@ -1563,7 +1543,7 @@ assert rows == [(0, 125, 249), (1000, 1125, 1249)], rows
         },
     )
     .expect("30-col 512B write");
-    let p_30 = tmp.path().join("wide_30_512.sqlite");
+    let p_30 = tmp.root().join("wide_30_512.sqlite");
     std::fs::write(&p_30, &db_30).unwrap();
     verify_sqlite_with_python(
         &p_30,
@@ -1583,7 +1563,7 @@ assert row == (0, 15, 29), row
     let batch_0 = VectorBatch::dense(Vec::new(), 7, 0);
     let db_0 = write_sqlite_batches(&[], &[], &[batch_0], SqliteWriteOptions::default())
         .expect("0-col non-empty write");
-    let p_0 = tmp.path().join("zero_col_nonempty.sqlite");
+    let p_0 = tmp.root().join("zero_col_nonempty.sqlite");
     std::fs::write(&p_0, &db_0).unwrap();
     verify_sqlite_with_python(
         &p_0,
@@ -1627,8 +1607,8 @@ fn pipeline_regressions_cwd_output_jq_variant_per_field_and_proto_avro_check() {
 
     // 1. CLI `-o` resolves relative to CWD, not spec's `base_dir`
     let tmp = TempDirGuard::new("pipeline_cwd_o");
-    let sub = tmp.path().join("specs");
-    let work_cwd = tmp.path().join("cwd_dir");
+    let sub = tmp.root().join("specs");
+    let work_cwd = tmp.root().join("cwd_dir");
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::create_dir_all(&work_cwd).unwrap();
     std::fs::write(sub.join("in.csv"), "id,val\n1,10\n2,20\n").unwrap();

@@ -350,12 +350,52 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                 | FormatId::Protobuf
         )
     };
+    let check_stream_flag = |flag: &str, o: &CliOptions| -> Result<(), CliError> {
+        if o.subcommand != Subcommand::Query {
+            return Err(uerr(format!("{flag} cannot be combined with subcommands")));
+        }
+        if o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview {
+            return Err(uerr(format!(
+                "{flag} cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff"
+            )));
+        }
+        if let Some(OutputFormat::Format(f)) = o.to
+            && is_non_streamable_container(f)
+        {
+            return Err(uerr(format!(
+                "{flag} does not support non-streamable/container binary output format '{}'",
+                f.name()
+            )));
+        }
+        Ok(())
+    };
+    let promote_filter_path = |o: &mut CliOptions, forbid_stdin: bool| -> Result<(), CliError> {
+        if o.files.is_empty()
+            && o.filter_file.is_none()
+            && let Some(ref f) = o.filter
+        {
+            if forbid_stdin && f == "-" {
+                return Err(uerr("--follow follows named files, not stdin ('-')"));
+            }
+            let p = Path::new(f);
+            let looks_like_path = !p.is_dir()
+                && !f.starts_with('.')
+                && (f.contains('/')
+                    || f.contains('\\')
+                    || crate::cli::io::detect_format_from_path(Some(f)).is_some()
+                    || f.ends_with(".log")
+                    || f.ends_with(".txt"));
+            if o.lang.default_identity().is_some() && (p.is_file() || looks_like_path) {
+                o.files.push(f.clone());
+                o.filter = None;
+            }
+        }
+        Ok(())
+    };
 
     if let Some(every_ns) = o.every_ns {
+        check_stream_flag("--every", o)?;
         deny! {
-            o.subcommand != Subcommand::Query => "--every cannot be combined with subcommands";
-            o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview
-                => "--every cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff";
             o.files.len() > 1 && o.files.iter().any(|p| p == "-")
                 => "--every cannot mix stdin ('-') with named files";
         }
@@ -371,66 +411,14 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
                     => "--window/--every pane count exceeds maximum (360)";
             }
         }
-        if let Some(OutputFormat::Format(f)) = o.to
-            && is_non_streamable_container(f)
-        {
-            return Err(uerr(format!(
-                "--every does not support non-streamable/container binary output format '{}'",
-                f.name()
-            )));
-        }
-        if !o.follow
-            && o.files.is_empty()
-            && o.filter_file.is_none()
-            && let Some(ref f) = o.filter
-        {
-            let p = Path::new(f);
-            let looks_like_path = !p.is_dir()
-                && !f.starts_with('.')
-                && (f.contains('/')
-                    || f.contains('\\')
-                    || crate::cli::io::detect_format_from_path(Some(f)).is_some()
-                    || f.ends_with(".log")
-                    || f.ends_with(".txt"));
-            if o.lang.default_identity().is_some() && (p.is_file() || looks_like_path) {
-                o.files.push(f.clone());
-                o.filter = None;
-            }
+        if !o.follow {
+            promote_filter_path(o, false)?;
         }
     }
 
     if o.follow {
-        deny! {
-            o.subcommand != Subcommand::Query => "--follow cannot be combined with subcommands";
-            o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview
-                => "--follow cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff";
-        }
-        if let Some(OutputFormat::Format(f)) = o.to
-            && is_non_streamable_container(f)
-        {
-            return Err(uerr(format!(
-                "--follow does not support non-streamable/container binary output format '{}'",
-                f.name()
-            )));
-        }
-        if o.files.is_empty()
-            && o.filter_file.is_none()
-            && let Some(ref f) = o.filter
-        {
-            deny! { f == "-" => "--follow follows named files, not stdin ('-')"; }
-            let p = Path::new(f);
-            let looks_like_path = !p.is_dir()
-                && !f.starts_with('.')
-                && (f.contains('/')
-                    || f.contains('\\')
-                    || crate::cli::io::detect_format_from_path(Some(f)).is_some()
-                    || f.ends_with(".log")
-                    || f.ends_with(".txt"));
-            if o.lang.default_identity().is_some() && (p.is_file() || looks_like_path) {
-                o.files.push(f.clone());
-                o.filter = None;
-            }
-        }
+        check_stream_flag("--follow", o)?;
+        promote_filter_path(o, true)?;
         deny! {
             o.files.is_empty() => "--follow requires at least one file path";
             o.files.iter().any(|p| p == "-") => "--follow follows named files, not stdin ('-')";

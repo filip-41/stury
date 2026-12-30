@@ -18,7 +18,7 @@ use core::cmp::Ordering;
 use crate::host::ByteWrite;
 use crate::model::columnar::encoding::{
     MAX_BOUND_PREFIX, bit_width_u32, encode_rle_hybrid, encode_rle_hybrid_u8, truncate_max_stack,
-    truncate_min, write_uleb128, write_zigzag_i64,
+    truncate_min, write_uleb128,
 };
 use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
@@ -35,7 +35,11 @@ use crate::model::write::{
 use super::encoding::{
     encode_byte_stream_split, encode_delta_binary_packed_i32, encode_delta_binary_packed_i64,
 };
-use super::thrift::{CompressionCodec, Encoding, PageType, PhysicalType, RepetitionType};
+use super::thrift::{
+    CT_BINARY as CT_BIN, CT_BOOL_FALSE as CT_FALSE, CT_BOOL_TRUE as CT_TRUE, CT_BYTE, CT_I16,
+    CT_I32, CT_I64, CT_STRUCT, CompressionCodec, Cw, Encoding, PageType, PhysicalType,
+    RepetitionType,
+};
 
 const MAX_WRITE_DEPTH: usize = 128;
 
@@ -96,77 +100,6 @@ impl Default for ParquetWriteOptions {
             delta_binary_packed: false,
             byte_stream_split: false,
         }
-    }
-}
-
-// Minimal Thrift Compact Protocol (TCompactProtocol) encoder tracking `last_field_id`.
-
-const CT_TRUE: u8 = 1;
-const CT_FALSE: u8 = 2;
-const CT_BYTE: u8 = 3;
-const CT_I16: u8 = 4;
-const CT_I32: u8 = 5;
-const CT_I64: u8 = 6;
-const CT_BIN: u8 = 8;
-const CT_LIST: u8 = 9;
-const CT_STRUCT: u8 = 12;
-
-#[derive(Default)]
-struct Cw(Vec<u8>, i16);
-
-impl Cw {
-    fn zz(&mut self, v: i64) {
-        write_zigzag_i64(v, &mut self.0);
-    }
-    fn hdr(&mut self, fid: i16, ct: u8) {
-        let d = fid - self.1;
-        if (1..=15).contains(&d) {
-            self.0.push(((d as u8) << 4) | ct);
-        } else {
-            self.0.push(ct);
-            self.zz(i64::from(fid));
-        }
-        self.1 = fid;
-    }
-    fn fi(&mut self, fid: i16, ct: u8, v: i64) {
-        self.hdr(fid, ct);
-        self.zz(v);
-    }
-    fn f32(&mut self, fid: i16, v: i32) {
-        self.fi(fid, CT_I32, i64::from(v));
-    }
-    fn f64(&mut self, fid: i16, v: i64) {
-        self.fi(fid, CT_I64, v);
-    }
-    fn bin(&mut self, b: &[u8]) {
-        write_uleb128(b.len() as u64, &mut self.0);
-        self.0.extend_from_slice(b);
-    }
-    fn fbin(&mut self, fid: i16, b: &[u8]) {
-        self.hdr(fid, CT_BIN);
-        self.bin(b);
-    }
-    fn flist(&mut self, fid: i16, ct: u8, n: usize) {
-        self.hdr(fid, CT_LIST);
-        self.0
-            .push((if n < 15 { (n as u8) << 4 } else { 0xF0 }) | ct);
-        if n >= 15 {
-            write_uleb128(n as u64, &mut self.0);
-        }
-    }
-    fn elem(&mut self, f: impl FnOnce(&mut Self)) {
-        let saved = core::mem::replace(&mut self.1, 0);
-        f(self);
-        self.0.push(0);
-        self.1 = saved;
-    }
-    fn fstruct(&mut self, fid: i16, f: impl FnOnce(&mut Self)) {
-        self.hdr(fid, CT_STRUCT);
-        self.elem(f);
-    }
-    fn finish(mut self) -> Vec<u8> {
-        self.0.push(0);
-        self.0
     }
 }
 
@@ -1529,12 +1462,6 @@ impl ColAccumulator {
         Ok(())
     }
 
-    fn push_bytes(&mut self, b: &[u8]) -> Result<(), WriteError> {
-        self.push_raw_bytes(b)?;
-        self.push_valid_n(1);
-        Ok(())
-    }
-
     fn append_values_contiguous(
         &mut self,
         col: &ColumnVector<'_>,
@@ -2014,25 +1941,33 @@ impl ColAccumulator {
                 frame_variant_into(vc.meta_for_row(phys), vc.raw_value(phys), scratch);
                 emit_bytes(self, scratch)
             }
-            ColumnData::Constant { value, .. } => match nested {
-                None => self.append_scalar(value),
-                Some((pd, rep)) => self.append_nested_scalar(value, pd, rep),
-            },
+            ColumnData::Constant { value, .. } => self.append_scalar_inner(value, nested),
             _ => {
                 let s = col.slice_row_typed_scalar(phys);
-                match nested {
-                    None => self.append_scalar(&s),
-                    Some((pd, rep)) => self.append_nested_scalar(&s, pd, rep),
-                }
+                self.append_scalar_inner(&s, nested)
             }
         }
     }
 
-    fn append_scalar(&mut self, val: &ScalarValue) -> Result<(), WriteError> {
+    fn append_scalar_inner(
+        &mut self,
+        val: &ScalarValue,
+        nested: Option<(u8, u8)>,
+    ) -> Result<(), WriteError> {
         use {ColKind as K, ScalarValue as S};
         let k = self.kind;
         if val.is_null_or_absent() || k == K::Null {
-            self.push_null();
+            match nested {
+                None => self.push_null(),
+                Some((parent_def, rep)) => {
+                    if self.required {
+                        return Err(WriteError::UnsupportedValue(
+                            "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                        ));
+                    }
+                    self.push_nested_null(parent_def, rep);
+                }
+            }
             return Ok(());
         }
         match &mut self.values {
@@ -2077,41 +2012,14 @@ impl ColAccumulator {
                 _ => return Err(MISMATCH),
             },
             ColBuffer::VarBytes { .. } | ColBuffer::VarDict(_) => match (k, val) {
-                (K::Utf8, S::Utf8(s)) => return self.push_bytes(s.as_bytes()),
+                (K::Utf8, S::Utf8(s)) => self.push_raw_bytes(s.as_bytes())?,
                 (K::Binary, S::Binary(b)) | (K::Variant, S::Variant(b)) => {
-                    return self.push_bytes(b);
+                    self.push_raw_bytes(b)?;
                 }
                 _ => return Err(MISMATCH),
             },
         }
-        self.push_valid_n(1);
-        Ok(())
-    }
-
-    fn append_nested_scalar(
-        &mut self,
-        val: &ScalarValue,
-        parent_def: u8,
-        rep: u8,
-    ) -> Result<(), WriteError> {
-        if val.is_null_or_absent() || self.kind == ColKind::Null {
-            if self.required {
-                return Err(WriteError::UnsupportedValue(
-                    "Parquet REQUIRED column (e.g. MAP key) cannot be null",
-                ));
-            }
-            self.push_nested_null(parent_def, rep);
-            return Ok(());
-        }
-        let prev_len = self.len;
-        let prev_def_len = self.def_levels.as_ref().map(Vec::len);
-        self.append_scalar(val)?;
-        // Restore flat metadata updates and apply exact nested `(max_def, rep)` metadata.
-        self.len = prev_len;
-        if let (Some(d), Some(old)) = (&mut self.def_levels, prev_def_len) {
-            d.truncate(old);
-        }
-        self.push_nested_valid_meta(rep);
+        self.push_valid_meta(nested);
         Ok(())
     }
 }
@@ -2421,6 +2329,39 @@ fn fill_defs_from_bitmap(
     Ok(())
 }
 
+#[inline(always)]
+fn build_list_child_reps(
+    offsets: &[u32],
+    start: usize,
+    count: usize,
+    inner_rep: u8,
+    parent_rep_arr: Option<&[u8]>,
+) -> Option<(usize, usize, Vec<u8>)> {
+    if !offsets[start..start + count]
+        .iter()
+        .zip(&offsets[start + 1..=start + count])
+        .all(|(&a, &b)| a < b)
+    {
+        return None;
+    }
+    let elem_start = offsets[start] as usize;
+    let elem_count = (offsets[start + count] as usize) - elem_start;
+    let mut child_reps = vec![inner_rep; elem_count];
+    match parent_rep_arr {
+        None => {
+            for &o in &offsets[start..start + count] {
+                child_reps[(o as usize) - elem_start] = 0;
+            }
+        }
+        Some(preps) => {
+            for (&o, &pr) in offsets[start..start + count].iter().zip(preps) {
+                child_reps[(o as usize) - elem_start] = pr;
+            }
+        }
+    }
+    Some((elem_start, elem_count, child_reps))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shred_col_bulk(
     node: &WriteNode,
@@ -2436,241 +2377,188 @@ fn shred_col_bulk(
     if count == 0 {
         return Ok(());
     }
-    if matches!(
+    if !matches!(
         col.data,
         ColumnData::Dictionary { .. } | ColumnData::Constant { .. }
     ) {
-        let parent_rep_arr = parent_rep.as_deref();
-        for i in 0..count {
-            let rep = parent_rep_arr.map_or(0, |r| r[i]);
-            let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
-            if pdef < parent_def_const {
-                shred_null_subtree(node, pdef, rep, leaves)?;
-            } else {
-                shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
-            }
-        }
-        return Ok(());
-    }
-    match &node.kind {
-        WriteNodeKind::Leaf { leaf_idx, .. } => leaves[*leaf_idx].append_nested_bulk(
-            col,
-            start,
-            count,
-            parent_def_arr,
-            parent_def_const,
-            parent_rep,
-            scratch,
-        ),
-        WriteNodeKind::Struct { fields } => {
-            let ColumnData::Struct {
-                fields: col_fields, ..
-            } = &col.data
-            else {
-                return Err(MISMATCH);
-            };
-            if col_fields.len() != fields.len() {
-                return Err(MISMATCH);
-            }
-            let child_defs: Option<Vec<u8>> = match (parent_def_arr, col.validity()) {
-                (None, None) => None,
-                (None, Some(bm)) => {
-                    let mut out = Vec::with_capacity(count);
-                    let mut valid_count = 0usize;
-                    fill_defs_from_bitmap(
-                        bm,
-                        start,
-                        count,
-                        node.def_level,
-                        parent_def_const,
-                        node.required,
-                        &mut out,
-                        &mut valid_count,
-                    )?;
-                    (valid_count < count).then_some(out)
-                }
-                (Some(pdefs), None) => {
-                    let mut out = Vec::with_capacity(count);
-                    let nd = node.def_level;
-                    out.extend(
-                        pdefs
-                            .iter()
-                            .map(|&pd| if pd == parent_def_const { nd } else { pd }),
-                    );
-                    Some(out)
-                }
-                (Some(pdefs), Some(bm)) => {
-                    let mut out = Vec::with_capacity(count);
-                    for (i, &pd) in pdefs.iter().enumerate() {
-                        if pd < parent_def_const {
-                            out.push(pd);
-                        } else if bm.is_valid(start + i) {
-                            out.push(node.def_level);
-                        } else {
-                            if node.required {
-                                return Err(WriteError::UnsupportedValue(
-                                    "Parquet REQUIRED column (e.g. MAP key) cannot be null",
-                                ));
-                            }
-                            out.push(parent_def_const);
-                        }
-                    }
-                    Some(out)
-                }
-            };
-            let rep_slice = parent_rep.as_deref();
-            for (cn, (_, child_col)) in fields.iter().zip(col_fields.iter()) {
-                let child_rep = match rep_slice {
-                    None => RepInput::Zero,
-                    Some(s) => RepInput::Slice(s),
-                };
-                shred_col_bulk(
-                    cn,
-                    child_col,
+        match &node.kind {
+            WriteNodeKind::Leaf { leaf_idx, .. } => {
+                return leaves[*leaf_idx].append_nested_bulk(
+                    col,
                     start,
                     count,
-                    child_defs.as_deref(),
-                    node.def_level,
-                    child_rep,
-                    leaves,
-                    scratch,
-                )?;
-            }
-            Ok(())
-        }
-        WriteNodeKind::List {
-            inner_def,
-            inner_rep,
-            elem,
-        } => {
-            let ColumnData::List { offsets, values } = &col.data else {
-                return Err(MISMATCH);
-            };
-            let parent_rep_arr = parent_rep.as_deref();
-            if parent_def_arr.is_none()
-                && col.validity().is_none()
-                && offsets[start..start + count]
-                    .iter()
-                    .zip(&offsets[start + 1..=start + count])
-                    .all(|(&a, &b)| a < b)
-            {
-                let elem_start = offsets[start] as usize;
-                let elem_end = offsets[start + count] as usize;
-                let elem_count = elem_end - elem_start;
-                let mut child_reps = vec![*inner_rep; elem_count];
-                match parent_rep_arr {
-                    None => {
-                        for &o in &offsets[start..start + count] {
-                            child_reps[(o as usize) - elem_start] = 0;
-                        }
-                    }
-                    Some(preps) => {
-                        for (&o, &pr) in offsets[start..start + count].iter().zip(preps) {
-                            child_reps[(o as usize) - elem_start] = pr;
-                        }
-                    }
-                }
-                return shred_col_bulk(
-                    elem,
-                    values,
-                    elem_start,
-                    elem_count,
-                    None,
-                    *inner_def,
-                    RepInput::Owned(child_reps),
-                    leaves,
+                    parent_def_arr,
+                    parent_def_const,
+                    parent_rep,
                     scratch,
                 );
             }
-            for i in 0..count {
-                let rep = parent_rep_arr.map_or(0, |r| r[i]);
-                let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
-                if pdef < parent_def_const {
-                    shred_null_subtree(node, pdef, rep, leaves)?;
-                } else {
-                    shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
-                }
-            }
-            Ok(())
-        }
-        WriteNodeKind::Map {
-            inner_def,
-            inner_rep,
-            key,
-            val,
-        } => {
-            let ColumnData::List { offsets, values } = &col.data else {
-                return Err(MISMATCH);
-            };
-            let parent_rep_arr = parent_rep.as_deref();
-            if parent_def_arr.is_none()
-                && col.validity().is_none()
-                && values.validity().is_none()
-                && offsets[start..start + count]
-                    .iter()
-                    .zip(&offsets[start + 1..=start + count])
-                    .all(|(&a, &b)| a < b)
-            {
+            WriteNodeKind::Struct { fields } => {
                 let ColumnData::Struct {
-                    fields: kv_fields, ..
-                } = &values.data
+                    fields: col_fields, ..
+                } = &col.data
                 else {
                     return Err(MISMATCH);
                 };
-                if kv_fields.len() != 2 {
+                if col_fields.len() != fields.len() {
                     return Err(MISMATCH);
                 }
-                let elem_start = offsets[start] as usize;
-                let elem_end = offsets[start + count] as usize;
-                let elem_count = elem_end - elem_start;
-                let mut child_reps = vec![*inner_rep; elem_count];
-                match parent_rep_arr {
-                    None => {
-                        for &o in &offsets[start..start + count] {
-                            child_reps[(o as usize) - elem_start] = 0;
-                        }
+                let child_defs: Option<Vec<u8>> = match (parent_def_arr, col.validity()) {
+                    (None, None) => None,
+                    (None, Some(bm)) => {
+                        let mut out = Vec::with_capacity(count);
+                        let mut valid_count = 0usize;
+                        fill_defs_from_bitmap(
+                            bm,
+                            start,
+                            count,
+                            node.def_level,
+                            parent_def_const,
+                            node.required,
+                            &mut out,
+                            &mut valid_count,
+                        )?;
+                        (valid_count < count).then_some(out)
                     }
-                    Some(preps) => {
-                        for (&o, &pr) in offsets[start..start + count].iter().zip(preps) {
-                            child_reps[(o as usize) - elem_start] = pr;
+                    (Some(pdefs), None) => {
+                        let mut out = Vec::with_capacity(count);
+                        let nd = node.def_level;
+                        out.extend(
+                            pdefs
+                                .iter()
+                                .map(|&pd| if pd == parent_def_const { nd } else { pd }),
+                        );
+                        Some(out)
+                    }
+                    (Some(pdefs), Some(bm)) => {
+                        let mut out = Vec::with_capacity(count);
+                        for (i, &pd) in pdefs.iter().enumerate() {
+                            if pd < parent_def_const {
+                                out.push(pd);
+                            } else if bm.is_valid(start + i) {
+                                out.push(node.def_level);
+                            } else {
+                                if node.required {
+                                    return Err(WriteError::UnsupportedValue(
+                                        "Parquet REQUIRED column (e.g. MAP key) cannot be null",
+                                    ));
+                                }
+                                out.push(parent_def_const);
+                            }
                         }
+                        Some(out)
+                    }
+                };
+                let rep_slice = parent_rep.as_deref();
+                for (cn, (_, child_col)) in fields.iter().zip(col_fields.iter()) {
+                    let child_rep = match rep_slice {
+                        None => RepInput::Zero,
+                        Some(s) => RepInput::Slice(s),
+                    };
+                    shred_col_bulk(
+                        cn,
+                        child_col,
+                        start,
+                        count,
+                        child_defs.as_deref(),
+                        node.def_level,
+                        child_rep,
+                        leaves,
+                        scratch,
+                    )?;
+                }
+                return Ok(());
+            }
+            WriteNodeKind::List {
+                inner_def,
+                inner_rep,
+                ..
+            }
+            | WriteNodeKind::Map {
+                inner_def,
+                inner_rep,
+                ..
+            } => {
+                let ColumnData::List { offsets, values } = &col.data else {
+                    return Err(MISMATCH);
+                };
+                let can_bulk = parent_def_arr.is_none()
+                    && col.validity().is_none()
+                    && (matches!(node.kind, WriteNodeKind::List { .. })
+                        || values.validity().is_none());
+                if can_bulk
+                    && let Some((elem_start, elem_count, child_reps)) = build_list_child_reps(
+                        offsets,
+                        start,
+                        count,
+                        *inner_rep,
+                        parent_rep.as_deref(),
+                    )
+                {
+                    match &node.kind {
+                        WriteNodeKind::List { elem, .. } => {
+                            return shred_col_bulk(
+                                elem,
+                                values,
+                                elem_start,
+                                elem_count,
+                                None,
+                                *inner_def,
+                                RepInput::Owned(child_reps),
+                                leaves,
+                                scratch,
+                            );
+                        }
+                        WriteNodeKind::Map { key, val, .. } => {
+                            let ColumnData::Struct {
+                                fields: kv_fields, ..
+                            } = &values.data
+                            else {
+                                return Err(MISMATCH);
+                            };
+                            if kv_fields.len() != 2 {
+                                return Err(MISMATCH);
+                            }
+                            shred_col_bulk(
+                                key,
+                                &kv_fields[0].1,
+                                elem_start,
+                                elem_count,
+                                None,
+                                *inner_def,
+                                RepInput::Slice(&child_reps),
+                                leaves,
+                                scratch,
+                            )?;
+                            return shred_col_bulk(
+                                val,
+                                &kv_fields[1].1,
+                                elem_start,
+                                elem_count,
+                                None,
+                                *inner_def,
+                                RepInput::Owned(child_reps),
+                                leaves,
+                                scratch,
+                            );
+                        }
+                        _ => unreachable!(),
                     }
                 }
-                shred_col_bulk(
-                    key,
-                    &kv_fields[0].1,
-                    elem_start,
-                    elem_count,
-                    None,
-                    *inner_def,
-                    RepInput::Slice(&child_reps),
-                    leaves,
-                    scratch,
-                )?;
-                return shred_col_bulk(
-                    val,
-                    &kv_fields[1].1,
-                    elem_start,
-                    elem_count,
-                    None,
-                    *inner_def,
-                    RepInput::Owned(child_reps),
-                    leaves,
-                    scratch,
-                );
             }
-            for i in 0..count {
-                let rep = parent_rep_arr.map_or(0, |r| r[i]);
-                let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
-                if pdef < parent_def_const {
-                    shred_null_subtree(node, pdef, rep, leaves)?;
-                } else {
-                    shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
-                }
-            }
-            Ok(())
         }
     }
+    let parent_rep_arr = parent_rep.as_deref();
+    for i in 0..count {
+        let rep = parent_rep_arr.map_or(0, |r| r[i]);
+        let pdef = parent_def_arr.map_or(parent_def_const, |d| d[i]);
+        if pdef < parent_def_const {
+            shred_null_subtree(node, pdef, rep, leaves)?;
+        } else {
+            shred_col_row(node, col, start + i, rep, parent_def_const, leaves, scratch)?;
+        }
+    }
+    Ok(())
 }
 
 fn shred_null_subtree(
@@ -2702,7 +2590,7 @@ fn shred_scalar(
     }
     match &node.kind {
         WriteNodeKind::Leaf { leaf_idx, .. } => {
-            leaves[*leaf_idx].append_nested_scalar(val, parent_def, rep_level)
+            leaves[*leaf_idx].append_scalar_inner(val, Some((parent_def, rep_level)))
         }
         WriteNodeKind::Struct { fields } => {
             let ScalarValue::Struct(sv_fields) = val else {
@@ -3540,6 +3428,43 @@ fn encode_delta_values(
     }
 }
 
+fn push_v1_level_prefix(
+    levels: Option<&[u8]>,
+    cnt: usize,
+    max_level: u8,
+    msg: &'static str,
+    page_buf: &mut Vec<u8>,
+) -> Result<(), WriteError> {
+    if max_level > 0 {
+        let hdr_pos = page_buf.len();
+        page_buf.extend_from_slice(&[0; 4]);
+        encode_levels_rle_append(levels, cnt, max_level, page_buf);
+        let len = u32::try_from(page_buf.len() - hdr_pos - 4)
+            .map_err(|_| WriteError::UnsupportedValue(msg))?;
+        page_buf[hdr_pos..hdr_pos + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn push_v1_data_page(
+    nr_vals: i32,
+    data_enc: Encoding,
+    raw_len: usize,
+    payload: &[u8],
+    bytes: &mut Vec<u8>,
+    sizes: &mut (i64, i64),
+) -> Result<(i64, i32), WriteError> {
+    let rle = Encoding::Rle as i32;
+    push_page(
+        PageType::DataPage,
+        raw_len,
+        payload,
+        (5, &[nr_vals, data_enc as i32, rle, rle]),
+        bytes,
+        sizes,
+    )
+}
+
 fn encode_column_into(
     col: &ColAccumulator,
     _rg_rows: usize,
@@ -3702,26 +3627,23 @@ fn encode_column_into(
         valid_page_stats &= !ps.bounds_invalid;
 
         let nr_vals = to_i32(cnt, "Parquet page values > i32::MAX")?;
-        let rle = Encoding::Rle as i32;
+        let reps_slice = col.rep_levels.as_deref().map(|r| &r[val_pos..end]);
         let (off, size) = if is_v1 {
             page_buf.clear();
-            if col.max_rep > 0 {
-                let reps_slice = col.rep_levels.as_deref().map(|r| &r[val_pos..end]);
-                let hdr_pos = page_buf.len();
-                page_buf.extend_from_slice(&[0; 4]);
-                encode_levels_rle_append(reps_slice, cnt, col.max_rep, page_buf);
-                let rl = u32::try_from(page_buf.len() - hdr_pos - 4)
-                    .map_err(|_| WriteError::UnsupportedValue("Parquet rep levels > 4 GiB"))?;
-                page_buf[hdr_pos..hdr_pos + 4].copy_from_slice(&rl.to_le_bytes());
-            }
-            if col.max_def > 0 {
-                let hdr_pos = page_buf.len();
-                page_buf.extend_from_slice(&[0; 4]);
-                encode_levels_rle_append(defs, cnt, col.max_def, page_buf);
-                let dl = u32::try_from(page_buf.len() - hdr_pos - 4)
-                    .map_err(|_| WriteError::UnsupportedValue("Parquet def levels > 4 GiB"))?;
-                page_buf[hdr_pos..hdr_pos + 4].copy_from_slice(&dl.to_le_bytes());
-            }
+            push_v1_level_prefix(
+                reps_slice,
+                cnt,
+                col.max_rep,
+                "Parquet rep levels > 4 GiB",
+                page_buf,
+            )?;
+            push_v1_level_prefix(
+                defs,
+                cnt,
+                col.max_def,
+                "Parquet def levels > 4 GiB",
+                page_buf,
+            )?;
             let (raw_len, p) = if has_dict {
                 page_buf.push(dbw);
                 if nv > 0 {
@@ -3774,18 +3696,8 @@ fn encode_column_into(
                 encode_plain_values(&col.values, nn, nv, page_buf);
                 (page_buf.len(), compress_page(codec, page_buf, comp_buf)?)
             };
-            push_page(
-                PageType::DataPage,
-                raw_len,
-                p,
-                (5, &[nr_vals, data_enc as i32, rle, rle]),
-                bytes,
-                &mut sizes,
-            )?
+            push_v1_data_page(nr_vals, data_enc, raw_len, p, bytes, &mut sizes)?
         } else {
-            let reps_slice = col.rep_levels.as_deref().map(|r| &r[val_pos..end]);
-            encode_levels_rle(reps_slice, cnt, col.max_rep, rep_rle);
-            encode_levels_rle(defs, cnt, col.max_def, def_rle);
             val_bytes.clear();
             if has_dict {
                 val_bytes.push(dbw);
@@ -3803,6 +3715,8 @@ fn encode_column_into(
                 encode_plain_values(&col.values, nn, nv, val_bytes);
             }
             if opts.data_page_v2 {
+                encode_levels_rle(reps_slice, cnt, col.max_rep, rep_rle);
+                encode_levels_rle(defs, cnt, col.max_def, def_rle);
                 let is_comp = codec != CompressionCodec::Uncompressed && !val_bytes.is_empty();
                 let comp_vals = if is_comp {
                     compress_page(codec, val_bytes, comp_buf)?
@@ -3824,35 +3738,23 @@ fn encode_column_into(
                 )?
             } else {
                 page_buf.clear();
-                for (max_l, rle_b, msg) in [
-                    (
-                        col.max_rep,
-                        rep_rle.as_slice(),
-                        "Parquet rep levels > 4 GiB",
-                    ),
-                    (
-                        col.max_def,
-                        def_rle.as_slice(),
-                        "Parquet def levels > 4 GiB",
-                    ),
-                ] {
-                    if max_l > 0 {
-                        let l = u32::try_from(rle_b.len())
-                            .map_err(|_| WriteError::UnsupportedValue(msg))?;
-                        page_buf.extend_from_slice(&l.to_le_bytes());
-                        page_buf.extend_from_slice(rle_b);
-                    }
-                }
+                push_v1_level_prefix(
+                    reps_slice,
+                    cnt,
+                    col.max_rep,
+                    "Parquet rep levels > 4 GiB",
+                    page_buf,
+                )?;
+                push_v1_level_prefix(
+                    defs,
+                    cnt,
+                    col.max_def,
+                    "Parquet def levels > 4 GiB",
+                    page_buf,
+                )?;
                 page_buf.extend_from_slice(val_bytes);
                 let p = compress_page(codec, page_buf, comp_buf)?;
-                push_page(
-                    PageType::DataPage,
-                    page_buf.len(),
-                    p,
-                    (5, &[nr_vals, data_enc as i32, rle, rle]),
-                    bytes,
-                    &mut sizes,
-                )?
+                push_v1_data_page(nr_vals, data_enc, page_buf.len(), p, bytes, &mut sizes)?
             }
         };
         pages.push(PageIdx(

@@ -159,11 +159,7 @@ impl<T, O, K, R> OrderedStream<T, O, K, R> {
     #[inline]
     #[must_use]
     pub fn worker_guard(&self, wid: usize) -> OrderedWorkerGuard<'_, T, O, K, R> {
-        OrderedWorkerGuard {
-            stream: self,
-            wid,
-            finished: false,
-        }
+        OrderedWorkerGuard { stream: self, wid }
     }
 
     /// Claims the next worker slot, lazily sizing the frontier vector to at least `workers`.
@@ -207,22 +203,11 @@ impl<T, O, K, R> OrderedStream<T, O, K, R> {
 pub struct OrderedWorkerGuard<'a, T, O, K = (u64, u32), R = NoopUsageHook> {
     stream: &'a OrderedStream<T, O, K, R>,
     wid: usize,
-    finished: bool,
-}
-
-impl<T, O, K, R> OrderedWorkerGuard<'_, T, O, K, R> {
-    /// Marks this worker as already cleanly finished so [`Drop`] becomes a no-op.
-    #[inline]
-    pub fn disarm(&mut self) {
-        self.finished = true;
-    }
 }
 
 impl<T, O, K, R> Drop for OrderedWorkerGuard<'_, T, O, K, R> {
     fn drop(&mut self) {
-        if !self.finished {
-            self.stream.finish_worker(self.wid);
-        }
+        self.stream.finish_worker(self.wid);
     }
 }
 

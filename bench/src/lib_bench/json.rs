@@ -14,8 +14,9 @@ use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
 use stury::model::columnar::ScalarValue;
 use stury::ops::query::{NdjsonTableSource, QueryEngine};
 
+use super::{push_case, push_case_note};
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 #[derive(Debug, Deserialize, SturyDecode)]
 struct LogDoc {
@@ -110,20 +111,19 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 serde_json::from_slice(&data).expect("serde_json validate");
             ProbeOutcome::count(len)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: format!("validate_{name}"),
-            description: format!(
+        push_case_note(
+            &mut cases,
+            "json",
+            format!("validate_{name}"),
+            format!(
                 "Strict JSON validation on {name}.json (simd-json copies immutable &[u8] into a reusable buffer for in-place parse; yyjson validates via yyjson_read+free)"
             ),
-            input_bytes: len,
-            parity,
-            extra_note: Some(
-                "simd-json mutates input in place so each timed call copies &[u8] into a pre-allocated buffer; yyjson has no DOM-less validator and runs yyjson_read(..., 0) + yyjson_doc_free on immutable &[u8]".into(),
+            len,
+            Some(
+                "simd-json mutates input in place so each timed call copies &[u8] into a pre-allocated buffer; yyjson has no DOM-less validator and runs yyjson_read(..., 0) + yyjson_doc_free on immutable &[u8]",
             ),
             entries,
-        });
+        );
 
         // 1b. DOM / Tape build (exact top-level element count parity)
         let mut entries = Vec::new();
@@ -159,20 +159,19 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             };
             ProbeOutcome::count(top)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: format!("dom_build_{name}"),
-            description: format!(
+        push_case_note(
+            &mut cases,
+            "json",
+            format!("dom_build_{name}"),
+            format!(
                 "JSON tape/DOM parse on {name}.json (simd-json copies immutable &[u8] into a reusable buffer for to_tape)"
             ),
-            input_bytes: len,
-            parity,
-            extra_note: Some(
-                "simd-json requires mutable input and copies &[u8] into a pre-allocated buffer before simd_json::to_tape; yyjson runs yyjson_read + yyjson_doc_free on immutable &[u8]".into(),
+            len,
+            Some(
+                "simd-json requires mutable input and copies &[u8] into a pre-allocated buffer before simd_json::to_tape; yyjson runs yyjson_read + yyjson_doc_free on immutable &[u8]",
             ),
             entries,
-        });
+        );
     }
 
     // 2. Typed Rust struct decode: #[derive(SturyDecode)], zero-DOM serde_bridge, sonic-rs, serde_json
@@ -204,16 +203,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let doc: LogDoc = serde_json::from_slice(&data).expect("serde_json typed");
             ProbeOutcome::checksum(digest_log_doc(&doc))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: "typed_decode_logs".into(),
-            description: "Typed struct decode of 8,000 log records (SturyDecode vs zero-DOM serde vs sonic-rs vs serde_json)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "json",
+            "typed_decode_logs",
+            "Typed struct decode of 8,000 log records (SturyDecode vs zero-DOM serde vs sonic-rs vs serde_json)",
+            len,
             entries,
-        });
+        );
     }
 
     // 3. NDJSON stream validation (1t & mt) vs line-by-line sonic-rs & serde_json
@@ -263,16 +260,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::count(n)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: "ndjson_validate_20k".into(),
-            description: "NDJSON stream validation over 20,000 log lines (1t & parallel vs sonic-rs & serde_json)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "json",
+            "ndjson_validate_20k",
+            "NDJSON stream validation over 20,000 log lines (1t & parallel vs sonic-rs & serde_json)",
+            len,
             entries,
-        });
+        );
 
         // 4. Columnar NDJSON aggregation (SUM(bytes) WHERE status = 503)
         let ndjson_ra: Arc<dyn stury::host::ReadAt> =
@@ -317,16 +312,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::count(sum as u64)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: "ndjson_columnar_sum".into(),
-            description: "Columnar NDJSON filtered aggregation SUM(bytes) WHERE status=503".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "json",
+            "ndjson_columnar_sum",
+            "Columnar NDJSON filtered aggregation SUM(bytes) WHERE status=503",
+            len,
             entries,
-        });
+        );
     }
 
     // 5. RFC 8785 JCS canonicalization on logs.json (8,000 records)
@@ -342,15 +335,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             debug_assert_eq!(out.len() as u64, expected_len);
             ProbeOutcome::count(out.len() as u64).with_bytes(out.len() as u64)
         })];
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: "json_jcs_canonicalize_logs".into(),
-            description: "RFC 8785 JCS canonicalization of logs.json (8,000 objects)".into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: Some("Output verified via jcs::validate_jcs".into()),
+        push_case_note(
+            &mut cases,
+            "json",
+            "json_jcs_canonicalize_logs",
+            "RFC 8785 JCS canonicalization of logs.json (8,000 objects)",
+            len,
+            Some("Output verified via jcs::validate_jcs"),
             entries,
-        });
+        );
     }
 
     // 6. Incremental Partial JSON streaming (64 B chunks) over logs.json
@@ -368,17 +361,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             debug_assert_eq!(snap.len() as u64, len);
             ProbeOutcome::count(snap.len() as u64)
         })];
-        cases.push(CaseRecord {
-            suite: "json".into(),
-            case_id: "json_partial_stream".into(),
-            description:
-                "Incremental PartialJsonParser streaming logs.json in 64 B chunks + snapshot_json"
-                    .into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "json",
+            "json_partial_stream",
+            "Incremental PartialJsonParser streaming logs.json in 64 B chunks + snapshot_json",
+            len,
             entries,
-        });
+        );
     }
 
     Ok(cases)

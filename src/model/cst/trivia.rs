@@ -495,18 +495,18 @@ impl CommentEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::cst::source::{SourceBuf, SpanRef};
-    use crate::model::cst::tree::{CstBuilder, node_flags};
+    use crate::model::cst::tree::{TestCst, node_flags};
     use crate::model::cst::{FormatId, SyntaxKind};
+    use TriviaKind as TK;
 
     #[test]
     fn four_zone_comment_classification_and_policies() {
-        let c1 = TriviaPiece::new(TriviaKind::LineComment, false, 0, 5).unwrap();
-        let nl1 = TriviaPiece::new(TriviaKind::Newline, false, 5, 1).unwrap();
-        let sp = TriviaPiece::new(TriviaKind::Space, false, 6, 2).unwrap();
-        let nl2 = TriviaPiece::new(TriviaKind::Newline, false, 8, 1).unwrap();
-        let c2 = TriviaPiece::new(TriviaKind::LineComment, false, 9, 5).unwrap();
-        let nl3 = TriviaPiece::new(TriviaKind::Newline, false, 14, 1).unwrap();
+        let c1 = TriviaPiece::new(TK::LineComment, false, 0, 5).unwrap();
+        let nl1 = TriviaPiece::new(TK::Newline, false, 5, 1).unwrap();
+        let sp = TriviaPiece::new(TK::Space, false, 6, 2).unwrap();
+        let nl2 = TriviaPiece::new(TK::Newline, false, 8, 1).unwrap();
+        let c2 = TriviaPiece::new(TK::LineComment, false, 9, 5).unwrap();
+        let nl3 = TriviaPiece::new(TK::Newline, false, 14, 1).unwrap();
 
         let attached = classify_item_leading(&[c1, nl1, sp]);
         assert!(
@@ -540,60 +540,22 @@ mod tests {
 
     #[test]
     fn interior_only_layout_queries_ignore_outer_trivia() {
-        let raw = b"\r\n    {\"a\": 1}\r\n".to_vec();
-        let src = SourceBuf::from_utf8(raw).unwrap();
-        let mut b = CstBuilder::new(FormatId::Jsonc, src);
-        let obj = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Jsonc);
+        let obj = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok_t(
             TokenKind::PUNCT,
-            0,
-            SpanRef::source(6, 1).unwrap(),
-            &[
-                TriviaPiece::new(TriviaKind::Newline, false, 0, 2).unwrap(),
-                TriviaPiece::new(TriviaKind::Space, false, 2, 4).unwrap(),
-            ],
+            &[(TK::Newline, b"\r\n"), (TK::Space, b"    ")],
+            b"{",
             &[],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            0,
-            SpanRef::source(7, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(10, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 11, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(12, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(13, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 14, 2).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let tree = b.finish().unwrap();
+        );
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok(TokenKind::STRING, b"\"a\"");
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok(TokenKind::NUMBER, b"1");
+        c.end();
+        c.tok_t(TokenKind::PUNCT, &[], b"}", &[(TK::Newline, b"\r\n")]);
+        c.end();
+        let (tree, _) = c.finish();
 
         assert!(!is_multiline_interior(&tree, obj));
         assert_eq!(detect_newline_style(&tree, obj), b"\n");
@@ -603,38 +565,30 @@ mod tests {
 
     #[test]
     fn zone1_banner_and_zone4_footer_pinned_to_delimiters() {
-        let raw = b"{ // banner\n  // footer\n}".to_vec();
-        let src = SourceBuf::from_utf8(raw).unwrap();
-        let mut b = CstBuilder::new(FormatId::Jsonc, src);
-        let obj = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
+        let mut c = TestCst::new(FormatId::Jsonc);
+        let obj = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok_t(
             TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
             &[],
+            b"{",
             &[
-                TriviaPiece::new(TriviaKind::Space, false, 1, 1).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 2, 9).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 11, 1).unwrap(),
+                (TK::Space, b" "),
+                (TK::LineComment, b"// banner"),
+                (TK::Newline, b"\n"),
             ],
-        )
-        .unwrap();
-        b.push_token(
+        );
+        c.tok_t(
             TokenKind::PUNCT,
-            0,
-            SpanRef::source(24, 1).unwrap(),
             &[
-                TriviaPiece::new(TriviaKind::Space, false, 12, 2).unwrap(),
-                TriviaPiece::new(TriviaKind::LineComment, false, 14, 9).unwrap(),
-                TriviaPiece::new(TriviaKind::Newline, false, 23, 1).unwrap(),
+                (TK::Space, b"  "),
+                (TK::LineComment, b"// footer"),
+                (TK::Newline, b"\n"),
             ],
+            b"}",
             &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let tree = b.finish().unwrap();
+        );
+        c.end();
+        let (tree, _) = c.finish();
 
         assert_eq!(banner_trivia(&tree, obj).len(), 3);
         assert_eq!(footer_trivia(&tree, obj).len(), 3);
@@ -644,103 +598,41 @@ mod tests {
     #[test]
     fn single_line_padding_block_comment_nl_and_single_token_multiline() {
         // Single-line `{ "a": 1 }` must return `detect_indent == None` (not `Some(b" ")`).
-        let raw = b"{ \"a\": 1 }".to_vec();
-        let src = SourceBuf::from_utf8(raw).unwrap();
-        let mut b = CstBuilder::new(FormatId::Json, src);
-        let obj = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            0,
-            SpanRef::source(2, 3).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 1, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(5, 1).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Space, false, 6, 1).unwrap()],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::NUMBER,
-            0,
-            SpanRef::source(7, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(9, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 8, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let tree = b.finish().unwrap();
+        let mut c = TestCst::new(FormatId::Json);
+        let obj = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok(TokenKind::PUNCT, b"{");
+        c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+        c.tok_t(TokenKind::STRING, &[(TK::Space, b" ")], b"\"a\"", &[]);
+        c.tok_t(TokenKind::PUNCT, &[], b":", &[(TK::Space, b" ")]);
+        c.tok(TokenKind::NUMBER, b"1");
+        c.end();
+        c.tok_t(TokenKind::PUNCT, &[(TK::Space, b" ")], b"}", &[]);
+        c.end();
+        let (tree, _) = c.finish();
         assert_eq!(detect_indent(&tree, obj), None);
         assert!(!is_multiline_interior(&tree, obj));
 
         // Block comment with embedded `\r\n` triggers multiline and detects CRLF.
-        let bc_raw = b"{/* a\r\n b */}".to_vec();
-        let bc_src = SourceBuf::from_utf8(bc_raw).unwrap();
-        let mut bc = CstBuilder::new(FormatId::Jsonc, bc_src);
-        let bc_obj = bc
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        bc.push_token(
+        let mut bc = TestCst::new(FormatId::Jsonc);
+        let bc_obj = bc.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        bc.tok_t(
             TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
             &[],
-            &[TriviaPiece::new(TriviaKind::BlockComment, false, 1, 11).unwrap()],
-        )
-        .unwrap();
-        bc.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(12, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        bc.finish_node().unwrap();
-        let bc_tree = bc.finish().unwrap();
+            b"{",
+            &[(TK::BlockComment, b"/* a\r\n b */")],
+        );
+        bc.tok(TokenKind::PUNCT, b"}");
+        bc.end();
+        let (bc_tree, _) = bc.finish();
         assert!(is_multiline_interior(&bc_tree, bc_obj));
         assert_eq!(detect_newline_style(&bc_tree, bc_obj), b"\r\n");
 
         // Single-token container with multiline token bytes is detected as multiline.
-        let st_raw = b"line1\r\nline2".to_vec();
-        let st_src = SourceBuf::from_utf8(st_raw).unwrap();
-        let mut st = CstBuilder::new(FormatId::Yaml, st_src);
-        let sc = st.start_node(SyntaxKind::SCALAR, 0, 0).unwrap();
-        st.push_token(
-            TokenKind::SCALAR,
-            0,
-            SpanRef::source(0, 12).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        st.finish_node().unwrap();
-        let st_tree = st.finish().unwrap();
+        let mut st = TestCst::new(FormatId::Yaml);
+        let sc = st.start(SyntaxKind::SCALAR, 0, 0);
+        st.tok(TokenKind::SCALAR, b"line1\r\nline2");
+        st.end();
+        let (st_tree, _) = st.finish();
         assert!(is_multiline_interior(&st_tree, sc));
         assert_eq!(detect_newline_style(&st_tree, sc), b"\r\n");
     }
@@ -748,46 +640,48 @@ mod tests {
     #[test]
     fn comment_editor_blocks_line_injection_and_xml_trailing_hyphen() {
         let mk_tree = || {
-            let src = SourceBuf::from_utf8(b"a: 1\n".to_vec()).unwrap();
-            let mut b = CstBuilder::new(FormatId::Yaml, src);
-            let root = b.start_node(SyntaxKind::ROOT, 0, 0).unwrap();
-            let tok = b
-                .push_token(
-                    TokenKind::SCALAR,
-                    0,
-                    SpanRef::source(0, 4).unwrap(),
-                    &[],
-                    &[TriviaPiece::new(TriviaKind::Newline, false, 4, 1).unwrap()],
-                )
-                .unwrap();
-            b.finish_node().unwrap();
-            (b.finish().unwrap(), root, tok)
+            let mut c = TestCst::new(FormatId::Yaml);
+            let root = c.start(SyntaxKind::ROOT, 0, 0);
+            let tok = c.tok_t(TokenKind::SCALAR, &[], b"a: 1", &[(TK::Newline, b"\n")]);
+            c.end();
+            (c.finish().0, root, tok)
         };
 
-        // 1. Line-only comment piece rejects `\n` and `\r`.
+        // 1. Line-only comment piece rejects `\n` and `\r`; XML rejects trailing `-`.
         let (mut tree, root, tok) = mk_tree();
-        let err_nl = BatchEditor::run(&mut tree, |ed| {
-            CommentEditor::make_piece(ed, CommentStyle::HASH_LINE, "ok\ninjected: true", false)
-                .map(|_| ())
-        });
-        assert_eq!(err_nl, Err(EditError::UnspellableValue));
-        let err_cr = BatchEditor::run(&mut tree, |ed| {
-            CommentEditor::make_piece(ed, CommentStyle::HASH_LINE, "ok\rinjected: true", false)
-                .map(|_| ())
-        });
-        assert_eq!(err_cr, Err(EditError::UnspellableValue));
+        for (style, text, allow_nl, expected) in [
+            (
+                CommentStyle::HASH_LINE,
+                "ok\ninjected: true",
+                false,
+                EditError::UnspellableValue,
+            ),
+            (
+                CommentStyle::HASH_LINE,
+                "ok\rinjected: true",
+                false,
+                EditError::UnspellableValue,
+            ),
+            (
+                CommentStyle::XML_BLOCK,
+                "foo-",
+                true,
+                EditError::BadXmlComment,
+            ),
+            (
+                CommentStyle::XML_BLOCK,
+                " foo-",
+                true,
+                EditError::BadXmlComment,
+            ),
+        ] {
+            let err = BatchEditor::run(&mut tree, |ed| {
+                CommentEditor::make_piece(ed, style, text, allow_nl).map(|_| ())
+            });
+            assert_eq!(err, Err(expected));
+        }
 
-        // 2. XML comment rejects trailing `-` (including when leading space skips padding).
-        let err_xml1 = BatchEditor::run(&mut tree, |ed| {
-            CommentEditor::make_piece(ed, CommentStyle::XML_BLOCK, "foo-", true).map(|_| ())
-        });
-        assert_eq!(err_xml1, Err(EditError::BadXmlComment));
-        let err_xml2 = BatchEditor::run(&mut tree, |ed| {
-            CommentEditor::make_piece(ed, CommentStyle::XML_BLOCK, " foo-", true).map(|_| ())
-        });
-        assert_eq!(err_xml2, Err(EditError::BadXmlComment));
-
-        // 3. Inline comment on line-only style rejects newlines.
+        // 2. Inline comment on line-only style rejects newlines.
         assert_eq!(
             CommentEditor::mutate_inline(
                 &mut tree,
@@ -799,7 +693,7 @@ mod tests {
             Err(EditError::UnspellableValue)
         );
 
-        // 4. Multi-line head and footer comments on line-only styles emit prefixed lines safely.
+        // 3. Multi-line head and footer comments on line-only styles emit prefixed lines safely.
         CommentEditor::mutate_head(
             &mut tree,
             root,
@@ -811,9 +705,10 @@ mod tests {
             Some("l1\nl2\r\nl3\rl4"),
         )
         .unwrap();
-        let rendered = tree.render();
-        let s = core::str::from_utf8(&rendered).unwrap();
-        assert_eq!(s, "  # l1\n  # l2\n  # l3\n  # l4\n  a: 1\n");
+        assert_eq!(
+            core::str::from_utf8(&tree.render()).unwrap(),
+            "  # l1\n  # l2\n  # l3\n  # l4\n  a: 1\n"
+        );
 
         let (mut tree2, root2, tok2) = mk_tree();
         CommentEditor::mutate_footer(
@@ -828,9 +723,8 @@ mod tests {
             Some("f1\nf2"),
         )
         .unwrap();
-        let rendered2 = tree2.render();
         assert_eq!(
-            core::str::from_utf8(&rendered2).unwrap(),
+            core::str::from_utf8(&tree2.render()).unwrap(),
             "  # f1\n  # f2\na: 1\n"
         );
     }

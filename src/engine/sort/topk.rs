@@ -1908,49 +1908,119 @@ pub fn topk_batches(
 mod tests {
     use alloc::vec;
 
+    use super::super::super::budget::BudgetPool;
     use super::*;
+    use crate::engine::test_util::make_outline_utf8_col;
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnVector, StringView, ValidityBitmap,
     };
+
+    fn col_i64(vals: Vec<i64>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
+    }
+
+    fn i64_batch(vals: Vec<i64>, seq: u64) -> OwnedBatch {
+        let len = vals.len();
+        VectorBatch::dense(vec![col_i64(vals)], len, seq)
+    }
+
+    fn null_batch(len: usize, seq: u64) -> OwnedBatch {
+        VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len,
+                },
+            )],
+            len,
+            seq,
+        )
+    }
+
+    fn wide_i64_batch(ncols: usize, start: i64, count: usize, mult: i64) -> OwnedBatch {
+        let cols = (0..ncols)
+            .map(|c| {
+                col_i64(
+                    (0..count)
+                        .map(|r| {
+                            let key = start + (count - 1 - r) as i64;
+                            if c == 0 { key } else { key * mult + c as i64 }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        VectorBatch::dense(cols, count, 0)
+    }
+
+    fn new_budgeted(
+        schema: Vec<LogicalType>,
+        keys: Vec<SortKey>,
+        limit: usize,
+        pool: &BudgetPool,
+    ) -> TopKCollector {
+        TopKCollector::with_reservation(
+            schema,
+            keys,
+            limit,
+            CmpMode::Sql3vl,
+            pool.register_reservation(0),
+        )
+        .unwrap()
+    }
+
+    fn col_utf8_str(b: &[u8]) -> ScalarValue {
+        ScalarValue::Utf8(alloc::string::String::from_utf8(b.to_vec()).unwrap())
+    }
+
+    fn assert_4col_rows(out: &[OwnedBatch], expected: &[(i64, &[u8], &[u8])]) {
+        assert_eq!(out[0].len(), expected.len());
+        for (row, &(want_k, want_s1, want_s2)) in expected.iter().enumerate() {
+            assert_eq!(
+                out[0].columns[0].slice_row_typed_scalar(row),
+                ScalarValue::Int64(want_k)
+            );
+            assert_eq!(
+                out[0].columns[1].slice_row_typed_scalar(row),
+                col_utf8_str(want_s1)
+            );
+            assert_eq!(
+                out[0].columns[2].slice_row_typed_scalar(row),
+                col_utf8_str(want_s2)
+            );
+            assert_eq!(
+                out[0].columns[3].slice_row_typed_scalar(row),
+                ScalarValue::Int64(want_k)
+            );
+        }
+    }
+
+    fn assert_heap_root_gt_child1(c: &TopKCollector) {
+        assert_eq!(
+            c.store.cmp_slots(c.heap[0], c.heap[1], &c.keys, c.cmp_mode),
+            Ordering::Greater
+        );
+    }
 
     #[test]
     fn topk_single_key_cutoff_matches_full_sort_across_types() {
         let n = if cfg!(miri) { 40 } else { 200 };
         let i64s: Vec<i64> = (0..n).map(|i| ((i * 73 + 19) % 137) as i64 - 50).collect();
         let f64s: Vec<f64> = (0..n)
-            .map(|i| {
-                if i == 17 {
-                    f64::NAN
-                } else if i == 33 {
-                    -0.0
-                } else {
-                    ((i * 41 + 7) % 97) as f64 * 0.5 - 20.0
-                }
+            .map(|i| match i {
+                17 => f64::NAN,
+                33 => -0.0,
+                _ => ((i * 41 + 7) % 97) as f64 * 0.5 - 20.0,
             })
             .collect();
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(n);
-        for i in 0..n {
-            let s = alloc::format!("k{:02}_suffix_{:04}", (i * 13) % 11, (i * 37) % 199);
-            if let Some(sv) = StringView::try_new_inline(s.as_bytes()) {
-                views.push(sv);
-            } else {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(s.as_bytes());
-                views.push(StringView::new_outline(s.as_bytes(), 0, off));
-            }
-        }
+        let strs =
+            (0..n).map(|i| alloc::format!("k{:02}_suffix_{:04}", (i * 13) % 11, (i * 37) % 199));
         let batch = VectorBatch::dense(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64s)),
+                col_i64(i64s),
                 ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
+                make_outline_utf8_col(strs),
             ],
             n,
             0,
@@ -1958,22 +2028,22 @@ mod tests {
         // Also prepend a batch containing NULLs to verify NULL worst-cutoff fallback.
         let mut bm = ValidityBitmap::all_valid(2);
         bm.set_null(0);
-        let null_batch = VectorBatch::dense(
+        let nb = VectorBatch::dense(
             vec![
                 ColumnVector::with_validity(
                     LogicalType::Int64,
-                    ColumnData::FlatI64(alloc::vec![0, 5]),
+                    ColumnData::FlatI64(vec![0, 5]),
                     Some(bm.clone()),
                 ),
                 ColumnVector::with_validity(
                     LogicalType::Float64,
-                    ColumnData::FlatF64(alloc::vec![0.0, 1.0]),
+                    ColumnData::FlatF64(vec![0.0, 1.0]),
                     Some(bm.clone()),
                 ),
                 ColumnVector::with_validity(
                     LogicalType::Utf8,
                     ColumnData::StringView {
-                        views: alloc::vec![StringView::EMPTY, StringView::new_inline(b"k05_a")],
+                        views: vec![StringView::EMPTY, StringView::new_inline(b"k05_a")],
                         buffers: BufferBackingList::Empty,
                     },
                     Some(bm),
@@ -1991,14 +2061,10 @@ mod tests {
                         descending: desc,
                         nulls_first,
                     };
-                    let got = topk_batches(
-                        &[null_batch.clone(), batch.clone()],
-                        &[key],
-                        7,
-                        CmpMode::Sql3vl,
-                    )
-                    .unwrap();
-                    let mut all_vals: Vec<ScalarValue> = [&null_batch, &batch]
+                    let got =
+                        topk_batches(&[nb.clone(), batch.clone()], &[key], 7, CmpMode::Sql3vl)
+                            .unwrap();
+                    let mut all_vals: Vec<ScalarValue> = [&nb, &batch]
                         .iter()
                         .flat_map(|b| {
                             (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
@@ -2027,61 +2093,31 @@ mod tests {
 
     #[test]
     fn topk_compaction_budget_error_leaves_no_torn_row() {
-        use super::super::super::budget::BudgetPool;
-
-        let make_batch = |keys: &[i64], tags: &[u8]| -> VectorBatch<'static> {
-            let mut arena = Vec::new();
-            let mut views = Vec::with_capacity(keys.len());
-            for &tag in tags {
-                let off = arena.len() as u32;
-                arena.extend(core::iter::repeat_n(tag, 2048));
-                views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-            }
+        let make_batch = |keys: &[i64], tags: &[u8]| -> OwnedBatch {
             VectorBatch::dense(
                 vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views,
-                            buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                        },
-                    ),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
+                    col_i64(keys.to_vec()),
+                    make_outline_utf8_col(tags.iter().map(|&t| vec![t; 2048])),
+                    col_i64(keys.to_vec()),
                 ],
                 keys.len(),
                 0,
             )
         };
-
         let schema = vec![LogicalType::Int64, LogicalType::Utf8, LogicalType::Int64];
-        let key = SortKey {
-            col: 0,
-            descending: false,
-            nulls_first: false,
-        };
+        let key = SortKey::asc(0);
 
-        // Case 1: limit=1, 2 KiB strings, 10 KiB cap (fits rows 0..=3 at ~8.04 KiB).
-        // Row 4 extends the arena to 10 KiB (> 2048*2 + 4096 = 8192), triggering compaction
-        // whose ~12 KiB pre-compact peak exceeds the 10 KiB budget. All columns must reflect row 4.
+        // Case 1: limit=1, 2 KiB strings, 10 KiB cap -> row 4 fails compaction peak atomically.
         let batch1 = make_batch(&[100, 90, 80, 70, 60], b"abcde");
         let pool1 = BudgetPool::new(10 * 1024, None);
-        let mut c1 = TopKCollector::with_reservation(
-            schema.clone(),
-            vec![key],
-            1,
-            CmpMode::Sql3vl,
-            pool1.register_reservation(0),
-        )
-        .unwrap();
+        let mut c1 = new_budgeted(schema.clone(), vec![key], 1, &pool1);
         assert_eq!(c1.push_batch(&batch1), Err(EngineError::OutOfMemory));
         assert_eq!(
             c1.reservation.as_ref().unwrap().used(),
             c1.estimated_bytes()
         );
         let out1 = c1.finish().unwrap();
-        assert_eq!(out1.len(), 1);
-        assert_eq!(out1[0].len(), 1);
+        assert_eq!((out1.len(), out1[0].len()), (1, 1));
         assert_eq!(
             out1[0].columns[0].slice_row_typed_scalar(0),
             ScalarValue::Int64(60)
@@ -2090,38 +2126,23 @@ mod tests {
             out1[0].columns[2].slice_row_typed_scalar(0),
             ScalarValue::Int64(60)
         );
-        let expected_e = alloc::string::String::from_utf8(vec![b'e'; 2048]).unwrap();
         assert_eq!(
             out1[0].columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(expected_e)
+            col_utf8_str(&[b'e'; 2048])
         );
 
-        // Case 2: limit=2, 2 KiB strings, 14 KiB cap (fits rows 0..=5 at ~12.07 KiB).
-        // Row 6 replaces key 60 with key 40, requiring sift_down(0) AND failing ~18 KiB compaction peak.
+        // Case 2: limit=2, 2 KiB strings, 14 KiB cap -> row 6 sifts down & fails compaction peak.
         let batch2 = make_batch(&[100, 90, 80, 70, 60, 50, 40], b"abcdefg");
         let pool2 = BudgetPool::new(14 * 1024, None);
-        let mut c2 = TopKCollector::with_reservation(
-            schema,
-            vec![key],
-            2,
-            CmpMode::Sql3vl,
-            pool2.register_reservation(0),
-        )
-        .unwrap();
+        let mut c2 = new_budgeted(schema, vec![key], 2, &pool2);
         assert_eq!(c2.push_batch(&batch2), Err(EngineError::OutOfMemory));
         assert_eq!(
             c2.reservation.as_ref().unwrap().used(),
             c2.estimated_bytes()
         );
-        // Max-heap invariant must hold even after row-boundary OOM.
-        assert_eq!(
-            c2.store
-                .cmp_slots(c2.heap[0], c2.heap[1], &c2.keys, c2.cmp_mode),
-            Ordering::Greater
-        );
+        assert_heap_root_gt_child1(&c2);
         let out2 = c2.finish().unwrap();
-        assert_eq!(out2.len(), 1);
-        assert_eq!(out2[0].len(), 2);
+        assert_eq!((out2.len(), out2[0].len()), (1, 2));
         for (row, (want_k, want_ch)) in [(40i64, b'g'), (50i64, b'f')].into_iter().enumerate() {
             assert_eq!(
                 out2[0].columns[0].slice_row_typed_scalar(row),
@@ -2131,54 +2152,31 @@ mod tests {
                 out2[0].columns[2].slice_row_typed_scalar(row),
                 ScalarValue::Int64(want_k)
             );
-            let expected = alloc::string::String::from_utf8(vec![want_ch; 2048]).unwrap();
             assert_eq!(
                 out2[0].columns[1].slice_row_typed_scalar(row),
-                ScalarValue::Utf8(expected)
+                col_utf8_str(&[want_ch; 2048])
             );
         }
     }
 
     #[test]
     fn topk_rejects_schema_mismatch_on_push_and_merge() {
-        let key = SortKey {
-            col: 0,
-            descending: false,
-            nulls_first: false,
-        };
+        let key = SortKey::asc(0);
         let mut c =
             TopKCollector::new(vec![LogicalType::Int64], vec![key], 4, CmpMode::Sql3vl).unwrap();
-        let bad_batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![3, 4])),
-            ],
-            2,
-            0,
-        );
+        let bad_batch = VectorBatch::dense(vec![col_i64(vec![1, 2]), col_i64(vec![3, 4])], 2, 0);
         assert!(matches!(
             c.push_batch(&bad_batch),
             Err(EngineError::InvalidPlan(_))
         ));
 
-        let other_cols = TopKCollector::new(
+        for other_schema in [
             vec![LogicalType::Int64, LogicalType::Utf8],
-            vec![key],
-            4,
-            CmpMode::Sql3vl,
-        )
-        .unwrap();
-        assert!(matches!(
-            c.merge(other_cols),
-            Err(EngineError::InvalidPlan(_))
-        ));
-
-        let other_type =
-            TopKCollector::new(vec![LogicalType::Float64], vec![key], 4, CmpMode::Sql3vl).unwrap();
-        assert!(matches!(
-            c.merge(other_type),
-            Err(EngineError::InvalidPlan(_))
-        ));
+            vec![LogicalType::Float64],
+        ] {
+            let other = TopKCollector::new(other_schema, vec![key], 4, CmpMode::Sql3vl).unwrap();
+            assert!(matches!(c.merge(other), Err(EngineError::InvalidPlan(_))));
+        }
 
         let bad_float_batch = VectorBatch::dense(
             vec![ColumnVector::new(
@@ -2193,17 +2191,8 @@ mod tests {
             Err(EngineError::InvalidPlan(_))
         ));
 
-        let bad_utf8_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![StringView::new_inline(b"a")],
-                    buffers: BufferBackingList::Empty,
-                },
-            )],
-            1,
-            0,
-        );
+        let bad_utf8_batch =
+            VectorBatch::dense(vec![make_outline_utf8_col([b"a".as_slice()])], 1, 0);
         assert!(matches!(
             c.push_batch(&bad_utf8_batch),
             Err(EngineError::InvalidPlan(_))
@@ -2238,30 +2227,12 @@ mod tests {
         // Variant slots accept Variant and Null columns, but reject non-Variant typed columns.
         let mut c_var =
             TopKCollector::new(vec![LogicalType::Variant], vec![key], 4, CmpMode::Sql3vl).unwrap();
-        let typed_i64_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 2]),
-            )],
-            2,
-            0,
-        );
         assert!(matches!(
-            c_var.push_batch(&typed_i64_batch),
+            c_var.push_batch(&i64_batch(vec![1, 2], 0)),
             Err(EngineError::InvalidPlan(_))
         ));
-        let null_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Null,
-                ColumnData::Constant {
-                    value: ScalarValue::Null,
-                    len: 2,
-                },
-            )],
-            2,
-            0,
-        );
-        c_var.push_batch(&null_batch).unwrap();
+        let nb = null_batch(2, 0);
+        c_var.push_batch(&nb).unwrap();
         let mut vc = crate::model::columnar::VariantColumn::new();
         vc.values
             .push(crate::model::columnar::VariantColumn::null_view());
@@ -2274,23 +2245,12 @@ mod tests {
             0,
         );
         c_var.push_batch(&var_batch).unwrap();
-
-        // Null column is accepted into a typed schema.
-        c.push_batch(&null_batch).unwrap();
+        c.push_batch(&nb).unwrap();
 
         // Dictionary column is accepted into its unwrapped flat schema.
         let mut c_utf8 =
             TopKCollector::new(vec![LogicalType::Utf8], vec![key], 4, CmpMode::Sql3vl).unwrap();
-        let dict_vals = alloc::sync::Arc::new(ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: vec![
-                    StringView::new_inline(b"beta"),
-                    StringView::new_inline(b"alpha"),
-                ],
-                buffers: BufferBackingList::Empty,
-            },
-        ));
+        let dict_vals = Arc::new(make_outline_utf8_col([b"beta".as_slice(), b"alpha"]));
         let dict_batch = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Dict {
@@ -2314,53 +2274,30 @@ mod tests {
         );
 
         // Merge rejects keys and cmp_mode mismatches.
-        let other_keys = TopKCollector::new(
-            vec![LogicalType::Int64],
-            vec![SortKey::desc(0)],
-            4,
-            CmpMode::Sql3vl,
-        )
-        .unwrap();
-        assert!(matches!(
-            c.merge(other_keys),
-            Err(EngineError::InvalidPlan(_))
-        ));
-        let other_mode = TopKCollector::new(
-            vec![LogicalType::Int64],
-            vec![key],
-            4,
-            CmpMode::JqTotalOrder,
-        )
-        .unwrap();
-        assert!(matches!(
-            c.merge(other_mode),
-            Err(EngineError::InvalidPlan(_))
-        ));
+        for other in [
+            TopKCollector::new(
+                vec![LogicalType::Int64],
+                vec![SortKey::desc(0)],
+                4,
+                CmpMode::Sql3vl,
+            )
+            .unwrap(),
+            TopKCollector::new(
+                vec![LogicalType::Int64],
+                vec![key],
+                4,
+                CmpMode::JqTotalOrder,
+            )
+            .unwrap(),
+        ] {
+            assert!(matches!(c.merge(other), Err(EngineError::InvalidPlan(_))));
+        }
     }
 
     #[test]
     fn topk_batches_infers_non_null_schema_after_leading_null_batch() {
-        let null_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Null,
-                ColumnData::Constant {
-                    value: ScalarValue::Null,
-                    len: 2,
-                },
-            )],
-            2,
-            0,
-        );
-        let int_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![30, 10, 20]),
-            )],
-            3,
-            1,
-        );
         let out = topk_batches(
-            &[null_batch, int_batch],
+            &[null_batch(2, 0), i64_batch(vec![30, 10, 20], 1)],
             &[SortKey::asc(0)],
             4,
             CmpMode::Sql3vl,
@@ -2369,43 +2306,33 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].columns[0].logical_type, LogicalType::Int64);
         assert_eq!(out[0].len(), 4);
+        let got: Vec<_> = (0..4)
+            .map(|r| out[0].columns[0].slice_row_typed_scalar(r))
+            .collect();
         assert_eq!(
-            out[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(10)
-        );
-        assert_eq!(
-            out[0].columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Int64(20)
-        );
-        assert_eq!(
-            out[0].columns[0].slice_row_typed_scalar(2),
-            ScalarValue::Int64(30)
-        );
-        assert_eq!(
-            out[0].columns[0].slice_row_typed_scalar(3),
-            ScalarValue::Null
+            got,
+            vec![
+                ScalarValue::Int64(10),
+                ScalarValue::Int64(20),
+                ScalarValue::Int64(30),
+                ScalarValue::Null,
+            ]
         );
     }
 
     #[test]
     fn topk_batches_limit_zero_validates_keys_and_schema() {
-        let int_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![3, 1, 2]),
-            )],
-            3,
-            0,
+        let int_batch = i64_batch(vec![3, 1, 2], 0);
+        assert!(
+            topk_batches(
+                core::slice::from_ref(&int_batch),
+                &[SortKey::asc(0)],
+                0,
+                CmpMode::Sql3vl,
+            )
+            .unwrap()
+            .is_empty()
         );
-        let out = topk_batches(
-            core::slice::from_ref(&int_batch),
-            &[SortKey::asc(0)],
-            0,
-            CmpMode::Sql3vl,
-        )
-        .unwrap();
-        assert!(out.is_empty());
-
         assert_eq!(
             topk_batches(
                 core::slice::from_ref(&int_batch),
@@ -2420,24 +2347,8 @@ mod tests {
             }
         );
 
-        let two_col_batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![4, 5])),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![6, 7])),
-            ],
-            2,
-            1,
-        );
-        assert!(matches!(
-            topk_batches(
-                &[int_batch.clone(), two_col_batch],
-                &[SortKey::asc(0)],
-                0,
-                CmpMode::Sql3vl,
-            ),
-            Err(EngineError::InvalidPlan(_))
-        ));
-
+        let two_col_batch =
+            VectorBatch::dense(vec![col_i64(vec![4, 5]), col_i64(vec![6, 7])], 2, 1);
         let float_batch = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Float64,
@@ -2446,67 +2357,44 @@ mod tests {
             2,
             1,
         );
-        assert!(matches!(
-            topk_batches(
-                &[int_batch, float_batch],
-                &[SortKey::asc(0)],
-                0,
-                CmpMode::Sql3vl,
-            ),
-            Err(EngineError::InvalidPlan(_))
-        ));
+        for bad in [two_col_batch, float_batch] {
+            assert!(matches!(
+                topk_batches(
+                    &[int_batch.clone(), bad],
+                    &[SortKey::asc(0)],
+                    0,
+                    CmpMode::Sql3vl,
+                ),
+                Err(EngineError::InvalidPlan(_))
+            ));
+        }
     }
 
     #[test]
     fn topk_finish_with_budget_holds_store_reservation_across_gather() {
-        use super::super::super::budget::BudgetPool;
-
-        let str_len = 4096usize;
-        let n = 4usize;
+        let (str_len, n) = (4096usize, 4usize);
         let output_buf_bytes = n * str_len;
-        let mut arena = Vec::with_capacity(output_buf_bytes);
-        let mut views = Vec::with_capacity(n);
-        for i in 0..n {
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(b'a' + i as u8, str_len));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-        }
         let batch = VectorBatch::dense(
             vec![
-                ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![40, 10, 30, 20]),
-                ),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
+                col_i64(vec![40, 10, 30, 20]),
+                make_outline_utf8_col((0..n).map(|i| vec![b'a' + i as u8; str_len])),
             ],
             n,
             0,
         );
-        let schema = vec![LogicalType::Int64, LogicalType::Utf8];
-        let keys = vec![SortKey::asc(0)];
+        let (schema, keys) = (
+            vec![LogicalType::Int64, LogicalType::Utf8],
+            vec![SortKey::asc(0)],
+        );
 
         // Tight budget: fits store alone AND fits output_buf_bytes alone, but NOT store + output.
         let tight_limit = output_buf_bytes + 8 * 1024;
         let tight_pool = Arc::new(BudgetPool::new(tight_limit, None));
         let tight_acct: Arc<dyn BudgetAccount> = Arc::clone(&tight_pool) as _;
-        let mut c_tight = TopKCollector::with_reservation(
-            schema.clone(),
-            keys.clone(),
-            n,
-            CmpMode::Sql3vl,
-            tight_pool.register_reservation(0),
-        )
-        .unwrap();
+        let mut c_tight = new_budgeted(schema.clone(), keys.clone(), n, &tight_pool);
         c_tight.push_batch(&batch).unwrap();
         let store_bytes = c_tight.estimated_bytes();
-        assert!(store_bytes < tight_limit);
-        assert!(output_buf_bytes < tight_limit);
+        assert!(store_bytes < tight_limit && output_buf_bytes < tight_limit);
         assert!(store_bytes + output_buf_bytes > tight_limit);
         assert_eq!(
             c_tight.finish_with_budget(Some(&tight_acct)).unwrap_err(),
@@ -2515,23 +2403,14 @@ mod tests {
         assert_eq!(tight_pool.used(), 0);
 
         // Sufficient budget: succeeds while accounting simultaneous store + output residency.
-        let ok_limit = output_buf_bytes * 3;
-        let ok_pool = Arc::new(BudgetPool::new(ok_limit, None));
+        let ok_pool = Arc::new(BudgetPool::new(output_buf_bytes * 3, None));
         let ok_acct: Arc<dyn BudgetAccount> = Arc::clone(&ok_pool) as _;
-        let mut c_ok = TopKCollector::with_reservation(
-            schema,
-            keys,
-            n,
-            CmpMode::Sql3vl,
-            ok_pool.register_reservation(0),
-        )
-        .unwrap();
+        let mut c_ok = new_budgeted(schema.clone(), keys.clone(), n, &ok_pool);
         c_ok.push_batch(&batch).unwrap();
         let out = c_ok.finish_with_budget(Some(&ok_acct)).unwrap();
         assert!(ok_pool.peak() >= store_bytes + output_buf_bytes);
         assert_eq!(ok_pool.used(), output_buf_bytes);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].len(), n);
+        assert_eq!((out.len(), out[0].len()), (1, n));
         assert_eq!(
             out[0].columns[0].slice_row_typed_scalar(0),
             ScalarValue::Int64(10)
@@ -2543,19 +2422,11 @@ mod tests {
         drop(out);
         assert_eq!(ok_pool.used(), 0);
 
-        // Exact-fit budget (`store_bytes + output_buf_bytes`): succeeds only because
-        // `finish_with_budget` calls `r.shrink_to_fit()` to flush coarse-chunk slack before gather.
+        // Exact-fit budget (`store_bytes + output_buf_bytes`): succeeds via `shrink_to_fit()`.
         let exact_limit = store_bytes + output_buf_bytes;
         let exact_pool = Arc::new(BudgetPool::new(exact_limit, None));
         let exact_acct: Arc<dyn BudgetAccount> = Arc::clone(&exact_pool) as _;
-        let mut c_exact = TopKCollector::with_reservation(
-            vec![LogicalType::Int64, LogicalType::Utf8],
-            vec![SortKey::asc(0)],
-            n,
-            CmpMode::Sql3vl,
-            exact_pool.register_reservation(0),
-        )
-        .unwrap();
+        let mut c_exact = new_budgeted(schema, keys, n, &exact_pool);
         c_exact.push_batch(&batch).unwrap();
         assert!(
             c_exact.reservation.as_ref().unwrap().reserved() > store_bytes,
@@ -2564,32 +2435,23 @@ mod tests {
         let out_exact = c_exact.finish_with_budget(Some(&exact_acct)).unwrap();
         assert_eq!(exact_pool.peak(), exact_limit);
         assert_eq!(exact_pool.used(), output_buf_bytes);
-        assert_eq!(out_exact.len(), 1);
-        assert_eq!(out_exact[0].len(), n);
+        assert_eq!((out_exact.len(), out_exact[0].len()), (1, n));
         drop(out_exact);
         assert_eq!(exact_pool.used(), 0);
     }
 
     #[test]
     fn topk_variant_byte_threshold_scales_with_budget_limit() {
-        use super::super::super::budget::BudgetPool;
         use crate::model::columnar::{VARIANT_EMPTY_METADATA, VariantColumn, variant_enc};
 
-        let mut arena = Vec::new();
-        let mut vals = Vec::with_capacity(2);
-        let mut enc = Vec::new();
-        let big = vec![b'x'; 50 * 1024];
-        variant_enc::encode_str(&mut enc, &big);
-        let off0 = arena.len() as u32;
-        arena.extend_from_slice(&enc);
-        vals.push(StringView::new_outline(&enc, 0, off0));
-
-        enc.clear();
-        variant_enc::encode_str(&mut enc, &[b'y'; 16]);
-        let off1 = arena.len() as u32;
-        arena.extend_from_slice(&enc);
-        vals.push(StringView::new_outline(&enc, 0, off1));
-
+        let (mut arena, mut vals, mut enc) = (Vec::new(), Vec::with_capacity(2), Vec::new());
+        for bytes in [vec![b'x'; 50 * 1024], vec![b'y'; 16]] {
+            enc.clear();
+            variant_enc::encode_str(&mut enc, &bytes);
+            let off = arena.len() as u32;
+            arena.extend_from_slice(&enc);
+            vals.push(StringView::new_outline(&enc, 0, off));
+        }
         let vc = VariantColumn::from_parts(
             VARIANT_EMPTY_METADATA.as_slice(),
             vals,
@@ -2597,22 +2459,19 @@ mod tests {
         );
         let batch = VectorBatch::dense(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![20, 10])),
+                col_i64(vec![20, 10]),
                 ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc))),
             ],
             2,
             0,
         );
-
         let pool = BudgetPool::new(32 * 1024, None);
-        let mut c = TopKCollector::with_reservation(
+        let mut c = new_budgeted(
             vec![LogicalType::Int64, LogicalType::Variant],
             vec![SortKey::asc(0)],
             1,
-            CmpMode::Sql3vl,
-            pool.register_reservation(0),
-        )
-        .unwrap();
+            &pool,
+        );
         assert_eq!(c.push_batch(&batch), Err(EngineError::OutOfMemory));
         drop(c);
         assert_eq!(pool.used(), 0);
@@ -2620,146 +2479,83 @@ mod tests {
 
     #[test]
     fn topk_merge_small_budgeted_sync_and_coexistence_oom() {
-        use super::super::super::budget::BudgetPool;
-
-        let make_batch = |keys: &[i64], str_len: usize, fill: u8| -> VectorBatch<'static> {
-            let mut arena = Vec::with_capacity(keys.len() * str_len);
-            let mut views = Vec::with_capacity(keys.len());
-            for _ in keys {
-                let off = arena.len() as u32;
-                arena.extend(core::iter::repeat_n(fill, str_len));
-                views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-            }
+        let make_batch = |keys: &[i64], str_len: usize, fill: u8| -> OwnedBatch {
             VectorBatch::dense(
                 vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
-                    ColumnVector::new(
-                        LogicalType::Utf8,
-                        ColumnData::StringView {
-                            views,
-                            buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                        },
-                    ),
+                    col_i64(keys.to_vec()),
+                    make_outline_utf8_col((0..keys.len()).map(|_| vec![fill; str_len])),
                 ],
                 keys.len(),
                 0,
             )
         };
-
-        let schema = vec![LogicalType::Int64, LogicalType::Utf8];
-        let keys = vec![SortKey::asc(0)];
+        let (schema, keys) = (
+            vec![LogicalType::Int64, LogicalType::Utf8],
+            vec![SortKey::asc(0)],
+        );
 
         // 1. Merging two small budgeted collectors (< 64 rows, below byte threshold):
-        //    verifies final `sync_reservation()` keeps `used() == estimated_bytes()`.
-        {
-            let pool = BudgetPool::new(1 << 20, None);
-            let mut c1 = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                8,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
+        let pool = BudgetPool::new(1 << 20, None);
+        let mut c1 = new_budgeted(schema.clone(), keys.clone(), 8, &pool);
+        let mut c2 = new_budgeted(schema.clone(), keys.clone(), 8, &pool);
+        c1.push_batch(&make_batch(&[40, 20, 60, 80], 64, b'a'))
             .unwrap();
-            let mut c2 = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                8,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
+        c2.push_batch(&make_batch(&[30, 10, 50, 70], 64, b'b'))
             .unwrap();
-            c1.push_batch(&make_batch(&[40, 20, 60, 80], 64, b'a'))
-                .unwrap();
-            c2.push_batch(&make_batch(&[30, 10, 50, 70], 64, b'b'))
-                .unwrap();
-            c1.merge(c2).unwrap();
-            assert_eq!(c1.accepts_since_sync, 0);
+        c1.merge(c2).unwrap();
+        assert_eq!(c1.accepts_since_sync, 0);
+        assert_eq!(
+            c1.reservation.as_ref().unwrap().used(),
+            c1.estimated_bytes()
+        );
+        let out = c1.finish().unwrap();
+        assert_eq!((out.len(), out[0].len()), (1, 8));
+        for (r, want) in [10i64, 20, 30, 40, 50, 60, 70, 80].into_iter().enumerate() {
             assert_eq!(
-                c1.reservation.as_ref().unwrap().used(),
-                c1.estimated_bytes()
+                out[0].columns[0].slice_row_typed_scalar(r),
+                ScalarValue::Int64(want)
             );
-            let out = c1.finish().unwrap();
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].len(), 8);
-            for (r, want) in [10i64, 20, 30, 40, 50, 60, 70, 80].into_iter().enumerate() {
-                assert_eq!(
-                    out[0].columns[0].slice_row_typed_scalar(r),
-                    ScalarValue::Int64(want)
-                );
-            }
-            assert_eq!(pool.used(), 0);
         }
+        assert_eq!(pool.used(), 0);
 
-        // 2. Tight-budget OOM while `self` and `other` coexist during `merge`:
-        //    both `self + other` initially fit AND merged `self` alone would fit,
-        //    but simultaneous `self_merged + other` residency exceeds `limit`.
-        {
-            let b1 = make_batch(&[40, 20, 60, 80], 200, b'a');
-            let b2 = make_batch(&[30, 10, 50, 70], 200, b'b');
-            let limit = 2_500usize;
-            let pool = BudgetPool::new(limit, None);
-            let mut c1 = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                8,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
+        // 2. Tight-budget OOM while `self` and `other` coexist during `merge`.
+        let limit = 2_500usize;
+        let pool = BudgetPool::new(limit, None);
+        let mut c1 = new_budgeted(schema.clone(), keys.clone(), 8, &pool);
+        let mut c2 = new_budgeted(schema, keys, 8, &pool);
+        c1.push_batch(&make_batch(&[40, 20, 60, 80], 200, b'a'))
             .unwrap();
-            let mut c2 = TopKCollector::with_reservation(
-                schema,
-                keys,
-                8,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
+        c2.push_batch(&make_batch(&[30, 10, 50, 70], 200, b'b'))
             .unwrap();
-            c1.push_batch(&b1).unwrap();
-            c2.push_batch(&b2).unwrap();
-            let c1_init = c1.estimated_bytes();
-            let c2_init = c2.estimated_bytes();
-            assert!(c1_init + c2_init <= limit);
-            assert!(c1_init + c2_init + c2_init > limit);
-            assert_eq!(c1.merge(c2), Err(EngineError::OutOfMemory));
-            drop(c1);
-            assert_eq!(pool.used(), 0);
-        }
+        let (c1_init, c2_init) = (c1.estimated_bytes(), c2.estimated_bytes());
+        assert!(c1_init + c2_init <= limit && c1_init + c2_init * 2 > limit);
+        assert_eq!(c1.merge(c2), Err(EngineError::OutOfMemory));
+        drop(c1);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]
     fn topk_wide_fixed_width_schema_fails_early_on_budget_oom() {
-        use super::super::super::budget::BudgetPool;
-
-        // 128 Decimal(38, 0) columns = 2,048 B/row + 4 B heap = 2,052 B/row.
-        // Under an 8 KiB budget (byte_thresh = 2,048 B), row 4 reaches 8,208 B > 8,192 B
-        // and must fail early well before 64 accepts or end-of-batch sync.
-        let ncols = 128usize;
-        let nrows = 32usize;
+        let (ncols, nrows) = (128usize, 32usize);
         let dec_ty = LogicalType::Decimal {
             precision: 38,
             scale: 0,
         };
-        let schema = vec![dec_ty.clone(); ncols];
-        let cols: Vec<ColumnVector<'static>> = (0..ncols)
+        let cols: Vec<_> = (0..ncols)
             .map(|c| {
-                let vals: Vec<i128> = (0..nrows)
-                    .map(|r| ((nrows - r) as i128) * 1000 + c as i128)
-                    .collect();
-                ColumnVector::new(dec_ty.clone(), ColumnData::FlatI128(vals))
+                ColumnVector::new(
+                    dec_ty.clone(),
+                    ColumnData::FlatI128(
+                        (0..nrows)
+                            .map(|r| ((nrows - r) as i128) * 1000 + c as i128)
+                            .collect(),
+                    ),
+                )
             })
             .collect();
         let batch = VectorBatch::dense(cols, nrows, 0);
-
         let pool = BudgetPool::new(8 * 1024, None);
-        let mut c = TopKCollector::with_reservation(
-            schema,
-            vec![SortKey::asc(0)],
-            64,
-            CmpMode::Sql3vl,
-            pool.register_reservation(0),
-        )
-        .unwrap();
+        let mut c = new_budgeted(vec![dec_ty; ncols], vec![SortKey::asc(0)], 64, &pool);
         assert_eq!(c.push_batch(&batch), Err(EngineError::OutOfMemory));
         assert!(
             c.heap.len() <= 5,
@@ -2773,140 +2569,76 @@ mod tests {
 
     #[test]
     fn topk_overwrite_near_arena_bounds_and_atomic_error_preserves_heap() {
-        let make_str_col = |vals: &[&[u8]]| -> ColumnVector<'static> {
-            let mut arena = Vec::new();
-            let mut views = Vec::with_capacity(vals.len());
-            for &b in vals {
-                if let Some(inl) = StringView::try_new_inline(b) {
-                    views.push(inl);
-                } else {
-                    let off = arena.len() as u32;
-                    arena.extend_from_slice(b);
-                    views.push(StringView::new_outline(b, 0, off));
-                }
-            }
-            let buffers = if arena.is_empty() {
-                BufferBackingList::Empty
-            } else {
-                BufferBackingList::One(BufferBacking::from_vec(arena))
-            };
-            ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
+        let batch2 = |ks: Vec<i64>, s1: &[&[u8]], seq: u64| {
+            let len = ks.len();
+            VectorBatch::dense(
+                vec![col_i64(ks), make_outline_utf8_col(s1.iter().copied())],
+                len,
+                seq,
+            )
         };
+        let batch4 = |ks: Vec<i64>, s1: &[&[u8]], s2: &[&[u8]], seq: u64| {
+            let len = ks.len();
+            VectorBatch::dense(
+                vec![
+                    col_i64(ks.clone()),
+                    make_outline_utf8_col(s1.iter().copied()),
+                    make_outline_utf8_col(s2.iter().copied()),
+                    col_i64(ks),
+                ],
+                len,
+                seq,
+            )
+        };
+        let keys = vec![SortKey::asc(0)];
 
-        // 1. Overwriting worst_slot when arena is 100% full at `max_arena_bytes` succeeds when
-        //    `live_bytes - old_len + new_len <= max_arena_bytes` (both push_batch and merge).
+        // 1. Overwriting worst_slot when arena is 100% full at `max_arena_bytes`.
         {
             let schema = vec![LogicalType::Int64, LogicalType::Utf8];
-            let keys = vec![SortKey::asc(0)];
-            let a32 = [b'a'; 32];
-            let b32 = [b'b'; 32];
-            let c32 = [b'c'; 32];
-            let d32 = [b'd'; 32];
-
+            let (a32, b32, c32, d32) = ([b'a'; 32], [b'b'; 32], [b'c'; 32], [b'd'; 32]);
             let mut c =
                 TopKCollector::new(schema.clone(), keys.clone(), 2, CmpMode::Sql3vl).unwrap();
             c.store.max_arena_bytes = 64;
-            let init = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                    make_str_col(&[&a32, &b32]),
-                ],
-                2,
-                0,
-            );
-            c.push_batch(&init).unwrap();
+            c.push_batch(&batch2(vec![100, 50], &[&a32, &b32], 0))
+                .unwrap();
+            c.push_batch(&batch2(vec![25], &[&c32], 1)).unwrap();
 
-            // Replace key=100 (32 B) with key=25 (32 B): 64 - 32 + 32 == 64 <= 64.
-            let repl = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                    make_str_col(&[&c32]),
-                ],
-                1,
-                1,
-            );
-            c.push_batch(&repl).unwrap();
-
-            // Merge another collector replacing key=50 (32 B) with key=10 (32 B).
-            let mut other = TopKCollector::new(schema, keys, 2, CmpMode::Sql3vl).unwrap();
-            let repl2 = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10])),
-                    make_str_col(&[&d32]),
-                ],
-                1,
-                2,
-            );
-            other.push_batch(&repl2).unwrap();
+            let mut other = TopKCollector::new(schema, keys.clone(), 2, CmpMode::Sql3vl).unwrap();
+            other.push_batch(&batch2(vec![10], &[&d32], 2)).unwrap();
             c.merge(other).unwrap();
 
             let out = c.finish().unwrap();
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].len(), 2);
-            assert_eq!(
-                out[0].columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Int64(10)
-            );
-            assert_eq!(
-                out[0].columns[1].slice_row_typed_scalar(0),
-                ScalarValue::Utf8(alloc::string::String::from_utf8(d32.to_vec()).unwrap())
-            );
-            assert_eq!(
-                out[0].columns[0].slice_row_typed_scalar(1),
-                ScalarValue::Int64(25)
-            );
-            assert_eq!(
-                out[0].columns[1].slice_row_typed_scalar(1),
-                ScalarValue::Utf8(alloc::string::String::from_utf8(c32.to_vec()).unwrap())
-            );
+            assert_eq!((out.len(), out[0].len()), (1, 2));
+            for (row, (want_k, want_s)) in [(10i64, &d32), (25, &c32)].into_iter().enumerate() {
+                assert_eq!(
+                    out[0].columns[0].slice_row_typed_scalar(row),
+                    ScalarValue::Int64(want_k)
+                );
+                assert_eq!(
+                    out[0].columns[1].slice_row_typed_scalar(row),
+                    col_utf8_str(want_s)
+                );
+            }
         }
 
-        // 2. Multi-column overwrite failing on column 2 leaves zero torn rows and preserves the
-        //    max-heap invariant on both `push_batch` and `merge`, plus direct staged-prepare
-        //    rollback verification.
+        let schema4 = vec![
+            LogicalType::Int64,
+            LogicalType::Utf8,
+            LogicalType::Utf8,
+            LogicalType::Int64,
+        ];
+
+        // 2. Multi-column overwrite failing on column 2 leaves zero torn rows.
         {
-            let schema = vec![
-                LogicalType::Int64,
-                LogicalType::Utf8,
-                LogicalType::Utf8,
-                LogicalType::Int64,
-            ];
-            let keys = vec![SortKey::asc(0)];
-            let a32 = [b'a'; 32];
-            let b32 = [b'b'; 32];
-            let c32 = [b'c'; 32];
-            let x20 = [b'x'; 20];
-            let y40 = [b'y'; 40];
-            let z30 = [b'z'; 30];
-
+            let (a32, b32, c32) = ([b'a'; 32], [b'b'; 32], [b'c'; 32]);
+            let (x20, y40, z30) = ([b'x'; 20], [b'y'; 40], [b'z'; 30]);
             let mut c =
-                TopKCollector::new(schema.clone(), keys.clone(), 2, CmpMode::Sql3vl).unwrap();
+                TopKCollector::new(schema4.clone(), keys.clone(), 2, CmpMode::Sql3vl).unwrap();
             c.store.max_arena_bytes = 64;
-            let init = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                    make_str_col(&[&a32, &b32]),
-                    make_str_col(&[&x20, &y40]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                ],
-                2,
-                0,
-            );
-            c.push_batch(&init).unwrap();
+            c.push_batch(&batch4(vec![100, 50], &[&a32, &b32], &[&x20, &y40], 0))
+                .unwrap();
+            let failing = batch4(vec![25], &[&c32], &[&z30], 1);
 
-            // Col 1 fits via compaction (64 - 32 + 32 == 64), while Col 2 overflows (60 - 20 + 30 == 70 > 64).
-            let failing = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                    make_str_col(&[&c32]),
-                    make_str_col(&[&z30]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                ],
-                1,
-                1,
-            );
-
-            // Direct prepare check: Col 1 stages compaction before Col 2 errors, leaving Col 1 intact.
             let worst = c.heap[0] as usize;
             assert_eq!(
                 c.store
@@ -2917,116 +2649,32 @@ mod tests {
             assert_eq!(c.store.cols[1].bytes_at(worst), &a32);
             assert_eq!(c.store.cols[2].bytes_at(worst), &x20);
 
-            // `push_batch` fails atomically: max-heap invariant intact, zero torn columns.
             assert_eq!(c.push_batch(&failing), Err(EngineError::OutOfMemory));
-            assert_eq!(
-                c.store.cmp_slots(c.heap[0], c.heap[1], &c.keys, c.cmp_mode),
-                Ordering::Greater
-            );
+            assert_heap_root_gt_child1(&c);
 
-            // `merge` fails atomically identically.
-            let mut other = TopKCollector::new(schema, keys, 2, CmpMode::Sql3vl).unwrap();
+            let mut other =
+                TopKCollector::new(schema4.clone(), keys.clone(), 2, CmpMode::Sql3vl).unwrap();
             other.push_batch(&failing).unwrap();
             assert_eq!(c.merge(other), Err(EngineError::OutOfMemory));
-            assert_eq!(
-                c.store.cmp_slots(c.heap[0], c.heap[1], &c.keys, c.cmp_mode),
-                Ordering::Greater
-            );
+            assert_heap_root_gt_child1(&c);
 
             let out = c.finish().unwrap();
             assert_eq!(out.len(), 1);
-            assert_eq!(out[0].len(), 2);
-            for (row, (want_k, want_s1, want_s2)) in [
-                (50i64, b32.as_slice(), y40.as_slice()),
-                (100i64, a32.as_slice(), x20.as_slice()),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                assert_eq!(
-                    out[0].columns[0].slice_row_typed_scalar(row),
-                    ScalarValue::Int64(want_k)
-                );
-                assert_eq!(
-                    out[0].columns[1].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(alloc::string::String::from_utf8(want_s1.to_vec()).unwrap())
-                );
-                assert_eq!(
-                    out[0].columns[2].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(alloc::string::String::from_utf8(want_s2.to_vec()).unwrap())
-                );
-                assert_eq!(
-                    out[0].columns[3].slice_row_typed_scalar(row),
-                    ScalarValue::Int64(want_k)
-                );
-            }
+            assert_4col_rows(&out, &[(50, &b32, &y40), (100, &a32, &x20)]);
         }
 
-        // 3. Budgeted `peak_info` enforcement for `SlotCol::prepare_bytes_overwrite`:
-        //    multi-`Bytes` schema where Col 1 compacts via `prepare_bytes_overwrite` under a
-        //    tight `BudgetPool`, verifying exact peak enforcement, reservation sync, zero torn
-        //    rows, and heap invariant preservation on both budget-peak OOM and `max_arena_bytes`
-        //    atomic OOM.
+        // 3. Budgeted `peak_info` enforcement for `SlotCol::prepare_bytes_overwrite`.
         {
-            use super::super::super::budget::BudgetPool;
+            let (a512, b512, c512) = ([b'a'; 512], [b'b'; 512], [b'c'; 512]);
+            let (x200, y200, z200, z900) = ([b'x'; 200], [b'y'; 200], [b'z'; 200], [b'z'; 900]);
+            let init = batch4(vec![100, 50], &[&a512, &b512], &[&x200, &y200], 0);
+            let repl = batch4(vec![25], &[&c512], &[&z200], 1);
+            let (expected_peak, expected_post, tight_limit) = (1_528 + 32 + 1_024, 1_728, 2_200);
 
-            let schema = vec![
-                LogicalType::Int64,
-                LogicalType::Utf8,
-                LogicalType::Utf8,
-                LogicalType::Int64,
-            ];
-            let keys = vec![SortKey::asc(0)];
-            let a512 = [b'a'; 512];
-            let b512 = [b'b'; 512];
-            let c512 = [b'c'; 512];
-            let x200 = [b'x'; 200];
-            let y200 = [b'y'; 200];
-            let z200 = [b'z'; 200];
-            let z900 = [b'z'; 900];
-
-            let init = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                    make_str_col(&[&a512, &b512]),
-                    make_str_col(&[&x200, &y200]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                ],
-                2,
-                0,
-            );
-            let repl = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                    make_str_col(&[&c512]),
-                    make_str_col(&[&z200]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                ],
-                1,
-                1,
-            );
-
-            // Base bytes = 16 (I64) + 32+1024 (Col 1) + 32+400 (Col 2) + 16 (I64) + 8 (heap)
-            //            = 1,528 B.
-            // Staged Col 1 compaction adds `new_views (32 B) + new_arena (1,024 B) = 1,056 B`,
-            // giving `pre_compact_peak = 2,584 B`, while post-overwrite usage is `1,728 B`.
-            let expected_peak = 1_528 + 32 + 1_024;
-            let expected_post = 1_728;
-
-            // 3a. Tight budget below `pre_compact_peak` (`2,200 < 2,584`) but above `expected_post`:
-            //     must return `OutOfMemory`, enforce `pool.peak() <= limit`, sync reservation to
-            //     `estimated_bytes()`, preserve the max-heap invariant, and leave zero torn rows.
-            let tight_limit = 2_200usize;
+            // 3a. Tight budget below `pre_compact_peak`.
             assert!(expected_post < tight_limit && tight_limit < expected_peak);
             let tight_pool = BudgetPool::new(tight_limit, None);
-            let mut c_tight = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                2,
-                CmpMode::Sql3vl,
-                tight_pool.register_reservation(0),
-            )
-            .unwrap();
+            let mut c_tight = new_budgeted(schema4.clone(), keys.clone(), 2, &tight_pool);
             c_tight.store.max_arena_bytes = 1024;
             c_tight.push_batch(&init).unwrap();
             assert_eq!(c_tight.estimated_bytes(), 1_528);
@@ -3037,55 +2685,15 @@ mod tests {
                 c_tight.reservation.as_ref().unwrap().used(),
                 c_tight.estimated_bytes()
             );
-            assert_eq!(
-                c_tight.store.cmp_slots(
-                    c_tight.heap[0],
-                    c_tight.heap[1],
-                    &c_tight.keys,
-                    c_tight.cmp_mode
-                ),
-                Ordering::Greater
-            );
+            assert_heap_root_gt_child1(&c_tight);
             let out_tight = c_tight.finish().unwrap();
             assert_eq!(out_tight.len(), 1);
-            assert_eq!(out_tight[0].len(), 2);
-            for (row, (want_k, want_s1, want_s2)) in [
-                (25i64, c512.as_slice(), z200.as_slice()),
-                (50i64, b512.as_slice(), y200.as_slice()),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                assert_eq!(
-                    out_tight[0].columns[0].slice_row_typed_scalar(row),
-                    ScalarValue::Int64(want_k)
-                );
-                assert_eq!(
-                    out_tight[0].columns[1].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(alloc::string::String::from_utf8(want_s1.to_vec()).unwrap())
-                );
-                assert_eq!(
-                    out_tight[0].columns[2].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(alloc::string::String::from_utf8(want_s2.to_vec()).unwrap())
-                );
-                assert_eq!(
-                    out_tight[0].columns[3].slice_row_typed_scalar(row),
-                    ScalarValue::Int64(want_k)
-                );
-            }
+            assert_4col_rows(&out_tight, &[(25, &c512, &z200), (50, &b512, &y200)]);
             assert_eq!(tight_pool.used(), 0);
 
-            // 3b. Exact peak budget (`limit == expected_peak`): succeeds and records exact peak,
-            //     then settles reservation back to `expected_post`.
+            // 3b. Exact peak budget succeeds and settles back to `expected_post`.
             let exact_pool = BudgetPool::new(expected_peak, None);
-            let mut c_exact = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                2,
-                CmpMode::Sql3vl,
-                exact_pool.register_reservation(0),
-            )
-            .unwrap();
+            let mut c_exact = new_budgeted(schema4.clone(), keys.clone(), 2, &exact_pool);
             c_exact.store.max_arena_bytes = 1024;
             c_exact.push_batch(&init).unwrap();
             c_exact.push_batch(&repl).unwrap();
@@ -3097,28 +2705,10 @@ mod tests {
             drop(c_exact);
             assert_eq!(exact_pool.used(), 0);
 
-            // 3c. Budgeted atomic `max_arena_bytes` failure on Col 2 after Col 1 stages compaction:
-            //     Col 1 stages (1024 - 512 + 512 <= 1024), Col 2 overflows (400 - 200 + 900 > 1024);
-            //     zero torn rows, original rows intact, heap invariant + reservation synced.
-            let fail_col2 = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                    make_str_col(&[&c512]),
-                    make_str_col(&[&z900]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                ],
-                1,
-                2,
-            );
+            // 3c. Budgeted atomic `max_arena_bytes` failure on Col 2.
+            let fail_col2 = batch4(vec![25], &[&c512], &[&z900], 2);
             let atomic_pool = BudgetPool::new(8 * 1024, None);
-            let mut c_atomic = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                2,
-                CmpMode::Sql3vl,
-                atomic_pool.register_reservation(0),
-            )
-            .unwrap();
+            let mut c_atomic = new_budgeted(schema4.clone(), keys.clone(), 2, &atomic_pool);
             c_atomic.store.max_arena_bytes = 1024;
             c_atomic.push_batch(&init).unwrap();
             assert_eq!(
@@ -3129,88 +2719,19 @@ mod tests {
                 c_atomic.reservation.as_ref().unwrap().used(),
                 c_atomic.estimated_bytes()
             );
-            assert_eq!(
-                c_atomic.store.cmp_slots(
-                    c_atomic.heap[0],
-                    c_atomic.heap[1],
-                    &c_atomic.keys,
-                    c_atomic.cmp_mode
-                ),
-                Ordering::Greater
-            );
+            assert_heap_root_gt_child1(&c_atomic);
             let out_atomic = c_atomic.finish().unwrap();
-            assert_eq!(out_atomic[0].len(), 2);
-            for (row, (want_k, want_s1, want_s2)) in [
-                (50i64, b512.as_slice(), y200.as_slice()),
-                (100i64, a512.as_slice(), x200.as_slice()),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                assert_eq!(
-                    out_atomic[0].columns[0].slice_row_typed_scalar(row),
-                    ScalarValue::Int64(want_k)
-                );
-                assert_eq!(
-                    out_atomic[0].columns[1].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(alloc::string::String::from_utf8(want_s1.to_vec()).unwrap())
-                );
-                assert_eq!(
-                    out_atomic[0].columns[2].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(alloc::string::String::from_utf8(want_s2.to_vec()).unwrap())
-                );
-                assert_eq!(
-                    out_atomic[0].columns[3].slice_row_typed_scalar(row),
-                    ScalarValue::Int64(want_k)
-                );
-            }
+            assert_4col_rows(&out_atomic, &[(50, &b512, &y200), (100, &a512, &x200)]);
             assert_eq!(atomic_pool.used(), 0);
 
-            // 3d. Phase 2 staged-first ordering: Col 2 stages via `prepare_bytes_overwrite` while
-            //     Col 1 compacts via `compact_bytes_arena` (`arena > 2 * live + 4096`) in Phase 2;
-            //     applying staged Col 2 FIRST prevents overlapping Col 2's staged buffer with
-            //     Col 1's compaction so exact peak matches `base + staged_col2`.
-            let c1_big = vec![b'p'; 4_500];
-            let c1_small_a = [b'q'; 20];
-            let c1_small_b = [b'r'; 20];
-            let c2_a = vec![b'm'; 5_000];
-            let c2_b = vec![b'n'; 5_000];
-            let c2_c = vec![b'o'; 5_000];
-            let init_p2 = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                    make_str_col(&[&c1_big, &c1_small_a]),
-                    make_str_col(&[&c2_a, &c2_b]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                ],
-                2,
-                0,
-            );
-            let repl_p2 = VectorBatch::dense(
-                vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                    make_str_col(&[&c1_small_b]),
-                    make_str_col(&[&c2_c]),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                ],
-                1,
-                1,
-            );
-            // Base = 16 + (32 + 4520) + (32 + 10000) + 16 + 8 = 14,624 B.
-            // Phase 1 stages Col 2 (+10,032 B) -> 24,656 B.
-            // Phase 2 applies Col 2 first, then Col 1 compacts (16 + (32+4540+40) + 10032 + 16 + 8
-            // = 14,684 B <= 24,656 B). Without staged-first, Col 1 compaction + staged Col 2
-            // would coexist at 24,716 B.
+            // 3d. Phase 2 staged-first ordering.
+            let (c1_big, c1_small_a, c1_small_b) = (vec![b'p'; 4_500], [b'q'; 20], [b'r'; 20]);
+            let (c2_a, c2_b, c2_c) = (vec![b'm'; 5_000], vec![b'n'; 5_000], vec![b'o'; 5_000]);
+            let init_p2 = batch4(vec![100, 50], &[&c1_big, &c1_small_a], &[&c2_a, &c2_b], 0);
+            let repl_p2 = batch4(vec![25], &[&c1_small_b], &[&c2_c], 1);
             let p2_peak_limit = 14_624 + 10_032;
             let p2_pool = BudgetPool::new(p2_peak_limit, None);
-            let mut c_p2 = TopKCollector::with_reservation(
-                schema,
-                keys,
-                2,
-                CmpMode::Sql3vl,
-                p2_pool.register_reservation(0),
-            )
-            .unwrap();
+            let mut c_p2 = new_budgeted(schema4, keys, 2, &p2_pool);
             c_p2.store.max_arena_bytes = 10_000;
             c_p2.push_batch(&init_p2).unwrap();
             c_p2.push_batch(&repl_p2).unwrap();
@@ -3235,51 +2756,17 @@ mod tests {
 
     #[test]
     fn topk_merge_empty_self_zero_copy_and_unbounded_pool_accounting() {
-        use super::super::super::budget::BudgetPool;
+        let (ncols, nrows, k) = (8usize, 96usize, 64usize);
+        let (schema, keys) = (vec![LogicalType::Int64; ncols], vec![SortKey::asc(0)]);
+        let make_batch = |start: i64, count: usize| wide_i64_batch(ncols, start, count, 10);
 
-        let ncols = 8usize;
-        let nrows = 96usize;
-        let k = 64usize;
-        let schema = vec![LogicalType::Int64; ncols];
-        let keys = vec![SortKey::asc(0)];
-        let make_batch = |start: i64, count: usize| -> VectorBatch<'static> {
-            let cols = (0..ncols)
-                .map(|c| {
-                    let vals: Vec<i64> = (0..count)
-                        .map(|r| {
-                            let key = start + (count - 1 - r) as i64;
-                            if c == 0 { key } else { key * 10 + c as i64 }
-                        })
-                        .collect();
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
-                })
-                .collect();
-            VectorBatch::dense(cols, count, 0)
-        };
-
-        // 1. Same-pool empty `self` merges `other` holding >50% of a tight budget:
-        //    O(1) zero-copy transfer succeeds with zero transient double-charge and zero leak.
+        // 1. Same-pool empty `self` merges `other` holding >50% of a tight budget.
         {
-            let limit = 6 * 1024usize;
-            let expected_bytes = k * (ncols * 8 + 4);
+            let (limit, expected_bytes) = (6 * 1024usize, k * (ncols * 8 + 4));
             assert!(expected_bytes > limit / 2 && expected_bytes * 2 > limit);
             let pool = BudgetPool::new(limit, None);
-            let mut empty = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
-            .unwrap();
-            let mut filled = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
-            .unwrap();
+            let mut empty = new_budgeted(schema.clone(), keys.clone(), k, &pool);
+            let mut filled = new_budgeted(schema.clone(), keys.clone(), k, &pool);
             filled.push_batch(&make_batch(0, nrows)).unwrap();
             assert_eq!(filled.estimated_bytes(), expected_bytes);
             empty.merge(filled).unwrap();
@@ -3290,8 +2777,7 @@ mod tests {
                 empty.estimated_bytes()
             );
             let out = empty.finish().unwrap();
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].len(), k);
+            assert_eq!((out.len(), out[0].len()), (1, k));
             for r in 0..k {
                 assert_eq!(
                     out[0].columns[0].slice_row_typed_scalar(r),
@@ -3303,24 +2789,12 @@ mod tests {
 
         // 2. Cross-pool empty `self` enforces `self`'s pool limit and releases `other`'s pool.
         {
-            let pool_a_small = BudgetPool::new(2 * 1024, None);
-            let pool_b = BudgetPool::new(16 * 1024, None);
-            let mut empty_small = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool_a_small.register_reservation(0),
-            )
-            .unwrap();
-            let mut filled = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool_b.register_reservation(0),
-            )
-            .unwrap();
+            let (pool_a_small, pool_b) = (
+                BudgetPool::new(2 * 1024, None),
+                BudgetPool::new(16 * 1024, None),
+            );
+            let mut empty_small = new_budgeted(schema.clone(), keys.clone(), k, &pool_a_small);
+            let mut filled = new_budgeted(schema.clone(), keys.clone(), k, &pool_b);
             filled.push_batch(&make_batch(0, nrows)).unwrap();
             assert_eq!(empty_small.merge(filled), Err(EngineError::OutOfMemory));
             assert_eq!(pool_b.used(), 0);
@@ -3328,22 +2802,8 @@ mod tests {
             assert_eq!(pool_a_small.used(), 0);
 
             let pool_a_ok = BudgetPool::new(16 * 1024, None);
-            let mut empty_ok = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool_a_ok.register_reservation(0),
-            )
-            .unwrap();
-            let mut filled2 = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool_b.register_reservation(0),
-            )
-            .unwrap();
+            let mut empty_ok = new_budgeted(schema.clone(), keys.clone(), k, &pool_a_ok);
+            let mut filled2 = new_budgeted(schema.clone(), keys.clone(), k, &pool_b);
             filled2.push_batch(&make_batch(0, nrows)).unwrap();
             empty_ok.merge(filled2).unwrap();
             assert_eq!(pool_b.used(), 0);
@@ -3373,16 +2833,9 @@ mod tests {
             }
         }
 
-        // 4. Same-pool mismatched spillability (`pinned` vs `spillable`) fast-path merge shrinks
-        //    `other`'s coarse-chunk slack before charging `self`, avoiding spurious OOM.
+        // 4. Same-pool mismatched spillability (`pinned` vs `spillable`) fast-path merge shrinks slack.
         {
-            // `expected_bytes = 64 * (8 * 8 + 4) = 4,352 B`.
-            // Under `limit = 16 KiB` (`chunk_size = 2,048 B`), `filled_spillable` reserves
-            // `3 * 2,048 = 6,144 B` (`1,792 B` slack). Holding `7,424 B` elsewhere leaves
-            // `2,816 B` free (not enough for `4,352 B`), while shrinking `filled_spillable`'s
-            // `1,792 B` slack leaves `4,608 B` free so `empty_pinned.set_usage(4,352)` succeeds.
-            let expected_bytes = k * (ncols * 8 + 4);
-            let limit = 16 * 1024usize;
+            let (expected_bytes, limit) = (k * (ncols * 8 + 4), 16 * 1024usize);
             let pool = BudgetPool::new(limit, None);
             let held = pool.reserve(limit - expected_bytes * 2 - 256).unwrap();
             let mut empty_pinned = TopKCollector::with_reservation(
@@ -3393,14 +2846,7 @@ mod tests {
                 pool.register_pinned_reservation(),
             )
             .unwrap();
-            let mut filled_spillable = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                k,
-                CmpMode::Sql3vl,
-                pool.register_reservation(0),
-            )
-            .unwrap();
+            let mut filled_spillable = new_budgeted(schema.clone(), keys.clone(), k, &pool);
             filled_spillable.push_batch(&make_batch(0, nrows)).unwrap();
             let other_res = filled_spillable.reservation.as_ref().unwrap();
             assert!(
@@ -3427,27 +2873,12 @@ mod tests {
             assert_eq!(pool.used(), 0);
         }
 
-        // 5. Default unbounded pool (`limit == usize::MAX, spill == None`) bypasses per-row
-        //    peak/sync overhead while `limit == usize::MAX` with spill stays tracked.
+        // 5. Default unbounded pool bypasses per-row sync while spill-backed pool stays tracked.
         {
             let unbounded = BudgetPool::new(usize::MAX, None);
-            let mut c1 = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                8,
-                CmpMode::Sql3vl,
-                unbounded.register_reservation(0),
-            )
-            .unwrap();
+            let mut c1 = new_budgeted(schema.clone(), keys.clone(), 8, &unbounded);
             assert!(!c1.has_bounded_reservation());
-            let mut c2 = TopKCollector::with_reservation(
-                schema.clone(),
-                keys.clone(),
-                8,
-                CmpMode::Sql3vl,
-                unbounded.register_reservation(0),
-            )
-            .unwrap();
+            let mut c2 = new_budgeted(schema.clone(), keys.clone(), 8, &unbounded);
             c1.push_batch(&make_batch(10, 16)).unwrap();
             c2.push_batch(&make_batch(0, 16)).unwrap();
             assert_eq!(
@@ -3470,96 +2901,49 @@ mod tests {
 
             let spill = Arc::new(crate::host::MemSpillIo::new(1 << 20));
             let with_spill = BudgetPool::new(usize::MAX, Some(spill));
-            let c_sp = TopKCollector::with_reservation(
-                schema,
-                keys,
-                8,
-                CmpMode::Sql3vl,
-                with_spill.register_reservation(0),
-            )
-            .unwrap();
+            let c_sp = new_budgeted(schema, keys, 8, &with_spill);
             assert!(c_sp.has_bounded_reservation());
         }
     }
 
     #[test]
     fn topk_merge_unfilled_dirty_arena_falls_back_to_clean_copy() {
-        let make_str_col = |vals: &[&[u8]]| -> ColumnVector<'static> {
-            let mut arena = Vec::new();
-            let mut views = Vec::with_capacity(vals.len());
-            for &b in vals {
-                if let Some(sv) = StringView::try_new_inline(b) {
-                    views.push(sv);
-                } else {
-                    let off = arena.len() as u32;
-                    arena.extend_from_slice(b);
-                    views.push(StringView::new_outline(b, 0, off));
-                }
-            }
-            let buffers = if arena.is_empty() {
-                BufferBackingList::Empty
-            } else {
-                BufferBackingList::One(BufferBacking::from_vec(arena))
-            };
-            ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
+        let mk = |ks: Vec<i64>, s: &[&[u8]], seq: u64| {
+            let len = ks.len();
+            VectorBatch::dense(
+                vec![col_i64(ks), make_outline_utf8_col(s.iter().copied())],
+                len,
+                seq,
+            )
         };
+        let (schema, keys) = (
+            vec![LogicalType::Int64, LogicalType::Utf8],
+            vec![SortKey::asc(0)],
+        );
+        let (a30, b30, c20, d20) = ([b'a'; 30], [b'b'; 30], [b'c'; 20], [b'd'; 20]);
+        let init = mk(vec![100, 50], &[&a30, &b30], 0);
+        let overwrite = mk(vec![25], &[&c20], 1);
+        let fill_row = mk(vec![10], &[&d20], 2);
 
-        let schema = vec![LogicalType::Int64, LogicalType::Utf8];
-        let keys = vec![SortKey::asc(0)];
-        let a30 = [b'a'; 30];
-        let b30 = [b'b'; 30];
-        let c20 = [b'c'; 20];
-        let d20 = [b'd'; 20];
-
-        // `other` has limit = 2, max_arena_bytes = 80: pushing 30 B + 30 B then overwriting with
-        // 20 B leaves `arena.len() = 80 > live_bytes = 50` (dirty arena).
         let mut other =
             TopKCollector::new(schema.clone(), keys.clone(), 2, CmpMode::Sql3vl).unwrap();
         other.store.max_arena_bytes = 80;
-        let init = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                make_str_col(&[&a30, &b30]),
-            ],
-            2,
-            0,
-        );
-        let overwrite = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                make_str_col(&[&c20]),
-            ],
-            1,
-            1,
-        );
         other.push_batch(&init).unwrap();
         other.push_batch(&overwrite).unwrap();
         assert!(!other.store.has_clean_arenas());
 
-        // Merging into empty `dst` with larger `limit = 3` and `max_arena_bytes = 80` must NOT
-        // steal the dirty arena; subsequent fill push `(10, 20 B)` must succeed (`50 + 20 <= 80`).
         let mut dst = TopKCollector::new(schema.clone(), keys.clone(), 3, CmpMode::Sql3vl).unwrap();
         dst.store.max_arena_bytes = 80;
         dst.merge(other).unwrap();
         assert_eq!(dst.heap_len(), 2);
         assert!(dst.store.has_clean_arenas());
-
-        let fill_row = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10])),
-                make_str_col(&[&d20]),
-            ],
-            1,
-            2,
-        );
         dst.push_batch(&fill_row).unwrap();
         let out = dst.finish().unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].len(), 3);
+        assert_eq!((out.len(), out[0].len()), (1, 3));
         for (row, (want_k, want_s)) in [
             (10i64, d20.as_slice()),
-            (25i64, c20.as_slice()),
-            (50i64, b30.as_slice()),
+            (25, c20.as_slice()),
+            (50, b30.as_slice()),
         ]
         .into_iter()
         .enumerate()
@@ -3570,12 +2954,11 @@ mod tests {
             );
             assert_eq!(
                 out[0].columns[1].slice_row_typed_scalar(row),
-                ScalarValue::Utf8(alloc::string::String::from_utf8(want_s.to_vec()).unwrap())
+                col_utf8_str(want_s)
             );
         }
 
-        // Filled fast path (`other.heap.len() == dst.limit == 2`) may steal a dirty arena safely
-        // because subsequent accepts are always overwrites that stage compaction on overflow.
+        // Filled fast path (`other.heap.len() == dst.limit == 2`) may steal a dirty arena safely.
         let mut other_full =
             TopKCollector::new(schema.clone(), keys.clone(), 2, CmpMode::Sql3vl).unwrap();
         other_full.store.max_arena_bytes = 80;
@@ -3600,27 +2983,6 @@ mod tests {
 
     #[test]
     fn topk_overwrite_five_staged_bytes_cols_exercises_heap_applied_cols() {
-        use super::super::super::budget::BudgetPool;
-
-        let make_str_col = |vals: &[&[u8]]| -> ColumnVector<'static> {
-            let mut arena = Vec::new();
-            let mut views = Vec::with_capacity(vals.len());
-            for &b in vals {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(b);
-                views.push(StringView::new_outline(b, 0, off));
-            }
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                },
-            )
-        };
-
-        // 5 `Utf8` columns (indices 1, 2, 4, 5, 6) interleaved with 2 `Int64` columns (0, 3) so
-        // staging all 5 simultaneously exercises `AppliedCols::Heap` (`> 4` staged columns).
         let schema = vec![
             LogicalType::Int64,
             LogicalType::Utf8,
@@ -3631,74 +2993,45 @@ mod tests {
             LogicalType::Utf8,
         ];
         let keys = vec![SortKey::asc(0)];
-        let mk = |tag: u8| [tag; 32];
-        let a: [[u8; 32]; 5] = [mk(b'a'), mk(b'b'), mk(b'c'), mk(b'd'), mk(b'e')];
-        let b: [[u8; 32]; 5] = [mk(b'f'), mk(b'g'), mk(b'h'), mk(b'i'), mk(b'j')];
-        let c: [[u8; 32]; 5] = [mk(b'k'), mk(b'l'), mk(b'm'), mk(b'n'), mk(b'o')];
-        let d: [[u8; 32]; 5] = [mk(b'p'), mk(b'q'), mk(b'r'), mk(b's'), mk(b't')];
+        let mk5 = |tags: [u8; 5]| tags.map(|t| [t; 32]);
+        let (a, b, c, d) = (
+            mk5(*b"abcde"),
+            mk5(*b"fghij"),
+            mk5(*b"klmno"),
+            mk5(*b"pqrst"),
+        );
+        let mk_batch = |ks: Vec<i64>, aux: Vec<i64>, rows: &[&[[u8; 32]; 5]], seq: u64| {
+            let s_col = |j: usize| make_outline_utf8_col(rows.iter().map(|r| r[j].as_slice()));
+            let len = ks.len();
+            VectorBatch::dense(
+                vec![
+                    col_i64(ks),
+                    s_col(0),
+                    s_col(1),
+                    col_i64(aux),
+                    s_col(2),
+                    s_col(3),
+                    s_col(4),
+                ],
+                len,
+                seq,
+            )
+        };
+        let init = mk_batch(vec![100, 50], vec![1000, 500], &[&a, &b], 0);
+        let repl = mk_batch(vec![25], vec![250], &[&c], 1);
+        let merge_row = mk_batch(vec![10], vec![100], &[&d], 2);
 
-        let init = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 50])),
-                make_str_col(&[&a[0], &b[0]]),
-                make_str_col(&[&a[1], &b[1]]),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1000, 500])),
-                make_str_col(&[&a[2], &b[2]]),
-                make_str_col(&[&a[3], &b[3]]),
-                make_str_col(&[&a[4], &b[4]]),
-            ],
-            2,
-            0,
-        );
-        let repl = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![25])),
-                make_str_col(&[&c[0]]),
-                make_str_col(&[&c[1]]),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![250])),
-                make_str_col(&[&c[2]]),
-                make_str_col(&[&c[3]]),
-                make_str_col(&[&c[4]]),
-            ],
-            1,
-            1,
-        );
-        let merge_row = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10])),
-                make_str_col(&[&d[0]]),
-                make_str_col(&[&d[1]]),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100])),
-                make_str_col(&[&d[2]]),
-                make_str_col(&[&d[3]]),
-                make_str_col(&[&d[4]]),
-            ],
-            1,
-            2,
-        );
-
-        // Base = 2 * 16 (I64) + 5 * (32 + 64) (Utf8) + 8 (heap) = 520 B.
-        // Staging all 5 Utf8 columns simultaneously adds 5 * (32 + 64) = 480 B -> exact peak 1,000 B.
         let expected_peak = 1_000usize;
         let pool = BudgetPool::new(expected_peak, None);
-        let mut collector = TopKCollector::with_reservation(
-            schema.clone(),
-            keys.clone(),
-            2,
-            CmpMode::Sql3vl,
-            pool.register_reservation(0),
-        )
-        .unwrap();
+        let mut collector = new_budgeted(schema.clone(), keys.clone(), 2, &pool);
         collector.store.max_arena_bytes = 64;
         collector.push_batch(&init).unwrap();
         assert_eq!(collector.estimated_bytes(), 520);
 
-        // Overwrite via `push_batch` stages all 5 `Bytes` columns simultaneously (`AppliedCols::Heap`).
         collector.push_batch(&repl).unwrap();
         assert_eq!(pool.peak(), expected_peak);
         assert_eq!(collector.estimated_bytes(), 520);
 
-        // Overwrite via `merge` (`overwrite_from_store`) also stages all 5 `Bytes` columns.
         let mut other = TopKCollector::new(schema, keys, 2, CmpMode::Sql3vl).unwrap();
         other.store.max_arena_bytes = 64;
         other.push_batch(&merge_row).unwrap();
@@ -3707,8 +3040,7 @@ mod tests {
         assert_eq!(collector.estimated_bytes(), 520);
 
         let out = collector.finish().unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].len(), 2);
+        assert_eq!((out.len(), out[0].len()), (1, 2));
         for (row, (want_k, want_aux, want_strs)) in [(10i64, 100i64, &d), (25i64, 250i64, &c)]
             .into_iter()
             .enumerate()
@@ -3724,9 +3056,7 @@ mod tests {
             for (s_idx, col_idx) in [1usize, 2, 4, 5, 6].into_iter().enumerate() {
                 assert_eq!(
                     out[0].columns[col_idx].slice_row_typed_scalar(row),
-                    ScalarValue::Utf8(
-                        alloc::string::String::from_utf8(want_strs[s_idx].to_vec()).unwrap()
-                    )
+                    col_utf8_str(&want_strs[s_idx])
                 );
             }
         }
@@ -3735,57 +3065,16 @@ mod tests {
 
     #[test]
     fn topk_merge_slow_path_shrinks_source_slack_under_tight_budget() {
-        use super::super::super::budget::BudgetPool;
-
-        // 32 Int64 columns -> 260 B/row (256 B cols + 4 B heap slot).
-        // Under a 160 KiB budget (`chunk_size = limit / 8 = 20 KiB`):
-        // - `c0` holds 236 rows (61,360 B -> 60 KiB reserved, 80 B slack).
-        // - `c1` holds 170 rows (44,200 B -> 60 KiB reserved, 17,240 B slack).
-        // Unreserved headroom is 40 KiB (40,960 B) while `c0` needs 44,120 B beyond its slack;
-        // shrinking `c1`'s 17,240 B slack before the slow merge loop makes the merge succeed.
-        let ncols = 32usize;
-        let schema = vec![LogicalType::Int64; ncols];
-        let keys = vec![SortKey::asc(0)];
-        let k = 500usize;
-        let make_batch = |start: i64, count: usize| -> VectorBatch<'static> {
-            let cols = (0..ncols)
-                .map(|c| {
-                    let vals: Vec<i64> = (0..count)
-                        .map(|r| {
-                            let key = start + (count - 1 - r) as i64;
-                            if c == 0 { key } else { key + c as i64 }
-                        })
-                        .collect();
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
-                })
-                .collect();
-            VectorBatch::dense(cols, count, 0)
-        };
-
-        let limit = 160 * 1024usize;
+        let (ncols, k, limit) = (32usize, 500usize, 160 * 1024usize);
+        let (schema, keys) = (vec![LogicalType::Int64; ncols], vec![SortKey::asc(0)]);
         let pool = BudgetPool::new(limit, None);
-        let mut c0 = TopKCollector::with_reservation(
-            schema.clone(),
-            keys.clone(),
-            k,
-            CmpMode::Sql3vl,
-            pool.register_reservation(0),
-        )
-        .unwrap();
-        let mut c1 = TopKCollector::with_reservation(
-            schema,
-            keys,
-            k,
-            CmpMode::Sql3vl,
-            pool.register_reservation(0),
-        )
-        .unwrap();
-        c0.push_batch(&make_batch(1000, 236)).unwrap();
-        c1.push_batch(&make_batch(0, 170)).unwrap();
+        let mut c0 = new_budgeted(schema.clone(), keys.clone(), k, &pool);
+        let mut c1 = new_budgeted(schema, keys, k, &pool);
+        c0.push_batch(&wide_i64_batch(ncols, 1000, 236, 1)).unwrap();
+        c1.push_batch(&wide_i64_batch(ncols, 0, 170, 1)).unwrap();
         let r0 = c0.reservation.as_ref().unwrap();
         let r1 = c1.reservation.as_ref().unwrap();
-        let c0_slack = r0.reserved() - r0.used();
-        let c1_slack = r1.reserved() - r1.used();
+        let (c0_slack, c1_slack) = (r0.reserved() - r0.used(), r1.reserved() - r1.used());
         assert!(c1_slack > 0);
         assert!(
             pool.used() + (c1.estimated_bytes() - c0_slack) > limit,

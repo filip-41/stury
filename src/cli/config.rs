@@ -454,8 +454,6 @@ const FACTS_MAP: &[(&str, CliFactsPolicy)] = &[("preserve", CliFactsPolicy::Pres
 const COLOR_MAP: &[(&str, ColorMode)] = &[("auto", ColorMode::Auto), ("always", ColorMode::Always), ("never", ColorMode::Never)];
 #[rustfmt::skip]
 const SHADOW_MAP: &[(&str, ShadowingPolicy)] = &[("warn", ShadowingPolicy::Warn), ("disabled", ShadowingPolicy::Disabled), ("enforce", ShadowingPolicy::Enforce), ("strict-enforce", ShadowingPolicy::StrictEnforce), ("strict_enforce", ShadowingPolicy::StrictEnforce)];
-#[rustfmt::skip]
-const QUERY_LANG_MAP: &[(&str, QueryLang)] = &[("jq", QueryLang::Jq), ("sq", QueryLang::Sq), ("sql", QueryLang::Sql), ("jsonpath", QueryLang::JsonPath), ("jp", QueryLang::JsonPath), ("xpath", QueryLang::XPath), ("xp", QueryLang::XPath), ("css", QueryLang::Css)];
 
 #[derive(Clone, Copy)]
 struct CfgParser<'a> {
@@ -617,12 +615,12 @@ impl<'a> CfgParser<'a> {
             let fq = format!("defaults.{k}");
             match k.as_ref() {
                 "query_lang" => {
-                    out.query_lang = Some(self.enum_str(
-                        &fq,
-                        dv,
-                        QUERY_LANG_MAP,
-                        " (expected jq, sq, sql, jsonpath, xpath, or css)",
-                    )?)
+                    let s = self.str(&fq, dv)?;
+                    out.query_lang = Some(QueryLang::from_query_name(s).ok_or_else(|| {
+                        self.err(format!(
+                            "invalid '{fq}' value '{s}' (expected jq, sq, sql, jsonpath, xpath, or css)"
+                        ))
+                    })?);
                 }
                 "color" => out.color = Some(self.enum_str(&fq, dv, COLOR_MAP, "")?),
                 "lib_dirs" => {

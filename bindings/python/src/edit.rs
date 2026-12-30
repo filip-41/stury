@@ -6,9 +6,11 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PySequence};
 use stury::{EditOptions, EditTarget, InsertSpec, Position};
-use stury_c::edit::{OwnedStep, parse_json_pointer, with_owned_pointer_retry};
+use stury_c::edit::{
+    OwnedStep, parse_json_pointer, parse_sheet_edits_scalars, with_owned_pointer_retry,
+};
 
-use crate::convert::{extract_bytes, parse_format, py_to_value_spec, resolve_format};
+use crate::convert::{extract_bytes, parse_format, py_to_scalar, py_to_value_spec, resolve_format};
 use crate::db::{pymethods_with_ctx, with_locked_mut};
 use crate::error::{ffi_err, stury_err};
 
@@ -177,123 +179,18 @@ pub fn patch_workbook<'py>(
     edits: &Bound<'_, PySequence>,
     recalculate: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    use stury::{CellCoord, CellEdit, CellValue, SheetPatchOptions, SheetTarget};
     let bytes = extract_bytes(data)?;
-    let mut parsed = Vec::with_capacity(edits.len().unwrap_or(0));
+    let mut items = Vec::with_capacity(edits.len().unwrap_or(0));
     for item in edits.try_iter()? {
         let item = item?;
         let d = item
             .cast::<PyDict>()
             .map_err(|_| PyValueError::new_err("each edit must be a dict"))?;
-        let sheet = match d.get_item("sheet")? {
-            None => SheetTarget::Index(0),
-            Some(v) => {
-                if v.is_instance_of::<pyo3::types::PyBool>() {
-                    return Err(PyValueError::new_err(
-                        "'sheet' must be a str or non-negative int (not bool)",
-                    ));
-                } else if let Ok(s) = v.extract::<String>() {
-                    SheetTarget::Name(s)
-                } else if let Ok(i) = v.extract::<usize>() {
-                    SheetTarget::Index(i)
-                } else {
-                    return Err(PyValueError::new_err(
-                        "'sheet' must be a str or non-negative int",
-                    ));
-                }
-            }
-        };
-        let cell_opt = d.get_item("cell")?;
-        let row_opt = d.get_item("row")?;
-        let col_opt = d.get_item("col")?;
-        let coord = match (cell_opt, row_opt, col_opt) {
-            (Some(c), None, None) => {
-                let a1: String = c.extract()?;
-                stury::parse_a1(&a1)
-                    .ok_or_else(|| PyValueError::new_err(format!("invalid A1 cell ref '{a1}'")))?
-            }
-            (None, Some(r), Some(c)) => {
-                if r.is_instance_of::<pyo3::types::PyBool>()
-                    || c.is_instance_of::<pyo3::types::PyBool>()
-                {
-                    return Err(PyValueError::new_err(
-                        "'row' and 'col' must be non-negative ints (not bool)",
-                    ));
-                }
-                CellCoord {
-                    row: r.extract()?,
-                    col: c.extract()?,
-                }
-            }
-            (Some(_), _, _) => {
-                return Err(PyValueError::new_err(
-                    "sheet edit cannot specify both 'cell' and 'row'/'col'",
-                ));
-            }
-            _ => {
-                return Err(PyValueError::new_err(
-                    "sheet edit requires 'cell' or both 'row' and 'col'",
-                ));
-            }
-        };
-        let clear = match d.get_item("clear")? {
-            None => false,
-            Some(cl) => {
-                if !cl.is_instance_of::<pyo3::types::PyBool>() {
-                    return Err(PyValueError::new_err("'clear' must be a bool"));
-                }
-                cl.extract::<bool>()?
-            }
-        };
-        let formula_opt = d.get_item("formula")?;
-        let value_opt = d.get_item("value")?;
-        let action_count = usize::from(clear)
-            + usize::from(formula_opt.is_some())
-            + usize::from(value_opt.is_some());
-        if action_count != 1 {
-            return Err(PyValueError::new_err(
-                "sheet edit requires exactly one of 'value', 'formula', or 'clear': True",
-            ));
-        }
-        if clear {
-            parsed.push(CellEdit::ClearCell { sheet, coord });
-        } else if let Some(f) = formula_opt {
-            parsed.push(CellEdit::SetFormula {
-                sheet,
-                coord,
-                formula: f.extract()?,
-            });
-        } else if let Some(v) = value_opt {
-            let cv = if v.is_none() {
-                CellValue::Empty
-            } else if v.is_instance_of::<pyo3::types::PyBool>() {
-                CellValue::Bool(v.extract::<bool>()?)
-            } else if v.is_instance_of::<pyo3::types::PyInt>() {
-                let i = v
-                    .extract::<i64>()
-                    .map_err(|_| PyValueError::new_err("integer cell value out of i64 range"))?;
-                CellValue::Int(i)
-            } else if let Ok(f) = v.extract::<f64>() {
-                if !f.is_finite() {
-                    return Err(PyValueError::new_err("float cell value must be finite"));
-                }
-                CellValue::Float(f)
-            } else if let Ok(s) = v.extract::<String>() {
-                CellValue::Str(s)
-            } else {
-                return Err(PyValueError::new_err(
-                    "cell value must be None, bool, int, float, or str",
-                ));
-            };
-            parsed.push(CellEdit::SetValue {
-                sheet,
-                coord,
-                value: cv,
-            });
-        }
+        items.push(py_to_scalar(d.as_any()).map_err(|e| PyValueError::new_err(e.to_string()))?);
     }
+    let parsed = parse_sheet_edits_scalars(items).map_err(|e| PyValueError::new_err(e.message))?;
     let out = py.detach(move || {
-        let opts = SheetPatchOptions {
+        let opts = stury::SheetPatchOptions {
             recalculate,
             ..Default::default()
         };

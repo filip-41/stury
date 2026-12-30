@@ -1,21 +1,15 @@
 #![no_main]
 
-use std::sync::OnceLock;
-
 use libfuzzer_sys::fuzz_target;
 use stury::formats::json::{
     ParseOptions, build_parallel_with_tier_and_chunk, build_with_tier,
     validate_parallel_with_tier_and_chunk, validate_parallel_with_tier_chunk_and_wave,
     validate_with_tier,
 };
-use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
+use stury::host::{InlineExecutor, NeverCancel};
 use stury::kern::{IsaTier, detect_tier};
 use stury::model::{NodeKind, node_flags};
-
-fn shared_pool() -> &'static ThreadPoolExecutor {
-    static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
-    POOL.get_or_init(|| ThreadPoolExecutor::new(2))
-}
+use stury_fuzz::shared_pool;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 || data.len() > 65_536 {

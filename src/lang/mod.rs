@@ -49,7 +49,7 @@ pub(crate) fn strip_dot_slash(mut s: &str) -> &str {
 /// Returns `true` when `path` starts with a Windows drive prefix (`C:` / `c:`).
 #[cfg(feature = "query-core")]
 #[inline]
-pub(crate) fn has_drive_prefix(path: &str) -> bool {
+fn has_drive_prefix(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
@@ -625,25 +625,124 @@ pub(crate) fn scan_embed(
     })
 }
 
-/// Parses an ASCII hexadecimal digit into `0..=15`.
-#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
-#[inline]
-pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+/// Shared `ORDER BY` + `LIMIT`/`OFFSET` lowering emitting `TopK` when `limit + offset <= 65_536`.
+#[cfg(feature = "query-core")]
+pub(crate) fn emit_order_limit(
+    mut input: crate::ir::PlanId,
+    keys: alloc::vec::Vec<crate::ir::SortKey>,
+    limit: Option<usize>,
+    offset: usize,
+    mut add: impl FnMut(crate::ir::PlanOp) -> crate::ir::PlanId,
+) -> crate::ir::PlanId {
+    const TOPK_LIMIT_MAX: usize = 65_536;
+    let mut need_limit = limit.is_some() || offset > 0;
+    if !keys.is_empty() {
+        let op = match limit {
+            Some(lim) if offset == 0 || lim == 0 => {
+                need_limit = false;
+                crate::ir::PlanOp::TopK {
+                    input,
+                    keys,
+                    limit: lim,
+                }
+            }
+            Some(lim) if lim.checked_add(offset).is_some_and(|t| t <= TOPK_LIMIT_MAX) => {
+                crate::ir::PlanOp::TopK {
+                    input,
+                    keys,
+                    limit: lim + offset,
+                }
+            }
+            _ => crate::ir::PlanOp::Sort { input, keys },
+        };
+        input = add(op);
     }
+    if need_limit {
+        input = add(crate::ir::PlanOp::Limit {
+            input,
+            limit,
+            offset,
+        });
+    }
+    input
 }
 
-/// Parses `n` consecutive hexadecimal ASCII digits starting at `b[i..]`.
-#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
-#[inline]
-pub(crate) fn read_hex_n(b: &[u8], i: usize, n: usize) -> Option<u32> {
-    (0..n).try_fold(0u32, |v, k| {
-        Some((v << 4) | u32::from(hex_nib(*b.get(i + k)?)?))
+/// Maps zero-argument ranking window function names to `(WindowOp, LogicalType)`.
+#[cfg(feature = "query-core")]
+pub(crate) fn lookup_zero_arg_window_op(
+    name: &str,
+) -> Option<(crate::ir::WindowOp, crate::model::columnar::LogicalType)> {
+    use crate::ir::WindowOp as W;
+    use crate::model::columnar::LogicalType as L;
+    Some(match name {
+        "row_number" => (W::RowNumber, L::Int64),
+        "rank" => (W::Rank, L::Int64),
+        "dense_rank" => (W::DenseRank, L::Int64),
+        "percent_rank" => (W::PercentRank, L::Float64),
+        "cume_dist" => (W::CumeDist, L::Float64),
+        _ => return None,
     })
+}
+
+/// Maps single-column aggregate/value window function names to `(WindowOp, LogicalType)`.
+#[cfg(feature = "query-core")]
+pub(crate) fn lookup_simple_col_window_op(
+    name: &str,
+    col: usize,
+    ty: crate::model::columnar::LogicalType,
+    sum_ty: crate::model::columnar::LogicalType,
+    nt: crate::ir::NullTreatment,
+) -> Option<(crate::ir::WindowOp, crate::model::columnar::LogicalType)> {
+    use crate::ir::WindowOp as W;
+    use crate::model::columnar::LogicalType as L;
+    Some(match name {
+        "count" => (W::Count(col), L::Int64),
+        "avg" => (W::Avg(col), L::Float64),
+        "sum" => (W::Sum(col), sum_ty),
+        "min" => (W::Min(col), ty),
+        "max" => (W::Max(col), ty),
+        "first_value" => (
+            W::FirstValue {
+                col,
+                null_treatment: nt,
+            },
+            ty,
+        ),
+        "last_value" => (
+            W::LastValue {
+                col,
+                null_treatment: nt,
+            },
+            ty,
+        ),
+        _ => return None,
+    })
+}
+
+/// Builds a [`crate::ir::WindowOp::Lag`] or [`crate::ir::WindowOp::Lead`].
+#[cfg(feature = "query-core")]
+pub(crate) fn lag_lead_window_op(
+    is_lag: bool,
+    col: usize,
+    offset: usize,
+    default: Option<crate::model::columnar::ScalarValue>,
+    null_treatment: crate::ir::NullTreatment,
+) -> crate::ir::WindowOp {
+    if is_lag {
+        crate::ir::WindowOp::Lag {
+            col,
+            offset,
+            default,
+            null_treatment,
+        }
+    } else {
+        crate::ir::WindowOp::Lead {
+            col,
+            offset,
+            default,
+            null_treatment,
+        }
+    }
 }
 
 /// Decodes a JSON `\uXXXX` escape (and paired `\uXXXX\uYYYY` UTF-16 surrogate pair) starting
@@ -657,14 +756,18 @@ pub(crate) fn decode_json_unicode_escape(
     i: &mut usize,
     allow_lone_low: bool,
 ) -> Result<char, &'static str> {
-    let hi = read_hex_n(b, *i, 4).ok_or("invalid \\uXXXX escape")? as u16;
+    let hex4 = |off: usize| -> Result<u16, &'static str> {
+        let s = b.get(off..off + 4).ok_or("invalid \\uXXXX escape")?;
+        crate::model::decode_hex4_bytes(s[0], s[1], s[2], s[3]).ok_or("invalid \\uXXXX escape")
+    };
+    let hi = hex4(*i)?;
     *i += 4;
     let cp = if (0xD800..=0xDBFF).contains(&hi) {
         if b.get(*i..*i + 2) != Some(b"\\u") {
             return Err("unpaired UTF-16 high surrogate in \\uXXXX escape");
         }
         *i += 2;
-        let lo = read_hex_n(b, *i, 4).ok_or("invalid \\uXXXX escape")? as u16;
+        let lo = hex4(*i)?;
         *i += 4;
         if !(0xDC00..=0xDFFF).contains(&lo) {
             return Err("invalid UTF-16 low surrogate in \\uXXXX escape");

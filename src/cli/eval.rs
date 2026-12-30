@@ -69,18 +69,6 @@ impl<'a> QueryInput<'a> {
     }
 }
 
-pub(crate) fn parse_query_lang(s: &str) -> Option<QueryLang> {
-    match s.to_ascii_lowercase().as_str() {
-        "sq" => Some(QueryLang::Sq),
-        "jq" => Some(QueryLang::Jq),
-        "sql" => Some(QueryLang::Sql),
-        "jsonpath" | "jp" => Some(QueryLang::JsonPath),
-        "xpath" | "xp" => Some(QueryLang::XPath),
-        "css" => Some(QueryLang::Css),
-        _ => None,
-    }
-}
-
 /// Returns `(estimated_heap_bytes, node_count)` for budget enforcement via
 /// [`ScalarValue::heap_size_and_nodes`] (counts the `Struct` container itself plus each value).
 #[inline]

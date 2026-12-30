@@ -216,19 +216,6 @@ fn set_lang(o: &mut CliOptions, l: QueryLang) -> Result<(), CliError> {
     Ok(())
 }
 
-fn lang_from_name(s: &str) -> Option<QueryLang> {
-    match s {
-        "sq" => Some(QueryLang::Sq),
-        "jq" => Some(QueryLang::Jq),
-        "sql" => Some(QueryLang::Sql),
-        "jsonpath" | "jp" => Some(QueryLang::JsonPath),
-        "xpath" | "xp" => Some(QueryLang::XPath),
-        "css" => Some(QueryLang::Css),
-        "peg" => Some(QueryLang::Peg),
-        _ => None,
-    }
-}
-
 enum PosFlow {
     Continue,
     Break,
@@ -562,7 +549,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 return Ok(o);
             }
             Long(l @ ("sq" | "jq" | "sql" | "jsonpath" | "xpath" | "css" | "peg")) => {
-                set_lang(&mut o, lang_from_name(l).unwrap())?;
+                set_lang(&mut o, QueryLang::from_name(l).unwrap())?;
             }
             Long("sq-shadowing-keywords") => {
                 set_lang(&mut o, QueryLang::Sq)?;
@@ -817,7 +804,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("verify-query") => set_str!(verify_query, "--verify-query"),
             Long("verify-lang") => {
                 let raw = next_val(&mut p, "--verify-lang")?;
-                o.verify_lang = Some(lang_from_name(&raw.to_ascii_lowercase()).ok_or_else(|| {
+                o.verify_lang = Some(QueryLang::from_name(&raw).ok_or_else(|| {
                     uerr(format!(
                         "--verify-lang: unsupported language '{raw}' (expected jq, sq, sql, jsonpath, xpath, or css)"
                     ))
@@ -1298,7 +1285,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
     if !o.explicit_lang
         && let Some(ref fp) = o.filter_file
         && let Some(ext) = Path::new(fp).extension().and_then(|e| e.to_str())
-        && let Some(lang) = lang_from_name(&ext.to_ascii_lowercase())
+        && let Some(lang) = QueryLang::from_name(ext)
     {
         o.lang = lang;
         o.cli_set.lang = true;

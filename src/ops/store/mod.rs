@@ -33,9 +33,7 @@ use core::fmt;
 
 use crate::formats::sty::StyError;
 use crate::host::IoError;
-use crate::model::columnar::{
-    ColumnVector, LogicalType, ScalarValue, TimeUnit, coerce_scalar_to_type,
-};
+use crate::model::columnar::{ColumnVector, LogicalType, ScalarValue, coerce_scalar_to_type};
 
 /// Stable 32-bit identifier for a table in the database catalog.
 pub type TableId = u32;
@@ -416,15 +414,6 @@ pub(crate) fn validate_row_against_cols(
     Ok(())
 }
 
-const fn ts_unit_ns(unit: TimeUnit) -> i128 {
-    match unit {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    }
-}
-
 /// Losslessly rescales a signed 128-bit decimal value into `(prec, dst_scale)`.
 #[doc(hidden)]
 #[must_use]
@@ -432,25 +421,34 @@ pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Opt
     if prec == 0 || prec > 38 {
         return None;
     }
-    let diff = i32::from(dst_scale) - i32::from(src_scale);
-    let scaled = if diff >= 0 {
-        if val == 0 {
-            0
-        } else {
-            val.checked_mul(crate::model::decimal::pow10_i128(
-                u32::try_from(diff).ok()?,
-            )?)?
-        }
-    } else {
-        let f = crate::model::decimal::pow10_i128(u32::try_from(-diff).ok()?)?;
-        (val % f == 0).then_some(val / f)?
-    };
-    let limit = crate::model::decimal::pow10_i128(u32::from(prec))? as u128;
-    (scaled.unsigned_abs() < limit).then_some(ScalarValue::Decimal128 {
+    let scaled = crate::model::decimal::rescale_decimal128_checked(val, src_scale, dst_scale)?;
+    if dst_scale < src_scale
+        && crate::model::decimal::rescale_decimal128_checked(scaled, dst_scale, src_scale)
+            != Some(val)
+    {
+        return None;
+    }
+    crate::model::decimal::fits_decimal_precision(scaled, prec).then_some(ScalarValue::Decimal128 {
         value: scaled,
         precision: prec,
         scale: dst_scale,
     })
+}
+
+pub(crate) fn narrow_int_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarValue> {
+    let raw = match *val {
+        ScalarValue::Int32(n) => i128::from(n),
+        ScalarValue::Int64(n) => i128::from(n),
+        ScalarValue::UInt64(n) => i128::from(n),
+        ScalarValue::Int128(n) => n,
+        _ => return None,
+    };
+    match target.unwrap_dict() {
+        LogicalType::Int32 => i32::try_from(raw).ok().map(ScalarValue::Int32),
+        LogicalType::Int64 => i64::try_from(raw).ok().map(ScalarValue::Int64),
+        LogicalType::UInt64 => u64::try_from(raw).ok().map(ScalarValue::UInt64),
+        _ => None,
+    }
 }
 
 /// Coerces an arbitrary [`ScalarValue`] to match `col`'s logical type and nullability.
@@ -503,17 +501,11 @@ pub fn coerce_scalar_to_col(
         | (LT::Date32, v @ SV::Date32(_))
         | (LT::List(_), v @ SV::List(_))
         | (LT::Struct(_), v @ SV::Struct(_)) => Ok(v),
-        (LT::Int32, SV::Int64(n)) => i32::try_from(n)
-            .map(SV::Int32)
-            .map_err(|_| DbError::SchemaMismatch(format!("column `{}` overflows i32", col.name))),
-        (LT::Int32, SV::UInt64(n)) => i32::try_from(n)
-            .map(SV::Int32)
-            .map_err(|_| DbError::SchemaMismatch(format!("column `{}` overflows i32", col.name))),
-        (LT::Int64, SV::UInt64(n)) => i64::try_from(n)
-            .map(SV::Int64)
-            .map_err(|_| DbError::SchemaMismatch(format!("column `{}` overflows i64", col.name))),
-        (LT::UInt64, SV::Int64(n)) if n >= 0 => Ok(SV::UInt64(n as u64)),
-        (LT::UInt64, SV::Int32(n)) if n >= 0 => Ok(SV::UInt64(n as u64)),
+        (LT::Int32 | LT::Int64 | LT::UInt64, v @ (SV::Int32(_) | SV::Int64(_) | SV::UInt64(_))) => {
+            narrow_int_scalar(&v, ty).ok_or_else(|| {
+                DbError::SchemaMismatch(format!("column `{}` overflows {:?}", col.name, ty))
+            })
+        }
         (LT::Date32, SV::Int64(n)) => i32::try_from(n).map(SV::Date32).map_err(|_| {
             DbError::SchemaMismatch(format!("column `{}` overflows date32", col.name))
         }),
@@ -530,14 +522,9 @@ pub fn coerce_scalar_to_col(
                 ..
             },
         ) => {
-            let scaled = if v_unit == *unit {
-                ticks
-            } else {
-                let ns = i128::from(ticks) * ts_unit_ns(v_unit);
-                i64::try_from(ns.div_euclid(ts_unit_ns(*unit))).map_err(|_| {
-                    DbError::SchemaMismatch(format!("column `{}` overflows timestamp64", col.name))
-                })?
-            };
+            let scaled = v_unit.convert_ticks(ticks, *unit).ok_or_else(|| {
+                DbError::SchemaMismatch(format!("column `{}` overflows timestamp64", col.name))
+            })?;
             Ok(SV::Timestamp64 {
                 ticks: scaled,
                 unit: *unit,

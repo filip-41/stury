@@ -334,25 +334,102 @@ crate::model::columnar::impl_format_morsel_source!(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{AtomicCancelToken, InlineExecutor, NeverCancel};
-    use crate::model::columnar::{CmpOp, PredicateOp, ScalarValue, ScanPredicate, VectorBatch};
+    use crate::host::{AtomicCancelToken, InlineExecutor, NeverCancel, ReadAt};
+    use crate::model::columnar::{
+        BudgetAccount, CmpOp, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
+    };
     use alloc::format;
     use alloc::string::String;
+    use alloc::sync::Arc;
     use alloc::vec;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
-    fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
-        let mut rows = Vec::new();
-        for b in batches {
-            for r in 0..b.len() {
-                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                let mut row = Vec::with_capacity(b.columns.len());
-                for c in &b.columns {
-                    row.push(c.slice_row_scalar(phys));
-                }
-                rows.push(row);
+    fn read_slice_at(data: &[u8], offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+        let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+        buf.copy_from_slice(data.get(s..e).ok_or(IoError::UnexpectedEof)?);
+        Ok(())
+    }
+
+    struct TestReadAt {
+        data: Vec<u8>,
+        max_read: AtomicUsize,
+    }
+    impl TestReadAt {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                max_read: AtomicUsize::new(0),
             }
         }
-        rows
+    }
+    impl ReadAt for TestReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            read_slice_at(&self.data, offset, buf)?;
+            self.max_read.fetch_max(buf.len(), Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    struct TestBudget {
+        limit: usize,
+        used: AtomicUsize,
+    }
+    impl TestBudget {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                limit,
+                used: AtomicUsize::new(0),
+            })
+        }
+        fn used(&self) -> usize {
+            self.used.load(Ordering::Acquire)
+        }
+    }
+    impl BudgetAccount for TestBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            let mut cur = self.used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > self.limit {
+                    return false;
+                }
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn read_csv<'a>(
+        src: &'a [u8],
+        opts: CsvOptions,
+    ) -> Result<(CsvSchema, Vec<VectorBatch<'a>>), CsvError> {
+        read_csv_batches(src, opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
+    }
+
+    fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                    b.columns.iter().map(|c| c.slice_row_scalar(phys)).collect()
+                })
+            })
+            .collect()
     }
 
     #[test]
@@ -362,122 +439,94 @@ mod tests {
 2,\"Bob\r\nMultiline\",,FALSE,1970-01-01\r\n\
 3,\"\",-12.25,true,\r\n";
 
-        let (schema, batches) = read_csv_batches(
-            input.as_bytes(),
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .expect("read csv");
-
-        assert_eq!(schema.delimiter, b',');
-        assert!(schema.has_header);
-        assert_eq!(schema.columns.len(), 5);
+        let (schema, batches) =
+            read_csv(input.as_bytes(), CsvOptions::default()).expect("read csv");
+        assert_eq!((schema.delimiter, schema.has_header), (b',', true));
         assert_eq!(schema.columns[0].name, "id");
-        assert_eq!(schema.columns[0].logical_type, LogicalType::Int64);
-        assert_eq!(schema.columns[1].logical_type, LogicalType::Utf8);
-        assert_eq!(schema.columns[2].logical_type, LogicalType::Float64);
-        assert_eq!(schema.columns[3].logical_type, LogicalType::Bool);
-        assert_eq!(schema.columns[4].logical_type, LogicalType::Date32);
-
-        let rows = collect_rows(&batches);
-        assert_eq!(rows.len(), 3);
+        let types: Vec<_> = schema
+            .columns
+            .iter()
+            .map(|c| c.logical_type.clone())
+            .collect();
         assert_eq!(
-            rows[0],
+            types,
             vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8(String::from("Alice, \"The Great\"")),
-                ScalarValue::Float64(98.5),
-                ScalarValue::Bool(true),
-                ScalarValue::Int32(19782),
+                LogicalType::Int64,
+                LogicalType::Utf8,
+                LogicalType::Float64,
+                LogicalType::Bool,
+                LogicalType::Date32,
             ]
         );
         assert_eq!(
-            rows[1],
+            collect_rows(&batches),
             vec![
-                ScalarValue::Int64(2),
-                ScalarValue::Utf8(String::from("Bob\r\nMultiline")),
-                ScalarValue::Null,
-                ScalarValue::Bool(false),
-                ScalarValue::Int32(0),
-            ]
-        );
-        assert_eq!(
-            rows[2],
-            vec![
-                ScalarValue::Int64(3),
-                ScalarValue::Utf8(String::new()),
-                ScalarValue::Float64(-12.25),
-                ScalarValue::Bool(true),
-                ScalarValue::Null,
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Utf8(String::from("Alice, \"The Great\"")),
+                    ScalarValue::Float64(98.5),
+                    ScalarValue::Bool(true),
+                    ScalarValue::Int32(19782),
+                ],
+                vec![
+                    ScalarValue::Int64(2),
+                    ScalarValue::Utf8(String::from("Bob\r\nMultiline")),
+                    ScalarValue::Null,
+                    ScalarValue::Bool(false),
+                    ScalarValue::Int32(0),
+                ],
+                vec![
+                    ScalarValue::Int64(3),
+                    ScalarValue::Utf8(String::new()),
+                    ScalarValue::Float64(-12.25),
+                    ScalarValue::Bool(true),
+                    ScalarValue::Null,
+                ],
             ]
         );
     }
 
     #[test]
     fn sniff_delimiters_and_headerless_and_empty_and_single_col() {
-        // TSV
-        let tsv = b"a\tb\tc\n1\t2.5\tfoo\n3\t4.0\tbar\n";
-        let s_tsv = sniff_csv(tsv, &CsvOptions::default()).unwrap();
-        assert_eq!(s_tsv.delimiter, b'\t');
-        assert!(s_tsv.has_header);
-        assert_eq!(s_tsv.columns[0].logical_type, LogicalType::Int64);
-        assert_eq!(s_tsv.columns[1].logical_type, LogicalType::Float64);
-        assert_eq!(s_tsv.columns[2].logical_type, LogicalType::Utf8);
+        for (src, delim, has_hdr, first_name, types) in [
+            (
+                b"a\tb\tc\n1\t2.5\tfoo\n3\t4.0\tbar\n".as_slice(),
+                b'\t',
+                true,
+                "a",
+                vec![LogicalType::Int64, LogicalType::Float64, LogicalType::Utf8],
+            ),
+            (
+                b"10;true;2020-01-01\n20;false;2020-01-02\n",
+                b';',
+                false,
+                "column0",
+                vec![LogicalType::Int64, LogicalType::Bool, LogicalType::Date32],
+            ),
+            (
+                b"k|v\nx|100\ny|200\n",
+                b'|',
+                true,
+                "k",
+                vec![LogicalType::Utf8, LogicalType::Int64],
+            ),
+        ] {
+            let s = sniff_csv(src, &CsvOptions::default()).unwrap();
+            assert_eq!((s.delimiter, s.has_header), (delim, has_hdr));
+            assert_eq!(s.columns[0].name, first_name);
+            let got: Vec<_> = s.columns.iter().map(|c| c.logical_type.clone()).collect();
+            assert_eq!(got, types);
+            if !has_hdr {
+                assert_eq!(s.data_start, 0);
+            }
+        }
 
-        // Semicolon headerless
-        let semi = b"10;true;2020-01-01\n20;false;2020-01-02\n";
-        let s_semi = sniff_csv(semi, &CsvOptions::default()).unwrap();
-        assert_eq!(s_semi.delimiter, b';');
-        assert!(!s_semi.has_header);
-        assert_eq!(s_semi.data_start, 0);
-        assert_eq!(s_semi.columns[0].name, "column0");
+        for (src, start) in [(b"".as_slice(), 0usize), (b"\xEF\xBB\xBF", 3)] {
+            let (s, b) = read_csv(src, CsvOptions::default()).unwrap();
+            assert!(s.columns.is_empty() && b.is_empty() && s.data_start == start);
+        }
 
-        // Pipe
-        let pipe = b"k|v\nx|100\ny|200\n";
-        let s_pipe = sniff_csv(pipe, &CsvOptions::default()).unwrap();
-        assert_eq!(s_pipe.delimiter, b'|');
-        assert!(s_pipe.has_header);
-
-        // Empty + BOM-only
-        let (s_empty, b_empty) = read_csv_batches(
-            b"",
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert!(s_empty.columns.is_empty());
-        assert!(b_empty.is_empty());
-
-        let (s_bom, b_bom) = read_csv_batches(
-            b"\xEF\xBB\xBF",
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert!(s_bom.columns.is_empty());
-        assert_eq!(s_bom.data_start, 3);
-        assert!(b_bom.is_empty());
-
-        // Single column (no trailing newline)
-        let single = b"num\n10\n\n30";
-        let (s_one, b_one) = read_csv_batches(
-            single,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (s_one, b_one) = read_csv(b"num\n10\n\n30", CsvOptions::default()).unwrap();
         assert_eq!(s_one.columns.len(), 1);
         assert_eq!(s_one.columns[0].logical_type, LogicalType::Int64);
         assert_eq!(
@@ -494,18 +543,14 @@ mod tests {
     fn projection_and_filter_before_parse_parity() {
         let mut csv = String::from("id,tag,amount,note\n");
         for i in 0..120i64 {
-            let tag = if i % 3 == 0 {
-                "\"alpha\"\"quoted\"\"long_payload\""
-            } else if i % 3 == 1 {
-                "beta"
-            } else {
-                "gamma_long_borrowed_string"
+            let tag = match i % 3 {
+                0 => "\"alpha\"\"quoted\"\"long_payload\"",
+                1 => "beta",
+                _ => "gamma_long_borrowed_string",
             };
             csv.push_str(&format!("{i},{tag},{}.5,row_{i}_payload_long\n", i * 10));
         }
         let bytes = csv.as_bytes();
-
-        // Projection `[3, 0, 1]` with predicates on projected col 1 (`id >= 50`) and col 2 (`tag == ...`).
         let proj = [3usize, 0, 1];
         let preds = vec![
             ScanPredicate {
@@ -521,7 +566,7 @@ mod tests {
             },
         ];
 
-        let (_, filtered_batches) = read_csv_batches(
+        let (_, filtered) = read_csv_batches(
             bytes,
             CsvOptions::default(),
             Some(&proj),
@@ -530,8 +575,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-
-        let (_, full_batches) = read_csv_batches(
+        let (_, full) = read_csv_batches(
             bytes,
             CsvOptions::default(),
             Some(&proj),
@@ -540,18 +584,16 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-
-        let expected: Vec<Vec<ScalarValue>> = collect_rows(&full_batches)
+        let expected: Vec<_> = collect_rows(&full)
             .into_iter()
             .filter(|row| {
                 matches!(&row[1], ScalarValue::Int64(v) if *v >= 50)
                     && matches!(&row[2], ScalarValue::Utf8(s) if s == "alpha\"quoted\"long_payload")
             })
             .collect();
-        assert_eq!(collect_rows(&filtered_batches), expected);
+        assert_eq!(collect_rows(&filtered), expected);
         assert!(!expected.is_empty());
 
-        // Zero-column projection (`SELECT COUNT(*)`) still counts rows accurately.
         let (_, count_batches) = read_csv_batches(
             bytes,
             CsvOptions::default(),
@@ -561,14 +603,14 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-        let total_rows: usize = count_batches.iter().map(VectorBatch::len).sum();
-        assert_eq!(total_rows, 120);
+        assert_eq!(
+            count_batches.iter().map(VectorBatch::len).sum::<usize>(),
+            120
+        );
     }
 
     #[test]
     fn reject_errors_strict_vs_lenient_and_cancel() {
-        // Explicit schema with Int64 column, row 2 has bad int + ragged row 3.
-        let src = b"1,ok\nbad,row2\n3\n";
         let schema = CsvSchema {
             columns: vec![
                 CsvColumn {
@@ -585,15 +627,14 @@ mod tests {
             has_header: false,
             data_start: 0,
         };
-
-        // Strict mode rejects type parse failure on row 2.
+        let strict = CsvOptions {
+            reject_errors: true,
+            ..CsvOptions::default()
+        };
         let type_err = read_csv_batches_with_schema(
             b"1,ok\nbad,row2\n",
             schema.clone(),
-            CsvOptions {
-                reject_errors: true,
-                ..CsvOptions::default()
-            },
+            strict.clone(),
             None,
             Vec::new(),
             &InlineExecutor,
@@ -605,14 +646,10 @@ mod tests {
             CsvError::TypeParseError { column: 0, .. }
         ));
 
-        // Strict mode rejects ragged row column-count mismatch.
         let col_err = read_csv_batches_with_schema(
             b"1,ok\n3\n",
             schema.clone(),
-            CsvOptions {
-                reject_errors: true,
-                ..CsvOptions::default()
-            },
+            strict,
             None,
             Vec::new(),
             &InlineExecutor,
@@ -629,7 +666,7 @@ mod tests {
         ));
 
         let lenient = read_csv_batches_with_schema(
-            src,
+            b"1,ok\nbad,row2\n3\n",
             schema,
             CsvOptions {
                 reject_errors: false,
@@ -650,33 +687,15 @@ mod tests {
             ]
         );
 
-        // Unclosed quote rejected in strict mode.
-        let unclosed = b"a,b\n1,\"unclosed\n";
-        let err = read_csv_batches(
-            unclosed,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
-        assert!(matches!(err, CsvError::UnclosedQuote { .. }));
+        assert!(matches!(
+            read_csv(b"a,b\n1,\"unclosed\n", CsvOptions::default()).unwrap_err(),
+            CsvError::UnclosedQuote { .. }
+        ));
+        assert!(matches!(
+            read_csv(b"a,b\n1,\"hi\"oops\n", CsvOptions::default()).unwrap_err(),
+            CsvError::MalformedQuote { .. }
+        ));
 
-        // Malformed trailing text after closing quote rejected in strict mode.
-        let malformed = b"a,b\n1,\"hi\"oops\n";
-        let err = read_csv_batches(
-            malformed,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
-        assert!(matches!(err, CsvError::MalformedQuote { .. }));
-
-        // Cancellation token returns Cancelled immediately.
         let cancel = AtomicCancelToken::new();
         cancel.cancel();
         let err = read_csv_batches(
@@ -693,7 +712,6 @@ mod tests {
 
     #[test]
     fn embedded_newlines_straddling_64b_and_chunk_boundaries_miri_safe() {
-        // Place opening quote + embedded `\n` and `\r\n` right across 64 B and 128 B boundaries.
         let mut csv = String::from("id,body,val\n");
         for pad in 50..72usize {
             let prefix = "x".repeat(pad);
@@ -702,29 +720,17 @@ mod tests {
             ));
         }
         let bytes = csv.as_bytes();
-        let (_, base) = read_csv_batches(
-            bytes,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (_, base) = read_csv(bytes, CsvOptions::default()).unwrap();
         let want = collect_rows(&base);
         assert_eq!(want.len(), 22);
 
         for chunk_size in [64usize, 128, 256] {
-            let (_, got) = read_csv_batches(
+            let (_, got) = read_csv(
                 bytes,
                 CsvOptions {
                     chunk_size,
                     ..CsvOptions::default()
                 },
-                None,
-                Vec::new(),
-                &InlineExecutor,
-                &NeverCancel,
             )
             .unwrap();
             assert_eq!(collect_rows(&got), want, "chunk_size={chunk_size} mismatch");
@@ -733,48 +739,6 @@ mod tests {
 
     #[test]
     fn read_at_source_miri_safe_non_slice_and_budget() {
-        use crate::host::{IoError, ReadAt};
-        use crate::model::columnar::BudgetAccount;
-        use alloc::sync::Arc;
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
-        struct NonSliceReadAt {
-            data: Vec<u8>,
-            max_read: AtomicUsize,
-        }
-        impl ReadAt for NonSliceReadAt {
-            fn len(&self) -> u64 {
-                self.data.len() as u64
-            }
-            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-                let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-                let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-                let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
-                buf.copy_from_slice(slice);
-                self.max_read.fetch_max(buf.len(), Ordering::Relaxed);
-                Ok(())
-            }
-        }
-
-        struct TestBudget {
-            limit: usize,
-            used: AtomicUsize,
-        }
-        impl BudgetAccount for TestBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
-                if prev + bytes > self.limit {
-                    self.used.fetch_sub(bytes, Ordering::SeqCst);
-                    false
-                } else {
-                    true
-                }
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::SeqCst);
-            }
-        }
-
         let mut csv = String::from("id,tag,long_note\n");
         for i in 0..24i64 {
             csv.push_str(&format!(
@@ -782,21 +746,10 @@ mod tests {
             ));
         }
         let bytes = csv.as_bytes();
-        let (schema_ref, base) = read_csv_batches(
-            bytes,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (schema_ref, base) = read_csv(bytes, CsvOptions::default()).unwrap();
         let want = collect_rows(&base);
 
-        let reader_raw = Arc::new(NonSliceReadAt {
-            data: bytes.to_vec(),
-            max_read: AtomicUsize::new(0),
-        });
+        let reader_raw = Arc::new(TestReadAt::new(bytes.to_vec()));
         let reader: Arc<dyn ReadAt> = Arc::clone(&reader_raw) as Arc<dyn ReadAt>;
         let sniffed = sniff_csv_read_at(reader.as_ref(), &CsvOptions::default()).unwrap();
         assert_eq!(sniffed, schema_ref);
@@ -815,82 +768,51 @@ mod tests {
                 &NeverCancel,
             )
             .unwrap();
-            assert_eq!(
-                collect_rows(&got),
-                want,
-                "read_at chunk_size={chunk_size} mismatch"
-            );
-            assert!(
-                reader_raw.max_read.load(Ordering::Relaxed) <= bytes.len().min(32 * 1024 + 3),
-                "read size must stay bounded"
-            );
+            assert_eq!(collect_rows(&got), want, "read_at chunk_size={chunk_size}");
+            assert!(reader_raw.max_read.load(Ordering::Relaxed) <= bytes.len().min(32 * 1024 + 3));
         }
 
-        // Verify budget tracking releases exact bytes on drop and enforces OOM on tiny cap.
-        let budget = Arc::new(TestBudget {
-            limit: 64 * 1024,
-            used: AtomicUsize::new(0),
-        });
-        let src = CsvReadAtSource::new(
-            Arc::clone(&reader),
-            sniffed.clone(),
-            CsvOptions {
-                chunk_size: 128,
-                ..CsvOptions::default()
-            },
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap()
-        .with_budget(Arc::clone(&budget) as Arc<dyn BudgetAccount>);
-        let mut st = src.new_worker_state();
-        let mut batch = src.new_batch();
+        let open_src = |proj: Option<&[usize]>, opts: CsvOptions, budget: &Arc<TestBudget>| {
+            CsvReadAtSource::new(
+                Arc::clone(&reader),
+                sniffed.clone(),
+                opts,
+                proj,
+                Vec::new(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap()
+            .with_budget(Arc::clone(budget) as Arc<dyn BudgetAccount>)
+        };
+        let opts_128 = CsvOptions {
+            chunk_size: 128,
+            ..CsvOptions::default()
+        };
+
+        // Full projection reserves budget for >12B strings and releases exact bytes on drop.
+        let budget = TestBudget::new(64 * 1024);
+        let src = open_src(None, opts_128.clone(), &budget);
+        let (mut st, mut batch) = (src.new_worker_state(), src.new_batch());
         while let Some(mut m) = src.claim_morsel() {
             while src
                 .next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
                 .unwrap()
             {
-                assert!(
-                    budget.used.load(Ordering::SeqCst) > 0,
-                    "out-of-line >12B strings should reserve budget"
-                );
+                assert!(budget.used() > 0);
             }
         }
         drop(batch);
-        assert!(
-            budget.used.load(Ordering::SeqCst) > 0,
-            "pooled slabs should remain accounted until worker state and source drop"
-        );
-        drop(st);
-        drop(src);
-        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+        assert!(budget.used() > 0);
+        drop((st, src));
+        assert_eq!(budget.used(), 0);
 
-        // Inline-only projection (`[0, 1]`) allocates ZERO TrackedBufs; slab pool accounts only
-        // for the chunk slab(s) and rejects zero-byte budgets.
-        let slab_only_budget = Arc::new(TestBudget {
-            limit: 128,
-            used: AtomicUsize::new(0),
-        });
-        let src_inline = CsvReadAtSource::new(
-            Arc::clone(&reader),
-            sniffed.clone(),
-            CsvOptions {
-                chunk_size: 128,
-                ..CsvOptions::default()
-            },
-            Some(&[0, 1]),
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap()
-        .with_budget(Arc::clone(&slab_only_budget) as Arc<dyn BudgetAccount>);
-        let mut st_in = src_inline.new_worker_state();
-        let mut b_in = src_inline.new_batch();
-        while let Some(mut m) = src_inline.claim_morsel() {
-            while src_inline
+        // Inline-only projection (`[0, 1]`) allocates zero StringView buffers; slab pool uses 128B.
+        let slab_budget = TestBudget::new(128);
+        let src_in = open_src(Some(&[0, 1]), opts_128.clone(), &slab_budget);
+        let (mut st_in, mut b_in) = (src_in.new_worker_state(), src_in.new_batch());
+        while let Some(mut m) = src_in.claim_morsel() {
+            while src_in
                 .next_batch(&mut m, &mut st_in, &mut b_in, &NeverCancel)
                 .unwrap()
             {
@@ -902,79 +824,31 @@ mod tests {
                 }));
             }
         }
-        assert_eq!(slab_only_budget.used.load(Ordering::SeqCst), 128);
-        drop((b_in, st_in, src_inline));
-        assert_eq!(slab_only_budget.used.load(Ordering::SeqCst), 0);
+        assert_eq!(slab_budget.used(), 128);
+        drop((b_in, st_in, src_in));
+        assert_eq!(slab_budget.used(), 0);
 
         // Zero-byte budget rejects both slab acquisition and out-of-line >12B strings with OOM.
-        let zero_budget = Arc::new(TestBudget {
-            limit: 0,
-            used: AtomicUsize::new(0),
-        });
-        let src_slab_oom = CsvReadAtSource::new(
-            Arc::clone(&reader),
-            sniffed.clone(),
-            CsvOptions {
-                chunk_size: 128,
-                ..CsvOptions::default()
-            },
-            Some(&[0, 1]),
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap()
-        .with_budget(Arc::clone(&zero_budget) as Arc<dyn BudgetAccount>);
-        let mut st_so = src_slab_oom.new_worker_state();
-        let mut b_so = src_slab_oom.new_batch();
-        let mut m_so = src_slab_oom.claim_morsel().unwrap();
-        assert_eq!(
-            src_slab_oom.next_batch(&mut m_so, &mut st_so, &mut b_so, &NeverCancel),
-            Err(CsvError::OutOfMemory)
-        );
-        drop((b_so, st_so, src_slab_oom));
-        assert_eq!(zero_budget.used.load(Ordering::SeqCst), 0);
-
-        let src_oom = CsvReadAtSource::new(
-            reader,
-            sniffed,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap()
-        .with_budget(zero_budget as Arc<dyn BudgetAccount>);
-        let mut st_o = src_oom.new_worker_state();
-        let mut b_o = src_oom.new_batch();
-        let mut m_o = src_oom.claim_morsel().unwrap();
-        assert_eq!(
-            src_oom.next_batch(&mut m_o, &mut st_o, &mut b_o, &NeverCancel),
-            Err(CsvError::OutOfMemory)
-        );
+        let zero = TestBudget::new(0);
+        for (proj, opts) in [(Some(&[0, 1][..]), opts_128), (None, CsvOptions::default())] {
+            let src_oom = open_src(proj, opts, &zero);
+            let (mut s, mut b, mut m) = (
+                src_oom.new_worker_state(),
+                src_oom.new_batch(),
+                src_oom.claim_morsel().unwrap(),
+            );
+            assert_eq!(
+                src_oom.next_batch(&mut m, &mut s, &mut b, &NeverCancel),
+                Err(CsvError::OutOfMemory)
+            );
+            drop((b, s, src_oom));
+            assert_eq!(zero.used(), 0);
+        }
     }
 
     #[cfg(not(miri))]
     #[test]
     fn sniff_csv_read_at_large_row0_and_bom_parity() {
-        use crate::host::{IoError, ReadAt};
-
-        struct PlainReadAt(Vec<u8>);
-        impl ReadAt for PlainReadAt {
-            fn len(&self) -> u64 {
-                self.0.len() as u64
-            }
-            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-                let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-                let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-                let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-                buf.copy_from_slice(slice);
-                Ok(())
-            }
-        }
-
-        // Case 1: unquoted 40 KiB header row.
         let mut unquoted_40k = String::with_capacity(42 * 1024);
         for i in 0..4000usize {
             if i > 0 {
@@ -990,51 +864,33 @@ mod tests {
             unquoted_40k.push('1');
         }
         unquoted_40k.push('\n');
-        assert!(unquoted_40k.len() > 40 * 1024);
-        let r1 = PlainReadAt(unquoted_40k.as_bytes().to_vec());
-        assert_eq!(
-            sniff_csv_read_at(&r1, &CsvOptions::default()).unwrap(),
-            sniff_csv(unquoted_40k.as_bytes(), &CsvOptions::default()).unwrap()
-        );
 
-        // Case 2: quoted 40 KiB header field crossing 32 KiB with embedded newline and `""`.
         let mut quoted_40k = String::with_capacity(46 * 1024);
         quoted_40k.push_str("id,\"");
         for _ in 0..5000 {
             quoted_40k.push_str("abcd\"\"ef\n");
         }
         quoted_40k.push_str("\",val\n1,hello,2.5\n");
-        assert!(quoted_40k.len() > 40 * 1024);
-        let r2 = PlainReadAt(quoted_40k.as_bytes().to_vec());
-        assert_eq!(
-            sniff_csv_read_at(&r2, &CsvOptions::default()).unwrap(),
-            sniff_csv(quoted_40k.as_bytes(), &CsvOptions::default()).unwrap()
-        );
 
-        // Case 3: UTF-8 BOM + >32 KiB file where the last byte of the 32 KiB post-BOM window
-        // shifts type inference if BOM bytes were counted against SNIFF_SAMPLE_BYTES.
         let mut bom_csv = vec![0xEFu8, 0xBB, 0xBF];
         bom_csv.extend_from_slice(b"k,v\n");
         while bom_csv.len() < 32 * 1024 - 4 {
             bom_csv.extend_from_slice(b"1,2\n");
         }
-        // Row right at the 32 KiB + 3 boundary contains a float that only falls inside the
-        // 32 KiB post-BOM sample when BOM bytes are excluded from the 32 KiB cap.
         bom_csv.extend_from_slice(b"1,3.5\n1,4\n");
-        assert!(bom_csv.len() > 32 * 1024 + 3);
-        let r3 = PlainReadAt(bom_csv.clone());
-        assert_eq!(
-            sniff_csv_read_at(&r3, &CsvOptions::default()).unwrap(),
-            sniff_csv(&bom_csv, &CsvOptions::default()).unwrap()
-        );
+
+        for bytes in [unquoted_40k.into_bytes(), quoted_40k.into_bytes(), bom_csv] {
+            assert!(bytes.len() > 32 * 1024 + 3);
+            let r = TestReadAt::new(bytes.clone());
+            assert_eq!(
+                sniff_csv_read_at(&r, &CsvOptions::default()).unwrap(),
+                sniff_csv(&bytes, &CsvOptions::default()).unwrap()
+            );
+        }
     }
 
     #[test]
     fn read_at_streaming_single_mid_scan_cancellation() {
-        use crate::host::{AtomicCancelToken, IoError, ReadAt};
-        use alloc::sync::Arc;
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
         struct CancelAfterReads {
             data: Vec<u8>,
             reads: AtomicUsize,
@@ -1046,24 +902,16 @@ mod tests {
                 self.data.len() as u64
             }
             fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-                let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-                if n >= self.cancel_on_read {
+                if self.reads.fetch_add(1, Ordering::SeqCst) + 1 >= self.cancel_on_read {
                     self.token.cancel();
                 }
-                let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-                let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-                let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
-                buf.copy_from_slice(slice);
-                Ok(())
+                read_slice_at(&self.data, offset, buf)
             }
         }
 
-        // Build a >300 KiB CSV so `chunk_size = 256 KiB` with `InlineExecutor` enters
-        // `ReadAtMode::StreamingSingle` and needs multiple streaming windows.
         let mut csv = String::with_capacity(320 * 1024);
         csv.push_str("a,b\n");
-        let row_target = if cfg!(miri) { 100usize } else { 20_000usize };
-        for i in 0..row_target {
+        for i in 0..(if cfg!(miri) { 100usize } else { 20_000usize }) {
             csv.push_str(&format!("{i},payload_{i:06}\n"));
         }
         if !cfg!(miri) {
@@ -1071,140 +919,69 @@ mod tests {
         }
 
         let token = Arc::new(AtomicCancelToken::new());
-        let reader_raw = Arc::new(CancelAfterReads {
+        let reader: Arc<dyn ReadAt> = Arc::new(CancelAfterReads {
             data: csv.into_bytes(),
             reads: AtomicUsize::new(0),
             cancel_on_read: 2,
             token: Arc::clone(&token),
         });
-        let reader: Arc<dyn ReadAt> = Arc::clone(&reader_raw) as Arc<dyn ReadAt>;
         let opts = CsvOptions {
             chunk_size: if cfg!(miri) { 256 } else { 256 * 1024 },
             ..CsvOptions::default()
         };
-        let err = read_csv_read_at_batches(
-            reader,
-            opts,
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            token.as_ref(),
-        )
-        .unwrap_err();
-        assert_eq!(err, CsvError::Cancelled);
+        assert_eq!(
+            read_csv_read_at_batches(
+                reader,
+                opts,
+                None,
+                Vec::new(),
+                &InlineExecutor,
+                token.as_ref()
+            )
+            .unwrap_err(),
+            CsvError::Cancelled
+        );
     }
 
     #[test]
     fn sniffer_skips_leading_blanks_and_fixes_single_row_and_text_headers() {
-        // Leading blank lines before header row should not anchor schema width to 1 column.
-        let blanks = b"\n\r\n\nid,val\n1,10\n2,20\n";
-        let (schema, batches) = read_csv_batches(
-            blanks,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert!(schema.has_header);
-        assert_eq!(schema.columns.len(), 2);
-        assert_eq!(schema.columns[0].name, "id");
-        assert_eq!(schema.columns[1].name, "val");
+        let (schema, batches) =
+            read_csv(b"\n\r\n\nid,val\n1,10\n2,20\n", CsvOptions::default()).unwrap();
+        assert!(schema.has_header && schema.columns.len() == 2);
+        assert_eq!(
+            (&schema.columns[0].name, &schema.columns[1].name),
+            (&String::from("id"), &String::from("val"))
+        );
         assert_eq!(collect_rows(&batches).len(), 2);
 
-        // Single-row all-text CSV defaults to `has_header = false` (never drops the only row).
-        let single = b"alice,bob\n";
-        let (s_single, b_single) = read_csv_batches(
-            single,
-            CsvOptions::default(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert!(!s_single.has_header);
-        assert_eq!(collect_rows(&b_single).len(), 1);
+        let (s_single, b_single) = read_csv(b"alice,bob\n", CsvOptions::default()).unwrap();
+        assert!(!s_single.has_header && collect_rows(&b_single).len() == 1);
 
-        // Multi-row all-text CSV with non-identifier / duplicate row0 does not drop row0.
-        let dup_text = b"foo,foo\nbar,baz\n";
-        let s_dup = sniff_csv(dup_text, &CsvOptions::default()).unwrap();
-        assert!(!s_dup.has_header);
-
-        let punct_text = b"123abc,hello!\nbar,baz\n";
-        let s_punct = sniff_csv(punct_text, &CsvOptions::default()).unwrap();
-        assert!(!s_punct.has_header);
-
-        // Multi-row all-text CSV with clean distinct identifiers still detects a header.
-        let clean_hdr = b"first_name,last_name\nalice,smith\nbob,jones\n";
-        let s_hdr = sniff_csv(clean_hdr, &CsvOptions::default()).unwrap();
-        assert!(s_hdr.has_header);
-        assert_eq!(s_hdr.columns[0].name, "first_name");
+        for (src, expect_hdr) in [
+            (b"foo,foo\nbar,baz\n".as_slice(), false),
+            (b"123abc,hello!\nbar,baz\n", false),
+            (b"first_name,last_name\nalice,smith\nbob,jones\n", true),
+        ] {
+            let s = sniff_csv(src, &CsvOptions::default()).unwrap();
+            assert_eq!(s.has_header, expect_hdr);
+            if expect_hdr {
+                assert_eq!(s.columns[0].name, "first_name");
+            }
+        }
     }
 
     #[test]
     fn streaming_read_at_unclosed_quote_respects_budget_cap() {
-        use crate::host::ReadAt;
-        use crate::model::columnar::BudgetAccount;
-        use alloc::sync::Arc;
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
-        struct TightBudget {
-            limit: usize,
-            used: AtomicUsize,
-        }
-        impl BudgetAccount for TightBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                let mut cur = self.used.load(Ordering::Relaxed);
-                loop {
-                    let next = cur.saturating_add(bytes);
-                    if next > self.limit {
-                        return false;
-                    }
-                    match self.used.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return true,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::AcqRel);
-            }
-        }
-
-        // Non-slice ReadAt with > 256 KiB payload and an unclosed quote inside the first chunk.
-        struct NonSliceReader(Vec<u8>);
-        impl ReadAt for NonSliceReader {
-            fn len(&self) -> u64 {
-                self.0.len() as u64
-            }
-            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-                let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-                let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-                buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
-                Ok(())
-            }
-        }
-
-        let mut raw = Vec::with_capacity(300 * 1024);
-        raw.extend_from_slice(b"a,b\n");
-        raw.extend_from_slice(b"1,\"unclosed_stray_quote");
-        raw.resize(300 * 1024, b'x');
-        let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReader(raw));
-        let budget = Arc::new(TightBudget {
-            limit: 256 * 1024 + 8 * 1024,
-            used: AtomicUsize::new(0),
-        });
         let opts = CsvOptions {
             chunk_size: 256 * 1024,
             ..CsvOptions::default()
         };
+
+        let mut raw = Vec::with_capacity(300 * 1024);
+        raw.extend_from_slice(b"a,b\n1,\"unclosed_stray_quote");
+        raw.resize(300 * 1024, b'x');
+        let reader: Arc<dyn ReadAt> = Arc::new(TestReadAt::new(raw));
+        let budget = TestBudget::new(256 * 1024 + 8 * 1024);
         let schema = sniff_csv_read_at(reader.as_ref(), &opts).unwrap();
         let src = CsvReadAtSource::new(
             reader,
@@ -1217,27 +994,24 @@ mod tests {
         )
         .unwrap()
         .with_budget(Arc::clone(&budget) as Arc<dyn BudgetAccount>);
-        let mut st = src.new_worker_state();
-        let mut batch = src.new_batch();
-        let mut m = src.claim_morsel().unwrap();
-        let err = src
-            .next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
-            .unwrap_err();
-        assert_eq!(err, CsvError::OutOfMemory);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        let (mut st, mut batch, mut m) = (
+            src.new_worker_state(),
+            src.new_batch(),
+            src.claim_morsel().unwrap(),
+        );
+        assert_eq!(
+            src.next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+                .unwrap_err(),
+            CsvError::OutOfMemory
+        );
+        assert_eq!(budget.used(), 0);
 
-        // Successful window + tail extension keeps its budget reservation alive on
-        // `CsvReadAtWorkerState` while `chunk_buf` holds the window, and releases it on drop.
         let mut big_row = Vec::with_capacity(280 * 1024);
-        big_row.extend_from_slice(b"a,b\n");
-        big_row.extend_from_slice(b"1,\"");
+        big_row.extend_from_slice(b"a,b\n1,\"");
         big_row.resize(272 * 1024, b'y');
         big_row.extend_from_slice(b"\"\n");
-        let ext_reader: Arc<dyn ReadAt> = Arc::new(NonSliceReader(big_row));
-        let ext_budget = Arc::new(TightBudget {
-            limit: 256 * 1024 + 64 * 1024,
-            used: AtomicUsize::new(0),
-        });
+        let ext_reader: Arc<dyn ReadAt> = Arc::new(TestReadAt::new(big_row));
+        let ext_budget = TestBudget::new(256 * 1024 + 64 * 1024);
         let ext_schema = sniff_csv_read_at(ext_reader.as_ref(), &opts).unwrap();
         let ext_src = CsvReadAtSource::new(
             ext_reader,
@@ -1250,82 +1024,55 @@ mod tests {
         )
         .unwrap()
         .with_budget(Arc::clone(&ext_budget) as Arc<dyn BudgetAccount>);
-        let mut ext_st = ext_src.new_worker_state();
-        let mut ext_batch = ext_src.new_batch();
-        let mut ext_m = ext_src.claim_morsel().unwrap();
+        let (mut ext_st, mut ext_batch, mut ext_m) = (
+            ext_src.new_worker_state(),
+            ext_src.new_batch(),
+            ext_src.claim_morsel().unwrap(),
+        );
         assert!(
             ext_src
                 .next_batch(&mut ext_m, &mut ext_st, &mut ext_batch, &NeverCancel)
                 .unwrap()
         );
-        assert!(
-            ext_budget.used.load(Ordering::Acquire) >= 256 * 1024 + 12 * 1024,
-            "window and tail extension budget must remain reserved while chunk_buf holds bytes"
-        );
+        assert!(ext_budget.used() >= 256 * 1024 + 12 * 1024);
         drop(ext_batch);
-        assert!(
-            ext_budget.used.load(Ordering::Acquire) >= 256 * 1024 + 12 * 1024,
-            "window and tail extension budget must stay alive on worker state until next chunk or drop"
-        );
-        drop(ext_st);
-        drop(ext_src);
-        assert_eq!(ext_budget.used.load(Ordering::Acquire), 0);
+        assert!(ext_budget.used() >= 256 * 1024 + 12 * 1024);
+        drop((ext_st, ext_src));
+        assert_eq!(ext_budget.used(), 0);
     }
 
     #[test]
     fn csv_error_source_and_type_parse_display() {
-        let io_err = CsvError::Io(IoError::UnexpectedEof);
-        assert!(core::error::Error::source(&io_err).is_some());
+        assert!(core::error::Error::source(&CsvError::Io(IoError::UnexpectedEof)).is_some());
         assert!(core::error::Error::source(&CsvError::Cancelled).is_none());
 
-        let int_err = CsvError::TypeParseError {
-            offset: 10,
-            column: 1,
-            expected: LogicalType::Int64,
-        };
-        assert_eq!(
-            format!("{int_err}"),
-            "CSV cell at byte offset 10 (column 1) failed to parse as integer"
-        );
-        let ts_err = CsvError::TypeParseError {
-            offset: 20,
-            column: 2,
-            expected: LogicalType::Timestamp64 {
-                unit: crate::model::columnar::TimeUnit::Microsecond,
-                tz_id: 0,
-            },
-        };
-        assert_eq!(
-            format!("{ts_err}"),
-            "CSV cell at byte offset 20 (column 2) failed to parse as timestamp"
-        );
-        let float_err = CsvError::TypeParseError {
-            offset: 30,
-            column: 3,
-            expected: LogicalType::Float64,
-        };
-        assert_eq!(
-            format!("{float_err}"),
-            "CSV cell at byte offset 30 (column 3) failed to parse as float"
-        );
-        let bool_err = CsvError::TypeParseError {
-            offset: 40,
-            column: 4,
-            expected: LogicalType::Bool,
-        };
-        assert_eq!(
-            format!("{bool_err}"),
-            "CSV cell at byte offset 40 (column 4) failed to parse as boolean"
-        );
-        let date_err = CsvError::TypeParseError {
-            offset: 50,
-            column: 5,
-            expected: LogicalType::Date32,
-        };
-        assert_eq!(
-            format!("{date_err}"),
-            "CSV cell at byte offset 50 (column 5) failed to parse as date"
-        );
+        for (offset, column, expected, label) in [
+            (10, 1, LogicalType::Int64, "integer"),
+            (
+                20,
+                2,
+                LogicalType::Timestamp64 {
+                    unit: crate::model::columnar::TimeUnit::Microsecond,
+                    tz_id: 0,
+                },
+                "timestamp",
+            ),
+            (30, 3, LogicalType::Float64, "float"),
+            (40, 4, LogicalType::Bool, "boolean"),
+            (50, 5, LogicalType::Date32, "date"),
+        ] {
+            let err = CsvError::TypeParseError {
+                offset,
+                column,
+                expected,
+            };
+            assert_eq!(
+                format!("{err}"),
+                format!(
+                    "CSV cell at byte offset {offset} (column {column}) failed to parse as {label}"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1342,17 +1089,12 @@ mod tests {
             has_header: false,
             data_start: 0,
         };
-
-        // Normal <= 32-column schemas keep the full 2048-row batch capacity.
         let normal_plan =
             decode::CsvScanPlan::new(mk_schema(32), CsvOptions::default(), None, Vec::new())
                 .unwrap();
         assert_eq!(normal_plan.batch_rows, crate::model::columnar::BATCH_SIZE);
         assert_eq!(normal_plan.new_worker_state().spans.len(), 32 * 2048);
 
-        // Max-width 16,384-column schemas scale down to 4 rows/batch (~1 MiB spans).
-        // Under Miri, use 256 columns (256 rows/batch, 65,536 spans) so the scaling formula,
-        // worker-span cap, and batch allocation are verified in <3s instead of ~190s.
         let wide_cols = if cfg!(miri) { 256 } else { MAX_CSV_COLUMNS };
         let expected_rows = (65_536 / wide_cols).clamp(1, crate::model::columnar::BATCH_SIZE);
         let wide_plan = decode::CsvScanPlan::new(
@@ -1367,8 +1109,7 @@ mod tests {
             wide_plan.new_worker_state().spans.len(),
             expected_rows * wide_cols
         );
-        let batch = wide_plan.new_batch();
-        assert_eq!(batch.columns.len(), wide_cols);
+        assert_eq!(wide_plan.new_batch().columns.len(), wide_cols);
     }
 
     #[test]
@@ -1388,15 +1129,7 @@ mod tests {
             chunk_size: 64,
             ..CsvOptions::default()
         };
-        let (schema, batches) = read_csv_batches(
-            csv,
-            opts.clone(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (schema, batches) = read_csv(csv, opts.clone()).unwrap();
         assert_eq!(schema.columns.len(), 2);
         let rows = collect_rows(&batches);
         assert_eq!(
@@ -1410,10 +1143,7 @@ mod tests {
                 vec![ScalarValue::Int64(3), ScalarValue::Utf8("carol".into())],
             ]
         );
-
-        // Also verify non-slice ReadAt StreamingSingle respects comment lines with odd quotes.
-        let rd: alloc::sync::Arc<dyn crate::host::ReadAt> =
-            alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(csv.to_vec()));
+        let rd: Arc<dyn ReadAt> = Arc::new(crate::host::OwnedReadAt::from_vec(csv.to_vec()));
         let (_, ra_batches) =
             read_csv_read_at_batches(rd, opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
                 .unwrap();

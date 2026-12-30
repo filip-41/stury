@@ -9,6 +9,7 @@ use stury::model::format::FormatId;
 
 use super::args::CliOptions;
 use super::out::resolve_stdout_color;
+use super::xinclude::{XmlRawTok, scan_xml_tok};
 
 /// Highlights structured text formats (`YAML`, `TOML`, `XML`, `HTML`, `Markdown`, `HCL`, `INI`,
 /// `Dotenv`, `Properties`, `Logfmt`, `Textproto`, `JSONC`, `JSON5`) on TTY/`-C` stdout without
@@ -290,20 +291,16 @@ fn highlight_kv_lines(text: &str, fmt: FormatId, out: &mut String) {
     }
 }
 
-fn find_tag_end(bs: &[u8], start: usize) -> usize {
-    let (mut q, mut i) = (0u8, start + 1);
-    while i < bs.len() {
-        let b = bs[i];
-        if q != 0 {
-            if b == q {
-                q = 0;
-            }
-        } else if b == b'"' || b == b'\'' {
-            q = b;
-        } else if b == b'>' {
-            return i + 1;
+fn scan_escaped_quoted_end(bs: &[u8], start: usize, q: u8) -> usize {
+    let mut j = start + 1;
+    while j < bs.len() {
+        if bs[j] == b'\\' {
+            j = (j + 2).min(bs.len());
+        } else if bs[j] == q {
+            return j + 1;
+        } else {
+            j += 1;
         }
-        i += 1;
     }
     bs.len()
 }
@@ -360,68 +357,59 @@ fn highlight_tag_attrs(attrs: &str, out: &mut String) {
 
 fn highlight_markup(text: &str, out: &mut String) {
     let (bs, mut i) = (text.as_bytes(), 0);
-    while i < bs.len() {
-        if bs[i..].starts_with(b"<!--") {
-            let end = text[i + 4..].find("-->").map_or(bs.len(), |r| i + 7 + r);
-            let _ = write!(out, "\x1b[2m{}\x1b[0m", &text[i..end]);
-            i = end;
-        } else if bs[i..].starts_with(b"<![CDATA[") {
-            let end = text[i + 9..].find("]]>").map_or(bs.len(), |r| i + 12 + r);
-            out.push_str(&text[i..end]);
-            i = end;
-        } else if bs[i] == b'<' {
-            let end = find_tag_end(bs, i);
-            let tag = &text[i..end];
-            if tag.starts_with("<!") || tag.starts_with("<?") {
-                let _ = write!(out, "\x1b[2m{tag}\x1b[0m");
-                i = end;
-                continue;
+    while let Some(tok) = scan_xml_tok(text, &mut i) {
+        match tok {
+            XmlRawTok::Text(s) | XmlRawTok::Cdata { raw: s, .. } => out.push_str(s),
+            XmlRawTok::Comment { raw, .. }
+            | XmlRawTok::Pi { raw, .. }
+            | XmlRawTok::Decl { raw, .. } => {
+                let _ = write!(out, "\x1b[2m{raw}\x1b[0m");
             }
-            let cl = if tag.ends_with("/>") {
-                2
-            } else {
-                usize::from(tag.ends_with('>'))
-            };
-            let ie = tag.len() - cl;
-            let head = if let Some(sp) = tag[..ie].find(|c: char| c.is_ascii_whitespace()) {
-                let _ = write!(out, "\x1b[34m{}\x1b[0m", &tag[..sp]);
-                highlight_tag_attrs(&tag[sp..ie], out);
-                let _ = write!(out, "\x1b[34m{}\x1b[0m", &tag[ie..]);
-                &tag[..sp]
-            } else {
-                let _ = write!(out, "\x1b[34m{tag}\x1b[0m");
-                &tag[..ie]
-            };
-            i = end;
-            let raw_pat = if cl == 1 && head.eq_ignore_ascii_case("<script") {
-                Some(b"</script".as_slice())
-            } else if cl == 1 && head.eq_ignore_ascii_case("<style") {
-                Some(b"</style".as_slice())
-            } else {
-                None
-            };
-            if let Some(pat) = raw_pat {
-                let mut k = i;
-                while k + pat.len() <= bs.len()
-                    && !(bs[k..k + pat.len()].eq_ignore_ascii_case(pat)
-                        && bs
-                            .get(k + pat.len())
-                            .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/'))
-                {
-                    k += 1;
-                }
-                let raw_end = if k + pat.len() <= bs.len() {
-                    k
+            XmlRawTok::EndTag { raw, .. } => {
+                let _ = write!(out, "\x1b[34m{raw}\x1b[0m");
+            }
+            XmlRawTok::StartTag { raw: tag, .. } => {
+                let cl = if tag.ends_with("/>") {
+                    2
                 } else {
-                    bs.len()
+                    usize::from(tag.ends_with('>'))
                 };
-                out.push_str(&text[i..raw_end]);
-                i = raw_end;
+                let ie = tag.len() - cl;
+                let head = if let Some(sp) = tag[..ie].find(|c: char| c.is_ascii_whitespace()) {
+                    let _ = write!(out, "\x1b[34m{}\x1b[0m", &tag[..sp]);
+                    highlight_tag_attrs(&tag[sp..ie], out);
+                    let _ = write!(out, "\x1b[34m{}\x1b[0m", &tag[ie..]);
+                    &tag[..sp]
+                } else {
+                    let _ = write!(out, "\x1b[34m{tag}\x1b[0m");
+                    &tag[..ie]
+                };
+                let raw_pat = if cl == 1 && head.eq_ignore_ascii_case("<script") {
+                    Some(b"</script".as_slice())
+                } else if cl == 1 && head.eq_ignore_ascii_case("<style") {
+                    Some(b"</style".as_slice())
+                } else {
+                    None
+                };
+                if let Some(pat) = raw_pat {
+                    let mut k = i;
+                    while k + pat.len() <= bs.len()
+                        && !(bs[k..k + pat.len()].eq_ignore_ascii_case(pat)
+                            && bs
+                                .get(k + pat.len())
+                                .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/'))
+                    {
+                        k += 1;
+                    }
+                    let raw_end = if k + pat.len() <= bs.len() {
+                        k
+                    } else {
+                        bs.len()
+                    };
+                    out.push_str(&text[i..raw_end]);
+                    i = raw_end;
+                }
             }
-        } else {
-            let next = text[i..].find('<').map_or(bs.len(), |r| i + r);
-            out.push_str(&text[i..next]);
-            i = next;
         }
     }
 }
@@ -438,17 +426,7 @@ fn highlight_json_like(text: &str, out: &mut String) {
             let _ = write!(out, "\x1b[2m{}\x1b[0m", &text[i..end]);
             i = end;
         } else if bs[i] == b'"' || bs[i] == b'\'' {
-            let (q, mut j) = (bs[i], i + 1);
-            while j < bs.len() {
-                if bs[j] == b'\\' {
-                    j = (j + 2).min(bs.len());
-                } else if bs[j] == q {
-                    j += 1;
-                    break;
-                } else {
-                    j += 1;
-                }
-            }
+            let j = scan_escaped_quoted_end(bs, i, bs[i]);
             let is_k = bs[j..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':');
             let _ = write!(
                 out,
@@ -533,17 +511,7 @@ fn highlight_logfmt(text: &str, out: &mut String) {
             }
             if bs[i] == b'"' {
                 let s = i;
-                i += 1;
-                while i < bs.len() {
-                    if bs[i] == b'\\' {
-                        i = (i + 2).min(bs.len());
-                    } else if bs[i] == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
+                i = scan_escaped_quoted_end(bs, i, b'"');
                 let _ = write!(out, "\x1b[32m{}\x1b[0m", &line[s..i]);
                 continue;
             }
@@ -556,17 +524,7 @@ fn highlight_logfmt(text: &str, out: &mut String) {
                 i += 1;
                 let vs = i;
                 if bs.get(i) == Some(&b'"') {
-                    i += 1;
-                    while i < bs.len() {
-                        if bs[i] == b'\\' {
-                            i = (i + 2).min(bs.len());
-                        } else if bs[i] == b'"' {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
+                    i = scan_escaped_quoted_end(bs, i, b'"');
                     let _ = write!(out, "\x1b[32m{}\x1b[0m", &line[vs..i]);
                 } else {
                     while i < bs.len() && !bs[i].is_ascii_whitespace() {
@@ -598,17 +556,7 @@ fn highlight_textproto(text: &str, out: &mut String) {
             let _ = write!(out, "\x1b[2m{}\x1b[0m", &text[i..end]);
             i = end;
         } else if bs[i] == b'"' || bs[i] == b'\'' {
-            let (q, mut j) = (bs[i], i + 1);
-            while j < bs.len() {
-                if bs[j] == b'\\' {
-                    j = (j + 2).min(bs.len());
-                } else if bs[j] == q {
-                    j += 1;
-                    break;
-                } else {
-                    j += 1;
-                }
-            }
+            let j = scan_escaped_quoted_end(bs, i, bs[i]);
             let _ = write!(out, "\x1b[32m{}\x1b[0m", &text[i..j]);
             i = j;
         } else if bs[i] == b'[' {

@@ -13,9 +13,7 @@ use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ScalarValue,
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, UnionTableSource};
 
-fn stury_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
-}
+use crate::common::cli::stury_bin;
 
 fn run_stury(args: &[&str]) -> Output {
     Command::new(stury_bin())

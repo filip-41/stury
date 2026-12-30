@@ -18,9 +18,11 @@ use super::completions::HELP_REPL;
 use super::diag::{CliError as E, EXIT_OK};
 use super::eval::{
     EvalError, QueryInput, compile_query, decode_doc_bytes, eval_compiled, infer_schema_str,
-    parse_query_lang, scalar_stats, write_scalars_to_format,
+    scalar_stats, write_scalars_to_format,
 };
-use super::input::{ReadLineOutcome, Res, read_bounded_line, table_source_from_input};
+use super::input::{
+    ReadLineOutcome, Res, batch_row_struct, read_bounded_line, table_source_from_input,
+};
 use super::io::{LazyExecutor, open_input_bounded};
 use super::out::{build_write_options_for, compact_json_scalar};
 use super::table::{TableStyle, write_scalars_as_display_table_styled};
@@ -80,26 +82,18 @@ impl LoadedDoc {
                         E::rt_at(&label, e)
                     }
                 })?;
-            let sh = tbl.table_schema();
+            let names: Vec<String> = tbl
+                .table_schema()
+                .columns
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
             let (mut rows, mut nd, mut est_mem, mut nodes) =
                 (Vec::new(), Vec::new(), 0usize, 0usize);
             for b in &bs {
                 for r in 0..b.len() {
                     cancel::check_cancelled()?;
-                    let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                    let row = ScalarValue::Struct(
-                        b.columns
-                            .iter()
-                            .enumerate()
-                            .map(|(ci, c)| {
-                                let n = sh
-                                    .columns
-                                    .get(ci)
-                                    .map_or_else(|| format!("col_{ci}"), |cd| cd.name.clone());
-                                (n.into_boxed_str(), c.slice_row_typed_scalar(p))
-                            })
-                            .collect(),
-                    );
+                    let row = batch_row_struct(b, r, &names);
                     let row_json = compact_json_scalar(&row);
                     let (rb, rn) = scalar_stats(&row);
                     est_mem = est_mem
@@ -359,7 +353,7 @@ impl ReplState<'_> {
             "lang" if arg.is_empty() => {
                 let _ = writeln!(out, "{}", self.lang.name()).and_then(|()| out.flush());
             }
-            "lang" => match parse_query_lang(arg) {
+            "lang" => match QueryLang::from_query_name(arg) {
                 Some(l) => {
                     self.lang = l;
                     if self.is_tty {

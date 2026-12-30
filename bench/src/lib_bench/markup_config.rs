@@ -13,9 +13,9 @@ use stury::model::typed_model::{IssueList, ValidationIssue};
 use stury::ops::html_rewrite::{HtmlRewriter, RewriterConfig};
 use stury::{FormatId, SturyDecode, SturyModel};
 
-use super::{compile_proto_message, fnv1a, tape_object_field_array_len};
+use super::{compile_proto_message, fnv1a, push_case, push_case_note, tape_object_field_array_len};
 use crate::model::CaseRecord;
-use crate::timing::{BenchConfig, ProbeOutcome, check_case_parity, measure_lib};
+use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
 fn validate_services(cfg: &ServiceConfig, issues: &mut IssueList) {
     for (i, s) in cfg.services.iter().enumerate() {
@@ -122,17 +122,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let top = v.as_mapping().map(|m| m.len() as u64).unwrap_or(0);
             ProbeOutcome::count(top)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "yaml_parse_1500".into(),
-            description:
-                "YAML 1.2 parse of 1,500 service entries (stury vs saphyr vs serde_yaml_ng)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "markup_config",
+            "yaml_parse_1500",
+            "YAML 1.2 parse of 1,500 service entries (stury vs saphyr vs serde_yaml_ng)",
+            len,
             entries,
-        });
+        );
     }
 
     // 2. TOML parse: stury vs `toml` crate
@@ -153,16 +150,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let top = v.as_table().map(|t| t.len() as u64).unwrap_or(0);
             ProbeOutcome::count(top)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "toml_parse_1500".into(),
-            description: "TOML parse of 1,500 package tables (stury vs toml crate)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "markup_config",
+            "toml_parse_1500",
+            "TOML parse of 1,500 package tables (stury vs toml crate)",
+            len,
             entries,
-        });
+        );
     }
 
     // 3. XML parse: stury vs roxmltree vs quick-xml
@@ -204,18 +199,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
             ProbeOutcome::count(elems)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "xml_parse_6000".into(),
-            description:
-                "XML 1.0 parse + element count over 6,000 records (stury vs roxmltree vs quick-xml)"
-                    .into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "markup_config",
+            "xml_parse_6000",
+            "XML 1.0 parse + element count over 6,000 records (stury vs roxmltree vs quick-xml)",
+            len,
             entries,
-        });
+        );
     }
 
     // 4. HTML5 parse
@@ -227,15 +218,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let (tape, _) = html::parse_html(&data).expect("stury html");
             ProbeOutcome::count(tape.nodes().len() as u64)
         })];
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "html_parse_3000".into(),
-            description: "WHATWG HTML5 parse over 3,000 article cards".into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "markup_config",
+            "html_parse_3000",
+            "WHATWG HTML5 parse over 3,000 article cards",
+            len,
             entries,
-        });
+        );
     }
 
     // 5. HCL, INI, Dotenv, Properties, Lua, JSONC, JSON5 validation/parse
@@ -291,15 +281,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             stury::validate(&data, fmt).expect("stury validate");
             ProbeOutcome::count(len)
         })];
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: case_id.into(),
-            description: desc.into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
-            entries,
-        });
+        push_case(&mut cases, "markup_config", case_id, desc, len, entries);
     }
 
     // 6. Streaming HTML5 rewriter (4 KiB chunks): stury HtmlRewriter vs lol_html (pure Rust)
@@ -349,16 +331,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             rw.end().expect("lol rewrite end");
             ProbeOutcome::checksum(fnv1a(&out)).with_bytes(out.len() as u64)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "html_rewrite_stream_500".into(),
-            description: "Streaming HTML5 rewrite (4 KiB chunks, 2 CSS handlers) on 500-section page (stury HtmlRewriter vs lol_html)".into(),
-            input_bytes: len,
-            parity,
-            extra_note: Some("Byte-exact FNV-1a parity across rewritten output".into()),
+        push_case_note(
+            &mut cases,
+            "markup_config",
+            "html_rewrite_stream_500",
+            "Streaming HTML5 rewrite (4 KiB chunks, 2 CSS handlers) on 500-section page (stury HtmlRewriter vs lol_html)",
+            len,
+            Some("Byte-exact FNV-1a parity across rewritten output"),
             entries,
-        });
+        );
     }
 
     // 7. Validated Typed Model (`#[derive(SturyModel)]` + cross-format YAML `TapeDecode`)
@@ -378,16 +359,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 serde_yaml_ng::from_slice(&data).expect("serde_yaml_ng decode");
             ProbeOutcome::checksum(validate_and_digest_service_config(&model))
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "typed_model_yaml_1500".into(),
-            description: "Cross-format YAML TapeDecode + SturyModel validation (1,500 services) vs serde_yaml_ng + manual checks".into(),
-            input_bytes: len,
-            parity,
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "markup_config",
+            "typed_model_yaml_1500",
+            "Cross-format YAML TapeDecode + SturyModel validation (1,500 services) vs serde_yaml_ng + manual checks",
+            len,
             entries,
-        });
+        );
     }
 
     // 8. Markdown parse (500 sections, YAML frontmatter + fenced code + links):
@@ -471,21 +450,17 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 pack_md(h2, code, links)
             },
         ));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "markdown_parse_500".into(),
-            description:
-                "Markdown GFM parse of 500 sections with frontmatter & code fences (stury vs comrak DOM vs pulldown-cmark pull)"
-                    .into(),
-            input_bytes: len,
-            parity,
-            extra_note: Some(
-                "stury & comrak build full DOM/TreeTape; pulldown-cmark is a streaming pull parser; parity verifies (h2, code_block, link) counts"
-                    .into(),
+        push_case_note(
+            &mut cases,
+            "markup_config",
+            "markdown_parse_500",
+            "Markdown GFM parse of 500 sections with frontmatter & code fences (stury vs comrak DOM vs pulldown-cmark pull)",
+            len,
+            Some(
+                "stury & comrak build full DOM/TreeTape; pulldown-cmark is a streaming pull parser; parity verifies (h2, code_block, link) counts",
             ),
             entries,
-        });
+        );
 
         // Zero-DOM streaming DemandSink benchmark (stury vs pulldown-cmark 0.13)
         struct MdCountSink<'a> {
@@ -610,20 +585,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 pack_md(h2, code, links)
             },
         ));
-        let stream_parity = check_case_parity(&stream_entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "markdown_stream_500".into(),
-            description:
-                "Zero-DOM Markdown GFM streaming parse of 500 sections (stury DemandSink vs pulldown-cmark 0.13)"
-                    .into(),
-            input_bytes: len,
-            parity: stream_parity,
-            extra_note: Some(
-                "Zero-DOM streaming event count parity on (h2, code_block, link)".into(),
-            ),
-            entries: stream_entries,
-        });
+        push_case_note(
+            &mut cases,
+            "markup_config",
+            "markdown_stream_500",
+            "Zero-DOM Markdown GFM streaming parse of 500 sections (stury DemandSink vs pulldown-cmark 0.13)",
+            len,
+            Some("Zero-DOM streaming event count parity on (h2, code_block, link)"),
+            stream_entries,
+        );
     }
 
     // 9. Textproto parse (1,500 service messages): stury (schemaless) vs prost-reflect (schema-guided)
@@ -673,21 +643,17 @@ message ServiceFleet {
             };
             ProbeOutcome::count(n)
         }));
-        let parity = check_case_parity(&entries);
-        cases.push(CaseRecord {
-            suite: "markup_config".into(),
-            case_id: "textproto_parse_1500".into(),
-            description:
-                "Protocol Buffers TextFormat parse of 1,500 service entries (stury vs prost-reflect)"
-                    .into(),
-            input_bytes: len,
-            parity,
-            extra_note: Some(
-                "stury parses schemaless TextFormat into TreeTape; prost-reflect uses precompiled DescriptorPool"
-                    .into(),
+        push_case_note(
+            &mut cases,
+            "markup_config",
+            "textproto_parse_1500",
+            "Protocol Buffers TextFormat parse of 1,500 service entries (stury vs prost-reflect)",
+            len,
+            Some(
+                "stury parses schemaless TextFormat into TreeTape; prost-reflect uses precompiled DescriptorPool",
             ),
             entries,
-        });
+        );
     }
 
     Ok(cases)

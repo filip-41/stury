@@ -341,23 +341,18 @@ fn build_search_dirs(
     Ok(dirs)
 }
 
-fn push_json_obj_inner(json: &str, out: &mut Vec<String>) {
-    if let Some(inner) = json
-        .trim()
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-    {
-        let t = inner.trim();
-        if !t.is_empty() {
-            out.push(String::from(t));
-        }
-    }
+fn trim_json_obj_inner(json: &str) -> Option<&str> {
+    json.trim()
+        .strip_prefix('{')?
+        .strip_suffix('}')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
 }
 
-fn json_kv_str(key: &str, val: &str) -> String {
-    let mut s = format!("\"{key}\":");
-    write_json_escaped(val, &mut s);
-    s
+fn json_str_lit(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    write_json_escaped(s, &mut out);
+    out
 }
 
 /// Inspects a module by name using `opts` and returns its jq `modulemeta` JSON string
@@ -381,10 +376,13 @@ pub fn inspect_module_meta(mod_name: &str, opts: &JqCompileOptions<'_>) -> Resul
         ));
     };
     let parsed = parse_program(&content, &resolved_path, opts.max_depth.max(8))?;
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(meta_json) = &parsed.module_meta_json {
-        push_json_obj_inner(meta_json, &mut parts);
-    }
+    let mut parts: Vec<String> = parsed
+        .module_meta_json
+        .as_deref()
+        .and_then(trim_json_obj_inner)
+        .map(String::from)
+        .into_iter()
+        .collect();
     let deps: Vec<String> = parsed
         .imports
         .iter()
@@ -392,31 +390,27 @@ pub fn inspect_module_meta(mod_name: &str, opts: &JqCompileOptions<'_>) -> Resul
             let mut dp = Vec::new();
             if let Some(me) = &imp.meta
                 && let Ok(mj) = const_expr_to_json(me, &content, &resolved_path, imp.offset)
+                && let Some(t) = trim_json_obj_inner(&mj)
             {
-                push_json_obj_inner(&mj, &mut dp);
+                dp.push(String::from(t));
             }
             if let Some(alias) = &imp.alias {
-                dp.push(json_kv_str("as", alias));
+                dp.push(format!("\"as\":{}", json_str_lit(alias)));
             }
             dp.push(format!("\"is_data\":{}", imp.is_data));
-            dp.push(json_kv_str("relpath", &imp.path));
+            dp.push(format!("\"relpath\":{}", json_str_lit(&imp.path)));
             format!("{{{}}}", dp.join(","))
         })
         .collect();
-    parts.push(format!("\"deps\":[{}]", deps.join(",")));
     let defs: Vec<String> = parsed
         .body
         .split_top_defs()
         .0
         .iter()
-        .map(|d| {
-            let mut s = String::new();
-            write_json_escaped(&format!("{}/{}", d.name, d.params.len()), &mut s);
-            s
-        })
+        .map(|d| json_str_lit(&format!("{}/{}", d.name, d.params.len())))
         .collect();
+    parts.push(format!("\"deps\":[{}]", deps.join(",")));
     parts.push(format!("\"defs\":[{}]", defs.join(",")));
-
     Ok(format!("{{{}}}", parts.join(",")))
 }
 

@@ -15,9 +15,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::formats::json;
-use crate::model::format_validate::{
-    percent_decode, resolve_uri as shared_resolve_uri, strip_fragment,
-};
+use crate::model::format_validate::{percent_decode, resolve_uri, strip_fragment};
 use crate::model::{NodeKind as TapeKind, TreeTape, pointer};
 
 use super::ir::{
@@ -188,11 +186,6 @@ fn tape_to_jval(
         _ => JVal::Null,
     };
     Ok(Arc::new(val))
-}
-#[inline]
-#[must_use]
-pub(crate) fn resolve_uri(base: &str, reference: &str) -> String {
-    shared_resolve_uri(base, reference)
 }
 fn decode_json_pointer_token(raw: &str) -> String {
     let pct = percent_decode(raw);
@@ -1581,20 +1574,19 @@ fn parse_num_spec(
 }
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
     use crate::ops::schema::{Constraint, EmptyResolver, ExecTier, MapResolver};
 
+    fn prop_id(doc: &SchemaDoc, obj: &ObjectSpec, k: &str) -> SchemaNodeId {
+        obj.find_prop(doc.symbols.lookup(k).unwrap())
+            .unwrap()
+            .schema
+    }
+
     #[test]
     fn draft04_lexical_int_boolean_exclusive_and_ref_ignores_siblings() {
-        let src = br##"{
-            "$schema": "http://json-schema.org/draft-04/schema#",
-            "definitions": {
-                "posInt": { "type": "integer", "minimum": 0, "exclusiveMinimum": true }
-            },
-            "$ref": "#/definitions/posInt",
-            "maximum": 5
-        }"##;
-        let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+        let doc = tu::json_doc(br##"{"$schema":"http://json-schema.org/draft-04/schema#","definitions":{"posInt":{"type":"integer","minimum":0,"exclusiveMinimum":true}},"$ref":"#/definitions/posInt","maximum":5}"##);
         assert_eq!(doc.dialect, SchemaDialect::JsonDraft04);
         let Constraint::StaticRef { target, .. } = doc.constraint(doc.root) else {
             panic!("expected StaticRef");
@@ -1603,41 +1595,25 @@ mod tests {
         let Constraint::Numeric(ns) = doc.constraint(target) else {
             panic!("expected Numeric");
         };
-        assert_eq!(ns.min, Some(Decimal128::ZERO));
-        assert!(ns.min_exclusive);
+        assert!(ns.min == Some(Decimal128::ZERO) && ns.min_exclusive);
     }
 
     #[test]
     fn draft07_dependencies_tuple_items_and_semantic_integer() {
-        let src = br##"{
-            "$schema": "http://json-schema.org/draft-07/schema#",
-            "type": "object",
-            "properties": {
-                "count": { "type": "integer", "exclusiveMinimum": 0 },
-                "pair": { "type": "array", "items": [{"type": "string"}, {"type": "number"}], "additionalItems": false }
-            },
-            "dependencies": {
-                "card": ["billing_address"],
-                "extra": { "required": ["tag"] }
-            }
-        }"##;
-        let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-        assert_eq!(doc.dialect, SchemaDialect::JsonDraft07);
-        assert_eq!(doc.node_tier(doc.root), ExecTier::Tier2TapeVec);
+        let doc = tu::json_doc(br##"{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"count":{"type":"integer","exclusiveMinimum":0},"pair":{"type":"array","items":[{"type":"string"},{"type":"number"}],"additionalItems":false}},"dependencies":{"card":["billing_address"],"extra":{"required":["tag"]}}}"##);
+        assert_eq!(
+            (doc.dialect, doc.node_tier(doc.root)),
+            (SchemaDialect::JsonDraft07, ExecTier::Tier2TapeVec)
+        );
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
         assert_eq!((obj.dep_required.len(), obj.dep_schemas.len()), (1, 1));
-        let count_id = obj
-            .find_prop(doc.symbols.lookup("count").unwrap())
-            .unwrap()
-            .schema;
-        assert_eq!(doc.node(count_id).unwrap().types, SchemaType::SEMANTIC_INT);
-        let pair_id = obj
-            .find_prop(doc.symbols.lookup("pair").unwrap())
-            .unwrap()
-            .schema;
-        let Constraint::Array(arr) = doc.constraint(pair_id) else {
+        assert_eq!(
+            doc.node(prop_id(&doc, obj, "count")).unwrap().types,
+            SchemaType::SEMANTIC_INT
+        );
+        let Constraint::Array(arr) = doc.constraint(prop_id(&doc, obj, "pair")) else {
             panic!("expected Array");
         };
         assert_eq!(doc.prefix_items(arr).len(), 2);
@@ -1649,22 +1625,14 @@ mod tests {
 
     #[test]
     fn draft201909_recursive_anchor_and_contains_no_annotate() {
-        let src = br##"{
-            "$schema": "https://json-schema.org/draft/2019-09/schema",
-            "$id": "https://example.com/tree",
-            "$recursiveAnchor": true,
-            "type": "array",
-            "items": { "$recursiveRef": "#" },
-            "contains": { "type": "string" },
-            "minContains": 0
-        }"##;
-        let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-        assert_eq!(doc.dialect, SchemaDialect::JsonDraft201909);
-        assert_eq!(doc.max_tier(), ExecTier::Tier3Dynamic);
-        assert!(doc.dyn_refs[0].bookended);
+        let doc = tu::json_doc(br##"{"$schema":"https://json-schema.org/draft/2019-09/schema","$id":"https://example.com/tree","$recursiveAnchor":true,"type":"array","items":{"$recursiveRef":"#"},"contains":{"type":"string"},"minContains":0}"##);
         assert_eq!(
-            doc.node(doc.root).unwrap().flags & node_flags::CONTAINS_ANNOTATES,
-            0
+            (doc.dialect, doc.max_tier()),
+            (SchemaDialect::JsonDraft201909, ExecTier::Tier3Dynamic)
+        );
+        assert!(
+            doc.dyn_refs[0].bookended
+                && (doc.node(doc.root).unwrap().flags & node_flags::CONTAINS_ANNOTATES) == 0
         );
     }
 
@@ -1673,56 +1641,20 @@ mod tests {
         let mut resolver = MapResolver::new();
         resolver.insert(
             "https://example.com/base.json",
-            br##"{
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": "https://example.com/base.json",
-                "$defs": {
-                    "node": {
-                        "$dynamicAnchor": "node",
-                        "type": "object",
-                        "properties": {
-                            "next": { "$dynamicRef": "#node" },
-                            "plain": { "$dynamicRef": "#plainTarget" }
-                        }
-                    },
-                    "plain": {
-                        "$anchor": "plainTarget",
-                        "type": "string",
-                        "format": "uuid"
-                    }
-                },
-                "$ref": "#/$defs/node",
-                "required": ["id"]
-            }"##
-            .to_vec(),
+            br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/base.json","$defs":{"node":{"$dynamicAnchor":"node","type":"object","properties":{"next":{"$dynamicRef":"#node"},"plain":{"$dynamicRef":"#plainTarget"}}},"plain":{"$anchor":"plainTarget","type":"string","format":"uuid"}},"$ref":"#/$defs/node","required":["id"]}"##.to_vec(),
         );
-        let root_src = br##"{
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": "https://example.com/ext.json",
-            "$vocabulary": {
-                "https://json-schema.org/draft/2020-12/vocab/format-assertion": true
-            },
-            "$defs": {
-                "node": {
-                    "$dynamicAnchor": "node",
-                    "properties": {
-                        "id": { "type": "integer" },
-                        "arr": { "type": "array", "prefixItems": [{"type": "string"}], "contains": {"type": "string"} }
-                    }
-                }
-            },
-            "$ref": "https://example.com/base.json",
-            "unevaluatedProperties": false
-        }"##;
-        let doc = parse_json_schema(root_src, &SchemaLoadOptions::default(), &resolver).unwrap();
-        assert_eq!(doc.dialect, SchemaDialect::JsonDraft202012);
+        let root_src = br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/ext.json","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/format-assertion":true},"$defs":{"node":{"$dynamicAnchor":"node","properties":{"id":{"type":"integer"},"arr":{"type":"array","prefixItems":[{"type":"string"}],"contains":{"type":"string"}}}}},"$ref":"https://example.com/base.json","unevaluatedProperties":false}"##;
+        let doc = tu::json_doc_res(root_src, &resolver);
+        assert_eq!(
+            (doc.dialect, doc.node_tier(doc.root)),
+            (SchemaDialect::JsonDraft202012, ExecTier::Tier3Dynamic)
+        );
         assert!(matches!(doc.constraint(doc.root), Constraint::AllOf(_)));
-        assert_eq!(doc.node_tier(doc.root), ExecTier::Tier3Dynamic);
-        // `#node` is bookended (declared with `$dynamicAnchor`), whereas `#plainTarget` is NOT bookended (`$anchor` only).
-        assert_eq!(doc.dyn_refs.len(), 2);
-        assert!(doc.dyn_refs.iter().any(|d| d.bookended));
-        assert!(doc.dyn_refs.iter().any(|d| !d.bookended));
-        // Draft 2020-12 `contains` sets CONTAINS_ANNOTATES flag.
+        assert!(
+            doc.dyn_refs.len() == 2
+                && doc.dyn_refs.iter().any(|d| d.bookended)
+                && doc.dyn_refs.iter().any(|d| !d.bookended)
+        );
         assert!(
             doc.nodes
                 .iter()
@@ -1744,14 +1676,11 @@ mod tests {
 
     #[test]
     fn deep_schema_respects_max_nodes_without_quadratic_clone() {
-        let mut s = String::from(r#"{"type":"object","properties":{"#);
-        for i in 0..200 {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&format!(r#""p{i}":{{"type":"integer"}}"#));
-        }
-        s.push_str("}}");
+        let props = (0..200)
+            .map(|i| format!(r#""p{i}":{{"type":"integer"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let s = format!(r#"{{"type":"object","properties":{{{props}}}}}"#);
         let opts = SchemaLoadOptions {
             max_nodes: 50,
             ..SchemaLoadOptions::default()
@@ -1764,40 +1693,20 @@ mod tests {
 
     #[test]
     fn root_id_preserves_retrieval_uri_and_resources_zero() {
-        let src = br##"{
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": "https://example.com/canonical.json",
-            "$defs": {
-                "name": { "type": "string" }
-            },
-            "type": "object",
-            "properties": {
-                "via_retrieval": { "$ref": "https://example.com/retrieval.json#/$defs/name" },
-                "via_canonical": { "$ref": "https://example.com/canonical.json#/$defs/name" }
-            }
-        }"##;
+        let src = br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/canonical.json","$defs":{"name":{"type":"string"}},"type":"object","properties":{"via_retrieval":{"$ref":"https://example.com/retrieval.json#/$defs/name"},"via_canonical":{"$ref":"https://example.com/canonical.json#/$defs/name"}}}"##;
         let opts = SchemaLoadOptions {
             base_uri: Some(String::from("https://example.com/retrieval.json")),
             ..SchemaLoadOptions::default()
         };
-        let doc = parse_json_schema(src, &opts, &EmptyResolver).unwrap();
-        assert_eq!(doc.resources.len(), 1);
-        assert_eq!(doc.resources[0].root_node, doc.root);
+        let doc = tu::json_doc_opts(src, &opts);
+        assert!(doc.resources.len() == 1 && doc.resources[0].root_node == doc.root);
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let r1 = obj
-            .find_prop(doc.symbols.lookup("via_retrieval").unwrap())
-            .unwrap()
-            .schema;
-        let r2 = obj
-            .find_prop(doc.symbols.lookup("via_canonical").unwrap())
-            .unwrap()
-            .schema;
-        let Constraint::StaticRef { target: t1, .. } = doc.constraint(r1) else {
-            panic!("expected StaticRef");
-        };
-        let Constraint::StaticRef { target: t2, .. } = doc.constraint(r2) else {
+        let (Constraint::StaticRef { target: t1, .. }, Constraint::StaticRef { target: t2, .. }) = (
+            doc.constraint(prop_id(&doc, obj, "via_retrieval")),
+            doc.constraint(prop_id(&doc, obj, "via_canonical")),
+        ) else {
             panic!("expected StaticRef");
         };
         assert_eq!(t1, t2);
@@ -1805,77 +1714,27 @@ mod tests {
 
     #[test]
     fn colocated_anchor_and_dynamic_anchor_both_resolve() {
-        let src = br##"{
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$id": "https://example.com/coloc.json",
-            "$defs": {
-                "target": {
-                    "$anchor": "staticTarget",
-                    "$dynamicAnchor": "dynTarget",
-                    "type": "integer"
-                }
-            },
-            "type": "object",
-            "properties": {
-                "a": { "$ref": "#staticTarget" },
-                "b": { "$ref": "#dynTarget" },
-                "c": { "$dynamicRef": "#dynTarget" }
-            }
-        }"##;
-        let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-        let res = &doc.resources[0];
-        let d_sym = doc.symbols.lookup("dynTarget").unwrap();
-        let d_dyn = res
-            .find_dynamic_anchor(d_sym)
-            .expect("$dynamicAnchor dynamic entry");
-        let crate::ops::schema::Constraint::Object(obj) = doc.constraint(doc.root) else {
+        let doc = tu::json_doc(br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/coloc.json","$defs":{"target":{"$anchor":"staticTarget","$dynamicAnchor":"dynTarget","type":"integer"}},"type":"object","properties":{"a":{"$ref":"#staticTarget"},"b":{"$ref":"#dynTarget"},"c":{"$dynamicRef":"#dynTarget"}}}"##);
+        let d_dyn = doc.resources[0]
+            .find_dynamic_anchor(doc.symbols.lookup("dynTarget").unwrap())
+            .unwrap();
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let a_prop = doc.deref_static(
-            obj.find_prop(doc.symbols.lookup("a").unwrap())
-                .unwrap()
-                .schema,
-        );
-        let b_prop = doc.deref_static(
-            obj.find_prop(doc.symbols.lookup("b").unwrap())
-                .unwrap()
-                .schema,
-        );
-        assert_eq!(a_prop, d_dyn);
-        assert_eq!(b_prop, d_dyn);
-        // Root resource has dynamic_anchors and doc has $dynamicRef -> Tier3Dynamic
+        assert_eq!(doc.deref_static(prop_id(&doc, obj, "a")), d_dyn);
+        assert_eq!(doc.deref_static(prop_id(&doc, obj, "b")), d_dyn);
         assert_eq!(doc.node_tier(doc.root), ExecTier::Tier3Dynamic);
     }
 
     #[test]
     fn draft06_numeric_exclusive_const_contains_property_names_and_format_annotation() {
-        let src = br##"{
-            "$schema": "http://json-schema.org/draft-06/schema#",
-            "$id": "https://example.com/d6.json",
-            "type": "object",
-            "properties": {
-                "n": { "type": "integer", "exclusiveMinimum": 0 },
-                "tag": { "const": "v6" },
-                "arr": { "type": "array", "contains": { "type": "string" } },
-                "email": { "type": "string", "format": "email" }
-            },
-            "propertyNames": { "minLength": 1 },
-            "dependencies": { "n": ["tag"] },
-            "if": { "type": "object" },
-            "then": false
-        }"##;
-        let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+        let doc = tu::json_doc(br##"{"$schema":"http://json-schema.org/draft-06/schema#","$id":"https://example.com/d6.json","type":"object","properties":{"n":{"type":"integer","exclusiveMinimum":0},"tag":{"const":"v6"},"arr":{"type":"array","contains":{"type":"string"}},"email":{"type":"string","format":"email"}},"propertyNames":{"minLength":1},"dependencies":{"n":["tag"]},"if":{"type":"object"},"then":false}"##);
         assert_eq!(doc.dialect, SchemaDialect::JsonDraft06);
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected Object (Draft-06 must ignore `if`/`then`)");
+            panic!("expected Object");
         };
-        assert!(obj.property_names.is_some());
-        assert_eq!(obj.dep_required.len(), 1);
-        let email_id = obj
-            .find_prop(doc.symbols.lookup("email").unwrap())
-            .unwrap()
-            .schema;
-        let Constraint::String(ss) = doc.constraint(email_id) else {
+        assert!(obj.property_names.is_some() && obj.dep_required.len() == 1);
+        let Constraint::String(ss) = doc.constraint(prop_id(&doc, obj, "email")) else {
             panic!("expected String");
         };
         assert!(
@@ -1889,35 +1748,19 @@ mod tests {
         let mut resolver = MapResolver::new();
         resolver.insert(
             "https://example.test/meta/no-val.json",
-            br##"{
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "$id": "https://example.test/meta/no-val.json",
-                "$vocabulary": {
-                    "https://json-schema.org/draft/2020-12/vocab/core": true,
-                    "https://json-schema.org/draft/2020-12/vocab/applicator": true
-                }
-            }"##
-            .to_vec(),
+            br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.test/meta/no-val.json","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}"##.to_vec(),
         );
-        let src = br##"{
-            "$schema": "https://example.test/meta/no-val.json",
-            "properties": {
-                "bad": false,
-                "num": { "minimum": 10 }
-            }
-        }"##;
-        let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &resolver).unwrap();
+        let doc = tu::json_doc_res(
+            br##"{"$schema":"https://example.test/meta/no-val.json","properties":{"bad":false,"num":{"minimum":10}}}"##,
+            &resolver,
+        );
         assert_eq!(doc.dialect, SchemaDialect::JsonDraft202012);
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let num_id = obj
-            .find_prop(doc.symbols.lookup("num").unwrap())
-            .unwrap()
-            .schema;
-        assert!(
-            matches!(doc.constraint(num_id), Constraint::True),
-            "`minimum` must be ignored when validation vocabulary is absent"
-        );
+        assert!(matches!(
+            doc.constraint(prop_id(&doc, obj, "num")),
+            Constraint::True
+        ));
     }
 }

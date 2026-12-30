@@ -139,15 +139,6 @@ pub struct PruningStats {
 }
 
 impl PruningStats {
-    /// Returns the raw-to-compressed ratio when both sizes are known and `compressed_bytes > 0`.
-    #[inline]
-    #[must_use]
-    pub fn compression_ratio(&self) -> Option<f64> {
-        let raw = self.raw_bytes?;
-        let comp = self.compressed_bytes?;
-        (comp > 0).then_some((raw as f64) / (comp as f64))
-    }
-
     /// Sound 3VL zone-map pruning test using [`Self::column`] (`min`/`max`/`null_count`),
     /// returning `true` conservatively whenever bounds are absent, `null_count` is unknown, or
     /// `nan_count > 0` may affect floating-point comparisons.
@@ -1298,7 +1289,7 @@ fn eval_string_view_slice(
     }
 }
 
-fn eval_view_pred(value: ValueView<'_>, op: &PredicateOp) -> bool {
+pub(crate) fn eval_view_pred(value: ValueView<'_>, op: &PredicateOp) -> bool {
     if let PredicateOp::Or(ops) = op {
         return ops.iter().any(|sub| eval_view_pred(value, sub));
     }

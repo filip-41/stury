@@ -12,18 +12,9 @@ use stury::formats::sheet::{
     parse_a1, patch_ods, patch_workbook, patch_xlsx, sheet_to_batches, workbook_to_tree_tape,
     write_ods_workbook, write_xlsx_workbook,
 };
+use stury_fuzz::truncate_utf8;
 
 const MAX_FUZZ_INPUT: usize = 65_536;
-
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
-    if s.len() > max_bytes {
-        let mut end = max_bytes;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-}
 
 /// Tight DoS / memory limits so fuzz iterations stay fast and bounded without OOM.
 const FUZZ_SHEET_LIMITS: SheetLimits = SheetLimits {

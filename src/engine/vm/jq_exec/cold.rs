@@ -274,9 +274,6 @@ impl JqVm<'_, '_, '_, '_, '_> {
         if let Some(err) = classify_limit_error(&msg, self.hooks.cancel) {
             return Err(err);
         }
-        if self.is_error_suppressed() {
-            return self.throw_suppressed();
-        }
         self.throw_msg(msg)
     }
 
@@ -292,22 +289,67 @@ impl JqVm<'_, '_, '_, '_, '_> {
 
     #[cold]
     #[inline(never)]
+    pub(super) fn throw_fmt(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> String,
+    ) -> Result<usize, JqEvalError> {
+        if self.is_error_suppressed() {
+            return self.throw_suppressed();
+        }
+        let msg = f(self);
+        let h = self.store.alloc_owned_str(msg.as_bytes());
+        self.throw_value(h)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn resolve_tid(&mut self, tid: u32) -> u32 {
+        if tid == LINE_TAPE_ID {
+            self.store.materialize_line_tape().unwrap_or(tid)
+        } else {
+            tid
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn handle_opt_err(
+        &mut self,
+        m: String,
+        pc: usize,
+        opt: bool,
+        missing: VH,
+    ) -> Result<Result<VH, (usize, bool)>, JqEvalError> {
+        if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+            return Err(err);
+        }
+        if opt {
+            if missing == VH::ABSENT {
+                Ok(Ok(VH::ABSENT))
+            } else {
+                Ok(Err((pc, true)))
+            }
+        } else {
+            Ok(Err((self.throw_msg(m)?, false)))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn throw_invalid_path_field(
         &mut self,
         imm32: u32,
         kb: &[u8],
         target: VH,
     ) -> Result<usize, JqEvalError> {
-        if self.is_error_suppressed() {
-            return self.throw_suppressed();
-        }
-        let kh = self.lens_key_handle(imm32, kb);
-        let msg = alloc::format!(
-            "Invalid path expression near attempt to access element {} of {}",
-            self.short(kh),
-            self.short(target)
-        );
-        self.throw_msg(msg)
+        self.throw_fmt(|vm| {
+            let kh = vm.lens_key_handle(imm32, kb);
+            alloc::format!(
+                "Invalid path expression near attempt to access element {} of {}",
+                vm.short(kh),
+                vm.short(target)
+            )
+        })
     }
 
     #[cold]
@@ -318,30 +360,26 @@ impl JqVm<'_, '_, '_, '_, '_> {
         imm32: u32,
         kb: &[u8],
     ) -> Result<usize, JqEvalError> {
-        if self.is_error_suppressed() {
-            return self.throw_suppressed();
-        }
-        let kh = self.lens_key_handle(imm32, kb);
-        let msg = alloc::format!(
-            "Cannot index {} with string ({})",
-            type_name_of(target, self.store),
-            self.short(kh)
-        );
-        self.throw_msg(msg)
+        self.throw_fmt(|vm| {
+            let kh = vm.lens_key_handle(imm32, kb);
+            alloc::format!(
+                "Cannot index {} with string ({})",
+                type_name_of(target, vm.store),
+                vm.short(kh)
+            )
+        })
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn throw_bad_obj_key(&mut self, ku: VH) -> Result<usize, JqEvalError> {
-        if self.is_error_suppressed() {
-            return self.throw_suppressed();
-        }
-        let msg = alloc::format!(
-            "Cannot use {} ({}) as object key",
-            type_name_of(ku, self.store),
-            self.short(ku)
-        );
-        self.throw_msg(msg)
+        self.throw_fmt(|vm| {
+            alloc::format!(
+                "Cannot use {} ({}) as object key",
+                type_name_of(ku, vm.store),
+                vm.short(ku)
+            )
+        })
     }
 
     #[cold]
@@ -353,11 +391,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
         kb: &[u8],
         missing: VH,
     ) -> Option<VH> {
-        let real_tid = if tid == LINE_TAPE_ID {
-            self.store.materialize_line_tape().unwrap_or(tid)
-        } else {
-            tid
-        };
+        let real_tid = self.resolve_tid(tid);
         tree_markup_field(real_tid, nidx, kb, missing, self.store)
     }
 
@@ -514,27 +548,20 @@ impl JqVm<'_, '_, '_, '_, '_> {
         let (key, _) = self.pop_val_prov();
         let (tgt, tgt_prov) = self.pop_val_prov();
         if self.path_active() && !self.check_path_target(tgt, tgt_prov) {
-            let npc = if self.is_error_suppressed() {
-                self.throw_suppressed()?
-            } else {
-                let msg = alloc::format!(
+            let npc = self.throw_fmt(|vm| {
+                alloc::format!(
                     "Invalid path expression near attempt to access element {} of {}",
-                    self.short(key),
-                    self.short(tgt)
-                );
-                self.throw_msg(msg)?
-            };
+                    vm.short(key),
+                    vm.short(tgt)
+                )
+            })?;
             return Ok(Some((npc, false)));
         }
         let idx_res = if let Some((tid, nidx)) = tgt.as_tree_node()
             && (self.prog.dialect == crate::ir::EvalDialect::Sq
                 || self.store.tape_facts(tid).is_some())
             && let Some(idx_vh) = {
-                let real_tid = if tid == LINE_TAPE_ID {
-                    self.store.materialize_line_tape().unwrap_or(tid)
-                } else {
-                    tid
-                };
+                let real_tid = self.resolve_tid(tid);
                 tree_index_preserve(real_tid, nidx, key, self.store)
             } {
             Ok(idx_vh)
@@ -561,20 +588,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
         };
         let v = match idx_res {
             Ok(v) => v,
-            Err(m) => {
-                if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
-                    return Err(err);
-                }
-                if opt {
-                    if missing == VH::ABSENT {
-                        VH::ABSENT
-                    } else {
-                        return Ok(Some((pc, true)));
-                    }
-                } else {
-                    return Ok(Some((self.throw_msg(m)?, false)));
-                }
-            }
+            Err(m) => match self.handle_opt_err(m, pc, opt, missing)? {
+                Ok(v) => v,
+                Err(ctrl) => return Ok(Some(ctrl)),
+            },
         };
         let child_prov = if self.s.uses_path {
             let cp = step_prov(tgt_prov, tgt, key, self.store).unwrap_or_else(|| self.next_prov());
@@ -599,15 +616,12 @@ impl JqVm<'_, '_, '_, '_, '_> {
         top_prov: u32,
     ) -> Result<Option<(usize, bool)>, JqEvalError> {
         if self.path_active() && !self.check_path_target(top, top_prov) {
-            let npc = if self.is_error_suppressed() {
-                self.throw_suppressed()?
-            } else {
-                let msg = alloc::format!(
+            let npc = self.throw_fmt(|vm| {
+                alloc::format!(
                     "Invalid path expression near attempt to iterate through {}",
-                    self.short(top)
-                );
-                self.throw_msg(msg)?
-            };
+                    vm.short(top)
+                )
+            })?;
             return Ok(Some((npc, false)));
         }
         let top_mat = self.store.materialize_line_handle(top);
@@ -641,16 +655,13 @@ impl JqVm<'_, '_, '_, '_, '_> {
         {
             Ok(Some((pc, true)))
         } else {
-            let npc = if self.is_error_suppressed() {
-                self.throw_suppressed()?
-            } else {
-                let msg = alloc::format!(
+            let npc = self.throw_fmt(|vm| {
+                alloc::format!(
                     "Cannot iterate over {} ({})",
-                    type_name_of(top, self.store),
-                    self.short(top)
-                );
-                self.throw_msg(msg)?
-            };
+                    type_name_of(top, vm.store),
+                    vm.short(top)
+                )
+            })?;
             Ok(Some((npc, false)))
         }
     }
@@ -1181,15 +1192,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     self.store,
                 ) {
                     Ok(v) => v,
-                    Err(m) => {
-                        if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
-                            return Err(err);
-                        }
-                        if opt {
-                            return Ok((Some((pc, true)), false));
-                        }
-                        return Ok((Some((self.throw_msg(m)?, false)), false));
-                    }
+                    Err(m) => match self.handle_opt_err(m, pc, opt, VH::NULL)? {
+                        Ok(v) => v,
+                        Err(ctrl) => return Ok((Some(ctrl), false)),
+                    },
                 };
                 self.push_val(v)?;
                 Ok((None, false))

@@ -14,12 +14,13 @@ use stury::ops::store::{
     attach_db_tables, attach_read_tx_tables, quantize_index_weights,
 };
 use stury_c::db::{
-    decode_index_key_scalar, decode_pk_scalar, decode_row_scalar, parse_logical_type_name,
+    compile_sql_with_params, decode_index_key_scalar, decode_pk_scalar, decode_row_scalar,
+    parse_columns_spec_scalar, parse_index_kind, resolve_index_cols,
 };
 
 use crate::arrow::RecordBatchStream;
 use crate::convert::{py_to_scalar, scalar_to_py};
-use crate::error::{SturyError, SturyIoError, SturyQueryError, db_err, ffi_err, tx_err};
+use crate::error::{SturyError, SturyIoError, db_err, ffi_err, tx_err};
 
 /// Acquires `mu`, checks that it has not been closed/finished, and invokes `f` on the inner handle.
 pub(crate) fn with_locked_mut<S, T>(
@@ -75,81 +76,28 @@ macro_rules! pymethods_with_ctx {
 }
 pub(crate) use pymethods_with_ctx;
 
-fn parse_index_kind(kind: &str) -> PyResult<IndexKind> {
-    match kind.to_ascii_lowercase().as_str() {
-        "unique" => Ok(IndexKind::Unique),
-        "secondary" => Ok(IndexKind::Secondary),
-        "search" => Ok(IndexKind::Search),
-        other => Err(SturyError::new_err(format!(
-            "unsupported index kind `{other}` (expected 'unique', 'secondary', or 'search')"
-        ))),
-    }
+fn prepare_index_spec(
+    kind: &str,
+    cols: &[String],
+    weights: Option<&[f64]>,
+) -> PyResult<(IndexKind, Vec<u16>)> {
+    let ikind = parse_index_kind(kind).map_err(ffi_err)?;
+    let ws = quantize_index_weights(ikind, cols.len(), weights.unwrap_or(&[])).map_err(db_err)?;
+    Ok((ikind, ws))
 }
 
-fn resolve_index_cols(def: &TableDef, cols: &[String]) -> PyResult<Vec<usize>> {
-    if cols.is_empty() {
-        return Err(SturyError::new_err("cols must list at least 1 column"));
-    }
-    let mut out = Vec::with_capacity(cols.len());
-    for name in cols {
-        let pos = def
-            .columns
-            .iter()
-            .position(|c| c.name == *name)
-            .or_else(|| {
-                def.columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(name))
-            })
-            .ok_or_else(|| {
-                SturyError::new_err(format!("column `{name}` not found in table `{}`", def.name))
-            })?;
-        if out.contains(&pos) {
-            return Err(SturyError::new_err(format!(
-                "duplicate index column `{name}`"
-            )));
-        }
-        out.push(pos);
-    }
-    Ok(out)
+fn resolve_index_col_ids(def: &TableDef, cols: &[String]) -> PyResult<Vec<usize>> {
+    let refs: Vec<&str> = cols.iter().map(String::as_str).collect();
+    resolve_index_cols(def, &refs).map_err(ffi_err)
 }
 
 fn parse_columns_spec(columns: &Bound<'_, PyList>) -> PyResult<(Vec<ColumnSpec>, Vec<usize>)> {
-    let (mut specs, mut pk_cols) = (Vec::with_capacity(columns.len()), Vec::new());
-    for (idx, item) in columns.iter().enumerate() {
-        let dict = item.cast::<PyDict>()?;
-        let req = |k| -> PyResult<String> {
-            dict.get_item(k)?
-                .ok_or_else(|| SturyError::new_err(format!("column missing `{k}`")))?
-                .extract()
-        };
-        let opt = |k, def| -> PyResult<bool> {
-            Ok(dict
-                .get_item(k)?
-                .map(|v| v.extract())
-                .transpose()?
-                .unwrap_or(def))
-        };
-        let (name, ty_str, is_pk) = (req("name")?, req("type")?, opt("pk", false)?);
-        let mut nullable = opt("nullable", true)?;
-        if is_pk {
-            nullable = false;
-            pk_cols.push(idx);
-        }
-        specs.push(ColumnSpec {
-            name,
-            logical_type: parse_logical_type_name(&ty_str).map_err(ffi_err)?,
-            nullable,
-        });
-    }
-    if pk_cols.is_empty() && !specs.is_empty() {
-        specs[0].nullable = false;
-        pk_cols.push(0);
-    }
-    Ok((specs, pk_cols))
+    parse_columns_spec_scalar(py_to_scalar(columns.as_any())?).map_err(ffi_err)
 }
 
-fn extract_params(params: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<(String, ScalarValue)>> {
+pub(crate) fn extract_params(
+    params: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Vec<(String, ScalarValue)>> {
     let Some(dict) = params else {
         return Ok(Vec::new());
     };
@@ -163,26 +111,11 @@ fn extract_params(params: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<(String, S
 }
 
 fn compile_stream_with_params(
-    mut qeng: QueryEngine,
+    qeng: QueryEngine,
     sql: &str,
     params: Vec<(String, ScalarValue)>,
 ) -> PyResult<RecordBatchStream> {
-    let bound_names: Vec<String> = params.iter().map(|(k, _)| k.clone()).collect();
-    for (name, val) in params {
-        qeng = qeng.with_param(&name, val);
-    }
-    let plan = qeng
-        .compile_sql(sql)
-        .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
-    if let Some(missing) = plan
-        .param_names
-        .iter()
-        .find(|n| !bound_names.iter().any(|b| b == *n))
-    {
-        return Err(SturyQueryError::new_err(format!(
-            "missing query parameter binding: '${missing}'"
-        )));
-    }
+    let (qeng, plan) = compile_sql_with_params(qeng, sql, params).map_err(ffi_err)?;
     RecordBatchStream::from_query_plan(qeng, plan)
 }
 
@@ -311,6 +244,28 @@ fn validate_search_args(
     Ok(opts)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_read_search(
+    tx: &stury::ops::store::ReadTx,
+    def: &TableDef,
+    tbl: &str,
+    idx_name: &str,
+    q: &str,
+    limit: usize,
+    require_all_terms: bool,
+    k1: f64,
+    b: f64,
+    weights: Option<Vec<f64>>,
+) -> PyResult<Vec<SearchHit>> {
+    let idx = tx
+        .table_indexes(def.table_id)
+        .into_iter()
+        .find(|i| i.name == idx_name)
+        .ok_or_else(|| SturyError::new_err(format!("index `{idx_name}` not found")))?;
+    let opts = validate_search_args(&idx, limit, require_all_terms, k1, b, weights)?;
+    tx.search(tbl, idx_name, q, &opts).map_err(db_err)
+}
+
 /// Embedded `.dbsty/` ACID/MVCC database handle (`Send + Sync`, thread-safe).
 #[pyclass(frozen, module = "stury")]
 pub struct Database {
@@ -436,16 +391,14 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
         kind: &str,
         weights: Option<Vec<f64>>,
     ) -> PyResult<u32> {
-        let ikind = parse_index_kind(kind)?;
-        let ws = quantize_index_weights(ikind, cols.len(), weights.as_deref().unwrap_or(&[]))
-            .map_err(db_err)?;
+        let (ikind, ws) = prepare_index_spec(kind, &cols, weights.as_deref())?;
         let (eng, table_owned, name_owned) =
             (Arc::clone(&self.engine), table.to_owned(), name.to_owned());
         py.detach(move || {
             let def = eng
                 .table_def(&table_owned)
                 .ok_or_else(|| SturyError::new_err(format!("table `{table_owned}` not found")))?;
-            let col_ids = resolve_index_cols(&def, &cols)?;
+            let col_ids = resolve_index_col_ids(&def, &cols)?;
             eng.create_index_with_weights(&def.name, &name_owned, col_ids, ikind, ws)
                 .map_err(tx_err)
         })
@@ -481,13 +434,7 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
             let def = rtx
                 .table_def(&tbl)
                 .ok_or_else(|| SturyError::new_err(format!("table `{tbl}` not found")))?;
-            let idx = rtx
-                .table_indexes(def.table_id)
-                .into_iter()
-                .find(|i| i.name == idx_name)
-                .ok_or_else(|| SturyError::new_err(format!("index `{idx_name}` not found")))?;
-            let opts = validate_search_args(&idx, limit, require_all_terms, k1, b, weights)?;
-            let hits = rtx.search(&tbl, &idx_name, &q, &opts).map_err(db_err)?;
+            let hits = run_read_search(&rtx, &def, &tbl, &idx_name, &q, limit, require_all_terms, k1, b, weights)?;
             Ok::<_, PyErr>((def, hits))
         })?;
         search_hits_to_pylist(py, &def, hits)
@@ -654,13 +601,7 @@ pymethods_with_ctx!(closeable ReadTx {
         let (tbl, idx_name, q) = (table.to_owned(), index.to_owned(), query.to_owned());
         let (def, hits) = py.detach(move || {
             self.with_table(&tbl, |tx, def| {
-                let idx = tx
-                    .table_indexes(def.table_id)
-                    .into_iter()
-                    .find(|i| i.name == idx_name)
-                    .ok_or_else(|| SturyError::new_err(format!("index `{idx_name}` not found")))?;
-                let opts = validate_search_args(&idx, limit, require_all_terms, k1, b, weights)?;
-                let hits = tx.search(&tbl, &idx_name, &q, &opts).map_err(db_err)?;
+                let hits = run_read_search(tx, &def, &tbl, &idx_name, &q, limit, require_all_terms, k1, b, weights)?;
                 Ok((def, hits))
             })
         })?;
@@ -773,13 +714,11 @@ macro_rules! impl_rw_tx {
                 kind: &str,
                 weights: Option<Vec<f64>>,
             ) -> PyResult<u32> {
-                let ikind = parse_index_kind(kind)?;
-                let ws = quantize_index_weights(ikind, cols.len(), weights.as_deref().unwrap_or(&[]))
-                    .map_err(db_err)?;
+                let (ikind, ws) = prepare_index_spec(kind, &cols, weights.as_deref())?;
                 let (table_owned, name_owned) = (table.to_owned(), name.to_owned());
                 py.detach(move || {
                     self.with_table(&table_owned, |tx, def| {
-                        let col_ids = resolve_index_cols(&def, &cols)?;
+                        let col_ids = resolve_index_col_ids(&def, &cols)?;
                         tx.create_index_with_weights(&def.name, &name_owned, col_ids, ikind, ws)
                             .map_err(tx_err)
                     })

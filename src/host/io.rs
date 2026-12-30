@@ -317,59 +317,18 @@ impl<W: WriteAt> ByteWrite for WriteAtByteWrite<W> {
     }
 }
 
-impl<R: ReadAt + ?Sized> ReadAt for &R {
-    #[inline]
-    fn len(&self) -> u64 {
-        (**self).len()
-    }
-
-    #[inline]
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
-        (**self).read_at(offset, buf)
-    }
-
-    #[inline]
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        (**self).read_exact_at(offset, buf)
-    }
-
-    #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        (**self).as_slice()
-    }
-
-    #[inline]
-    fn as_shared_bytes(&self) -> Option<Arc<[u8]>> {
-        (**self).as_shared_bytes()
-    }
+macro_rules! impl_read_at_deref {
+    ($R:ident => $($ty:ty),+ $(,)?) => {
+        $(impl<$R: ReadAt + ?Sized> ReadAt for $ty {
+            #[inline] fn len(&self) -> u64 { (**self).len() }
+            #[inline] fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> { (**self).read_at(offset, buf) }
+            #[inline] fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> { (**self).read_exact_at(offset, buf) }
+            #[inline] fn as_slice(&self) -> Option<&[u8]> { (**self).as_slice() }
+            #[inline] fn as_shared_bytes(&self) -> Option<Arc<[u8]>> { (**self).as_shared_bytes() }
+        })+
+    };
 }
-
-impl<R: ReadAt + ?Sized> ReadAt for Arc<R> {
-    #[inline]
-    fn len(&self) -> u64 {
-        (**self).len()
-    }
-
-    #[inline]
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
-        (**self).read_at(offset, buf)
-    }
-
-    #[inline]
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        (**self).read_exact_at(offset, buf)
-    }
-
-    #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        (**self).as_slice()
-    }
-
-    #[inline]
-    fn as_shared_bytes(&self) -> Option<Arc<[u8]>> {
-        (**self).as_shared_bytes()
-    }
-}
+impl_read_at_deref!(R => &R, Arc<R>);
 
 /// Adapter bridging any [`std::io::Read`] into [`ByteRead`] with automatic `EINTR` retry.
 #[cfg(feature = "std")]
@@ -534,7 +493,7 @@ fn read_exact_from_slice(src: &[u8], offset: u64, buf: &mut [u8]) -> Result<(), 
 }
 
 macro_rules! impl_slice_read_at {
-    ($ty:ty) => {
+    ($ty:ty $(, { $($extra:tt)* })?) => {
         impl ReadAt for $ty {
             #[inline]
             fn len(&self) -> u64 {
@@ -548,6 +507,7 @@ macro_rules! impl_slice_read_at {
             fn as_slice(&self) -> Option<&[u8]> {
                 Some(self.as_bytes())
             }
+            $($($extra)*)?
         }
     };
 }
@@ -604,24 +564,12 @@ impl OwnedReadAt {
     }
 }
 
-impl ReadAt for OwnedReadAt {
-    #[inline]
-    fn len(&self) -> u64 {
-        self.as_bytes().len() as u64
-    }
-    #[inline]
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        read_exact_from_slice(self.as_bytes(), offset, buf)
-    }
-    #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        Some(self.as_bytes())
-    }
+impl_slice_read_at!(OwnedReadAt, {
     #[inline]
     fn as_shared_bytes(&self) -> Option<Arc<[u8]>> {
         Some(Arc::clone(&self.0))
     }
-}
+});
 
 #[cfg(feature = "std")]
 #[inline]

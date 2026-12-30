@@ -9,10 +9,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::host::CancelToken;
+use crate::model::columnar::builders::{PackGrowth, StringViewPacker, mark_null, mark_valid};
 use crate::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-    ScalarValue, StringView, TimeUnit, ValidityBitmap, VariantRef, decode_variant_framed,
-    widen_logical_type,
+    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimeUnit, ValidityBitmap,
+    VariantRef, decode_variant_framed, widen_logical_type,
 };
 use crate::model::decimal::decimal_to_f64;
 use crate::model::value_view::ValueView;
@@ -29,8 +29,6 @@ use crate::ops::anonymize::{
 
 use super::PipelineError;
 
-const MAX_PACK_BUF_BYTES: usize = 64 * 1024;
-
 /// Aggregate counters collected during an in-process anonymize stage (zero raw values).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnonBatchStats {
@@ -42,68 +40,35 @@ pub struct AnonBatchStats {
     pub dates_clamped: u64,
 }
 
-/// Direct `StringView` column builder avoiding intermediate `Vec<ScalarValue>` double-copies.
-struct Utf8ColBuilder {
-    views: Vec<StringView>,
-    cur: Vec<u8>,
-    buffers: BufferBackingList<'static>,
-    valid: ValidityBitmap,
-    any_null: bool,
+#[inline]
+fn push_utf8_opt(
+    packer: &mut StringViewPacker,
+    valid: &mut Option<ValidityBitmap>,
+    s: Option<&str>,
+) -> Result<(), PipelineError> {
+    match s {
+        Some(v) => {
+            packer
+                .push_bytes(v.as_bytes(), None)
+                .map_err(|_| PipelineError::Stage(String::from("anonymize buffer overflow")))?;
+            mark_valid(valid);
+        }
+        None => {
+            mark_null(valid, packer.views.len());
+            packer.push_empty();
+        }
+    }
+    Ok(())
 }
 
-impl Utf8ColBuilder {
-    fn with_capacity(n_rows: usize) -> Self {
-        Self {
-            views: Vec::with_capacity(n_rows),
-            cur: Vec::new(),
-            buffers: BufferBackingList::Empty,
-            valid: ValidityBitmap::all_valid(n_rows),
-            any_null: false,
-        }
-    }
-
-    #[inline]
-    fn push_null(&mut self, row: usize) {
-        self.views.push(StringView::EMPTY);
-        self.valid.set_null(row);
-        self.any_null = true;
-    }
-
-    #[inline]
-    fn push_str(&mut self, s: &str) -> Result<(), PipelineError> {
-        let b = s.as_bytes();
-        if let Some(inline) = StringView::try_new_inline(b) {
-            self.views.push(inline);
-        } else {
-            if !self.cur.is_empty() && self.cur.len().saturating_add(b.len()) > MAX_PACK_BUF_BYTES {
-                let flushed = core::mem::take(&mut self.cur);
-                let _ = self.buffers.push(BufferBacking::from_vec(flushed));
-            }
-            let bidx = u32::try_from(self.buffers.len()).map_err(|_| {
-                PipelineError::Stage(String::from("anonymize buffer index overflow"))
-            })?;
-            let off = u32::try_from(self.cur.len()).map_err(|_| {
-                PipelineError::Stage(String::from("anonymize buffer offset overflow"))
-            })?;
-            self.cur.extend_from_slice(b);
-            self.views.push(StringView::new_outline(b, bidx, off));
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> ColumnVector<'static> {
-        if !self.cur.is_empty() {
-            let _ = self.buffers.push(BufferBacking::from_vec(self.cur));
-        }
-        ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: self.views,
-                buffers: self.buffers,
-            },
-            self.any_null.then_some(self.valid),
-        )
-    }
+#[inline]
+fn finish_utf8_packer(
+    packer: StringViewPacker,
+    valid: Option<ValidityBitmap>,
+) -> Result<ColumnVector<'static>, PipelineError> {
+    packer
+        .into_column_vector(LogicalType::Utf8, valid, None)
+        .map_err(|_| PipelineError::Stage(String::from("anonymize buffer overflow")))
 }
 
 fn variant_ref_to_scalar_view(vref: VariantRef<'_>) -> Option<ValueView<'_>> {
@@ -226,7 +191,8 @@ fn redact_column(
     n_rows: usize,
     stats: &mut AnonBatchStats,
 ) -> Result<ColumnVector<'static>, PipelineError> {
-    let mut builder = Utf8ColBuilder::with_capacity(n_rows);
+    let mut packer = StringViewPacker::with_capacity(n_rows, PackGrowth::DEFAULT_FIXED_1M);
+    let mut valid = None;
     let mut absent_bm = col.absent().cloned();
     if absent_bm.is_none()
         && matches!(
@@ -241,13 +207,13 @@ fn redact_column(
     }
     for r in 0..n_rows {
         if !col.is_valid(r) {
-            builder.push_null(r);
+            push_utf8_opt(&mut packer, &mut valid, None)?;
         } else {
-            builder.push_str("[REDACTED]")?;
+            push_utf8_opt(&mut packer, &mut valid, Some("[REDACTED]"))?;
             stats.cells_transformed += 1;
         }
     }
-    let mut out = builder.finish();
+    let mut out = finish_utf8_packer(packer, valid)?;
     if let Some(ab) = absent_bm {
         let valid = out.validity().cloned();
         out.set_validity_and_absent(valid, Some(Box::new(ab)));
@@ -637,7 +603,8 @@ fn anonymize_column(
             // String-output classes: Email, Ipv4, Ipv6, Uuid, Phone, StringShape, Token,
             // or DateShift on Utf8. Built directly into `StringView` with zero `ScalarValue` copy.
             let dec = col.decode();
-            let mut builder = Utf8ColBuilder::with_capacity(n_rows);
+            let mut packer = StringViewPacker::with_capacity(n_rows, PackGrowth::DEFAULT_FIXED_1M);
+            let mut valid = None;
             for r in 0..n_rows {
                 if (r & 127) == 0 && cancel.is_cancelled() {
                     return Err(PipelineError::Cancelled);
@@ -650,7 +617,7 @@ fn anonymize_column(
                     None
                 };
                 let Some(raw_str) = raw_opt else {
-                    builder.push_null(r);
+                    push_utf8_opt(&mut packer, &mut valid, None)?;
                     continue;
                 };
                 let ent = entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref()));
@@ -662,12 +629,9 @@ fn anonymize_column(
                 if changed {
                     stats.cells_transformed += 1;
                 }
-                match replaced {
-                    Some(s) => builder.push_str(&s)?,
-                    None => builder.push_null(r),
-                }
+                push_utf8_opt(&mut packer, &mut valid, replaced.as_deref())?;
             }
-            Ok(Some(builder.finish()))
+            Ok(Some(finish_utf8_packer(packer, valid)?))
         }
     }
 }

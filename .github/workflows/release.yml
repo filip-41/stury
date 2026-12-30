@@ -421,22 +421,11 @@ jobs:
       - name: Install Binaryen (wasm-opt)
         run: bash tools/install_binaryen.sh
       - name: Build WASI stury.wasm
-        env:
-          CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
         run: |
           set -euo pipefail
-          cargo build --locked --target wasm32-wasip1 --bin stury --profile release-wasm
           ver="${VERSION#v}"
           out="stury-${ver}-wasm32-wasip1.wasm"
-          wasm-opt -Oz \
-            --skip-pass=memory-packing \
-            --enable-simd \
-            --enable-bulk-memory \
-            --enable-nontrapping-float-to-int \
-            --enable-sign-ext \
-            --enable-mutable-globals \
-            target/wasm32-wasip1/release-wasm/stury.wasm \
-            -o "$out"
+          bash tools/ci/opt_wasi.sh "$out"
           STURY_WASM="$PWD/$out" node playground/check.mjs
           sha256sum "$out" > "${out}.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -1,12 +1,12 @@
 #![no_main]
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use stury::engine::vm::{
     JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_scalar,
 };
-use stury::host::{InlineExecutor, NeverCancel, NoopClock, ThreadPoolExecutor};
+use stury::host::{InlineExecutor, NeverCancel, NoopClock};
 use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, VARIANT_EMPTY_METADATA, variant_enc};
@@ -14,11 +14,7 @@ use stury::ops::query::{
     BatchTableSource, FusedFromStream, JsonStreamConfig, QueryEngine, fromstream_json_truncated,
     stream_json_zero_dom,
 };
-
-fn shared_pool() -> &'static ThreadPoolExecutor {
-    static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
-    POOL.get_or_init(|| ThreadPoolExecutor::new(2))
-}
+use stury_fuzz::shared_pool;
 
 fn make_variant(sc: &ScalarValue) -> ScalarValue {
     let mut raw = Vec::new();

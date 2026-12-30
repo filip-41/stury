@@ -425,27 +425,14 @@ pub unsafe extern "C" fn stury_fmt_range(
     })
 }
 
-fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> {
+/// Parses a list of structured cell edit objects (`ScalarValue::Struct`) into [`stury::CellEdit`]s.
+/// Shared between C (`stury_sheet_patch_json`) and Python (`patch_workbook`).
+pub fn parse_sheet_edits_scalars(
+    items: Vec<stury::model::columnar::ScalarValue>,
+) -> Result<Vec<stury::CellEdit>, FfiError> {
     use stury::model::columnar::ScalarValue as SV;
-    use stury::model::{NodeKind, node_flags};
     use stury::{CellCoord, CellEdit, CellValue, SheetTarget};
 
-    let tape = stury::formats::json::build(raw)
-        .map_err(|e| FfiError::invalid_arg(format!("invalid edits JSON: {e}")))?;
-    for &n in tape.nodes() {
-        if n.kind() == Some(NodeKind::Number)
-            && (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0
-            && tape
-                .raw_bytes(n)
-                .and_then(|b| core::str::from_utf8(b).ok())
-                .is_none_or(|s| s.parse::<i64>().is_err())
-        {
-            return Err(FfiError::invalid_arg("integer cell value out of i64 range"));
-        }
-    }
-    let SV::List(items) = tape.to_scalar(0) else {
-        return Err(FfiError::invalid_arg("edits JSON must be an array"));
-    };
     let to_u32 = |v: &SV, field: &str| -> Result<u32, FfiError> {
         match *v {
             SV::Int64(n) => u32::try_from(n).ok(),
@@ -562,6 +549,29 @@ fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> 
         }
     }
     Ok(edits)
+}
+
+fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> {
+    use stury::model::columnar::ScalarValue as SV;
+    use stury::model::{NodeKind, node_flags};
+
+    let tape = stury::formats::json::build(raw)
+        .map_err(|e| FfiError::invalid_arg(format!("invalid edits JSON: {e}")))?;
+    for &n in tape.nodes() {
+        if n.kind() == Some(NodeKind::Number)
+            && (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0
+            && tape
+                .raw_bytes(n)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .is_none_or(|s| s.parse::<i64>().is_err())
+        {
+            return Err(FfiError::invalid_arg("integer cell value out of i64 range"));
+        }
+    }
+    let SV::List(items) = tape.to_scalar(0) else {
+        return Err(FfiError::invalid_arg("edits JSON must be an array"));
+    };
+    parse_sheet_edits_scalars(items)
 }
 
 /// # Safety

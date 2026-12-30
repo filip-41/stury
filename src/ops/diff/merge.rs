@@ -14,14 +14,13 @@ use crate::model::cst::driver::{CstEditDriver, patch_caps};
 use crate::model::cst::editor::{TapeProvenance, TextEdit};
 use crate::model::cst::source::{SourceBuf, SourceEncoding};
 use crate::model::cst::tree::{ChildId, CstTree};
-use crate::model::{NodeKind, TreeTape};
 use crate::ops::diff::patch::{
     PatchOptions, apply_patch_to_session_with_options, apply_patch_value_with_options,
     resolve_cst_steps,
 };
 use crate::ops::diff::{
     DEFAULT_MAX_DEPTH, DiffOp, DiffValue, IndexTable, KeyedIndex, MergeError, decode_pointer,
-    encode_pointer, from_tape_depth, join_pointer, parse_rfc6901_index,
+    encode_pointer, join_pointer, parse_rfc6901_index,
 };
 use crate::ops::edit::{EditOptions, EditSession, FormatId, driver_for_format};
 
@@ -425,13 +424,24 @@ pub fn merge_cst(
 
 // Single-Pass Fused Tape Projection + Duplicate-Key & Format Guard Checker
 
-struct CheckCtx<'a> {
-    tape: &'a TreeTape<'a>,
-    max_depth: usize,
+struct MergeCheckHook<'a> {
     dup_rev: Option<&'static str>,
     guard_ctx: Option<(&'a dyn CstEditDriver, &'a CstTree, &'a [TapeProvenance])>,
     build_val: bool,
+    path: String,
     guards: &'a mut Vec<String>,
+}
+
+struct MergeObjState {
+    base_path_len: usize,
+    seen_keys: Vec<DiffValue>,
+    seen_strs: BTreeSet<String>,
+    tbl: Option<IndexTable>,
+}
+
+struct MergeArrState {
+    base_path_len: usize,
+    elem_idx: usize,
 }
 
 #[inline]
@@ -448,194 +458,95 @@ fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
     core::str::from_utf8(&buf[p..]).unwrap_or("0")
 }
 
-impl CheckCtx<'_> {
-    fn walk(&mut self, root_idx: usize) -> Result<DiffValue, MergeError> {
-        enum Frame {
-            Obj {
-                end: usize,
-                ki: usize,
-                base_path_len: usize,
-                entries: Vec<(String, DiffValue)>,
-                seen_keys: Vec<DiffValue>,
-                seen_strs: BTreeSet<String>,
-                tbl: Option<IndexTable>,
-                pending_key: Option<String>,
-            },
-            Arr {
-                end: usize,
-                ci: usize,
-                i: usize,
-                base_path_len: usize,
-                items: Vec<DiffValue>,
-            },
-        }
+impl super::TapeVisitHook for MergeCheckHook<'_> {
+    type Err = MergeError;
+    type ObjState = MergeObjState;
+    type ArrState = MergeArrState;
 
-        let nodes = self.tape.nodes();
-        let (mut path, mut stack, mut next, mut done) = (
-            String::new(),
-            Vec::<Frame>::new(),
-            Some(root_idx),
-            None::<DiffValue>,
-        );
-        loop {
-            if let Some(idx) = next.take() {
-                let depth = stack.len();
-                if depth > self.max_depth {
-                    return Err(MergeError::DepthExceeded);
-                }
-                let Some(&node) = nodes.get(idx) else {
-                    done = Some(DiffValue::Null);
-                    continue;
-                };
-                if let Some((drv, tree, prov)) = self.guard_ctx
-                    && prov
-                        .get(idx)
-                        .is_some_and(|&p| drv.is_merge_guarded(tree, p, false))
-                {
-                    self.guards.push(path.clone());
-                }
-                let end = idx.saturating_add(node.n() as usize).min(nodes.len());
-                match node.kind() {
-                    Some(NodeKind::Object) => {
-                        let tbl = self
-                            .dup_rev
-                            .map(|_| IndexTable::new(((end - idx) / 2).max(8), 0));
-                        stack.push(Frame::Obj {
-                            end,
-                            ki: idx + 1,
-                            base_path_len: path.len(),
-                            entries: Vec::new(),
-                            seen_keys: Vec::new(),
-                            seen_strs: BTreeSet::new(),
-                            tbl,
-                            pending_key: None,
-                        });
-                    }
-                    Some(NodeKind::Array) => {
-                        stack.push(Frame::Arr {
-                            end,
-                            ci: idx + 1,
-                            i: 0,
-                            base_path_len: path.len(),
-                            items: Vec::new(),
-                        });
-                    }
-                    _ if !self.build_val => done = Some(DiffValue::Null),
-                    _ => {
-                        done = Some(
-                            from_tape_depth(self.tape, idx, depth, self.max_depth)
-                                .map_err(|()| MergeError::DepthExceeded)?,
-                        );
-                    }
-                }
-                continue;
-            }
-            let child_depth = stack.len();
-            match stack.last_mut() {
-                None => return Ok(done.unwrap_or(DiffValue::Null)),
-                Some(Frame::Obj {
-                    end,
-                    ki,
-                    base_path_len,
-                    entries,
-                    seen_keys,
-                    seen_strs,
-                    tbl,
-                    pending_key,
-                }) => {
-                    if let Some(val) = done.take() {
-                        path.truncate(*base_path_len);
-                        if self.build_val
-                            && let Some(ks) = pending_key.take()
-                        {
-                            entries.push((ks, val));
-                        } else {
-                            *pending_key = None;
-                        }
-                    }
-                    if *ki < *end {
-                        let kv = from_tape_depth(self.tape, *ki, child_depth, self.max_depth)
-                            .map_err(|()| MergeError::DepthExceeded)?;
-                        let ks = kv.to_key_string();
-                        if let Some(revision) = self.dup_rev {
-                            let h = kv.content_hash(DEFAULT_HASH_SEED);
-                            if !seen_strs.insert(ks.clone())
-                                || !tbl
-                                    .as_mut()
-                                    .unwrap()
-                                    .insert_unique(seen_keys.len(), h, |j| {
-                                        seen_keys[j].semantically_eq(&kv)
-                                    })
-                            {
-                                return Err(MergeError::DuplicateKey {
-                                    revision,
-                                    path,
-                                    key: ks,
-                                });
-                            }
-                            seen_keys.push(kv);
-                        }
-                        push_seg(&mut path, &ks);
-                        if let Some((drv, tree, prov)) = self.guard_ctx
-                            && prov
-                                .get(*ki)
-                                .is_some_and(|&p| drv.is_merge_guarded(tree, p, true))
-                        {
-                            self.guards.push(path.clone());
-                        }
-                        let vi = self.tape.next_sibling(*ki);
-                        if vi >= *end {
-                            path.truncate(*base_path_len);
-                            *ki = *end;
-                        } else {
-                            *ki = self.tape.next_sibling(vi);
-                            if self.build_val {
-                                *pending_key = Some(ks);
-                            }
-                            next = Some(vi);
-                            continue;
-                        }
-                    }
-                    if next.is_none()
-                        && let Some(Frame::Obj { entries, .. }) = stack.pop()
-                    {
-                        done = Some(if self.build_val {
-                            DiffValue::Object(entries)
-                        } else {
-                            DiffValue::Null
-                        });
-                    }
-                }
-                Some(Frame::Arr {
-                    end,
-                    ci,
-                    i,
-                    base_path_len,
-                    items,
-                }) => {
-                    if let Some(val) = done.take() {
-                        path.truncate(*base_path_len);
-                        if self.build_val {
-                            items.push(val);
-                        }
-                    }
-                    if *ci < *end {
-                        let mut ibuf = [0u8; 20];
-                        push_seg(&mut path, fmt_usize(*i, &mut ibuf));
-                        let cur = *ci;
-                        *ci = self.tape.next_sibling(cur);
-                        *i += 1;
-                        next = Some(cur);
-                    } else if let Some(Frame::Arr { items, .. }) = stack.pop() {
-                        done = Some(if self.build_val {
-                            DiffValue::Array(items)
-                        } else {
-                            DiffValue::Null
-                        });
-                    }
-                }
-            }
+    fn depth_err() -> Self::Err {
+        MergeError::DepthExceeded
+    }
+
+    fn build_val(&self) -> bool {
+        self.build_val
+    }
+
+    fn on_enter_node(&mut self, idx: usize) -> Result<(), Self::Err> {
+        if let Some((drv, tree, prov)) = self.guard_ctx
+            && prov
+                .get(idx)
+                .is_some_and(|&p| drv.is_merge_guarded(tree, p, false))
+        {
+            self.guards.push(self.path.clone());
         }
+        Ok(())
+    }
+
+    fn on_open_object(&mut self, cap_hint: usize) -> Self::ObjState {
+        MergeObjState {
+            base_path_len: self.path.len(),
+            seen_keys: Vec::new(),
+            seen_strs: BTreeSet::new(),
+            tbl: self.dup_rev.map(|_| IndexTable::new(cap_hint, 0)),
+        }
+    }
+
+    fn on_object_key(
+        &mut self,
+        state: &mut Self::ObjState,
+        key_idx: usize,
+        key_val: &DiffValue,
+        key_str: &str,
+    ) -> Result<(), Self::Err> {
+        if let Some(revision) = self.dup_rev {
+            let h = key_val.content_hash(DEFAULT_HASH_SEED);
+            if !state.seen_strs.insert(String::from(key_str))
+                || !state
+                    .tbl
+                    .as_mut()
+                    .unwrap()
+                    .insert_unique(state.seen_keys.len(), h, |j| {
+                        state.seen_keys[j].semantically_eq(key_val)
+                    })
+            {
+                return Err(MergeError::DuplicateKey {
+                    revision,
+                    path: self.path.clone(),
+                    key: String::from(key_str),
+                });
+            }
+            state.seen_keys.push(key_val.clone());
+        }
+        push_seg(&mut self.path, key_str);
+        if let Some((drv, tree, prov)) = self.guard_ctx
+            && prov
+                .get(key_idx)
+                .is_some_and(|&p| drv.is_merge_guarded(tree, p, true))
+        {
+            self.guards.push(self.path.clone());
+        }
+        Ok(())
+    }
+
+    fn on_object_val_done(&mut self, state: &mut Self::ObjState) {
+        self.path.truncate(state.base_path_len);
+    }
+
+    fn on_open_array(&mut self) -> Self::ArrState {
+        MergeArrState {
+            base_path_len: self.path.len(),
+            elem_idx: 0,
+        }
+    }
+
+    fn on_array_elem_enter(&mut self, state: &mut Self::ArrState) {
+        let mut ibuf = [0u8; 20];
+        push_seg(&mut self.path, fmt_usize(state.elem_idx, &mut ibuf));
+        state.elem_idx += 1;
+    }
+
+    fn on_array_elem_done(&mut self, state: &mut Self::ArrState) {
+        self.path.truncate(state.base_path_len);
     }
 }
 
@@ -657,15 +568,14 @@ fn project_checked(
     if tape.nodes().is_empty() {
         return Ok(DiffValue::Null);
     }
-    CheckCtx {
-        tape: &tape,
-        max_depth: opts.max_depth,
+    let mut hook = MergeCheckHook {
         dup_rev,
         guard_ctx: check_guards.then_some((driver, session.tree(), prov.as_slice())),
         build_val,
+        path: String::new(),
         guards,
-    }
-    .walk(0)
+    };
+    super::from_tape_depth_with_hook(&tape, 0, 0, opts.max_depth, &mut hook)
 }
 
 use crate::model::pointer::push_seg;
@@ -1384,49 +1294,134 @@ fn format_marker_block(
 mod tests {
     use super::*;
 
+    fn marker_opts(diff3: bool) -> MergeOptions<'static> {
+        MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            diff3,
+            ..MergeOptions::default()
+        }
+    }
+
+    fn merge_clean(
+        b: &[u8],
+        o: &[u8],
+        t: &[u8],
+        fmt: FormatId,
+        opts: &MergeOptions<'_>,
+    ) -> Vec<u8> {
+        match merge_cst(b, o, t, fmt, opts).unwrap() {
+            MergeResult::Clean(out) => out,
+            other => panic!("expected Clean merge, got {other:?}"),
+        }
+    }
+
+    fn merge_conflicts(
+        b: &[u8],
+        o: &[u8],
+        t: &[u8],
+        fmt: FormatId,
+        opts: &MergeOptions<'_>,
+    ) -> (String, Vec<MergeConflict>) {
+        match merge_cst(b, o, t, fmt, opts).unwrap() {
+            MergeResult::Conflicts { output, conflicts } => {
+                (String::from_utf8(output).unwrap(), conflicts)
+            }
+            other => panic!("expected Conflicts merge, got {other:?}"),
+        }
+    }
+
+    fn marker_span<'a>(text: &'a str, path: &str) -> (usize, usize, &'a str) {
+        let hdr = format!("<<<<<<< ours ({path})\n");
+        let start = text
+            .find(&hdr)
+            .unwrap_or_else(|| panic!("missing `{hdr}` in:\n{text}"));
+        let tail = ">>>>>>> theirs\n";
+        let end = text[start..]
+            .find(tail)
+            .map(|r| start + r)
+            .unwrap_or_else(|| panic!("missing `{tail}` in:\n{text}"));
+        (start, end, &text[start..end + tail.len()])
+    }
+
+    #[cfg(any(feature = "fmt-yaml", feature = "fmt-html"))]
+    fn fmt_str_val(s: &str, fmt: FormatId) -> String {
+        String::from_utf8(format_conflict_value(
+            &DiffValue::String(String::from(s)),
+            fmt,
+        ))
+        .unwrap()
+    }
+
+    fn make_conflict(
+        path: &str,
+        kind: ConflictKind,
+        b: Option<DiffValue>,
+        o: DiffValue,
+        t: DiffValue,
+    ) -> MergeConflict {
+        MergeConflict {
+            path: String::from(path),
+            kind,
+            base: b,
+            ours: Some(o),
+            theirs: Some(t),
+            message: format!("conflict at {path}"),
+        }
+    }
+
+    fn resolve_target_spans(session: &mut EditSession, ptr: &str) -> (bool, bool) {
+        let (_, cur) = resolve_cst_steps(session, &decode_pointer(ptr).unwrap(), ptr).unwrap();
+        let t = session.tree();
+        let p = t.parent_of(cur);
+        let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
+            p
+        } else {
+            cur
+        };
+        let lo = t.token(t.first_token(target).unwrap()).unwrap().span;
+        let hi = t.token(t.last_token(target).unwrap()).unwrap().span;
+        (lo.is_synth(), hi.is_synth())
+    }
+
     #[test]
     fn merge_cst_preserves_utf8_bom_and_utf16le() {
         let bom = b"\xEF\xBB\xBF";
         let base = [bom.as_slice(), br#"{"a": 1, "b": 2}"#].concat();
         let ours = [bom.as_slice(), br#"{"a": 10, "b": 2}"#].concat();
         let theirs = [bom.as_slice(), br#"{"a": 1, "b": 20}"#].concat();
-        let MergeResult::Clean(out) = merge_cst(
+        let out = merge_clean(
             &base,
             &ours,
             &theirs,
             FormatId::Json,
             &MergeOptions::default(),
-        )
-        .unwrap() else {
-            panic!("expected clean BOM merge");
-        };
+        );
         assert!(out.starts_with(bom), "must preserve UTF-8 BOM");
         assert_eq!(&out[3..], br#"{"a": 10, "b": 20}"#);
 
         let enc = SourceEncoding::Utf16Le { has_bom: true };
-        let b16 = SourceBuf::encode_from_utf8(br#"{"a": 1, "b": 2}"#, enc).unwrap();
-        let o16 = SourceBuf::encode_from_utf8(br#"{"a": 10, "b": 2}"#, enc).unwrap();
-        let t16 = SourceBuf::encode_from_utf8(br#"{"a": 1, "b": 20}"#, enc).unwrap();
-        let MergeResult::Clean(out16) =
-            merge_cst(&b16, &o16, &t16, FormatId::Json, &MergeOptions::default()).unwrap()
-        else {
-            panic!("expected clean UTF-16LE merge");
-        };
-        let decoded = SourceBuf::from_encoded(&out16, enc).unwrap();
-        assert_eq!(decoded.as_bytes(), br#"{"a": 10, "b": 20}"#);
+        let enc_s = |b: &[u8]| SourceBuf::encode_from_utf8(b, enc).unwrap();
+        let out16 = merge_clean(
+            &enc_s(br#"{"a": 1, "b": 2}"#),
+            &enc_s(br#"{"a": 10, "b": 2}"#),
+            &enc_s(br#"{"a": 1, "b": 20}"#),
+            FormatId::Json,
+            &MergeOptions::default(),
+        );
+        assert_eq!(
+            SourceBuf::from_encoded(&out16, enc).unwrap().as_bytes(),
+            br#"{"a": 10, "b": 20}"#
+        );
     }
 
     #[test]
     fn merge_cst_short_circuits_byte_equal_before_parsing() {
         let raw = b"not valid json at all";
-        let no_dup_guard = MergeOptions {
+        let no_dup = MergeOptions {
             guard_duplicate_keys: false,
             ..MergeOptions::default()
         };
-        assert_eq!(
-            merge_cst(raw, raw, raw, FormatId::Json, &no_dup_guard).unwrap(),
-            MergeResult::Clean(raw.to_vec())
-        );
+        assert_eq!(merge_clean(raw, raw, raw, FormatId::Json, &no_dup), raw);
 
         // With `guard_duplicate_keys: true` (default), byte-equal duplicate-key inputs must not bypass validation.
         let dup = br#"{"a":1,"a":2}"#;
@@ -1437,20 +1432,20 @@ mod tests {
 
         // With `reflow: true`, byte-equal inputs must still be reflowed instead of returned verbatim.
         let compact = br#"{"a":1,"b":2}"#;
-        let reflow_opts = MergeOptions {
-            guard_duplicate_keys: false,
-            edit_options: EditOptions {
-                reflow: true,
-                indent: Some(2),
-                ..EditOptions::default()
+        let reflowed = merge_clean(
+            compact,
+            compact,
+            compact,
+            FormatId::Json,
+            &MergeOptions {
+                edit_options: EditOptions {
+                    reflow: true,
+                    indent: Some(2),
+                    ..EditOptions::default()
+                },
+                ..no_dup
             },
-            ..MergeOptions::default()
-        };
-        let MergeResult::Clean(reflowed) =
-            merge_cst(compact, compact, compact, FormatId::Json, &reflow_opts).unwrap()
-        else {
-            panic!("expected clean reflow merge");
-        };
+        );
         assert_ne!(reflowed, compact);
         assert!(
             core::str::from_utf8(&reflowed)
@@ -1458,26 +1453,25 @@ mod tests {
                 .contains("\n  \"a\": 1")
         );
 
-        // With cross-format `target_format`, byte-equal inputs must still convert formats.
         #[cfg(feature = "fmt-yaml")]
         {
-            let conv_opts = MergeOptions {
-                guard_duplicate_keys: false,
-                edit_options: EditOptions {
-                    target_format: Some(FormatId::Yaml),
-                    ..EditOptions::default()
+            let yaml_out = merge_clean(
+                compact,
+                compact,
+                compact,
+                FormatId::Json,
+                &MergeOptions {
+                    edit_options: EditOptions {
+                        target_format: Some(FormatId::Yaml),
+                        ..EditOptions::default()
+                    },
+                    ..no_dup
                 },
-                ..MergeOptions::default()
-            };
-            let MergeResult::Clean(yaml_out) =
-                merge_cst(compact, compact, compact, FormatId::Json, &conv_opts).unwrap()
-            else {
-                panic!("expected clean target_format merge");
-            };
-            let yaml_str = core::str::from_utf8(&yaml_out).unwrap();
+            );
+            let ys = core::str::from_utf8(&yaml_out).unwrap();
             assert!(
-                yaml_str.contains("a: 1") && !yaml_str.trim_start().starts_with('{'),
-                "{yaml_str}"
+                ys.contains("a: 1") && !ys.trim_start().starts_with('{'),
+                "{ys}"
             );
         }
     }
@@ -1488,111 +1482,89 @@ mod tests {
         let ours = b"{\n  \"host\": \"ours.local\",\n  \"keep\": 1\n}\n";
         let theirs = b"{\n  \"host\": \"theirs.local\",\n  \"keep\": 1\n}\n";
 
-        // Default markers omit diff3 base section.
-        let std_opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Json, &std_opts).unwrap()
-        else {
-            panic!("expected conflict markers");
-        };
+        let (std_text, conflicts) =
+            merge_conflicts(base, ours, theirs, FormatId::Json, &marker_opts(false));
         assert_eq!(conflicts.len(), 1);
-        let std_text = core::str::from_utf8(&output).unwrap();
-        assert!(std_text.contains("<<<<<<< ours (/host)\n"));
-        assert!(!std_text.contains("|||||||"));
+        assert!(std_text.contains("<<<<<<< ours (/host)\n") && !std_text.contains("|||||||"));
         assert!(std_text.contains("=======\n\"theirs.local\"\n>>>>>>> theirs\n"));
 
-        // diff3 + custom labels + marker_size=10.
-        let d3_opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            diff3: true,
-            base_label: Some("ANCESTOR"),
-            ours_label: Some("LOCAL"),
-            theirs_label: Some("REMOTE"),
-            marker_size: 10,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts { output: d3_out, .. } =
-            merge_cst(base, ours, theirs, FormatId::Json, &d3_opts).unwrap()
-        else {
-            panic!("expected diff3 conflict markers");
-        };
-        let d3_text = core::str::from_utf8(&d3_out).unwrap();
+        let (d3_text, _) = merge_conflicts(
+            base,
+            ours,
+            theirs,
+            FormatId::Json,
+            &MergeOptions {
+                base_label: Some("ANCESTOR"),
+                ours_label: Some("LOCAL"),
+                theirs_label: Some("REMOTE"),
+                marker_size: 10,
+                ..marker_opts(true)
+            },
+        );
         assert!(d3_text.contains("<<<<<<<<<< LOCAL (/host)\n"));
         assert!(d3_text.contains("|||||||||| ANCESTOR\n\"base.local\"\n"));
         assert!(d3_text.contains("==========\n\"theirs.local\"\n>>>>>>>>>> REMOTE\n"));
 
-        // marker_size clamping: 0 -> 1, 999 -> 64.
-        let min_opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            diff3: true,
-            marker_size: 0,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts {
-            output: min_out, ..
-        } = merge_cst(base, ours, theirs, FormatId::Json, &min_opts).unwrap()
-        else {
-            panic!("expected min marker");
-        };
-        let min_text = core::str::from_utf8(&min_out).unwrap();
-        assert!(min_text.contains("< ours (/host)\n"));
-        assert!(min_text.contains("| base\n"));
-        assert!(min_text.contains("=\n"));
-        assert!(min_text.contains("> theirs\n"));
-
-        let max_opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            marker_size: 999,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts {
-            output: max_out, ..
-        } = merge_cst(base, ours, theirs, FormatId::Json, &max_opts).unwrap()
-        else {
-            panic!("expected max marker");
-        };
-        let max_text = core::str::from_utf8(&max_out).unwrap();
-        let eq64 = alloc::format!("{}\n", "=".repeat(64));
-        assert!(max_text.contains(&eq64));
-        assert!(!max_text.contains(&"=".repeat(65)));
-
-        // MergeFavor::Ours and MergeFavor::Theirs auto-resolve conflicts in merge_cst & merge_values.
-        let favor_ours = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            favor: MergeFavor::Ours,
-            ..MergeOptions::default()
-        };
-        assert_eq!(
-            merge_cst(base, ours, theirs, FormatId::Json, &favor_ours).unwrap(),
-            MergeResult::Clean(ours.to_vec())
+        let (min_text, _) = merge_conflicts(
+            base,
+            ours,
+            theirs,
+            FormatId::Json,
+            &MergeOptions {
+                marker_size: 0,
+                ..marker_opts(true)
+            },
+        );
+        assert!(
+            min_text.contains("< ours (/host)\n")
+                && min_text.contains("| base\n")
+                && min_text.contains("=\n")
+                && min_text.contains("> theirs\n")
         );
 
+        let (max_text, _) = merge_conflicts(
+            base,
+            ours,
+            theirs,
+            FormatId::Json,
+            &MergeOptions {
+                marker_size: 999,
+                ..marker_opts(false)
+            },
+        );
+        assert!(max_text.contains(&format!("{}\n", "=".repeat(64))));
+        assert!(!max_text.contains(&"=".repeat(65)));
+
+        let favor_ours = MergeOptions {
+            favor: MergeFavor::Ours,
+            ..marker_opts(false)
+        };
         let favor_theirs = MergeOptions {
             strategy: ConflictStrategy::Fail,
             favor: MergeFavor::Theirs,
             ..MergeOptions::default()
         };
-        let MergeResult::Clean(t_out) =
-            merge_cst(base, ours, theirs, FormatId::Json, &favor_theirs).unwrap()
-        else {
-            panic!("expected clean MergeFavor::Theirs");
-        };
+        assert_eq!(
+            merge_clean(base, ours, theirs, FormatId::Json, &favor_ours),
+            ours
+        );
+        let t_out = merge_clean(base, ours, theirs, FormatId::Json, &favor_theirs);
         assert!(
             core::str::from_utf8(&t_out)
                 .unwrap()
                 .contains("\"theirs.local\"")
         );
 
-        let bv = DiffValue::Object(vec![(String::from("k"), DiffValue::Int(1))]);
-        let ov = DiffValue::Object(vec![(String::from("k"), DiffValue::Int(2))]);
-        let tv = DiffValue::Object(vec![(String::from("k"), DiffValue::Int(3))]);
-        let (mo, co) = merge_values(&bv, &ov, &tv, &favor_ours).unwrap();
-        assert!(co.is_empty() && mo == ov);
-        let (mt, ct) = merge_values(&bv, &ov, &tv, &favor_theirs).unwrap();
-        assert!(ct.is_empty() && mt == tv);
+        let obj = |n| DiffValue::Object(vec![(String::from("k"), DiffValue::Int(n))]);
+        let (bv, ov, tv) = (obj(1), obj(2), obj(3));
+        assert_eq!(
+            merge_values(&bv, &ov, &tv, &favor_ours).unwrap(),
+            (ov.clone(), vec![])
+        );
+        assert_eq!(
+            merge_values(&bv, &ov, &tv, &favor_theirs).unwrap(),
+            (tv, vec![])
+        );
     }
 
     #[test]
@@ -1602,77 +1574,59 @@ mod tests {
             (String::from("a"), DiffValue::Int(2)),
         ]);
         let clean = DiffValue::Object(vec![(String::from("a"), DiffValue::Int(1))]);
-        assert!(matches!(
-            merge_values(&dup, &clean, &clean, &MergeOptions::default()),
-            Err(MergeError::DuplicateKey {
-                revision: "base",
-                ..
-            })
-        ));
-        assert!(matches!(
-            merge_values(&clean, &dup, &clean, &MergeOptions::default()),
-            Err(MergeError::DuplicateKey {
-                revision: "ours",
-                ..
-            })
-        ));
-        assert!(matches!(
-            merge_values(&clean, &clean, &dup, &MergeOptions::default()),
-            Err(MergeError::DuplicateKey {
-                revision: "theirs",
-                ..
-            })
-        ));
-        let allow_dup = MergeOptions {
-            guard_duplicate_keys: false,
-            ..MergeOptions::default()
-        };
-        assert!(merge_values(&dup, &clean, &clean, &allow_dup).is_ok());
+        for (b, o, t, rev) in [
+            (&dup, &clean, &clean, "base"),
+            (&clean, &dup, &clean, "ours"),
+            (&clean, &clean, &dup, "theirs"),
+        ] {
+            assert!(matches!(
+                merge_values(b, o, t, &MergeOptions::default()),
+                Err(MergeError::DuplicateKey { revision, .. }) if revision == rev
+            ));
+        }
+        assert!(
+            merge_values(
+                &dup,
+                &clean,
+                &clean,
+                &MergeOptions {
+                    guard_duplicate_keys: false,
+                    ..MergeOptions::default()
+                },
+            )
+            .is_ok()
+        );
 
-        // Overlapping conflict line ranges (single-line JSON object with two modified keys)
-        // must never duplicate source bytes between markers.
-        let base = br#"{"a": 1, "b": 2}"#;
-        let ours = br#"{"a": 10, "b": 20}"#;
-        let theirs = br#"{"a": 100, "b": 200}"#;
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
-        else {
-            panic!("expected conflicts");
-        };
+        let (text, conflicts) = merge_conflicts(
+            br#"{"a": 1, "b": 2}"#,
+            br#"{"a": 10, "b": 20}"#,
+            br#"{"a": 100, "b": 200}"#,
+            FormatId::Json,
+            &marker_opts(false),
+        );
         assert_eq!(conflicts.len(), 2);
-        let text = core::str::from_utf8(&output).unwrap();
         assert_eq!(text.matches("<<<<<<< ours").count(), 2, "{text}");
-        // Ensure no trailing duplicated snippet from the overlapping span.
         assert!(!text.ends_with(r#"{"a": 10, "b": 20}"#), "{text}");
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn merge_yaml_keyed_markers_do_not_slice_wrong_index() {
-        let base = b"items:\n  - id: 1\n    v: a\n  - id: 2\n    v: b\n";
-        let ours = b"items:\n  - id: 2\n    v: b_ours\n  - id: 1\n    v: a\n";
-        let theirs = b"items:\n  - id: 1\n    v: a\n  - id: 2\n    v: b_theirs\n";
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            array_key: Some("id"),
-            diff3: true,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
-        else {
-            panic!("expected keyed conflict");
-        };
+        let (text, conflicts) = merge_conflicts(
+            b"items:\n  - id: 1\n    v: a\n  - id: 2\n    v: b\n",
+            b"items:\n  - id: 2\n    v: b_ours\n  - id: 1\n    v: a\n",
+            b"items:\n  - id: 1\n    v: a\n  - id: 2\n    v: b_theirs\n",
+            FormatId::Yaml,
+            &MergeOptions {
+                array_key: Some("id"),
+                ..marker_opts(true)
+            },
+        );
         assert_eq!(conflicts.len(), 1);
-        let text = core::str::from_utf8(&output).unwrap();
-        // With array_key set, branch_slice falls back to format_conflict_value
-        // so `theirs` shows `b_theirs` (NOT index 0's `a`).
-        assert!(text.contains("b_theirs"), "{text}");
-        assert!(!text.contains("=======\n    v: a\n"), "{text}");
+        assert!(
+            text.contains("b_theirs") && !text.contains("=======\n    v: a\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1688,14 +1642,14 @@ mod tests {
             (String::from("a"), DiffValue::Int(1)),
             (
                 String::from("arr"),
-                DiffValue::Array(vec![
-                    DiffValue::Int(1),
-                    DiffValue::Int(2),
-                    DiffValue::Int(3),
-                    DiffValue::Int(4),
-                ]),
+                DiffValue::Array((1..=4).map(DiffValue::Int).collect()),
             ),
         ]);
+        let (bb, ob, tb) = (
+            br#"{"a": 1}"#.as_slice(),
+            br#"{"a": 1, "b": 2}"#.as_slice(),
+            br#"{"a": 1, "arr": [1, 2, 3, 4]}"#.as_slice(),
+        );
 
         let tight = MergeOptions {
             max_nodes: 3,
@@ -1705,27 +1659,18 @@ mod tests {
             merge_values(&base, &ours, &theirs, &tight),
             Err(MergeError::Patch(PatchError::BudgetExceeded))
         );
-
-        let base_bytes = br#"{"a": 1}"#;
-        let ours_bytes = br#"{"a": 1, "b": 2}"#;
-        let theirs_bytes = br#"{"a": 1, "arr": [1, 2, 3, 4]}"#;
         assert_eq!(
-            merge_cst(base_bytes, ours_bytes, theirs_bytes, FormatId::Json, &tight),
+            merge_cst(bb, ob, tb, FormatId::Json, &tight),
             Err(MergeError::Patch(PatchError::BudgetExceeded))
         );
 
-        // Exact node count for the added 4-element array (1 array + 4 ints = 5) succeeds.
         let exact = MergeOptions {
             max_nodes: 5,
             ..MergeOptions::default()
         };
         let (merged, conflicts) = merge_values(&base, &ours, &theirs, &exact).unwrap();
-        assert!(conflicts.is_empty());
-        assert!(merged.get_field("arr").is_some());
-        assert!(matches!(
-            merge_cst(base_bytes, ours_bytes, theirs_bytes, FormatId::Json, &exact),
-            Ok(MergeResult::Clean(_))
-        ));
+        assert!(conflicts.is_empty() && merged.get_field("arr").is_some());
+        let _ = merge_clean(bb, ob, tb, FormatId::Json, &exact);
     }
 
     #[test]
@@ -1733,14 +1678,11 @@ mod tests {
         use crate::ops::edit::{EditStep, EditTarget, InsertSpec, Position, ValueSpec};
 
         let raw = b"{\n  \"before\": 1,\n  \"target\": 2,\n  \"after\": 3\n}\n";
-        let mut ours_s = EditSession::parse(raw, FormatId::Json).unwrap();
-        let mut base_s = EditSession::parse(raw, FormatId::Json).unwrap();
-        let mut theirs_s = EditSession::parse(raw, FormatId::Json).unwrap();
-
-        // Patch `before` (shifting offsets), rename `target` -> `renamed` (synthetic key +
-        // original comma -> `lo.is_synth() && !hi.is_synth()`), update `after` and insert `synth`
-        // (giving `after` an original key + synthetic value/comma -> `!lo.is_synth() && hi.is_synth()`,
-        // and `synth` both synthetic -> `lo.is_synth() && hi.is_synth()`).
+        let (mut ours_s, mut base_s, mut theirs_s) = (
+            EditSession::parse(raw, FormatId::Json).unwrap(),
+            EditSession::parse(raw, FormatId::Json).unwrap(),
+            EditSession::parse(raw, FormatId::Json).unwrap(),
+        );
         ours_s
             .set(
                 EditTarget::Path(&[EditStep::Key("before")]),
@@ -1766,11 +1708,9 @@ mod tests {
                 },
             )
             .unwrap();
-
         let committed = ours_s.commit(EditOptions::default()).unwrap();
         let rendered = &committed.bytes;
 
-        // Verify `build_token_render_offsets` aligns every reachable token in the patched CST.
         let offsets = build_token_render_offsets(ours_s.tree());
         let mut stack = vec![ChildId::node(ours_s.tree().root()).unwrap()];
         while let Some(cid) = stack.pop() {
@@ -1782,28 +1722,17 @@ mod tests {
             }
         }
 
-        // Verify all three synthetic-boundary combinations take the `build_token_render_offsets`
-        // fallback path and resolve their exact rendered lines.
         let mut cache = None;
-        for (ptr, want_line, want_lo_synth, want_hi_synth) in [
-            ("/renamed", "  \"renamed\": 2,\n", true, false),
-            ("/after", "  \"after\": 333333,\n", false, true),
-            ("/synth", "  \"synth\": 777\n", true, true),
+        for (ptr, want_line, want_synth) in [
+            ("/renamed", "  \"renamed\": 2,\n", (true, false)),
+            ("/after", "  \"after\": 333333,\n", (false, true)),
+            ("/synth", "  \"synth\": 777\n", (true, true)),
         ] {
-            let (_, cur) =
-                resolve_cst_steps(&mut ours_s, &decode_pointer(ptr).unwrap(), ptr).unwrap();
-            let t = ours_s.tree();
-            let p = t.parent_of(cur);
-            let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
-                p
-            } else {
-                cur
-            };
-            let lo = t.token(t.first_token(target).unwrap()).unwrap().span;
-            let hi = t.token(t.last_token(target).unwrap()).unwrap().span;
-            assert_eq!(lo.is_synth(), want_lo_synth, "ptr={ptr}");
-            assert_eq!(hi.is_synth(), want_hi_synth, "ptr={ptr}");
-
+            assert_eq!(
+                resolve_target_spans(&mut ours_s, ptr),
+                want_synth,
+                "ptr={ptr}"
+            );
             let (ls, le) = locate_conflict_line_range(
                 &mut ours_s,
                 rendered,
@@ -1816,37 +1745,30 @@ mod tests {
         }
         assert!(cache.is_some());
 
-        // Exercise `render_conflict_markers` directly across synthetic-token conflicts.
         let conflicts = vec![
-            MergeConflict {
-                path: String::from("/renamed"),
-                kind: ConflictKind::ModifyModify,
-                base: Some(DiffValue::Int(2)),
-                ours: Some(DiffValue::Int(2)),
-                theirs: Some(DiffValue::Int(22)),
-                message: String::from("both modified /renamed"),
-            },
-            MergeConflict {
-                path: String::from("/after"),
-                kind: ConflictKind::ModifyModify,
-                base: Some(DiffValue::Int(3)),
-                ours: Some(DiffValue::Int(333_333)),
-                theirs: Some(DiffValue::Int(444_444)),
-                message: String::from("both modified /after"),
-            },
-            MergeConflict {
-                path: String::from("/synth"),
-                kind: ConflictKind::AddAdd,
-                base: None,
-                ours: Some(DiffValue::Int(777)),
-                theirs: Some(DiffValue::Int(888)),
-                message: String::from("both added /synth"),
-            },
+            make_conflict(
+                "/renamed",
+                ConflictKind::ModifyModify,
+                Some(DiffValue::Int(2)),
+                DiffValue::Int(2),
+                DiffValue::Int(22),
+            ),
+            make_conflict(
+                "/after",
+                ConflictKind::ModifyModify,
+                Some(DiffValue::Int(3)),
+                DiffValue::Int(333_333),
+                DiffValue::Int(444_444),
+            ),
+            make_conflict(
+                "/synth",
+                ConflictKind::AddAdd,
+                None,
+                DiffValue::Int(777),
+                DiffValue::Int(888),
+            ),
         ];
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
+        let opts = marker_opts(false);
         let marked = render_conflict_markers(
             &mut base_s,
             &mut ours_s,
@@ -1858,48 +1780,30 @@ mod tests {
             &opts,
         );
         let text = core::str::from_utf8(&marked).unwrap();
-        assert!(text.contains("  \"before\": 100000,\n"), "{text}");
-        assert!(
-            text.contains(
-                "<<<<<<< ours (/renamed)\n  \"renamed\": 2,\n=======\n22\n>>>>>>> theirs\n"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "<<<<<<< ours (/after)\n  \"after\": 333333,\n=======\n444444\n>>>>>>> theirs\n"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "<<<<<<< ours (/synth)\n  \"synth\": 777\n=======\n888\n>>>>>>> theirs\n"
-            ),
-            "{text}"
-        );
+        for needle in [
+            "  \"before\": 100000,\n",
+            "<<<<<<< ours (/renamed)\n  \"renamed\": 2,\n=======\n22\n>>>>>>> theirs\n",
+            "<<<<<<< ours (/after)\n  \"after\": 333333,\n=======\n444444\n>>>>>>> theirs\n",
+            "<<<<<<< ours (/synth)\n  \"synth\": 777\n=======\n888\n>>>>>>> theirs\n",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
 
-        // End-to-end `merge_cst` where inserting a new trailing key adds a synthetic comma onto
-        // the conflicting previous last entry.
-        let m_base = b"{\n  \"before\": 1,\n  \"conflict\": 2\n}\n";
-        let m_ours = b"{\n  \"before\": 1,\n  \"conflict\": 10\n}\n";
-        let m_theirs = b"{\n  \"before\": 100000,\n  \"conflict\": 20,\n  \"added\": 99\n}\n";
-        let MergeResult::Conflicts {
-            output: m_out,
-            conflicts: m_conf,
-        } = merge_cst(m_base, m_ours, m_theirs, FormatId::Json, &opts).unwrap()
-        else {
-            panic!("expected conflict markers");
-        };
-        assert_eq!(m_conf.len(), 1);
-        let m_text = core::str::from_utf8(&m_out).unwrap();
-        assert!(m_text.contains("  \"before\": 100000,\n"), "{m_text}");
-        assert!(
-            m_text.contains(
-                "<<<<<<< ours (/conflict)\n  \"conflict\": 10,\n=======\n20\n>>>>>>> theirs\n"
-            ),
-            "{m_text}"
+        let (m_text, m_conf) = merge_conflicts(
+            b"{\n  \"before\": 1,\n  \"conflict\": 2\n}\n",
+            b"{\n  \"before\": 1,\n  \"conflict\": 10\n}\n",
+            b"{\n  \"before\": 100000,\n  \"conflict\": 20,\n  \"added\": 99\n}\n",
+            FormatId::Json,
+            &opts,
         );
-        assert!(m_text.contains("  \"added\": 99\n"), "{m_text}");
+        assert_eq!(m_conf.len(), 1);
+        for needle in [
+            "  \"before\": 100000,\n",
+            "<<<<<<< ours (/conflict)\n  \"conflict\": 10,\n=======\n20\n>>>>>>> theirs\n",
+            "  \"added\": 99\n",
+        ] {
+            assert!(m_text.contains(needle), "missing {needle:?} in:\n{m_text}");
+        }
     }
 
     #[test]
@@ -1907,16 +1811,19 @@ mod tests {
         use crate::ops::edit::EditTarget;
 
         let raw = b"{\n  \"conflict\": 2,\n  \"a\": 1,\n  \"b\": 3\n}\n";
-        let mut ours_s = EditSession::parse(raw, FormatId::Json).unwrap();
-        let mut base_s = EditSession::parse(raw, FormatId::Json).unwrap();
-        let mut theirs_s = EditSession::parse(raw, FormatId::Json).unwrap();
-
-        // Reordering `"a"` ahead of `"conflict"` produces a coarse dirty `TextEdit` covering
-        // `"conflict"`'s original byte span while keeping `"conflict"`'s tokens non-synthetic.
+        let (mut ours_s, mut base_s, mut theirs_s) = (
+            EditSession::parse(raw, FormatId::Json).unwrap(),
+            EditSession::parse(raw, FormatId::Json).unwrap(),
+            EditSession::parse(raw, FormatId::Json).unwrap(),
+        );
         ours_s.reorder(EditTarget::Path(&[]), &[1, 0, 2]).unwrap();
         let committed = ours_s.commit(EditOptions::default()).unwrap();
         let rendered = &committed.bytes;
 
+        assert_eq!(
+            resolve_target_spans(&mut ours_s, "/conflict"),
+            (false, false)
+        );
         let (_, cur) = resolve_cst_steps(
             &mut ours_s,
             &decode_pointer("/conflict").unwrap(),
@@ -1924,15 +1831,9 @@ mod tests {
         )
         .unwrap();
         let t = ours_s.tree();
-        let p = t.parent_of(cur);
-        let target = if !p.is_none() && t.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
-            p
-        } else {
-            cur
-        };
+        let target = t.parent_of(cur);
         let lo = t.token(t.first_token(target).unwrap()).unwrap().span;
         let hi = t.token(t.last_token(target).unwrap()).unwrap().span;
-        assert!(!lo.is_synth() && !hi.is_synth());
         assert!(remap_token_span(lo.offset() as usize, hi.end(), &committed.edits).is_none());
 
         let mut cache = None;
@@ -1943,25 +1844,20 @@ mod tests {
             &mut cache,
             "/conflict",
         )
-        .expect("must fall back to build_token_render_offsets instead of returning None");
+        .expect("must fall back to build_token_render_offsets");
         assert!(cache.is_some());
         assert_eq!(
             core::str::from_utf8(&rendered[ls..le]).unwrap(),
             "  \"conflict\": 2,\n"
         );
 
-        let conflicts = vec![MergeConflict {
-            path: String::from("/conflict"),
-            kind: ConflictKind::ModifyModify,
-            base: Some(DiffValue::Int(0)),
-            ours: Some(DiffValue::Int(2)),
-            theirs: Some(DiffValue::Int(20)),
-            message: String::from("both modified /conflict"),
-        }];
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
+        let conflicts = vec![make_conflict(
+            "/conflict",
+            ConflictKind::ModifyModify,
+            Some(DiffValue::Int(0)),
+            DiffValue::Int(2),
+            DiffValue::Int(20),
+        )];
         let marked = render_conflict_markers(
             &mut base_s,
             &mut ours_s,
@@ -1970,14 +1866,11 @@ mod tests {
             &committed.edits,
             &conflicts,
             FormatId::Json,
-            &opts,
+            &marker_opts(false),
         );
         let text = core::str::from_utf8(&marked).unwrap();
-        // Marker must be placed inline between `"a"` and `"b"`, NOT dumped as unplaced after `}`.
         assert!(
-            text.contains(
-                "  \"a\": 1,\n<<<<<<< ours (/conflict)\n  \"conflict\": 2,\n=======\n20\n>>>>>>> theirs\n  \"b\": 3\n"
-            ),
+            text.contains("  \"a\": 1,\n<<<<<<< ours (/conflict)\n  \"conflict\": 2,\n=======\n20\n>>>>>>> theirs\n  \"b\": 3\n"),
             "{text}"
         );
     }
@@ -1985,180 +1878,100 @@ mod tests {
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn merge_yaml_without_trailing_newline_does_not_swallow_added_key_in_marker() {
-        let base = b"conflict: 1";
-        let ours = b"conflict: 10";
-        let theirs = b"conflict: 20\nadded: 2";
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
-        else {
-            panic!("expected YAML conflict markers");
-        };
+        let (text, conflicts) = merge_conflicts(
+            b"conflict: 1",
+            b"conflict: 10",
+            b"conflict: 20\nadded: 2",
+            FormatId::Yaml,
+            &marker_opts(false),
+        );
         assert_eq!(conflicts.len(), 1);
-        let text = core::str::from_utf8(&output).unwrap();
-        let marker_end = text
-            .find(">>>>>>> theirs\n")
-            .expect("expected closing conflict marker");
-        let added_pos = text.find("added: 2").expect("expected added key");
-        assert!(
-            text.contains(
-                "<<<<<<< ours (/conflict)\nconflict: 10\n=======\nconflict: 20\n>>>>>>> theirs\n"
-            ),
-            "{text}"
+        let (_, marker_end, block) = marker_span(&text, "/conflict");
+        assert_eq!(
+            block,
+            "<<<<<<< ours (/conflict)\nconflict: 10\n=======\nconflict: 20\n>>>>>>> theirs\n"
         );
-        assert!(
-            added_pos > marker_end,
-            "`added: 2` must stay outside conflict marker: {text}"
-        );
+        assert!(text.find("added: 2").unwrap() > marker_end, "{text}");
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn merge_cross_spec_target_format_markers_preserve_untouched_sibling() {
-        let base = br#"{"a": "base", "b": 2}"#;
-        let ours = br#"{"a": "ours", "b": 2}"#;
-        let theirs = br#"{"a": "theirs", "b": 2}"#;
         let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
             edit_options: EditOptions {
                 target_format: Some(FormatId::Yaml),
                 ..EditOptions::default()
             },
-            ..MergeOptions::default()
+            ..marker_opts(false)
         };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
-        else {
-            panic!("expected cross-spec conflict markers");
-        };
+        let (text, conflicts) = merge_conflicts(
+            br#"{"a": "base", "b": 2}"#,
+            br#"{"a": "ours", "b": 2}"#,
+            br#"{"a": "theirs", "b": 2}"#,
+            FormatId::Json,
+            &opts,
+        );
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "/a");
-        let text = core::str::from_utf8(&output).unwrap();
-        let marker_start = text
-            .find("<<<<<<< ours (/a)\n")
-            .expect("expected conflict marker for /a");
-        let marker_end = text
-            .find(">>>>>>> theirs\n")
-            .expect("expected closing conflict marker");
-        let b_pos = text.find("b: 2").expect("expected untouched `b: 2`");
+        let (ms, _, block) = marker_span(&text, "/a");
         assert!(
-            b_pos < marker_start,
-            "untouched `b: 2` must stay intact before trailing unplaced marker: {text}"
-        );
-        assert!(
-            !text[marker_start..marker_end].contains("b: 2"),
-            "`b: 2` must not be swallowed into `/a`'s conflict marker: {text}"
+            text.find("b: 2").unwrap() < ms && !block.contains("b: 2"),
+            "{text}"
         );
         #[cfg(feature = "__columnar")]
-        {
-            assert!(
-                text[marker_start..marker_end]
-                    .contains("<<<<<<< ours (/a)\nours\n=======\ntheirs\n"),
-                "marker block should format values using target_format (YAML): {text}"
-            );
-        }
+        assert!(
+            block.contains("<<<<<<< ours (/a)\nours\n=======\ntheirs\n"),
+            "{text}"
+        );
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn merge_cross_spec_yaml_to_json_diff3_markers_format_uniformly() {
-        let base = b"a: base\nb: 2\n";
-        let ours = b"a: ours\nb: 2\n";
-        let theirs = b"a: theirs\nb: 2\n";
         let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            diff3: true,
             edit_options: EditOptions {
                 target_format: Some(FormatId::Json),
                 ..EditOptions::default()
             },
-            ..MergeOptions::default()
+            ..marker_opts(true)
         };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
-        else {
-            panic!("expected cross-spec YAML->JSON conflict markers");
-        };
+        let (text, conflicts) = merge_conflicts(
+            b"a: base\nb: 2\n",
+            b"a: ours\nb: 2\n",
+            b"a: theirs\nb: 2\n",
+            FormatId::Yaml,
+            &opts,
+        );
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].path, "/a");
-        let text = core::str::from_utf8(&output).unwrap();
-        let marker_start = text
-            .find("<<<<<<< ours (/a)\n")
-            .expect("expected conflict marker for /a");
-        let marker_end = text
-            .find(">>>>>>> theirs\n")
-            .expect("expected closing conflict marker");
-        let marker_block = &text[marker_start..marker_end + ">>>>>>> theirs\n".len()];
+        let (ms, _, block) = marker_span(&text, "/a");
         assert_eq!(
-            marker_block,
-            "<<<<<<< ours (/a)\n\"ours\"\n||||||| base\n\"base\"\n=======\n\"theirs\"\n>>>>>>> theirs\n",
-            "cross-spec diff3 marker block must format all branches uniformly as JSON: {text}"
+            block,
+            "<<<<<<< ours (/a)\n\"ours\"\n||||||| base\n\"base\"\n=======\n\"theirs\"\n>>>>>>> theirs\n"
         );
-        assert!(
-            !marker_block.contains("a: base") && !marker_block.contains("a: theirs"),
-            "cross-spec marker block must not emit native YAML lines: {text}"
-        );
-        let b_pos = text
-            .find("\"b\"")
-            .expect("expected untouched JSON sibling `\"b\"`");
-        assert!(
-            b_pos < marker_start,
-            "untouched JSON sibling must stay intact before trailing unplaced marker: {text}"
-        );
+        assert!(!block.contains("a: base") && !block.contains("a: theirs"));
+        assert!(text.find("\"b\"").unwrap() < ms, "{text}");
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn merge_yaml_block_scalar_marker_does_not_swallow_following_sibling() {
-        let base = b"msg: |\n  base\nkeep: 1\n";
-        let ours = b"msg: |\n  ours\nkeep: 1\n";
-        let theirs = b"msg: |\n  theirs\nkeep: 1\n";
-
         for diff3 in [false, true] {
-            let opts = MergeOptions {
-                strategy: ConflictStrategy::Markers,
-                diff3,
-                ..MergeOptions::default()
-            };
-            let MergeResult::Conflicts { output, conflicts } =
-                merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
-            else {
-                panic!("expected YAML block scalar conflict markers");
-            };
+            let (text, conflicts) = merge_conflicts(
+                b"msg: |\n  base\nkeep: 1\n",
+                b"msg: |\n  ours\nkeep: 1\n",
+                b"msg: |\n  theirs\nkeep: 1\n",
+                FormatId::Yaml,
+                &marker_opts(diff3),
+            );
             assert_eq!(conflicts.len(), 1);
             assert_eq!(conflicts[0].path, "/msg");
-            let text = core::str::from_utf8(&output).unwrap();
-            let marker_start = text
-                .find("<<<<<<< ours (/msg)\n")
-                .expect("expected conflict marker for /msg");
-            let marker_end = text
-                .find(">>>>>>> theirs\n")
-                .expect("expected closing conflict marker");
-            assert!(
-                !text[marker_start..marker_end].contains("keep: 1"),
-                "`keep: 1` must not be swallowed inside conflict marker (diff3={diff3}): {text}"
-            );
-            assert_eq!(
-                &text[marker_end + ">>>>>>> theirs\n".len()..],
-                "keep: 1\n",
-                "`keep: 1` must remain untouched outside conflict marker (diff3={diff3}): {text}"
-            );
-            assert!(
-                text[marker_start..marker_end].contains("msg: |\n  ours\n"),
-                "ours block scalar should stay intact inside marker: {text}"
-            );
-            assert!(
-                text[marker_start..marker_end].contains("msg: |\n  theirs\n"),
-                "theirs block scalar should stay intact inside marker: {text}"
-            );
+            let (_, me, block) = marker_span(&text, "/msg");
+            assert!(!block.contains("keep: 1"), "diff3={diff3}: {text}");
+            assert_eq!(&text[me + ">>>>>>> theirs\n".len()..], "keep: 1\n");
+            assert!(block.contains("msg: |\n  ours\n") && block.contains("msg: |\n  theirs\n"));
             if diff3 {
-                assert!(
-                    text[marker_start..marker_end].contains("||||||| base\nmsg: |\n  base\n"),
-                    "base block scalar should stay intact inside diff3 marker: {text}"
-                );
+                assert!(block.contains("||||||| base\nmsg: |\n  base\n"));
             }
         }
     }
@@ -2166,185 +1979,108 @@ mod tests {
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn merge_yaml_merge_key_delete_modify_diff3_formats_uniformly() {
-        let fmt_val = |s: &str| {
-            String::from_utf8(format_conflict_value(
-                &DiffValue::String(String::from(s)),
-                FormatId::Yaml,
-            ))
-            .unwrap()
-        };
         let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            diff3: true,
             guard_yaml_anchors: false,
-            ..MergeOptions::default()
+            ..marker_opts(true)
         };
-        let expected_marker = alloc::format!(
+        let expected_marker = format!(
             "<<<<<<< ours (/svc/k)\n||||||| base\n{}=======\n{}>>>>>>> theirs\n",
-            fmt_val("base"),
-            fmt_val("theirs"),
+            fmt_str_val("base", FormatId::Yaml),
+            fmt_str_val("theirs", FormatId::Yaml),
         );
-
-        // Both directions where exactly one of `base`/`theirs` inherits `/svc/k` via `<<`:
-        // neither branch may mix a bare formatted value with a native `k: ...` YAML line.
-        type Case<'a> = (&'a str, &'a [u8], &'a [u8], &'a [u8]);
-        let cases: &[Case<'_>] = &[
+        for &(label, base, ours, theirs) in &[
             (
                 "base inherited via <<, theirs direct",
-                b"defaults: &d\n  k: base\nsvc:\n  <<: *d\n  keep: 1\n",
-                b"defaults: &d\n  k: base\nsvc:\n  keep: 1\n",
-                b"defaults: &d\n  k: base\nsvc:\n  <<: *d\n  k: theirs\n  keep: 1\n",
+                b"defaults: &d\n  k: base\nsvc:\n  <<: *d\n  keep: 1\n".as_slice(),
+                b"defaults: &d\n  k: base\nsvc:\n  keep: 1\n".as_slice(),
+                b"defaults: &d\n  k: base\nsvc:\n  <<: *d\n  k: theirs\n  keep: 1\n".as_slice(),
             ),
             (
                 "base direct, theirs inherited via <<",
-                b"defaults: &d\n  k: theirs\nsvc:\n  k: base\n  keep: 1\n",
-                b"defaults: &d\n  k: theirs\nsvc:\n  keep: 1\n",
-                b"defaults: &d\n  k: theirs\nsvc:\n  <<: *d\n  keep: 1\n",
+                b"defaults: &d\n  k: theirs\nsvc:\n  k: base\n  keep: 1\n".as_slice(),
+                b"defaults: &d\n  k: theirs\nsvc:\n  keep: 1\n".as_slice(),
+                b"defaults: &d\n  k: theirs\nsvc:\n  <<: *d\n  keep: 1\n".as_slice(),
             ),
-        ];
-
-        for &(label, base, ours, theirs) in cases {
-            let MergeResult::Conflicts { output, conflicts } =
-                merge_cst(base, ours, theirs, FormatId::Yaml, &opts).unwrap()
-            else {
-                panic!("{label}: expected DeleteModify conflict markers");
-            };
-            assert_eq!(conflicts.len(), 1, "{label}");
-            assert_eq!(conflicts[0].kind, ConflictKind::DeleteModify, "{label}");
-            assert_eq!(conflicts[0].path, "/svc/k", "{label}");
-            let text = core::str::from_utf8(&output).unwrap();
-            let marker_pos = text
-                .find("<<<<<<< ours (/svc/k)\n")
-                .unwrap_or_else(|| panic!("{label}: missing marker in:\n{text}"));
-            let marker_block = &text[marker_pos..];
-            assert!(
-                !marker_block.contains("k: base") && !marker_block.contains("k: theirs"),
-                "{label}: marker block must not mix native YAML lines with formatted values:\n{marker_block}"
+        ] {
+            let (text, conflicts) = merge_conflicts(base, ours, theirs, FormatId::Yaml, &opts);
+            assert_eq!(
+                (
+                    conflicts.len(),
+                    conflicts[0].kind,
+                    conflicts[0].path.as_str()
+                ),
+                (1, ConflictKind::DeleteModify, "/svc/k"),
+                "{label}"
             );
-            assert_eq!(marker_block, expected_marker, "{label}");
+            let (mp, _, _) = marker_span(&text, "/svc/k");
+            let block = &text[mp..];
+            assert!(
+                !block.contains("k: base") && !block.contains("k: theirs"),
+                "{label}:\n{block}"
+            );
+            assert_eq!(block, expected_marker, "{label}");
         }
     }
 
     #[cfg(feature = "fmt-xml")]
     #[test]
     fn merge_xml_does_not_swallow_added_sibling_in_marker() {
-        let base = b"<r>\n  <c>1</c>\n</r>";
-        let ours = b"<r>\n  <c>10</c>\n</r>";
-        let theirs = b"<r>\n  <c>20</c>\n  <added>2</added>\n</r>";
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts { output, conflicts } =
-            merge_cst(base, ours, theirs, FormatId::Xml, &opts).unwrap()
-        else {
-            panic!("expected XML conflict markers");
-        };
-        assert_eq!(conflicts.len(), 1);
-        let text = core::str::from_utf8(&output).unwrap();
-        let marker_start = text
-            .find("<<<<<<< ours (/r/c)\n")
-            .expect("expected XML conflict marker");
-        let marker_end = text
-            .find(">>>>>>> theirs\n")
-            .expect("expected closing XML conflict marker");
-        let added_pos = text
-            .find("<added>2</added>")
-            .expect("expected added element");
-        assert!(
-            !text[marker_start..marker_end].contains("<added>"),
-            "`<added>` must not be swallowed inside conflict marker: {text}"
+        let (text, conflicts) = merge_conflicts(
+            b"<r>\n  <c>1</c>\n</r>",
+            b"<r>\n  <c>10</c>\n</r>",
+            b"<r>\n  <c>20</c>\n  <added>2</added>\n</r>",
+            FormatId::Xml,
+            &marker_opts(false),
         );
+        assert_eq!(conflicts.len(), 1);
+        let (_, me, block) = marker_span(&text, "/r/c");
         assert!(
-            added_pos > marker_end,
-            "`<added>2</added>` must appear after closing marker: {text}"
+            !block.contains("<added>") && text.find("<added>2</added>").unwrap() > me,
+            "{text}"
         );
     }
 
     #[cfg(feature = "fmt-html")]
     #[test]
     fn merge_html_markers_route_overlapping_splice_to_unplaced_without_stale_offsets() {
-        // Unclosed `<p>` (implicitly closed by `<div>`) has `inner.end == outer.end`: editing
-        // `#text` in `theirs` emits a non-conflicting splice touching `<p>`'s original exclusive
-        // end while shifting preceding offsets in `<section>`. `locate_conflict_line_range` must
-        // return `None` instead of slicing post-edit HTML with stale pre-edit CST offsets.
         let base = b"<html>\n<body>\n  <section id=\"pre\">short</section>\n  <p id=\"a\">base<div>tail</div>\n</body>\n</html>\n";
         let ours = b"<html>\n<body>\n  <section id=\"pre\">short</section>\n  <p id=\"ours\">base<div>tail</div>\n</body>\n</html>\n";
         let theirs = b"<html>\n<body>\n  <section id=\"pre\">much longer shifted prefix</section>\n  <p id=\"theirs\">updated<div>tail</div>\n</body>\n</html>\n";
         for diff3 in [false, true] {
-            let opts = MergeOptions {
-                strategy: ConflictStrategy::Markers,
-                diff3,
-                ..MergeOptions::default()
-            };
-            let MergeResult::Conflicts { output, conflicts } =
-                merge_cst(base, ours, theirs, FormatId::Html, &opts).unwrap()
-            else {
-                panic!("expected HTML conflict markers");
-            };
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!(conflicts[0].path, "/html/body/p/@id");
-            let text = core::str::from_utf8(&output).unwrap();
-            assert!(
-                text.contains("<section id=\"pre\">much longer shifted prefix</section>\n"),
-                "preceding edited element must remain intact: {text}"
+            let (text, conflicts) =
+                merge_conflicts(base, ours, theirs, FormatId::Html, &marker_opts(diff3));
+            assert_eq!(
+                (conflicts.len(), conflicts[0].path.as_str()),
+                (1, "/html/body/p/@id")
             );
-            assert!(
-                text.contains("<p id=\"ours\">updated<div>tail</div>\n"),
-                "merged non-conflicting text edit must remain intact: {text}"
+            assert!(text.contains("<section id=\"pre\">much longer shifted prefix</section>\n"));
+            assert!(text.contains("<p id=\"ours\">updated<div>tail</div>\n"));
+            let (mp, _, _) = marker_span(&text, "/html/body/p/@id");
+            assert!(mp > text.find("</html>\n").unwrap(), "{text}");
+            let block = &text[mp..];
+            assert!(!block.contains("<p id=\"theirs\">") && !block.contains("<p id=\"a\">"));
+            let (vo, vb, vt) = (
+                fmt_str_val("ours", FormatId::Html),
+                fmt_str_val("a", FormatId::Html),
+                fmt_str_val("theirs", FormatId::Html),
             );
-            let close_html = text.find("</html>\n").expect("expected closing html");
-            let marker_pos = text
-                .find("<<<<<<< ours (/html/body/p/@id)\n")
-                .expect("expected unplaced HTML conflict marker");
-            assert!(
-                marker_pos > close_html,
-                "overlapping HTML conflict must be routed cleanly to trailing unplaced section: {text}"
-            );
-            let marker_block = &text[marker_pos..];
-            assert!(
-                !marker_block.contains("<p id=\"theirs\">")
-                    && !marker_block.contains("<p id=\"a\">"),
-                "unplaced marker sections must format uniformly without mixing native HTML lines: {marker_block}"
-            );
-            let fmt_val = |s: &str| {
-                String::from_utf8(format_conflict_value(
-                    &DiffValue::String(String::from(s)),
-                    FormatId::Html,
-                ))
-                .unwrap()
-            };
-            let expected_block = if diff3 {
-                alloc::format!(
-                    "<<<<<<< ours (/html/body/p/@id)\n{}||||||| base\n{}=======\n{}>>>>>>> theirs\n",
-                    fmt_val("ours"),
-                    fmt_val("a"),
-                    fmt_val("theirs"),
+            let expected = if diff3 {
+                format!(
+                    "<<<<<<< ours (/html/body/p/@id)\n{vo}||||||| base\n{vb}=======\n{vt}>>>>>>> theirs\n"
                 )
             } else {
-                alloc::format!(
-                    "<<<<<<< ours (/html/body/p/@id)\n{}=======\n{}>>>>>>> theirs\n",
-                    fmt_val("ours"),
-                    fmt_val("theirs"),
-                )
+                format!("<<<<<<< ours (/html/body/p/@id)\n{vo}=======\n{vt}>>>>>>> theirs\n")
             };
-            assert_eq!(marker_block, expected_block);
+            assert_eq!(block, expected);
         }
 
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            diff3: true,
-            ..MergeOptions::default()
-        };
-
-        // Also exercise `locate_conflict_line_range` directly on an HTML `EditSession` whose
-        // `reorder` produces a splice touching `<p>`'s pre-edit `hi - 1` byte (unclosed `<p>`
-        // avoids common `>` suffix trimming).
         use crate::ops::edit::{EditStep, EditTarget};
         let html = b"<html>\n<body>\n  <p>first\n  <div>second</div>\n</body>\n</html>\n";
-        let mut ours_s = EditSession::parse(html, FormatId::Html).unwrap();
-        let mut base_s = EditSession::parse(html, FormatId::Html).unwrap();
-        let mut theirs_s = EditSession::parse(html, FormatId::Html).unwrap();
+        let (mut ours_s, mut base_s, mut theirs_s) = (
+            EditSession::parse(html, FormatId::Html).unwrap(),
+            EditSession::parse(html, FormatId::Html).unwrap(),
+            EditSession::parse(html, FormatId::Html).unwrap(),
+        );
         ours_s
             .reorder(
                 EditTarget::Path(&[EditStep::Key("html"), EditStep::Key("body")]),
@@ -2361,23 +2097,19 @@ mod tests {
                 &committed.bytes,
                 &committed.edits,
                 &mut cache,
-                "/html/body/p",
+                "/html/body/p"
             )
             .is_none()
         );
-        assert!(
-            cache.is_none(),
-            "must not populate pre-edit HTML render offset cache"
-        );
+        assert!(cache.is_none());
 
-        let direct_conflicts = vec![MergeConflict {
-            path: String::from("/html/body/p"),
-            kind: ConflictKind::ModifyModify,
-            base: Some(DiffValue::String(String::from("base"))),
-            ours: Some(DiffValue::String(String::from("first"))),
-            theirs: Some(DiffValue::String(String::from("theirs"))),
-            message: String::from("both modified /html/body/p"),
-        }];
+        let direct_conflicts = vec![make_conflict(
+            "/html/body/p",
+            ConflictKind::ModifyModify,
+            Some(DiffValue::String(String::from("base"))),
+            DiffValue::String(String::from("first")),
+            DiffValue::String(String::from("theirs")),
+        )];
         let marked = render_conflict_markers(
             &mut base_s,
             &mut ours_s,
@@ -2386,33 +2118,20 @@ mod tests {
             &committed.edits,
             &direct_conflicts,
             FormatId::Html,
-            &opts,
+            &marker_opts(true),
         );
         let direct_text = core::str::from_utf8(&marked).unwrap();
         let rendered_str = core::str::from_utf8(&committed.bytes).unwrap();
-        assert!(
-            direct_text.starts_with(rendered_str),
-            "reordered HTML body must remain intact before unplaced marker: {direct_text}"
-        );
+        assert!(direct_text.starts_with(rendered_str));
         let direct_marker = &direct_text[rendered_str.len()..];
-        let fmt_val = |s: &str| {
-            String::from_utf8(format_conflict_value(
-                &DiffValue::String(String::from(s)),
-                FormatId::Html,
-            ))
-            .unwrap()
-        };
-        assert!(
-            !direct_marker.contains("<p>"),
-            "direct unplaced HTML marker must not mix native HTML lines with scalar values: {direct_marker}"
-        );
+        assert!(!direct_marker.contains("<p>"));
         assert_eq!(
             direct_marker,
-            alloc::format!(
+            format!(
                 "<<<<<<< ours (/html/body/p)\n{}||||||| base\n{}=======\n{}>>>>>>> theirs\n",
-                fmt_val("first"),
-                fmt_val("base"),
-                fmt_val("theirs"),
+                fmt_str_val("first", FormatId::Html),
+                fmt_str_val("base", FormatId::Html),
+                fmt_str_val("theirs", FormatId::Html),
             )
         );
     }
@@ -2545,27 +2264,15 @@ mod tests {
 
     #[test]
     fn overlapping_same_line_conflicts_do_not_duplicate_source_line() {
-        let base = br#"{"a":1,"b":1}"#;
-        let ours = br#"{"a":2,"b":20}"#;
-        let theirs = br#"{"a":3,"b":30}"#;
-        let opts = MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        };
-        let MergeResult::Conflicts {
-            output: rendered,
-            conflicts,
-        } = merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
-        else {
-            panic!("expected conflict");
-        };
-        assert_eq!(conflicts.len(), 2);
-        let text = core::str::from_utf8(&rendered).unwrap();
-        assert_eq!(
-            text.matches(r#"{"a":2,"b":20}"#).count(),
-            1,
-            "overlapping same-line conflict must not duplicate source line:\n{text}"
+        let (text, conflicts) = merge_conflicts(
+            br#"{"a":1,"b":1}"#,
+            br#"{"a":2,"b":20}"#,
+            br#"{"a":3,"b":30}"#,
+            FormatId::Json,
+            &marker_opts(false),
         );
+        assert_eq!(conflicts.len(), 2);
+        assert_eq!(text.matches(r#"{"a":2,"b":20}"#).count(), 1, "{text}");
         assert_eq!(text.matches("<<<<<<< ours").count(), 2, "{text}");
     }
 }

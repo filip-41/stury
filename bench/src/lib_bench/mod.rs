@@ -11,8 +11,8 @@ pub mod tabular;
 
 use std::path::Path;
 
-use crate::model::CaseRecord;
-use crate::timing::BenchConfig;
+use crate::model::{CaseRecord, ToolMeasurement};
+use crate::timing::{BenchConfig, check_case_parity};
 
 /// Known library benchmark suite names.
 pub const ALL_SUITES: &[&str] = &[
@@ -124,6 +124,46 @@ pub(super) fn tape_object_field_array_len(tape: &stury::model::TreeTape<'_>, key
         idx = tape.next_sibling(val_idx);
     }
     0
+}
+
+pub(super) fn push_case(
+    cases: &mut Vec<CaseRecord>,
+    suite: &str,
+    case_id: impl Into<String>,
+    description: impl Into<String>,
+    input_bytes: u64,
+    entries: Vec<ToolMeasurement>,
+) {
+    push_case_note(
+        cases,
+        suite,
+        case_id,
+        description,
+        input_bytes,
+        None,
+        entries,
+    );
+}
+
+pub(super) fn push_case_note(
+    cases: &mut Vec<CaseRecord>,
+    suite: &str,
+    case_id: impl Into<String>,
+    description: impl Into<String>,
+    input_bytes: u64,
+    extra_note: Option<&str>,
+    entries: Vec<ToolMeasurement>,
+) {
+    let parity = check_case_parity(&entries);
+    cases.push(CaseRecord {
+        suite: suite.to_owned(),
+        case_id: case_id.into(),
+        description: description.into(),
+        input_bytes,
+        parity,
+        extra_note: extra_note.map(str::to_owned),
+        entries,
+    });
 }
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {

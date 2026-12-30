@@ -349,8 +349,24 @@ impl ModelPlan {
         };
         let nodes = compiler.nodes.into_boxed_slice();
         let struct_plans = compiler.struct_plans.into_boxed_slice();
-        let can_have_fields_set = compute_can_have_fields_set(&nodes);
-        let can_have_hooks = compute_can_have_hooks(&nodes, &struct_plans);
+        let can_have_fields_set = compute_node_reachability(&nodes, &struct_plans, |node| {
+            matches!(
+                node,
+                PlanNode::Struct(_) | PlanNode::DiscriminatedUnion { .. }
+            )
+        });
+        let can_have_hooks = compute_node_reachability(&nodes, &struct_plans, |node| match node {
+            PlanNode::Struct(sid) => {
+                let sp = &struct_plans[*sid as usize];
+                !sp.model_validators.is_empty()
+                    || sp.is_dataclass
+                    || sp.fields.iter().any(|fp| {
+                        fp.has_validators || matches!(fp.default, DefaultKind::Factory(_))
+                    })
+            }
+            PlanNode::Enum { .. } => true,
+            _ => false,
+        });
         Ok(Self {
             root,
             nodes,
@@ -408,78 +424,24 @@ impl ModelPlan {
     }
 }
 
-fn compute_can_have_fields_set(nodes: &[PlanNode]) -> Box<[bool]> {
-    let n = nodes.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut flags = vec![false; n];
+fn compute_node_reachability(
+    nodes: &[PlanNode],
+    struct_plans: &[StructPlan],
+    is_seed: impl Fn(&PlanNode) -> bool,
+) -> Box<[bool]> {
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut flags = vec![false; nodes.len()];
     let mut queue = Vec::new();
     for (idx, node) in nodes.iter().enumerate() {
-        match node {
-            PlanNode::Struct(_) | PlanNode::DiscriminatedUnion { .. } => {
-                flags[idx] = true;
-                queue.push(idx);
-            }
-            PlanNode::Union(arms) => {
-                for &child in arms {
-                    preds[child as usize].push(idx);
-                }
-            }
-            PlanNode::List { item, .. }
-            | PlanNode::Set { item, .. }
-            | PlanNode::FrozenSet { item, .. } => {
-                preds[*item as usize].push(idx);
-            }
-            PlanNode::Tuple { items, .. } => {
-                for &child in items {
-                    preds[child as usize].push(idx);
-                }
-            }
-            PlanNode::Dict { key, value, .. } => {
-                preds[*key as usize].push(idx);
-                preds[*value as usize].push(idx);
-            }
-            _ => {}
+        if is_seed(node) {
+            flags[idx] = true;
+            queue.push(idx);
         }
-    }
-    let mut head = 0;
-    while head < queue.len() {
-        let cur = queue[head];
-        head += 1;
-        for &p in &preds[cur] {
-            if !flags[p] {
-                flags[p] = true;
-                queue.push(p);
-            }
-        }
-    }
-    flags.into_boxed_slice()
-}
-
-fn compute_can_have_hooks(nodes: &[PlanNode], struct_plans: &[StructPlan]) -> Box<[bool]> {
-    let n = nodes.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut flags = vec![false; n];
-    let mut queue = Vec::new();
-    for (idx, node) in nodes.iter().enumerate() {
         match node {
             PlanNode::Struct(sid) => {
-                let sp = &struct_plans[*sid as usize];
-                if !sp.model_validators.is_empty()
-                    || sp.is_dataclass
-                    || sp.fields.iter().any(|fp| {
-                        fp.has_validators || matches!(fp.default, DefaultKind::Factory(_))
-                    })
-                {
-                    flags[idx] = true;
-                    queue.push(idx);
-                }
-                for fp in sp.fields.iter() {
+                for fp in struct_plans[*sid as usize].fields.iter() {
                     preds[fp.node as usize].push(idx);
                 }
-            }
-            PlanNode::Enum { .. } => {
-                flags[idx] = true;
-                queue.push(idx);
             }
             PlanNode::Union(arms) => {
                 for &child in arms {

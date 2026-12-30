@@ -29,18 +29,18 @@ mod tests {
     use super::spool::MultiSpoolSource;
     use super::*;
     use crate::engine::budget::estimate_batch_untracked_bytes;
-    use crate::engine::{BudgetPool, EngineConfig, EngineError};
-    use crate::host::CancelToken;
-    use crate::host::Executor;
-    use crate::host::{InlineExecutor, NeverCancel, NoopClock};
-    use crate::ir::{AggOp, BinaryOp, Instr, Op};
-    use crate::ir::{AggregateSpec, ColId, EvalDialect, ExprArena, JqProgram, SortKey, WindowSpec};
-    use crate::model::columnar::BatchSliceSource;
-    use crate::model::columnar::{
-        BATCH_SIZE, BudgetAccount, ColumnData, LogicalType, MorselSource, OwnedBatch, ScalarValue,
-        StringView, VectorBatch,
+    use crate::engine::test_util::make_outline_utf8_col;
+    use crate::engine::{BudgetPool, EngineConfig, EngineError, StageCancel};
+    use crate::host::{CancelToken, Executor, InlineExecutor, NeverCancel, NoopClock};
+    use crate::ir::{
+        AggOp, AggregateSpec, BinaryOp, CmpMode, ColId, EvalDialect, ExprArena, Instr, JqProgram,
+        Op, SortKey, WindowSpec,
     };
-    use crate::model::columnar::{ColumnPredicate, DynamicFilterSlot, PredicateOp, ScanPredicate};
+    use crate::model::columnar::{
+        BATCH_SIZE, BatchSliceSource, BudgetAccount, ColumnData, ColumnPredicate, ColumnVector,
+        DynamicFilterSlot, LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue,
+        ScanPredicate, StringView, VectorBatch,
+    };
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::vec;
@@ -48,16 +48,121 @@ mod tests {
     use core::any::Any;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+    fn i64_batch(vals: Vec<i64>, seq: u64) -> OwnedBatch {
+        let len = vals.len();
+        VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+            )],
+            len,
+            seq,
+        )
+    }
+
+    fn i64_f64_batch(ks: Vec<i64>, vs: Vec<f64>) -> OwnedBatch {
+        let len = ks.len();
+        VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ks)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vs)),
+            ],
+            len,
+            0,
+        )
+    }
+
+    fn i64_col_vals(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| match b.columns[col].slice_row_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("expected i64, got {other:?}"),
+                })
+            })
+            .collect()
+    }
+
+    fn i64_pair_vals(batches: &[OwnedBatch]) -> Vec<(i64, i64)> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                    ) {
+                        (ScalarValue::Int64(a), ScalarValue::Int64(c)) => (a, c),
+                        other => panic!("unexpected row {other:?}"),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn ge_i64_filter(col: u32, rhs: i64) -> (Arc<ExprArena>, crate::ir::ExprId) {
+        let mut arena = ExprArena::new();
+        let (c, l) = (
+            arena.col(ColId(col)),
+            arena.lit_expr(ScalarValue::Int64(rhs)),
+        );
+        let pred = arena.binary(BinaryOp::Ge, c, l);
+        (Arc::new(arena), pred)
+    }
+
+    fn run_topk_workers(
+        sink: &Sink,
+        schema: &[LogicalType],
+        limit: usize,
+        worker_batches: &[Option<&OwnedBatch>],
+        expected_pre_finalize_used: Option<usize>,
+    ) -> (Vec<OwnedBatch>, usize) {
+        let pool = Arc::new(BudgetPool::new(limit, None));
+        let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
+        let spilled = AtomicU64::new(0);
+        let cancel = StageCancel::new();
+        let ctx = SinkContext {
+            cmp_mode: CmpMode::Sql3vl,
+            hash_seed: 0,
+            workers: worker_batches.len(),
+            budget: &pool,
+            budget_acct: &acct,
+            spilled_bytes: &spilled,
+            stage_cancel: &cancel,
+        };
+        let mut workers = Vec::with_capacity(worker_batches.len());
+        for mb in worker_batches {
+            let mut w = sink.new_worker(schema, &ctx).unwrap();
+            if let Some(b) = mb {
+                w.consume_borrowed(b, &ctx).unwrap();
+            }
+            workers.push(w);
+        }
+        if let Some(want_used) = expected_pre_finalize_used {
+            assert_eq!(pool.used(), want_used);
+        }
+        let mut out = CollectBatchSink::new();
+        sink.finalize(
+            workers,
+            schema,
+            &ctx,
+            &InlineExecutor,
+            &NeverCancel,
+            &mut out,
+        )
+        .unwrap();
+        assert!(pool.peak() <= limit);
+        assert_eq!(pool.used(), 0);
+        (out.into_batches(), pool.peak())
+    }
+
     #[test]
     fn pipeline_filter_project_hash_agg_and_profile() {
-        let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], 10);
-        if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-            v.extend_from_slice(&[1, 1, 2, 2, 3, 3, 4, 4]);
-        }
-        if let ColumnData::FlatF64(v) = &mut b.columns[1].data {
-            v.extend_from_slice(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
-        }
-        b.raw_len = 8;
+        let b = i64_f64_batch(
+            vec![1, 1, 2, 2, 3, 3, 4, 4],
+            vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+        );
 
         let batches = [b];
         let src = BatchSliceSource::from_batches(&batches);
@@ -199,14 +304,10 @@ mod tests {
 
     #[test]
     fn pipeline_graph_multi_stage_barrier_runs_upstream_before_downstream() {
-        let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], 8);
-        if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-            v.extend_from_slice(&[1, 1, 2, 2, 3, 3, 4, 4]);
-        }
-        if let ColumnData::FlatF64(v) = &mut b.columns[1].data {
-            v.extend_from_slice(&[5.0, 15.0, 25.0, 35.0, 10.0, 20.0, 50.0, 50.0]);
-        }
-        b.raw_len = 8;
+        let b = i64_f64_batch(
+            vec![1, 1, 2, 2, 3, 3, 4, 4],
+            vec![5.0, 15.0, 25.0, 35.0, 10.0, 20.0, 50.0, 50.0],
+        );
 
         let mut arena = ExprArena::new();
         let c1 = arena.col(ColId(1));
@@ -257,14 +358,10 @@ mod tests {
         use crate::ir::{FrameBound, FrameKind, SortKey, WindowFrame, WindowOp};
 
         let n = 4096usize;
-        let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], n);
-        if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-            v.extend((0..n as i64).rev());
-        }
-        if let ColumnData::FlatF64(v) = &mut b.columns[1].data {
-            v.extend((0..n).map(|i| i as f64));
-        }
-        b.raw_len = n;
+        let b = i64_f64_batch(
+            (0..n as i64).rev().collect(),
+            (0..n).map(|i| i as f64).collect(),
+        );
 
         let input_bytes = estimate_batch_untracked_bytes(&b);
         let limit = (input_bytes * 5) / 2 + 16 * 1024;
@@ -312,30 +409,14 @@ mod tests {
         let mut vm_op = VmPushOp::new(&program, 0).with_budget(Arc::clone(&pool));
         let mut max_store_bytes = 0usize;
         for seq in 0..n_batches {
-            let mut arena = Vec::new();
-            let mut views = Vec::with_capacity(rows_per_batch);
-            for _ in 0..rows_per_batch {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(payload.as_bytes());
-                views.push(StringView::new_outline(payload.as_bytes(), 0, off));
-            }
-            let batch = VectorBatch {
-                columns: vec![crate::model::columnar::ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: crate::model::columnar::BufferBackingList::One(
-                            crate::model::columnar::BufferBacking::from_vec(arena),
-                        ),
-                    },
-                )],
-                sel: None,
-                raw_len: rows_per_batch,
-                batch_seq: seq as u64,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            };
+            let batch = VectorBatch::dense(
+                vec![make_outline_utf8_col(core::iter::repeat_n(
+                    payload,
+                    rows_per_batch,
+                ))],
+                rows_per_batch,
+                seq as u64,
+            );
             let mut out = None;
             assert_eq!(
                 vm_op.execute(Some(batch), &mut out).unwrap(),
@@ -354,16 +435,9 @@ mod tests {
         drop(vm_op);
         assert_eq!(pool.used(), 0);
 
-        let mut batches = Vec::new();
-        for seq in 0..10u64 {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 2);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                v.extend_from_slice(&[seq as i64 * 2, seq as i64 * 2 + 1]);
-            }
-            b.raw_len = 2;
-            b.batch_seq = seq;
-            batches.push(b);
-        }
+        let batches: Vec<_> = (0..10u64)
+            .map(|seq| i64_batch(vec![seq as i64 * 2, seq as i64 * 2 + 1], seq))
+            .collect();
         let cutoff = Arc::new(AtomicU64::new(2));
         let graph = PipelineGraph::new()
             .with_pipeline_sink(Arc::new(LimitSink::with_cutoff_seq(100, cutoff)));
@@ -377,29 +451,18 @@ mod tests {
 
     #[test]
     fn dag_multi_input_union_custom_artifact_and_dynamic_filter_slot() {
-        let make_i64 = |vals: &[i64]| {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], vals.len());
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                v.extend_from_slice(vals);
-            }
-            b.raw_len = vals.len();
-            b
-        };
-        let b0 = [make_i64(&[10, 20])];
-        let b1 = [make_i64(&[5, 15, 25])];
+        let b0 = [i64_batch(vec![10, 20], 0)];
+        let b1 = [i64_batch(vec![5, 15, 25], 0)];
         let src0 = BatchSliceSource::from_batches(&b0);
         let src1 = BatchSliceSource::from_batches(&b1);
 
         let mut g = PipelineGraph::empty(EngineConfig::default());
         let s0 = g.add_source_stage(0, Vec::new(), PipelineStage::new());
-        let mut arena = ExprArena::new();
-        let c0 = arena.col(ColId(0));
-        let l15 = arena.lit_expr(ScalarValue::Int64(15));
-        let f15 = arena.binary(BinaryOp::Ge, c0, l15);
+        let (arena, f15) = ge_i64_filter(0, 15);
         let s1 = g.add_source_stage(
             1,
             vec![s0],
-            PipelineStage::new().with_filter_arena(Arc::new(arena), f15),
+            PipelineStage::new().with_filter_arena(arena, f15),
         );
         let s2 = g.add_stage(
             vec![s0, s1],
@@ -410,34 +473,16 @@ mod tests {
         let (out, _artifacts, _prof) = g
             .execute_dag(&[&src0, &src1], &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        let vals: Vec<i64> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    _ => panic!("expected i64"),
-                })
-            })
-            .collect();
-        assert_eq!(vals, vec![10, 15, 20, 25]);
+        assert_eq!(i64_col_vals(&out, 0), vec![10, 15, 20, 25]);
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn parallel_global_limit_sink_and_composite_batch_seq_vm_order() {
         let exec = crate::host::ThreadPoolExecutor::new(8);
-        let mut batches = Vec::new();
-        for seq in 0..64u64 {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 16);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                for i in 0..16i64 {
-                    v.push((seq as i64) * 16 + i);
-                }
-            }
-            b.raw_len = 16;
-            b.batch_seq = seq;
-            batches.push(b);
-        }
+        let batches: Vec<_> = (0..64u64)
+            .map(|seq| i64_batch((0..16i64).map(|i| (seq as i64) * 16 + i).collect(), seq))
+            .collect();
         let src = BatchSliceSource::from_batches(&batches);
         let (out, _prof) = PipelineGraph::new()
             .with_sink(Sink::Limit(10))
@@ -447,18 +492,9 @@ mod tests {
         assert_eq!(total_rows, 10);
 
         // Parallel 1:N VM expansion preserves deterministic composite BatchSeq order.
-        let mut vm_batches = Vec::new();
-        for seq in 0..16u64 {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                for i in 0..4i64 {
-                    v.push((seq as i64) * 4 + i);
-                }
-            }
-            b.raw_len = 4;
-            b.batch_seq = seq;
-            vm_batches.push(b);
-        }
+        let vm_batches: Vec<_> = (0..16u64)
+            .map(|seq| i64_batch((0..4i64).map(|i| (seq as i64) * 4 + i).collect(), seq))
+            .collect();
         let prog = Arc::new(JqProgram::new(
             vec![
                 Instr::new(Op::Comma, 3),
@@ -608,30 +644,15 @@ mod tests {
             }
         }
 
-        let make_i64_batch = |vals: Vec<i64>| {
-            let raw_len = vals.len();
-            VectorBatch {
-                columns: vec![crate::model::columnar::ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vals),
-                )],
-                sel: None,
-                raw_len,
-                batch_seq: 0,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            }
-        };
         let dyn_slot = Arc::new(DynamicFilterSlot::new());
         let build_src = SlotFilteredSource {
-            batches: vec![make_i64_batch(vec![10, 20])],
+            batches: vec![i64_batch(vec![10, 20], 0)],
             schema: [LogicalType::Int64],
             slot: Arc::new(DynamicFilterSlot::new()),
             next: AtomicUsize::new(0),
         };
         let probe_src = SlotFilteredSource {
-            batches: vec![make_i64_batch(vec![5, 10, 15, 20, 25])],
+            batches: vec![i64_batch(vec![5, 10, 15, 20, 25], 0)],
             schema: [LogicalType::Int64],
             slot: Arc::clone(&dyn_slot),
             next: AtomicUsize::new(0),
@@ -657,16 +678,7 @@ mod tests {
         // Custom artifact of consumed upstream stage is released once its last consumer completes.
         assert!(artifacts.custom::<u64>(s_build).is_none());
         assert_eq!(dyn_slot.generation(), 1);
-        let kept: Vec<i64> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    _ => panic!("expected i64"),
-                })
-            })
-            .collect();
-        assert_eq!(kept, vec![10, 15, 20]);
+        assert_eq!(i64_col_vals(&out, 0), vec![10, 15, 20]);
     }
 
     #[cfg(feature = "std")]
@@ -713,32 +725,18 @@ mod tests {
                     self.late_done.fetch_add(1, Ordering::Release);
                 }
                 let base = (seq as i64) * 10;
-                *out = VectorBatch {
-                    columns: vec![crate::model::columnar::ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64((base..base + 5).collect()),
-                    )],
-                    sel: None,
-                    raw_len: 5,
-                    batch_seq: seq,
-                    batch_sub_seq: 0,
-                    outlier_mask: None,
-                    outlier_rows: None,
-                };
+                *out = i64_batch((base..base + 5).collect(), seq);
                 Ok(true)
             }
         }
 
         let exec = crate::host::ThreadPoolExecutor::new(4);
         let limit_sink = Arc::new(LimitSink::new(5));
-        let mut arena = ExprArena::new();
-        let c0 = arena.col(ColId(0));
-        let l0 = arena.lit_expr(ScalarValue::Int64(0));
-        let filter = arena.binary(BinaryOp::Ge, c0, l0);
+        let (arena, filter) = ge_i64_filter(0, 0);
         let graph = PipelineGraph::new()
             .with_operator_factory(Arc::new(move || {
                 Box::new(FilterOp::from_arena(
-                    arena.clone(),
+                    (*arena).clone(),
                     filter,
                     EvalDialect::Sql3vl,
                 ))
@@ -754,16 +752,7 @@ mod tests {
             let (out, _) = graph
                 .execute(&src, &exec, &NeverCancel, &NoopClock)
                 .unwrap();
-            let got: Vec<i64> = out
-                .iter()
-                .flat_map(|b| {
-                    (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
-                        ScalarValue::Int64(v) => v,
-                        _ => panic!("expected i64"),
-                    })
-                })
-                .collect();
-            assert_eq!(got, vec![0, 1, 2, 3, 4]);
+            assert_eq!(i64_col_vals(&out, 0), vec![0, 1, 2, 3, 4]);
         }
     }
 
@@ -778,26 +767,24 @@ mod tests {
         let mut next_val = 0i64;
         let mut n_batches = 0u64;
         while !spool.is_spilled() {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 128);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                v.extend(next_val..next_val + 128);
-            }
-            next_val += 128;
-            b.raw_len = 128;
             // Deliberately pass duplicate input batch_seq=0 to prove BatchSpool assigns monotonic seqs.
-            b.batch_seq = 0;
-            spool.push(b, Some(&spilled_cnt)).unwrap();
+            spool
+                .push(
+                    i64_batch((next_val..next_val + 128).collect(), 0),
+                    Some(&spilled_cnt),
+                )
+                .unwrap();
+            next_val += 128;
             n_batches += 1;
         }
         // Push one small trailing batch that remains in memory after the spill.
-        let mut tail_b = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
-        if let ColumnData::FlatI64(v) = &mut tail_b.columns[0].data {
-            v.extend(next_val..next_val + 4);
-        }
+        spool
+            .push(
+                i64_batch((next_val..next_val + 4).collect(), 0),
+                Some(&spilled_cnt),
+            )
+            .unwrap();
         next_val += 4;
-        tail_b.raw_len = 4;
-        tail_b.batch_seq = 0;
-        spool.push(tail_b, Some(&spilled_cnt)).unwrap();
         n_batches += 1;
 
         assert!(spool.is_spilled());
@@ -865,16 +852,7 @@ mod tests {
         let (out, _, prof) = g
             .execute_dag(&[&src], &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        let got: Vec<i64> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    _ => panic!("expected i64"),
-                })
-            })
-            .collect();
-        assert_eq!(got, (0..640i64).collect::<Vec<_>>());
+        assert_eq!(i64_col_vals(&out, 0), (0..640i64).collect::<Vec<_>>());
         assert!(prof.ops.iter().any(|op| op.spilled_bytes > 0));
         assert_eq!(pool.used(), 0);
 
@@ -889,16 +867,9 @@ mod tests {
 
     #[test]
     fn limit_cutoff_still_flushes_coalesce_buffer_and_spool_spills_tracked_buffers() {
-        let mut batches = Vec::new();
-        for seq in 0..4u64 {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 2);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                v.extend_from_slice(&[(seq * 2) as i64, (seq * 2 + 1) as i64]);
-            }
-            b.raw_len = 2;
-            b.batch_seq = seq;
-            batches.push(b);
-        }
+        let batches: Vec<_> = (0..4u64)
+            .map(|seq| i64_batch(vec![(seq * 2) as i64, (seq * 2 + 1) as i64], seq))
+            .collect();
         let src = BatchSliceSource::from_batches(&batches);
         let graph = PipelineGraph::new().with_sink(Sink::Custom(Arc::new(
             LimitSink::with_cutoff_seq(100, Arc::new(AtomicU64::new(2))),
@@ -909,13 +880,7 @@ mod tests {
         assert_eq!(out.iter().map(VectorBatch::len).sum::<usize>(), 6);
 
         // LIMIT 0 cancels before scanning any morsel, and batch_seq == u64::MAX is preserved.
-        let mut max_seq_batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 2);
-        if let ColumnData::FlatI64(v) = &mut max_seq_batch.columns[0].data {
-            v.extend_from_slice(&[7, 8]);
-        }
-        max_seq_batch.raw_len = 2;
-        max_seq_batch.batch_seq = u64::MAX;
-        let max_arr = [max_seq_batch];
+        let max_arr = [i64_batch(vec![7, 8], u64::MAX)];
         let max_src = BatchSliceSource::from_batches(&max_arr);
         let (kept_max, _) = PipelineGraph::new()
             .with_sink(Sink::Limit(1))
@@ -1018,45 +983,31 @@ mod tests {
         assert!(pool.peak() > budget_limit / 2);
         assert!(pool.peak() <= budget_limit);
         assert_eq!(pool.used(), 0);
-
-        let got: Vec<(i64, i64)> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    match (
-                        b.columns[0].slice_row_scalar(r),
-                        b.columns[1].slice_row_scalar(r),
-                    ) {
-                        (ScalarValue::Int64(k0), ScalarValue::Int64(v1)) => (k0, v1),
-                        other => panic!("unexpected row {other:?}"),
-                    }
-                })
-            })
-            .collect();
-        let want: Vec<(i64, i64)> = (0..k as i64).map(|i| (i, i * 10 + 1)).collect();
-        assert_eq!(got, want);
+        assert_eq!(
+            i64_pair_vals(&out),
+            (0..k as i64).map(|i| (i, i * 10 + 1)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn sink_topk_multi_worker_finalize_empty_worker0_and_largest_base_over_half_budget() {
-        use crate::engine::StageCancel;
-        use crate::ir::CmpMode;
-
-        let ncols = 8usize;
-        let nrows = 96usize;
-        let k = 64usize;
+        let (ncols, nrows, k) = (8usize, 96usize, 64usize);
         let schema = vec![LogicalType::Int64; ncols];
-        let make_batch = |keys_in: &[i64]| -> VectorBatch<'static> {
-            let mut batch = VectorBatch::new_with_schema(&schema, keys_in.len());
-            for (c, col) in batch.columns.iter_mut().enumerate() {
-                if let ColumnData::FlatI64(v) = &mut col.data {
-                    for &key in keys_in {
-                        v.push(if c == 0 { key } else { key * 10 + c as i64 });
-                    }
-                }
-            }
-            batch.raw_len = keys_in.len();
-            batch
+        let make_batch = |keys_in: &[i64]| -> OwnedBatch {
+            let cols = (0..ncols)
+                .map(|c| {
+                    ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(
+                            keys_in
+                                .iter()
+                                .map(|&key| if c == 0 { key } else { key * 10 + c as i64 })
+                                .collect(),
+                        ),
+                    )
+                })
+                .collect();
+            VectorBatch::dense(cols, keys_in.len(), 0)
         };
 
         let budget_limit = 6 * 1024usize;
@@ -1073,268 +1024,113 @@ mod tests {
 
         // 1. Worker 0 is empty while worker 1 holds >50% of the tight budget:
         //    `finalize` picks the largest worker as base and succeeds with zero OOM.
-        {
-            let pool = Arc::new(BudgetPool::new(budget_limit, None));
-            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
-            let spilled = AtomicU64::new(0);
-            let cancel = StageCancel::new();
-            let ctx = SinkContext {
-                cmp_mode: CmpMode::Sql3vl,
-                hash_seed: 0,
-                workers: 2,
-                budget: &pool,
-                budget_acct: &acct,
-                spilled_bytes: &spilled,
-                stage_cancel: &cancel,
-            };
-            let w0 = sink.new_worker(&schema, &ctx).unwrap();
-            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
-            w1.consume_borrowed(&big_batch, &ctx).unwrap();
-            let mut out = CollectBatchSink::new();
-            sink.finalize(
-                vec![w0, w1],
-                &schema,
-                &ctx,
-                &InlineExecutor,
-                &NeverCancel,
-                &mut out,
-            )
-            .unwrap();
-            assert!(pool.peak() > budget_limit / 2);
-            assert!(pool.peak() <= budget_limit);
-            assert_eq!(pool.used(), 0);
-            let got: Vec<(i64, i64)> = out
-                .batches()
-                .iter()
-                .flat_map(|b| {
-                    (0..b.len()).map(|r| {
-                        match (
-                            b.columns[0].slice_row_scalar(r),
-                            b.columns[1].slice_row_scalar(r),
-                        ) {
-                            (ScalarValue::Int64(k0), ScalarValue::Int64(v1)) => (k0, v1),
-                            other => panic!("unexpected row {other:?}"),
-                        }
-                    })
-                })
-                .collect();
-            let want: Vec<(i64, i64)> = (0..k as i64).map(|i| (i, i * 10 + 1)).collect();
-            assert_eq!(got, want);
-        }
+        let (out1, peak1) = run_topk_workers(
+            &sink,
+            &schema,
+            budget_limit,
+            &[None, Some(&big_batch)],
+            None,
+        );
+        assert!(peak1 > budget_limit / 2);
+        assert_eq!(
+            i64_pair_vals(&out1),
+            (0..k as i64).map(|i| (i, i * 10 + 1)).collect::<Vec<_>>()
+        );
 
         // 2. Worker 0 has a small non-empty heap (2 rows) while worker 1 holds >50% of budget
         //    and worker 2 is empty: selecting worker 1 as base avoids copying >50% into worker 0.
-        {
-            let pool = Arc::new(BudgetPool::new(budget_limit, None));
-            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
-            let spilled = AtomicU64::new(0);
-            let cancel = StageCancel::new();
-            let ctx = SinkContext {
-                cmp_mode: CmpMode::Sql3vl,
-                hash_seed: 0,
-                workers: 3,
-                budget: &pool,
-                budget_acct: &acct,
-                spilled_bytes: &spilled,
-                stage_cancel: &cancel,
-            };
-            let small_batch = make_batch(&[-2, -1]);
-            let mut w0 = sink.new_worker(&schema, &ctx).unwrap();
-            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
-            let w2 = sink.new_worker(&schema, &ctx).unwrap();
-            w0.consume_borrowed(&small_batch, &ctx).unwrap();
-            w1.consume_borrowed(&big_batch, &ctx).unwrap();
-            let mut out = CollectBatchSink::new();
-            sink.finalize(
-                vec![w0, w1, w2],
-                &schema,
-                &ctx,
-                &InlineExecutor,
-                &NeverCancel,
-                &mut out,
-            )
-            .unwrap();
-            assert!(pool.peak() > budget_limit / 2);
-            assert!(pool.peak() <= budget_limit);
-            assert_eq!(pool.used(), 0);
-            let got: Vec<(i64, i64)> = out
-                .batches()
-                .iter()
-                .flat_map(|b| {
-                    (0..b.len()).map(|r| {
-                        match (
-                            b.columns[0].slice_row_scalar(r),
-                            b.columns[1].slice_row_scalar(r),
-                        ) {
-                            (ScalarValue::Int64(k0), ScalarValue::Int64(v1)) => (k0, v1),
-                            other => panic!("unexpected row {other:?}"),
-                        }
-                    })
-                })
-                .collect();
-            let want: Vec<(i64, i64)> = (-2..(k as i64 - 2)).map(|i| (i, i * 10 + 1)).collect();
-            assert_eq!(got, want);
-        }
+        let small_batch = make_batch(&[-2, -1]);
+        let (out2, peak2) = run_topk_workers(
+            &sink,
+            &schema,
+            budget_limit,
+            &[Some(&small_batch), Some(&big_batch), None],
+            None,
+        );
+        assert!(peak2 > budget_limit / 2);
+        assert_eq!(
+            i64_pair_vals(&out2),
+            (-2..(k as i64 - 2))
+                .map(|i| (i, i * 10 + 1))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn sink_topk_finalize_shrinks_source_slack_under_tight_budget() {
-        use crate::engine::StageCancel;
-        use crate::ir::CmpMode;
-
         // 32 Int64 columns -> 260 B/row (256 B cols + 4 B heap slot).
         let ncols = 32usize;
         let schema = vec![LogicalType::Int64; ncols];
-        let make_batch = |start: i64, count: usize| -> VectorBatch<'static> {
-            let mut batch = VectorBatch::new_with_schema(&schema, count);
-            for (c, col) in batch.columns.iter_mut().enumerate() {
-                if let ColumnData::FlatI64(v) = &mut col.data {
-                    for r in 0..count {
-                        let key = start + (count - 1 - r) as i64;
-                        v.push(if c == 0 { key } else { key + c as i64 });
-                    }
-                }
-            }
-            batch.raw_len = count;
-            batch
+        let make_batch = |start: i64, count: usize| -> OwnedBatch {
+            let cols = (0..ncols)
+                .map(|c| {
+                    ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(
+                            (0..count)
+                                .map(|r| {
+                                    let key = start + (count - 1 - r) as i64;
+                                    if c == 0 { key } else { key + c as i64 }
+                                })
+                                .collect(),
+                        ),
+                    )
+                })
+                .collect();
+            VectorBatch::dense(cols, count, 0)
+        };
+        let limit = 160 * 1024usize;
+        let sink = Sink::TopK {
+            keys: vec![SortKey::asc(0)],
+            limit: 500,
         };
 
-        // 1. Two workers under a 160 KiB tight budget (`chunk_size = limit / 8 = 20 KiB`):
-        //    worker 0 holds 236 rows (61,360 B, reserved 60 KiB, slack 80 B);
-        //    worker 1 holds 170 rows (44,200 B, reserved 60 KiB, slack 17,240 B).
-        //    Unreserved headroom is 40 KiB (40,960 B) while worker 0 needs 44,120 B beyond its
-        //    slack; shrinking worker 1's slack before merging makes `finalize` succeed cleanly.
-        {
-            let limit = 160 * 1024usize;
-            let sink = Sink::TopK {
-                keys: vec![SortKey::asc(0)],
-                limit: 500,
-            };
-            let pool = Arc::new(BudgetPool::new(limit, None));
-            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
-            let spilled = AtomicU64::new(0);
-            let cancel = StageCancel::new();
-            let ctx = SinkContext {
-                cmp_mode: CmpMode::Sql3vl,
-                hash_seed: 0,
-                workers: 2,
-                budget: &pool,
-                budget_acct: &acct,
-                spilled_bytes: &spilled,
-                stage_cancel: &cancel,
-            };
-            let mut w0 = sink.new_worker(&schema, &ctx).unwrap();
-            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
-            w0.consume_borrowed(&make_batch(1000, 236), &ctx).unwrap();
-            w1.consume_borrowed(&make_batch(0, 170), &ctx).unwrap();
-            assert_eq!(pool.used(), 120 * 1024);
+        // 1. Two workers under a 160 KiB tight budget: shrinking worker 1's slack before merging
+        //    makes `finalize` succeed cleanly.
+        let (b0, b1) = (make_batch(1000, 236), make_batch(0, 170));
+        let (out1, _) = run_topk_workers(
+            &sink,
+            &schema,
+            limit,
+            &[Some(&b0), Some(&b1)],
+            Some(120 * 1024),
+        );
+        assert_eq!(
+            i64_col_vals(&out1, 0),
+            (0..170).chain(1000..1236).collect::<Vec<_>>()
+        );
 
-            let mut out = CollectBatchSink::new();
-            sink.finalize(
-                vec![w0, w1],
-                &schema,
-                &ctx,
-                &InlineExecutor,
-                &NeverCancel,
-                &mut out,
-            )
-            .unwrap();
-            assert!(pool.peak() <= limit);
-            assert_eq!(pool.used(), 0);
-            let got: Vec<i64> = out
-                .batches()
-                .iter()
-                .flat_map(|b| {
-                    (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
-                        ScalarValue::Int64(v) => v,
-                        other => panic!("unexpected row {other:?}"),
-                    })
-                })
-                .collect();
-            let want: Vec<i64> = (0..170).chain(1000..1236).collect();
-            assert_eq!(got, want);
-        }
-
-        // 2. Three workers under a 160 KiB tight budget (`chunk_size = limit / 8 = 20 KiB`):
-        //    worker 0 holds 236 rows (61,360 B, reserved 60 KiB, slack 80 B);
-        //    worker 1 holds 156 rows (40,560 B, reserved 40 KiB, slack 400 B);
-        //    worker 2 holds 80 rows (20,800 B, reserved 40 KiB, slack 20,160 B).
-        //    Total reserved = 140 KiB (20 KiB free). Merging worker 1 into worker 0 requires
-        //    40,480 B beyond worker 0's slack, exceeding `20 KiB + worker 1 slack (400 B)`.
-        //    Shrinking all non-base `parts` before the merge loop frees worker 2's 20,160 B slack
-        //    upfront so `finalize` succeeds cleanly.
-        {
-            let limit = 160 * 1024usize;
-            let sink = Sink::TopK {
-                keys: vec![SortKey::asc(0)],
-                limit: 500,
-            };
-            let pool = Arc::new(BudgetPool::new(limit, None));
-            let acct: Arc<dyn BudgetAccount> = Arc::clone(&pool) as _;
-            let spilled = AtomicU64::new(0);
-            let cancel = StageCancel::new();
-            let ctx = SinkContext {
-                cmp_mode: CmpMode::Sql3vl,
-                hash_seed: 0,
-                workers: 3,
-                budget: &pool,
-                budget_acct: &acct,
-                spilled_bytes: &spilled,
-                stage_cancel: &cancel,
-            };
-            let mut w0 = sink.new_worker(&schema, &ctx).unwrap();
-            let mut w1 = sink.new_worker(&schema, &ctx).unwrap();
-            let mut w2 = sink.new_worker(&schema, &ctx).unwrap();
-            w0.consume_borrowed(&make_batch(2000, 236), &ctx).unwrap();
-            w1.consume_borrowed(&make_batch(1000, 156), &ctx).unwrap();
-            w2.consume_borrowed(&make_batch(0, 80), &ctx).unwrap();
-            assert_eq!(pool.used(), 140 * 1024);
-
-            let mut out = CollectBatchSink::new();
-            sink.finalize(
-                vec![w0, w1, w2],
-                &schema,
-                &ctx,
-                &InlineExecutor,
-                &NeverCancel,
-                &mut out,
-            )
-            .unwrap();
-            assert!(pool.peak() <= limit);
-            assert_eq!(pool.used(), 0);
-            let got: Vec<i64> = out
-                .batches()
-                .iter()
-                .flat_map(|b| {
-                    (0..b.len()).map(|r| match b.columns[0].slice_row_scalar(r) {
-                        ScalarValue::Int64(v) => v,
-                        other => panic!("unexpected row {other:?}"),
-                    })
-                })
-                .collect();
-            let want: Vec<i64> = (0..80).chain(1000..1156).chain(2000..2236).collect();
-            assert_eq!(got, want);
-        }
+        // 2. Three workers under a 160 KiB tight budget: shrinking all non-base `parts` before the
+        //    merge loop frees worker 2's 20,160 B slack upfront so `finalize` succeeds cleanly.
+        let (c0, c1, c2) = (
+            make_batch(2000, 236),
+            make_batch(1000, 156),
+            make_batch(0, 80),
+        );
+        let (out2, _) = run_topk_workers(
+            &sink,
+            &schema,
+            limit,
+            &[Some(&c0), Some(&c1), Some(&c2)],
+            Some(140 * 1024),
+        );
+        assert_eq!(
+            i64_col_vals(&out2, 0),
+            (0..80)
+                .chain(1000..1156)
+                .chain(2000..2236)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn pipeline_nested_thread_pool_active_workers_lt_workers_no_deadlock() {
         use crate::host::ThreadPoolExecutor;
-        use crate::model::columnar::ColumnVector;
         use core::sync::atomic::AtomicBool;
 
         let batches: Vec<OwnedBatch> = (0u64..40)
-            .map(|seq| {
-                VectorBatch::dense(
-                    vec![ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64(vec![seq as i64]),
-                    )],
-                    1,
-                    seq,
-                )
-            })
+            .map(|seq| i64_batch(vec![seq as i64], seq))
             .collect();
 
         let pool = ThreadPoolExecutor::new(4);
@@ -1349,14 +1145,7 @@ mod tests {
                 .with_sink(Sink::Collect)
                 .execute(&src, &pool, &NeverCancel, &NoopClock)
                 .unwrap();
-            let got: Vec<i64> = out
-                .iter()
-                .map(|b| match b.columns[0].slice_row_scalar(0) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("unexpected {other:?}"),
-                })
-                .collect();
-            assert_eq!(got, (0i64..40).collect::<Vec<_>>());
+            assert_eq!(i64_col_vals(&out, 0), (0i64..40).collect::<Vec<_>>());
             ok2.store(true, Ordering::Release);
         });
         assert!(ok.load(Ordering::Acquire));

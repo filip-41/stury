@@ -13,8 +13,8 @@ use crate::formats::json;
 use crate::ops::diff::{DiffOp, DiffOptions, diff_tapes};
 
 use super::ir::{
-    Constraint, NodeKind, ObjectSpec, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType,
-    escape_json_pointer_seg, sql_quote_ident as sql_ident, sql_scalar_literal,
+    NodeKind, ObjectSpec, SchemaDoc, SchemaNodeId, escape_json_pointer_seg, json_object_string,
+    sql_quote_ident as sql_ident, sql_scalar_literal,
 };
 use super::subsumption::{
     SubsumptionOptions, SubsumptionVerdict, is_subschema, is_subschema_nodes,
@@ -128,49 +128,30 @@ impl ImpactReport {
     /// witness fields when present). Optionally includes top-level `backward`/`forward` booleans.
     #[must_use]
     pub fn to_json_string(&self, directional: Option<(bool, bool)>) -> String {
-        use crate::model::write::write_json_escaped_str_sink;
-        let mut out = String::from("{\"mode\":\"");
-        out.push_str(self.mode.as_str());
-        out.push_str("\",\"verdict\":\"");
-        out.push_str(self.verdict.as_str());
-        out.push('"');
-        if let Some((backward, forward)) = directional {
-            out.push_str(",\"backward\":");
-            out.push_str(if backward { "true" } else { "false" });
-            out.push_str(",\"forward\":");
-            out.push_str(if forward { "true" } else { "false" });
-        }
-        out.push_str(",\"requires_data_scan\":");
-        out.push_str(if self.migration.requires_data_scan {
-            "true"
-        } else {
-            "false"
-        });
-        out.push_str(",\"findings\":[");
-        for (i, f) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        json_object_string(|w| {
+            w.str_field("mode", self.mode.as_str());
+            w.str_field("verdict", self.verdict.as_str());
+            if let Some((backward, forward)) = directional {
+                w.bool_field("backward", backward);
+                w.bool_field("forward", forward);
             }
-            out.push_str("{\"pointer\":");
-            write_json_escaped_str_sink(f.pointer.as_bytes(), false, &mut out);
-            out.push_str(",\"change_kind\":");
-            write_json_escaped_str_sink(f.change_kind.as_bytes(), false, &mut out);
-            out.push_str(",\"classification\":\"");
-            out.push_str(f.classification.as_str());
-            out.push_str("\",\"summary\":");
-            write_json_escaped_str_sink(f.summary.as_bytes(), false, &mut out);
-            if let SubsumptionVerdict::No(ce) = &f.verdict {
-                out.push_str(",\"witness\":");
-                write_json_escaped_str_sink(ce.witness_json.as_bytes(), false, &mut out);
-                out.push_str(",\"violated_rule\":");
-                write_json_escaped_str_sink(ce.violated_rule.as_bytes(), false, &mut out);
-                out.push_str(",\"failing_path\":");
-                write_json_escaped_str_sink(ce.failing_path.as_bytes(), false, &mut out);
-            }
-            out.push('}');
-        }
-        out.push_str("]}");
-        out
+            w.bool_field("requires_data_scan", self.migration.requires_data_scan);
+            w.array_field("findings", |w| {
+                for f in &self.findings {
+                    w.elem_obj(|w| {
+                        w.str_field("pointer", &f.pointer);
+                        w.str_field("change_kind", &f.change_kind);
+                        w.str_field("classification", f.classification.as_str());
+                        w.str_field("summary", &f.summary);
+                        if let SubsumptionVerdict::No(ce) = &f.verdict {
+                            w.str_field("witness", &ce.witness_json);
+                            w.str_field("violated_rule", &ce.violated_rule);
+                            w.str_field("failing_path", &ce.failing_path);
+                        }
+                    });
+                }
+            });
+        })
     }
 }
 
@@ -329,7 +310,7 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
         for (name, &nid2) in m2.iter().filter(|(k, _)| !m1.contains_key(*k)) {
             let (qname, ty, is_req) = (
                 sql_ident(name),
-                infer_sql_type(new, nid2),
+                new.infer_sql_type(nid2, "JSONB"),
                 r2.contains(name),
             );
             let def_sql = new
@@ -337,7 +318,8 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
                 .get(&nid2)
                 .and_then(|m| m.default_literal)
                 .and_then(|lid| new.literals.get(lid as usize))
-                .and_then(sql_default_literal);
+                .and_then(sql_scalar_literal)
+                .map(|(_, s)| s);
             let ptr = prop_ptr(name);
             let prop_breaking = report
                 .findings
@@ -398,7 +380,10 @@ pub fn plan_migration(old: &SchemaDoc, new: &SchemaDoc, report: &ImpactReport) -
             }
             let ptr = prop_ptr(name);
             if let Some(f) = report.findings.iter().find(|f| f.pointer == ptr) {
-                let (ty1, ty2) = (infer_sql_type(old, nid1), infer_sql_type(new, nid2));
+                let (ty1, ty2) = (
+                    old.infer_sql_type(nid1, "JSONB"),
+                    new.infer_sql_type(nid2, "JSONB"),
+                );
                 if f.classification == CompatVerdict::Compatible && non_breaking {
                     if ty1 == ty2 {
                         continue;
@@ -618,10 +603,6 @@ fn describe_verdict(subject: &str, mode: CompatMode, verdict: &SubsumptionVerdic
     }
 }
 
-fn sql_default_literal(lit: &SchemaLiteral) -> Option<String> {
-    sql_scalar_literal(lit).map(|(_, s)| s)
-}
-
 fn is_online_safe_type_widen(ty1: &str, ty2: &str) -> bool {
     let vc = |t: &str| {
         t.strip_prefix("VARCHAR(")?
@@ -638,17 +619,8 @@ fn is_online_safe_type_widen(ty1: &str, ty2: &str) -> bool {
 }
 
 fn root_object_spec(doc: &SchemaDoc) -> Option<&ObjectSpec> {
-    match doc.constraint(doc.deref_static(doc.root)) {
-        Constraint::Object(o) => Some(o),
-        Constraint::AllOf(list) => {
-            list.iter()
-                .find_map(|&cid| match doc.constraint(doc.deref_static(cid)) {
-                    Constraint::Object(o) => Some(o),
-                    _ => None,
-                })
-        }
-        _ => None,
-    }
+    doc.root_object_node(false)
+        .and_then(|(_, oi)| doc.obj_specs.get(oi as usize))
 }
 
 fn prop_map(doc: &SchemaDoc, obj: &ObjectSpec) -> BTreeMap<String, SchemaNodeId> {
@@ -668,38 +640,6 @@ fn req_set(doc: &SchemaDoc, obj: &ObjectSpec) -> BTreeSet<String> {
 fn infer_table_name(doc: &SchemaDoc) -> Option<String> {
     let m = doc.meta.get(&doc.root)?;
     doc.sym(m.name_hint.or(m.title)?).map(String::from)
-}
-
-fn infer_sql_type(doc: &SchemaDoc, id: SchemaNodeId) -> String {
-    let id = doc.deref_static(id);
-    let Some(node) = doc.node(id) else {
-        return String::from("JSONB");
-    };
-    let nn = node.types.without(SchemaType::NULL);
-    if nn == SchemaType::BOOL {
-        String::from("BOOLEAN")
-    } else if !nn.is_empty() && nn.without(SchemaType::SEMANTIC_INT).is_empty() {
-        String::from("BIGINT")
-    } else if !nn.is_empty() && nn.without(SchemaType::JSON_NUM).is_empty() {
-        if let Constraint::Numeric(ns) = doc.constraint(id)
-            && let (Some(p), Some(s)) = (ns.max_total_digits, ns.max_fraction_digits)
-        {
-            format!("NUMERIC({p}, {s})")
-        } else {
-            String::from("DOUBLE PRECISION")
-        }
-    } else if nn == SchemaType::STRING {
-        match doc.constraint(id) {
-            Constraint::String(ss) if ss.max_len_chars.is_some() => {
-                format!("VARCHAR({})", ss.max_len_chars.unwrap())
-            }
-            _ => String::from("TEXT"),
-        }
-    } else if nn == SchemaType::BINARY {
-        String::from("BYTEA")
-    } else {
-        String::from("JSONB")
-    }
 }
 
 fn diff_op_path(op: &DiffOp) -> &str {
@@ -748,47 +688,29 @@ fn tightest_enclosing_container(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{EmptyResolver, load_ddl_schema};
+    use crate::ops::schema::EmptyResolver;
 
-    #[test]
-    fn backward_forward_full_compat_and_migration_plan() {
-        // Closed schema (additionalProperties: false): adding optional `email` + widening `bio` is Backward-compatible!
-        let v1 = br##"{
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "users",
-            "type": "object",
-            "required": ["id"],
-            "properties": {
-                "id": { "type": "integer", "minimum": 1 },
-                "bio": { "type": "string", "maxLength": 100 }
-            },
-            "additionalProperties": false
-        }"##;
-        let v2_safe = br##"{
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "users",
-            "type": "object",
-            "required": ["id"],
-            "properties": {
-                "id": { "type": "integer", "minimum": 1 },
-                "bio": { "type": "string", "maxLength": 200 },
-                "email": { "type": "string", "maxLength": 128 }
-            },
-            "additionalProperties": false
-        }"##;
-        let rep_bwd = analyze_json_schema_impact(
-            v1,
-            v2_safe,
-            CompatMode::Backward,
+    fn json_imp(old: &[u8], new: &[u8], mode: CompatMode) -> ImpactReport {
+        analyze_json_schema_impact(
+            old,
+            new,
+            mode,
             &SchemaLoadOptions::default(),
             &EmptyResolver,
             &SubsumptionOptions::default(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn backward_forward_full_compat_and_migration_plan() {
+        let v1 = br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"users","type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":1},"bio":{"type":"string","maxLength":100}},"additionalProperties":false}"##;
+        let v2_safe = br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"users","type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":1},"bio":{"type":"string","maxLength":200},"email":{"type":"string","maxLength":128}},"additionalProperties":false}"##;
+        let rep_bwd = json_imp(v1, v2_safe, CompatMode::Backward);
         assert_eq!(rep_bwd.verdict, CompatVerdict::Compatible, "{rep_bwd:?}");
-        assert!(rep_bwd.overall.is_yes());
-        assert!(!rep_bwd.migration.requires_data_scan);
+        assert!(rep_bwd.overall.is_yes() && !rep_bwd.migration.requires_data_scan);
         assert!(
             rep_bwd
                 .migration
@@ -797,61 +719,23 @@ mod tests {
                 .any(|s| s.contains("ADD COLUMN \"email\" VARCHAR(128)"))
         );
 
-        // Open schema: adding a typed optional property `email` IS breaking under Backward mode
-        // because old instances could carry `{"id":1,"email":null}`!
-        let open_v1 =
-            br##"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}"##;
-        let open_v2 = br##"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"email":{"type":"string"}}}"##;
-        let rep_open = analyze_json_schema_impact(
-            open_v1,
-            open_v2,
+        let rep_open = json_imp(
+            br#"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}"#,
+            br#"{"type":"object","required":["id"],"properties":{"id":{"type":"integer"},"email":{"type":"string"}}}"#,
             CompatMode::Backward,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-            &SubsumptionOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(rep_open.verdict, CompatVerdict::Breaking);
-        assert!(rep_open.overall.is_no());
+        );
+        assert!(rep_open.verdict == CompatVerdict::Breaking && rep_open.overall.is_no());
 
-        // Under Forward mode, v2 -> v1 is breaking (e.g. `email` or bio length > 100 fails v1)!
-        let rep_fwd = analyze_json_schema_impact(
-            v1,
-            v2_safe,
-            CompatMode::Forward,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-            &SubsumptionOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(rep_fwd.verdict, CompatVerdict::Breaking);
-        assert!(rep_fwd.overall.is_no());
+        let rep_fwd = json_imp(v1, v2_safe, CompatMode::Forward);
+        assert!(rep_fwd.verdict == CompatVerdict::Breaking && rep_fwd.overall.is_no());
 
-        // v3 adds a REQUIRED column `tenant_id` and tightens `id` minimum -> Breaking Backward + 3-phase plan!
-        let v3_break = br##"{
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "users",
-            "type": "object",
-            "required": ["id", "tenant_id"],
-            "properties": {
-                "id": { "type": "integer", "minimum": 10 },
-                "bio": { "type": "string", "maxLength": 100 },
-                "tenant_id": { "type": "string", "maxLength": 64 }
-            },
-            "additionalProperties": false
-        }"##;
-        let rep_full = analyze_json_schema_impact(
-            v1,
-            v3_break,
-            CompatMode::Full,
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-            &SubsumptionOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(rep_full.verdict, CompatVerdict::Breaking);
-        assert!(rep_full.migration.requires_data_scan);
-        assert_eq!(rep_full.migration.phases.len(), 3);
+        let v3_break = br##"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"users","type":"object","required":["id","tenant_id"],"properties":{"id":{"type":"integer","minimum":10},"bio":{"type":"string","maxLength":100},"tenant_id":{"type":"string","maxLength":64}},"additionalProperties":false}"##;
+        let rep_full = json_imp(v1, v3_break, CompatMode::Full);
+        assert!(
+            rep_full.verdict == CompatVerdict::Breaking
+                && rep_full.migration.requires_data_scan
+                && rep_full.migration.phases.len() == 3
+        );
         assert!(
             rep_full.migration.phases[0]
                 .sql
@@ -868,11 +752,12 @@ mod tests {
 
     #[test]
     fn ddl_impact_detects_safe_widening_and_opaque_review_required() {
-        let d1 = load_ddl_schema(
+        let d1 = tu::ddl_doc(
             "CREATE TABLE orders (id BIGINT NOT NULL, qty INT NOT NULL CHECK (qty >= 1))",
-        )
-        .unwrap();
-        let d2 = load_ddl_schema("CREATE TABLE orders (id BIGINT NOT NULL, qty INT NOT NULL CHECK (qty >= 0), note TEXT)").unwrap();
+        );
+        let d2 = tu::ddl_doc(
+            "CREATE TABLE orders (id BIGINT NOT NULL, qty INT NOT NULL CHECK (qty >= 0), note TEXT)",
+        );
         let rep = analyze_impact(
             &d1,
             &d2,
@@ -887,42 +772,30 @@ mod tests {
                 .any(|s| s.contains("ADD COLUMN \"note\" TEXT"))
         );
 
-        let d3 = load_ddl_schema(
+        let d3 = tu::ddl_doc(
             "CREATE TABLE orders (id BIGINT NOT NULL, qty INT NOT NULL, CHECK (qty >= id))",
-        )
-        .unwrap();
+        );
         let rep_opq = analyze_impact(
             &d1,
             &d3,
             CompatMode::Backward,
             &SubsumptionOptions::default(),
         );
-        assert_eq!(rep_opq.verdict, CompatVerdict::ReviewRequired);
-        assert!(rep_opq.migration.requires_data_scan);
+        assert!(
+            rep_opq.verdict == CompatVerdict::ReviewRequired
+                && rep_opq.migration.requires_data_scan
+        );
     }
 
     #[test]
     fn safe_ddl_guards_defaults_quoting_rfc6901_and_no_table_rewrite() {
-        let sub_opts = SubsumptionOptions::default();
-        let load_opts = SchemaLoadOptions::default();
-
-        // Breaking open-schema Backward add must NOT put ADD COLUMN in safe_ddl
-        let o1 = br#"{"title":"my\"tbl","type":"object","properties":{"id":{"type":"integer"}}}"#;
-        let o2 = br#"{"title":"my\"tbl","type":"object","properties":{"id":{"type":"integer"},"a/b~c":{"type":"string"}}}"#;
-        let rep_open = analyze_json_schema_impact(
-            o1,
-            o2,
+        let rep_open = json_imp(
+            br#"{"title":"my\"tbl","type":"object","properties":{"id":{"type":"integer"}}}"#,
+            br#"{"title":"my\"tbl","type":"object","properties":{"id":{"type":"integer"},"a/b~c":{"type":"string"}}}"#,
             CompatMode::Backward,
-            &load_opts,
-            &EmptyResolver,
-            &sub_opts,
-        )
-        .unwrap();
-        assert_eq!(rep_open.verdict, CompatVerdict::Breaking);
+        );
         assert!(
-            rep_open.migration.safe_ddl.is_empty(),
-            "{:?}",
-            rep_open.migration
+            rep_open.verdict == CompatVerdict::Breaking && rep_open.migration.safe_ddl.is_empty()
         );
         assert!(
             rep_open
@@ -937,39 +810,27 @@ mod tests {
                 .any(|s| s.contains("\"my\"\"tbl\""))
         );
 
-        // Required column WITH default emits NOT NULL DEFAULT <val> when compatible
         let d1 = br#"{"title":"users","type":"object","required":["id"],"properties":{"id":{"type":"integer"}},"additionalProperties":false}"#;
-        let d2 = br#"{"title":"users","type":"object","required":["id"],"properties":{"id":{"type":"number"},"role":{"type":"string","default":"user"}},"additionalProperties":false}"#;
-        let rep_wid = analyze_json_schema_impact(
+        let rep_wid = json_imp(
             d1,
-            d2,
+            br#"{"title":"users","type":"object","required":["id"],"properties":{"id":{"type":"number"},"role":{"type":"string","default":"user"}},"additionalProperties":false}"#,
             CompatMode::Backward,
-            &load_opts,
-            &EmptyResolver,
-            &sub_opts,
-        )
-        .unwrap();
-        assert_eq!(rep_wid.verdict, CompatVerdict::Compatible);
-        // BIGINT -> DOUBLE PRECISION must NOT be in safe_ddl (table-rewriting cast!)
+        );
+        assert!(
+            rep_wid.verdict == CompatVerdict::Compatible && rep_wid.migration.requires_data_scan
+        );
         assert!(
             !rep_wid
                 .migration
                 .safe_ddl
                 .iter()
-                .any(|s| s.contains("ALTER COLUMN \"id\" TYPE")),
-            "{:?}",
-            rep_wid.migration
+                .any(|s| s.contains("ALTER COLUMN \"id\" TYPE"))
         );
-        assert!(rep_wid.migration.requires_data_scan);
 
-        // Required column with default in direct plan_migration (compatible verdict)
-        let r1 = load_json_schema(d1, &load_opts, &EmptyResolver).unwrap();
-        let r2 = load_json_schema(
-            br#"{"title":"users","type":"object","required":["id","role"],"properties":{"id":{"type":"integer"},"role":{"type":"string","default":"guest"}},"additionalProperties":false}"#,
-            &load_opts,
-            &EmptyResolver,
-        )
-        .unwrap();
+        let (r1, r2) = (
+            tu::json_doc(d1),
+            tu::json_doc(br#"{"title":"users","type":"object","required":["id","role"],"properties":{"id":{"type":"integer"},"role":{"type":"string","default":"guest"}},"additionalProperties":false}"#),
+        );
         let compat_rep = ImpactReport {
             mode: CompatMode::Backward,
             verdict: CompatVerdict::Compatible,

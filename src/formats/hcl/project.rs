@@ -185,7 +185,7 @@ fns! {
         if tree.is_tok_kind(tid, TK::STRING) { decode_hcl_string(raw) }
         else { Ok(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?)) }
     }
-    pub(crate) fn decode_hcl_key(tree: &CstTree, tid: TokenId) -> Result<String, EditError> {
+    fn decode_hcl_key(tree: &CstTree, tid: TokenId) -> Result<String, EditError> {
         decode_hcl_key_cow(tree, tid).map(Cow::into_owned)
     }
 }

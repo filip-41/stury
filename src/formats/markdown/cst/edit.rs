@@ -15,7 +15,10 @@ use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 
-use super::super::write::{push_escaped_cell_inner, push_escaped_title_quoted};
+use super::super::write::{
+    max_run_len, push_angle_url_inner, push_escaped_cell_inner, push_escaped_title_quoted,
+    push_md_url,
+};
 use super::path::{
     direct_children_of_kind, find_link_child, find_task_check, first_descendant_of_kind,
     resolve_single_node_step, same_kind_siblings, section_body_node, section_heading_text_node,
@@ -117,39 +120,6 @@ fn escape_link_text(text: &str) -> Result<Vec<u8>, EditError> {
     Ok(out)
 }
 
-fn max_closing_fence_run(body: &[u8], fence_char: u8) -> usize {
-    let mut max_run = 0usize;
-    let mut i = 0usize;
-    while i < body.len() {
-        let line_start = i;
-        let line_end = body[i..]
-            .iter()
-            .position(|&b| b == b'\n' || b == b'\r')
-            .map_or(body.len(), |r| i + r);
-        let mut p = line_start;
-        while p < line_end && body[p] == b' ' {
-            p += 1;
-        }
-        let run_start = p;
-        while p < line_end && body[p] == fence_char {
-            p += 1;
-        }
-        let run = p - run_start;
-        if run >= 3 && body[p..line_end].iter().all(|&b| matches!(b, b' ' | b'\t')) {
-            max_run = max_run.max(run);
-        }
-        i = line_end;
-        if i < body.len() {
-            if body[i] == b'\r' && body.get(i + 1) == Some(&b'\n') {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    max_run
-}
-
 fn replace_fence_run(bytes: &[u8], fence_char: u8, new_len: usize) -> Option<(usize, Vec<u8>)> {
     let start = bytes.iter().position(|&b| b == fence_char)?;
     let mut end = start;
@@ -187,21 +157,6 @@ fn indent_code_body(raw: &str, eol: &[u8]) -> Vec<u8> {
     out
 }
 
-fn push_angle_dest_escaped(out: &mut Vec<u8>, url: &str) {
-    let bytes = url.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(b, b'<' | b'>') {
-            out.push(b'\\');
-        } else if b == b'\\' {
-            let next = bytes.get(i + 1).copied();
-            if next.is_none() || matches!(next, Some(b'<' | b'>' | b'\\')) {
-                out.push(b'\\');
-            }
-        }
-        out.push(b);
-    }
-}
-
 fn format_link_href(
     url: &str,
     was_angle_bracketed: bool,
@@ -220,24 +175,13 @@ fn format_link_href(
         }
         return Ok(url.as_bytes().to_vec());
     }
-    let needs_angles = url.is_empty()
-        || url.ends_with('\\')
-        || url
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'(' | b')' | b'<' | b'>'));
+    let mut out = String::with_capacity(url.len() + 2);
     if was_angle_bracketed {
-        let mut out = Vec::with_capacity(url.len());
-        push_angle_dest_escaped(&mut out, url);
-        Ok(out)
-    } else if needs_angles {
-        let mut out = Vec::with_capacity(url.len() + 2);
-        out.push(b'<');
-        push_angle_dest_escaped(&mut out, url);
-        out.push(b'>');
-        Ok(out)
+        push_angle_url_inner(&mut out, url);
     } else {
-        Ok(url.as_bytes().to_vec())
+        push_md_url(&mut out, url, url.is_empty());
     }
+    Ok(out.into_bytes())
 }
 
 fn escape_link_title(title: &str, open_quote: u8) -> Vec<u8> {
@@ -343,6 +287,39 @@ fn set_task_check_value(
     })
 }
 
+fn replace_node_with_text(tree: &mut CstTree, nid: NodeId, bytes: &[u8]) -> Result<(), EditError> {
+    let len = tree.children_of(nid).len();
+    BatchEditor::run(tree, |ed| {
+        let tok = ChildId::token(ed.alloc_synth_token(TK::TEXT, 0, bytes, &[], &[])?)?;
+        ed.splice_children(nid, 0..len, vec![tok]);
+        Ok(())
+    })
+}
+
+fn replace_first_token(tree: &mut CstTree, nid: NodeId, bytes: Vec<u8>) -> Result<(), EditError> {
+    let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
+    if tree.token_bytes(tok) == bytes.as_slice() {
+        return Ok(());
+    }
+    BatchEditor::run(tree, |ed| {
+        ed.replace_token_bytes_in(nid, tok, bytes);
+        Ok(())
+    })
+}
+
+fn apply_object_step_members(
+    tree: &mut CstTree,
+    nid: NodeId,
+    members: Vec<(String, ValueSpec)>,
+) -> Result<(), EditError> {
+    for (k, v) in members {
+        if let Ok(MdTarget::Node(cn)) = resolve_single_node_step(tree, nid, EditStep::Key(&k)) {
+            set_node_value(tree, cn, v)?;
+        }
+    }
+    Ok(())
+}
+
 fn set_link_title(tree: &mut CstTree, link_nid: NodeId, title: &str) -> Result<(), EditError> {
     if let Some(tn) = find_link_child(tree, link_nid, SK_LINK_TITLE) {
         let qch = tree.node(tn).map_or(b'"', |n| (n.meta & 0xFF) as u8);
@@ -351,12 +328,7 @@ fn set_link_title(tree: &mut CstTree, link_nid: NodeId, title: &str) -> Result<(
         } else {
             b'"'
         };
-        let tok = tree.first_token(tn).ok_or(EditError::InvalidTarget)?;
-        let escaped = escape_link_title(title, q);
-        return BatchEditor::run(tree, |ed| {
-            ed.replace_token_bytes_in(tn, tok, escaped);
-            Ok(())
-        });
+        return replace_first_token(tree, tn, escape_link_title(title, q));
     }
     if tree.node(link_nid).is_some_and(|n| n.meta == 1) {
         return Err(EditError::InvalidTarget);
@@ -450,12 +422,7 @@ fn set_section_body(tree: &mut CstTree, body_nid: NodeId, new_body: &str) -> Res
         false
     };
     let bytes = frame_section_body(new_body, eol, has_following);
-    let child_len = tree.children_of(body_nid).len();
-    BatchEditor::run(tree, |ed| {
-        let tok = ChildId::token(ed.alloc_synth_token(TK::TEXT, 0, &bytes, &[], &[])?)?;
-        ed.splice_children(body_nid, 0..child_len, vec![tok]);
-        Ok(())
-    })
+    replace_node_with_text(tree, body_nid, &bytes)
 }
 
 /// Replaces a list item's text while preserving its marker, optional task checkbox, and any child
@@ -902,18 +869,7 @@ pub(super) fn set_node_value(
             if node_text_string(tree, nid) == clean {
                 return Ok(());
             }
-            let len = tree.children_of(nid).len();
-            BatchEditor::run(tree, |ed| {
-                let tok = ChildId::token(ed.alloc_synth_token(
-                    TK::TEXT,
-                    0,
-                    clean.as_bytes(),
-                    &[],
-                    &[],
-                )?)?;
-                ed.splice_children(nid, 0..len, vec![tok]);
-                Ok(())
-            })
+            replace_node_with_text(tree, nid, clean.as_bytes())
         }
         SK_SECTION => match value {
             ValueSpec::Object(members) => {
@@ -940,43 +896,16 @@ pub(super) fn set_node_value(
         },
         SK_SECTION_BODY => set_section_body(tree, nid, &value_spec_to_string(&value)?),
         SK_TABLE => match value {
-            ValueSpec::Object(members) => {
-                for (k, v) in members {
-                    if let Ok(MdTarget::Node(cn)) =
-                        resolve_single_node_step(tree, nid, EditStep::Key(&k))
-                    {
-                        set_node_value(tree, cn, v)?;
-                    }
-                }
-                Ok(())
-            }
+            ValueSpec::Object(members) => apply_object_step_members(tree, nid, members),
             _ => Err(EditError::UnspellableValue),
         },
         SK_TABLE_HEAD | SK_TABLE_BODY => match value {
-            ValueSpec::Object(members) => {
-                for (k, v) in members {
-                    if let Ok(MdTarget::Node(cn)) =
-                        resolve_single_node_step(tree, nid, EditStep::Key(&k))
-                    {
-                        set_node_value(tree, cn, v)?;
-                    }
-                }
-                Ok(())
-            }
+            ValueSpec::Object(members) => apply_object_step_members(tree, nid, members),
             ValueSpec::Array(items) => set_direct_children_array(tree, nid, SK_TABLE_ROW, items),
             _ => Err(EditError::UnspellableValue),
         },
         SK_TABLE_ROW => match value {
-            ValueSpec::Object(members) => {
-                for (k, v) in members {
-                    if let Ok(MdTarget::Node(cn)) =
-                        resolve_single_node_step(tree, nid, EditStep::Key(&k))
-                    {
-                        set_node_value(tree, cn, v)?;
-                    }
-                }
-                Ok(())
-            }
+            ValueSpec::Object(members) => apply_object_step_members(tree, nid, members),
             ValueSpec::Array(items) => set_siblings_array(tree, nid, items),
             _ => Err(EditError::UnspellableValue),
         },
@@ -1002,13 +931,7 @@ pub(super) fn set_node_value(
                 if node_text_string(tree, nid).as_bytes() == escaped.as_slice() {
                     return Ok(());
                 }
-                let len = tree.children_of(nid).len();
-                BatchEditor::run(tree, |ed| {
-                    let tok =
-                        ChildId::token(ed.alloc_synth_token(TK::TEXT, 0, &escaped, &[], &[])?)?;
-                    ed.splice_children(nid, 0..len, vec![tok]);
-                    Ok(())
-                })
+                replace_node_with_text(tree, nid, &escaped)
             }
         },
         SK_LIST => match value {
@@ -1138,15 +1061,7 @@ pub(super) fn set_node_value(
         },
         SK_LINK_TEXT => {
             let s = value_spec_to_string(&value)?;
-            let escaped = escape_link_text(&s)?;
-            let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
-            if tree.token_bytes(tok) == escaped.as_slice() {
-                return Ok(());
-            }
-            BatchEditor::run(tree, |ed| {
-                ed.replace_token_bytes_in(nid, tok, escaped);
-                Ok(())
-            })
+            replace_first_token(tree, nid, escape_link_text(&s)?)
         }
         SK_LINK_HREF => {
             let s = value_spec_to_string(&value)?;
@@ -1154,15 +1069,7 @@ pub(super) fn set_node_value(
             let is_autolink = tree
                 .node(tree.parent_of(nid))
                 .is_some_and(|n| n.syntax_kind() == SK_LINK && n.meta == 1);
-            let formatted = format_link_href(&s, was_angle, is_autolink)?;
-            let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
-            if tree.token_bytes(tok) == formatted.as_slice() {
-                return Ok(());
-            }
-            BatchEditor::run(tree, |ed| {
-                ed.replace_token_bytes_in(nid, tok, formatted);
-                Ok(())
-            })
+            replace_first_token(tree, nid, format_link_href(&s, was_angle, is_autolink)?)
         }
         SK_LINK_TITLE => {
             let s = value_spec_to_string(&value)?;
@@ -1172,12 +1079,7 @@ pub(super) fn set_node_value(
             } else {
                 b'"'
             };
-            let escaped = escape_link_title(&s, q);
-            let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
-            BatchEditor::run(tree, |ed| {
-                ed.replace_token_bytes_in(nid, tok, escaped);
-                Ok(())
-            })
+            replace_first_token(tree, nid, escape_link_title(&s, q))
         }
         SK_PARAGRAPH => match value {
             ValueSpec::Array(items) => set_siblings_array(tree, nid, items),
@@ -1199,18 +1101,7 @@ pub(super) fn set_node_value(
                 if node_text_string(tree, nid) == s {
                     return Ok(());
                 }
-                let len = tree.children_of(nid).len();
-                BatchEditor::run(tree, |ed| {
-                    let tok = ChildId::token(ed.alloc_synth_token(
-                        TK::TEXT,
-                        0,
-                        s.as_bytes(),
-                        &[],
-                        &[],
-                    )?)?;
-                    ed.splice_children(nid, 0..len, vec![tok]);
-                    Ok(())
-                })
+                replace_node_with_text(tree, nid, s.as_bytes())
             }
         },
         SK_CODE_LANG => {
@@ -1220,11 +1111,7 @@ pub(super) fn set_node_value(
             if s.contains(['\n', '\r']) || (fence_char == b'`' && s.contains('`')) {
                 return Err(EditError::UnspellableValue);
             }
-            let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
-            BatchEditor::run(tree, |ed| {
-                ed.replace_token_bytes_in(nid, tok, s.into_bytes());
-                Ok(())
-            })
+            replace_first_token(tree, nid, s.into_bytes())
         }
         SK_CODE_BLOCK => {
             let body_nid = first_direct_child_of_kind(tree, nid, SK_CODE_BODY)
@@ -1237,12 +1124,7 @@ pub(super) fn set_node_value(
             let parent = tree.parent_of(nid);
             let fence_char = tree.node(parent).map_or(0, |n| n.meta as u8);
             if fence_char == b' ' {
-                let indented = indent_code_body(&raw_str, eol);
-                let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
-                return BatchEditor::run(tree, |ed| {
-                    ed.replace_token_bytes_in(nid, tok, indented);
-                    Ok(())
-                });
+                return replace_first_token(tree, nid, indent_code_body(&raw_str, eol));
             }
             let mut s = raw_str.into_bytes();
             if !s.is_empty() && !s.ends_with(b"\n") {
@@ -1250,7 +1132,7 @@ pub(super) fn set_node_value(
             }
             let mut fence_updates = Vec::new();
             if matches!(fence_char, b'`' | b'~') {
-                let max_close = max_closing_fence_run(&s, fence_char);
+                let max_close = max_run_len(&s, fence_char);
                 if max_close >= 3 {
                     let parent_kids = tree.children_of(parent);
                     let open_tok = parent_kids.first().and_then(|c| c.as_token());
@@ -1297,12 +1179,7 @@ pub(super) fn replace_node_raw(
     if kind == SK_MD_DOC || kind == SK::ROOT {
         return Err(EditError::InvalidTarget);
     }
-    let len = tree.children_of(nid).len();
-    BatchEditor::run(tree, |ed| {
-        let tok = ChildId::token(ed.alloc_synth_token(TK::TEXT, 0, raw.as_bytes(), &[], &[])?)?;
-        ed.splice_children(nid, 0..len, vec![tok]);
-        Ok(())
-    })
+    replace_node_with_text(tree, nid, raw.as_bytes())
 }
 
 pub(crate) fn apply_md_delete(tree: &mut CstTree, target: MdTarget) -> Result<(), EditError> {

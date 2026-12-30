@@ -13,7 +13,6 @@ use super::BudgetAccount;
 enum TrackedData {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
-    Static(&'static [u8]),
     Foreign(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
@@ -23,16 +22,15 @@ impl TrackedData {
         match self {
             Self::Owned(v) => v.as_slice(),
             Self::Shared(s) => s,
-            Self::Static(s) => s,
             Self::Foreign(f) => f.as_ref().as_ref(),
         }
     }
 }
 
-/// Owned, shared, or static byte buffer with optional exact 1:1 memory-budget release on final
+/// Owned, shared, or foreign byte buffer with optional exact 1:1 memory-budget release on final
 /// [`Arc`] drop.
 ///
-/// Stores a `Vec<u8>`, shared `Arc<[u8]>`, or `'static` slice directly (enabling zero-copy Arrow
+/// Stores a `Vec<u8>`, shared `Arc<[u8]>`, or foreign owner directly (enabling zero-copy Arrow
 /// IPC / mmap slicing without extra copies) and invokes [`BudgetAccount::release`] with the exact
 /// `reserved` byte count when dropped.
 pub struct TrackedBuf {
@@ -87,17 +85,6 @@ impl TrackedBuf {
             data: TrackedData::Shared(data),
             reserved,
             acct: Some(acct),
-        }
-    }
-
-    /// Wraps a `'static` byte slice in an untracked [`TrackedBuf`] with zero heap allocation.
-    #[inline]
-    #[must_use]
-    pub const fn from_static(data: &'static [u8]) -> Self {
-        Self {
-            data: TrackedData::Static(data),
-            reserved: 0,
-            acct: None,
         }
     }
 

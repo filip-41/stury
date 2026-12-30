@@ -1270,15 +1270,7 @@ fn replay_binary_and_arrow_corpus() {
         LogicalType::Float64,
         ColumnData::FlatF64(vec![1.5, -2.25, 0.0]),
     );
-    let batch = VectorBatch {
-        columns: vec![id_col, name_col, score_col],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = VectorBatch::dense(vec![id_col, name_col, score_col], 3, 0);
 
     let arrow_file = write_arrow_file(
         &names,

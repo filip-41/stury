@@ -7,12 +7,13 @@ use stury::formats::csv::write::CsvBatchWriter;
 use stury::formats::json::write::{JsonBatchWriter, JsonWriter, write_json_escaped_str};
 use stury::formats::json::{self, ParseOptions};
 use stury::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue,
-    StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef,
-    VariantSubtreeEncoder, VectorBatch, variant_enc,
+    ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue, StringView, TimeUnit,
+    VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef, VariantSubtreeEncoder,
+    VectorBatch, variant_enc,
 };
 use stury::model::cst::FormatId;
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
+use stury_fuzz::{backing_from_vec, string_view_column};
 
 const MAX_VARIANT_DEPTH: usize = 128;
 const MAX_VARIANT_NODES: usize = 2048;
@@ -279,28 +280,11 @@ fuzz_target!(|data: &[u8]| {
         csv_opts.delimiter = Some(csv_delim);
         csv_opts.write_header = false;
         let mut csv_w = CsvBatchWriter::new(FormatId::Csv, csv_opts).unwrap();
-        let sv = StringView::try_new_inline(payload)
-            .unwrap_or_else(|| StringView::new_outline(payload, 0, 0));
-        let bufs = if payload.len() <= 12 {
-            BufferBackingList::Empty
-        } else {
-            BufferBackingList::One(BufferBacking::from_vec(payload.to_vec()))
-        };
-        let batch = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![sv],
-                    buffers: bufs,
-                },
-            )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+        let batch = VectorBatch::dense(
+            vec![string_view_column(LogicalType::Utf8, &[payload], None)],
+            1,
+            0,
+        );
         let mut csv_out = Vec::new();
         csv_w
             .begin(&["s"], &[LogicalType::Utf8], &mut csv_out)
@@ -432,28 +416,13 @@ fuzz_target!(|data: &[u8]| {
     //    (FlatI32/I64/U64/F64/Bool/Date32/Timestamp64/Decimal, StringView, Binary, Dictionary,
     //    Constant, bounded Variant, NULLs, and optional selection vector).
     let sample_str = &payload[..payload.len().min(64)];
-    let sv0 = StringView::try_new_inline(sample_str)
-        .unwrap_or_else(|| StringView::new_outline(sample_str, 0, 0));
-    let sv1 = StringView::new_inline(b"row1");
-    let sv2 = StringView::new_inline(b"row2");
-    let str_bufs = if sample_str.len() <= 12 {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(sample_str.to_vec()))
-    };
-
     let mut val_map = ValidityBitmap::all_valid(3);
     val_map.set_null(2);
 
-    let dict_vals = Arc::new(ColumnVector::new(
+    let dict_vals = Arc::new(string_view_column(
         LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"cat_a"),
-                StringView::new_inline(b"cat_b"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
+        &[b"cat_a", b"cat_b"],
+        None,
     ));
     let dict_col = ColumnVector::with_validity(
         LogicalType::Dict {
@@ -472,12 +441,12 @@ fuzz_target!(|data: &[u8]| {
         variant_enc::encode_i64(&mut raw, 7);
         (VARIANT_EMPTY_METADATA.to_vec(), raw)
     });
-    let v_view = StringView::try_new_inline(&v_bytes)
-        .unwrap_or_else(|| StringView::new_outline(&v_bytes, 0, 0));
-    let v_bufs = if v_bytes.len() <= 12 {
-        BufferBackingList::Empty
-    } else {
-        BufferBackingList::One(BufferBacking::from_vec(v_bytes))
+    let (v_view, v_bufs) = match StringView::try_new_inline(&v_bytes) {
+        Some(sv) => (sv, backing_from_vec(Vec::new())),
+        None => (
+            StringView::new_outline(&v_bytes, 0, 0),
+            backing_from_vec(v_bytes),
+        ),
     };
     let var_col = ColumnVector::new(
         LogicalType::Variant,
@@ -496,67 +465,51 @@ fuzz_target!(|data: &[u8]| {
         precision: 10,
         scale: 2,
     };
-    let schema = vec![
-        LogicalType::Int64,
-        LogicalType::Float64,
-        dec_ty.clone(),
-        LogicalType::Date32,
-        ts_ty.clone(),
-        LogicalType::Bool,
-        LogicalType::Utf8,
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        LogicalType::Int64,
-        LogicalType::Variant,
-    ];
     let col_names = ["i", "f", "dec", "dt", "ts", "ok", "s", "cat", "cst", "var"];
     let sel = ((b1 & 128) != 0).then(|| vec![0u32, 2u32]);
+    let columns = vec![
+        ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![1, -42, 0]),
+            Some(val_map.clone()),
+        ),
+        ColumnVector::with_validity(
+            LogicalType::Float64,
+            ColumnData::FlatF64(vec![1.5, -0.0, f64::NAN]),
+            Some(val_map.clone()),
+        ),
+        ColumnVector::with_validity(
+            dec_ty,
+            ColumnData::FlatI128(vec![1050, -25, 0]),
+            Some(val_map.clone()),
+        ),
+        ColumnVector::new(
+            LogicalType::Date32,
+            ColumnData::FlatI32(vec![20_000, 0, -1]),
+        ),
+        ColumnVector::new(
+            ts_ty,
+            ColumnData::FlatI64(vec![1_720_051_200_000_000, 0, -1_000_000]),
+        ),
+        ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0, 1])),
+        string_view_column(
+            LogicalType::Utf8,
+            &[sample_str, b"row1", b"row2"],
+            Some(val_map),
+        ),
+        dict_col,
+        ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::Constant {
+                value: ScalarValue::Int64(99),
+                len: 3,
+            },
+        ),
+        var_col,
+    ];
+    let schema: Vec<LogicalType> = columns.iter().map(|c| c.logical_type.clone()).collect();
     let batch = VectorBatch {
-        columns: vec![
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, -42, 0]),
-                Some(val_map.clone()),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![1.5, -0.0, f64::NAN]),
-                Some(val_map.clone()),
-            ),
-            ColumnVector::with_validity(
-                dec_ty,
-                ColumnData::FlatI128(vec![1050, -25, 0]),
-                Some(val_map.clone()),
-            ),
-            ColumnVector::new(
-                LogicalType::Date32,
-                ColumnData::FlatI32(vec![20_000, 0, -1]),
-            ),
-            ColumnVector::new(
-                ts_ty,
-                ColumnData::FlatI64(vec![1_720_051_200_000_000, 0, -1_000_000]),
-            ),
-            ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0, 1])),
-            ColumnVector::with_validity(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![sv0, sv1, sv2],
-                    buffers: str_bufs,
-                },
-                Some(val_map),
-            ),
-            dict_col,
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::Constant {
-                    value: ScalarValue::Int64(99),
-                    len: 3,
-                },
-            ),
-            var_col,
-        ],
+        columns,
         sel,
         raw_len: 3,
         batch_seq: 0,

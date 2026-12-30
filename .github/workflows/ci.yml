@@ -34,21 +34,7 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         name: Install pinned DuckDB 2.0.1 and jq 1.8.2
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
-          tmp_dir=$(mktemp -d)
-          trap 'rm -rf "$tmp_dir"' EXIT
-          curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o "$tmp_dir/duckdb.tar.gz"
-          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  $tmp_dir/duckdb.tar.gz" | sha256sum -c -
-          tar -xzf "$tmp_dir/duckdb.tar.gz" -C "$HOME/.local/bin" duckdb
-          chmod +x "$HOME/.local/bin/duckdb"
-          curl -fsSL https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 -o "$HOME/.local/bin/jq"
-          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
-          chmod +x "$HOME/.local/bin/jq"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/duckdb" --version
-          "$HOME/.local/bin/jq" --version
+        run: bash tools/ci/install_oracles.sh --duckdb --jq
       - if: matrix.os == 'ubuntu-latest'
         name: Format, clippy, docs & feature-gate checks
         shell: bash
@@ -92,25 +78,7 @@ jobs:
       - if: matrix.os == 'ubuntu-latest' || matrix.os == 'ubuntu-24.04-arm'
         name: Test C99/C++11 bindings (static + shared smoke.c)
         shell: bash
-        run: |
-          set -euo pipefail
-          c++ -std=c++11 -Wall -Wextra -Werror -fsyntax-only -Ibindings/c/include -x c++ - <<< '#include "stury.h"'
-          cargo test -p stury-c
-          cargo build -p stury-c --release
-          cp target/release/libstury_c.so target/release/libstury_c.so.1
-          ln -sf libstury_c.so.1 target/release/libstury_c.so
-          cc -std=c99 -Wall -Wextra -Werror -pedantic \
-            -Ibindings/c/include bindings/c/tests/smoke.c \
-            target/release/libstury_c.a -lpthread -ldl -lm \
-            -o target/release/stury_c_smoke_static
-          ./target/release/stury_c_smoke_static /tmp/stury_ci_smoke_db_static
-          rm -rf /tmp/stury_ci_smoke_db_static
-          cc -std=c99 -Wall -Wextra -Werror -pedantic \
-            -Ibindings/c/include bindings/c/tests/smoke.c \
-            -Ltarget/release -lstury_c "-Wl,-rpath,$PWD/target/release" \
-            -o target/release/stury_c_smoke_shared
-          ./target/release/stury_c_smoke_shared /tmp/stury_ci_smoke_db_shared
-          rm -rf /tmp/stury_ci_smoke_db_shared
+        run: bash tools/ci/smoke_capi.sh
       - if: matrix.os == 'ubuntu-latest'
         name: Packaging, ABI, release consistency & CLI doc smoke tests
         run: |

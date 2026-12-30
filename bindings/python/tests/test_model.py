@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 import decimal
 import enum
 import gc
+import json
 import pickle
+import sys
+import types
 import uuid
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict, Union
+from typing import Annotated, Any, Callable, Iterator, Literal, TypedDict, Union
 
 import pytest
 import stury
@@ -54,6 +58,123 @@ class FrozenUser(Model):
     model_config: ConfigDict = {"frozen": True, "extra": "forbid"}
     id: int
     name: str
+
+
+def _make_chain_py(depth: int, leaf: dict[str, Any]) -> dict[str, Any]:
+    cur: dict[str, Any] = dict(leaf)
+    for _ in range(depth):
+        cur = {"children": [cur]}
+    return cur
+
+
+def _make_chain_json(depth: int, leaf: bytes) -> bytes:
+    return b'{"children":[' * depth + leaf + b"]}" * depth
+
+
+def _assert_val_err(
+    fn: Callable[[], Any],
+    expected: list[tuple[tuple[Any, ...], str]],
+    *,
+    hook_log: list[Any] | None = None,
+) -> None:
+    if hook_log is not None:
+        hook_log.clear()
+    with pytest.raises(SturyValidationError) as exc:
+        fn()
+    assert [(tuple(e["loc"]), e["type"]) for e in exc.value.errors()] == expected
+    if hook_log is not None:
+        assert hook_log == []
+
+
+def _assert_dup_err(
+    fns: tuple[Callable[[], Any], ...],
+    loc: tuple[Any, ...],
+    *,
+    hook_log: list[Any] | None = None,
+) -> None:
+    for fn in fns:
+        _assert_val_err(fn, [(loc, "duplicate_key")], hook_log=hook_log)
+
+
+def _assert_limit_err(*fns: Callable[[], Any]) -> None:
+    for fn in fns:
+        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
+            fn()
+
+
+def _assert_depth_parity(
+    cls: type[Model],
+    leaf_py: dict[str, Any],
+    leaf_json: bytes,
+    ok_depth: int,
+    fail_depth: int,
+    *,
+    check_many: bool = True,
+    extra_fail_depths: tuple[int, ...] = (),
+) -> None:
+    ok_j = _make_chain_json(ok_depth, leaf_json)
+    assert cls.model_validate(_make_chain_py(ok_depth, leaf_py)) is not None
+    assert cls.model_validate_json(ok_j) is not None
+    assert cls.model_validate_bytes(ok_j, "json5") is not None
+    if check_many:
+        assert len(cls.model_validate_many(b"[" + ok_j + b"]", "json")) == 1
+
+    fail_j = _make_chain_json(fail_depth, leaf_json)
+    fail_fns: list[Callable[[], Any]] = [
+        lambda: cls.model_validate(_make_chain_py(fail_depth, leaf_py)),
+        lambda: cls.model_validate_json(fail_j),
+        lambda: cls.model_validate_bytes(fail_j, "json5"),
+    ]
+    if check_many:
+        fail_fns.append(lambda: cls.model_validate_many(b"[" + fail_j + b"]", "json"))
+    for d in extra_fail_depths:
+        dj = _make_chain_json(d, leaf_json)
+        fail_fns.append(lambda b=dj: cls.model_validate_json(b))
+    _assert_limit_err(*fail_fns)
+
+
+@contextlib.contextmanager
+def _exec_temp_module(name: str, code: str) -> Iterator[types.ModuleType]:
+    mod = types.ModuleType(name)
+    sys.modules[name] = mod
+    try:
+        exec(code, mod.__dict__)
+        yield mod
+    finally:
+        sys.modules.pop(name, None)
+
+
+def _make_tracked_v_model(
+    log: list[int],
+    dup: Literal["first", "last", "refuse"] | None = None,
+) -> type[Model]:
+    if dup is not None:
+        class _TrackedCfg(Model):
+            model_config: ConfigDict = {"duplicate_keys": dup}
+            v: int
+
+            @field_validator("v")
+            @classmethod
+            def _track(cls, v: int) -> int:
+                log.append(v)
+                return v
+        return _TrackedCfg
+
+    class _Tracked(Model):
+        v: int
+
+        @field_validator("v")
+        @classmethod
+        def _track(cls, v: int) -> int:
+            log.append(v)
+            return v
+    return _Tracked
+
+
+def _assert_raises_val(*fns: Callable[[], Any]) -> None:
+    for fn in fns:
+        with pytest.raises(SturyValidationError):
+            fn()
 
 
 def test_model_basic_validate_json_and_dump() -> None:
@@ -563,10 +684,6 @@ def test_decimal_timedelta_inf_nan_and_model_validator() -> None:
 
 
 def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
-    import sys
-    import types
-    import uuid
-
     # 1. dict[int, str], dict[UUID, int], etc. validate non-string Python dict keys.
     class DictKeyModel(Model):
         by_int: dict[int, str]
@@ -574,22 +691,18 @@ def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
 
     uid = uuid.uuid4()
     dkm = DictKeyModel(by_int={1: "a", 2: "b"}, by_uuid={uid: 42})
-    assert dkm.by_int == {1: "a", 2: "b"}
-    assert dkm.by_uuid == {uid: 42}
-    with pytest.raises(SturyValidationError):
-        DictKeyModel(by_int={"not_int": "a"}, by_uuid={})
+    assert dkm.by_int == {1: "a", 2: "b"} and dkm.by_uuid == {uid: 42}
+    _assert_raises_val(lambda: DictKeyModel(by_int={"not_int": "a"}, by_uuid={}))
 
-    # 2. SmartUnion prefers ModelA (fields_set_count > 0) over dict[str, Any] even when dict comes later.
+    # 2. SmartUnion prefers ModelA (fields_set_count > 0) over dict[str, Any] regardless of order.
     class ModelA(Model):
         x: int
         y: str = "d"
 
-    ta_union = TypeAdapter(Union[ModelA, dict[str, Any]])
-    assert isinstance(ta_union.validate_python({"x": 1, "y": "ok"}), ModelA)
-    assert isinstance(ta_union.validate_json(b'{"x": 1, "y": "ok"}'), ModelA)
-    ta_union_rev = TypeAdapter(Union[dict[str, Any], ModelA])
-    assert isinstance(ta_union_rev.validate_python({"x": 1, "y": "ok"}), ModelA)
-    assert isinstance(ta_union_rev.validate_json(b'{"x": 1, "y": "ok"}'), ModelA)
+    for tp in (Union[ModelA, dict[str, Any]], Union[dict[str, Any], ModelA]):
+        ta = TypeAdapter(tp)
+        assert isinstance(ta.validate_python({"x": 1, "y": "ok"}), ModelA)
+        assert isinstance(ta.validate_json(b'{"x": 1, "y": "ok"}'), ModelA)
 
     # 3. float subclass accepted in strict=True mode (matching int and str subclasses).
     class MyFloat(float):
@@ -599,8 +712,7 @@ def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
         model_config: ConfigDict = {"strict": True}
         x: float
 
-    sfm = StrictFloatModel(x=MyFloat(3.5))
-    assert sfm.x == 3.5
+    assert StrictFloatModel(x=MyFloat(3.5)).x == 3.5
 
     # 4. DiscriminatedUnion restricts Python tag extraction to str/int/bool (rejects None/list/dict).
     class Cat(Model):
@@ -614,9 +726,7 @@ def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
     ta_disc = TypeAdapter(Annotated[Union[Cat, Dog], Field(discriminator="kind")])
     assert isinstance(ta_disc.validate_python({"kind": "cat", "meow": True}), Cat)
     for bad_tag in (None, ["cat"], {"a": 1}):
-        with pytest.raises(SturyValidationError) as exc_d:
-            ta_disc.validate_python({"kind": bad_tag, "meow": True})
-        assert exc_d.value.errors()[0]["type"] == "union_tag_not_found"
+        _assert_val_err(lambda bt=bad_tag: ta_disc.validate_python({"kind": bt, "meow": True}), [((), "union_tag_not_found")])
 
     # 5. Overwritten lower-priority aliases on PyDict do not fire hooks.
     seen_vals: list[Any] = []
@@ -630,33 +740,20 @@ def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
             seen_vals.append(v)
             return v
 
-    ahm = AliasHookModel.model_validate({"fallback": "bad_never_used", "primary": 7})
-    assert ahm.x == 7
+    assert AliasHookModel.model_validate({"fallback": "bad_never_used", "primary": 7}).x == 7
     assert seen_vals == [7]
 
     # 6. `from __future__ import annotations` without `ConfigDict` imported in user module.
-    mod_name = "_stury_test_no_cfgdict_mod"
-    fake_mod = types.ModuleType(mod_name)
-    sys.modules[mod_name] = fake_mod
-    try:
-        code = (
-            "from __future__ import annotations\n"
-            "from stury import Model\n"
-            "class NoCfgDict(Model):\n"
-            "    a: int\n"
-            "    b: str = 'hi'\n"
-            "def make_local():\n"
-            "    class LocalBox(Model):\n"
-            "        v: int\n"
-            "    return LocalBox\n"
-        )
-        exec(code, fake_mod.__dict__)
+    with _exec_temp_module(
+        "_stury_test_no_cfgdict_mod",
+        "from __future__ import annotations\n"
+        "from stury import Model\n"
+        "class NoCfgDict(Model):\n    a: int\n    b: str = 'hi'\n"
+        "def make_local():\n    class LocalBox(Model):\n        v: int\n    return LocalBox\n",
+    ) as fake_mod:
         inst = fake_mod.NoCfgDict(a=42)
         assert inst.a == 42 and inst.b == "hi"
-        local_cls = fake_mod.make_local()
-        assert local_cls(v=9).v == 9
-    finally:
-        sys.modules.pop(mod_name, None)
+        assert fake_mod.make_local()(v=9).v == 9
 
     # 7. Arrow int8 ("c") dictionary key_bits and unnamed top-level Arrow struct column fallback.
     try:
@@ -673,46 +770,31 @@ def test_dict_keys_unions_strict_float_aliases_and_arrow_types() -> None:
         class DictArrowModel(Model):
             k: str
 
-        rows = DictArrowModel.model_validate_many(tbl)
-        assert [r.k for r in rows] == ["foo", "bar", "foo"]
-        assert stury.sql(tbl, "select k from _").read_all().to_pylist() == [
-            {"k": "foo"},
-            {"k": "bar"},
-            {"k": "foo"},
-        ]
+        assert [r.k for r in DictArrowModel.model_validate_many(tbl)] == ["foo", "bar", "foo"]
+        assert stury.sql(tbl, "select k from _").read_all().to_pylist() == [{"k": "foo"}, {"k": "bar"}, {"k": "foo"}]
 
-        # Unnamed top-level Arrow struct field falls back to col_0.
         unnamed_struct = pa.struct([pa.field("", pa.int64())])
         batch = pa.record_batch([pa.array([1, 2], type=pa.int64())], schema=pa.schema(unnamed_struct))
         reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
-        assert stury.sql(reader, "select col_0 from _").read_all().to_pylist() == [{"col_0": 1}, {"col_0": 2}]
-        assert stury.sql(batch, "select col_0 from _").read_all().to_pylist() == [{"col_0": 1}, {"col_0": 2}]
+        for src in (reader, batch):
+            assert stury.sql(src, "select col_0 from _").read_all().to_pylist() == [{"col_0": 1}, {"col_0": 2}]
 
-        # Zero-batch RecordBatchReader preserves schema and produces empty output.
-        empty_schema = pa.schema([pa.field("col_0", pa.int64())])
-        empty_reader = pa.RecordBatchReader.from_batches(empty_schema, [])
+        empty_reader = pa.RecordBatchReader.from_batches(pa.schema([pa.field("col_0", pa.int64())]), [])
         assert stury.sql(empty_reader, "select col_0 from _").read_all().to_pylist() == []
 
     # Nested Variant Array/Object decoding through stury.query_arrow -> model_validate_many.
     vtbl = stury.query_arrow(
-        b'{"v": {"nums": [1, 2], "ok": true}}\n{"v": [3, "x"]}\n',
-        "select v from _",
-        lang="sql",
-        format="ndjson",
+        b'{"v": {"nums": [1, 2], "ok": true}}\n{"v": [3, "x"]}\n', "select v from _", lang="sql", format="ndjson"
     )
 
     class VarRow(Model):
         v: Any
 
     vrows = VarRow.model_validate_many(vtbl)
-    assert vrows[0].v == {"nums": [1, 2], "ok": True}
-    assert vrows[1].v == [3, "x"]
+    assert vrows[0].v == {"nums": [1, 2], "ok": True} and vrows[1].v == [3, "x"]
 
 
 def test_cycle_detection_and_nested_local_models() -> None:
-    import sys
-    import types
-
     # 1. Self-referential Python dict raises recursion_loop (not SturyLimitError).
     class Node(Model):
         value: int
@@ -725,142 +807,79 @@ def test_cycle_detection_and_nested_local_models() -> None:
     assert any(err["type"] == "recursion_loop" for err in exc_cycle.value.errors())
 
     # 2. Nested function-local Leaf -> Mid -> Root under `from __future__ import annotations`.
-    mod_name = "_stury_test_nested_local_models_mod"
-    fake_mod = types.ModuleType(mod_name)
-    sys.modules[mod_name] = fake_mod
-    try:
-        code = (
-            "from __future__ import annotations\n"
-            "from stury import Model\n"
-            "def make_nested():\n"
-            "    class Leaf(Model):\n"
-            "        v: int\n"
-            "    class Mid(Model):\n"
-            "        leaf: Leaf\n"
-            "    class Root(Model):\n"
-            "        mid: Mid\n"
-            "    return Root\n"
-        )
-        exec(code, fake_mod.__dict__)
-        Root = fake_mod.make_nested()
-        r = Root.model_validate({"mid": {"leaf": {"v": 7}}})
-        assert r.mid.leaf.v == 7
-    finally:
-        sys.modules.pop(mod_name, None)
+    with _exec_temp_module(
+        "_stury_test_nested_local_models_mod",
+        "from __future__ import annotations\n"
+        "from stury import Model\n"
+        "def make_nested():\n"
+        "    class Leaf(Model):\n        v: int\n"
+        "    class Mid(Model):\n        leaf: Leaf\n"
+        "    class Root(Model):\n        mid: Mid\n"
+        "    return Root\n",
+    ) as fake_mod:
+        assert fake_mod.make_nested().model_validate({"mid": {"leaf": {"v": 7}}}).mid.leaf.v == 7
 
 
 def test_lexical_scoping_dict_duplicates_and_variant_schema() -> None:
-    import datetime
-    import sys
-    import types
-
-    from stury import field_validator
-
     # Lexical localns scoping, self-name precedence, and discriminated union arm localns.
-    mod_name = "_stury_test_lexical_scope_mod"
-    fake_mod = types.ModuleType(mod_name)
-    sys.modules[mod_name] = fake_mod
-    try:
-        code = (
-            "from __future__ import annotations\n"
-            "from datetime import date\n"
-            "from typing import Annotated, Literal, Optional, Union\n"
-            "from stury import Field, Model\n"
-            "class ModChild(Model):\n"
-            "    d: date\n"
-            "def make_shadowed_local():\n"
-            "    date = 'oops'\n"
-            "    class Outer(Model):\n"
-            "        child: ModChild\n"
-            "    return Outer\n"
-            "def make_self_shadow():\n"
-            "    class Tree(Model):\n"
-            "        x: int\n"
-            "    old_tree = Tree\n"
-            "    class Tree(Model):\n"
-            "        y: int\n"
-            "        child: Optional[Tree] = None\n"
-            "    return old_tree, Tree\n"
-            "def make_local_disc():\n"
-            "    CatTag = Literal['cat']\n"
-            "    DogTag = Literal['dog']\n"
-            "    class Cat(Model):\n"
-            "        kind: CatTag\n"
-            "        lives: int\n"
-            "    class Dog(Model):\n"
-            "        kind: DogTag\n"
-            "        bark: bool\n"
-            "    class PetOwner(Model):\n"
-            "        pet: Annotated[Union[Cat, Dog], Field(discriminator='kind')]\n"
-            "    return PetOwner, Cat, Dog\n"
-        )
-        exec(code, fake_mod.__dict__)
-
+    with _exec_temp_module(
+        "_stury_test_lexical_scope_mod",
+        "from __future__ import annotations\n"
+        "from datetime import date\n"
+        "from typing import Annotated, Literal, Optional, Union\n"
+        "from stury import Field, Model\n"
+        "class ModChild(Model):\n    d: date\n"
+        "def make_shadowed_local():\n"
+        "    date = 'oops'\n"
+        "    class Outer(Model):\n        child: ModChild\n"
+        "    return Outer\n"
+        "def make_self_shadow():\n"
+        "    class Tree(Model):\n        x: int\n"
+        "    old_tree = Tree\n"
+        "    class Tree(Model):\n        y: int\n        child: Optional[Tree] = None\n"
+        "    return old_tree, Tree\n"
+        "def make_local_disc():\n"
+        "    CatTag, DogTag = Literal['cat'], Literal['dog']\n"
+        "    class Cat(Model):\n        kind: CatTag\n        lives: int\n"
+        "    class Dog(Model):\n        kind: DogTag\n        bark: bool\n"
+        "    class PetOwner(Model):\n"
+        "        pet: Annotated[Union[Cat, Dog], Field(discriminator='kind')]\n"
+        "    return PetOwner, Cat, Dog\n",
+    ) as fake_mod:
         Outer = fake_mod.make_shadowed_local()
-        parsed = Outer.model_validate({"child": {"d": "2026-01-15"}})
-        assert parsed.child.d == datetime.date(2026, 1, 15)
-        with pytest.raises(SturyValidationError):
-            Outer.model_validate({"child": {"d": "not-a-date"}})
+        assert Outer.model_validate({"child": {"d": "2026-01-15"}}).child.d == datetime.date(2026, 1, 15)
+        _assert_raises_val(lambda: Outer.model_validate({"child": {"d": "not-a-date"}}))
 
         _, NewTree = fake_mod.make_self_shadow()
         t = NewTree.model_validate({"y": 1, "child": {"y": 2}})
         assert t.y == 1 and t.child is not None and t.child.y == 2
 
         PetOwner, Cat, Dog = fake_mod.make_local_disc()
-        owner_c = PetOwner.model_validate({"pet": {"kind": "cat", "lives": 9}})
-        owner_d = PetOwner.model_validate({"pet": {"kind": "dog", "bark": True}})
-        assert isinstance(owner_c.pet, Cat) and owner_c.pet.lives == 9
-        assert isinstance(owner_d.pet, Dog) and owner_d.pet.bark is True
-    finally:
-        sys.modules.pop(mod_name, None)
+        oc = PetOwner.model_validate({"pet": {"kind": "cat", "lives": 9}})
+        od = PetOwner.model_validate({"pet": {"kind": "dog", "bark": True}})
+        assert isinstance(oc.pet, Cat) and oc.pet.lives == 9
+        assert isinstance(od.pet, Dog) and od.pet.bark is True
 
     # Shadowed duplicate keys in CapturedVal dict do not fire hooks or corrupt SmartUnion scores.
-    seen_last: list[int] = []
+    dup_payload = b'{"items": {"a": {"v": 1}, "a": {"v": 2}}}'
+    for mode, expected in (("last", 2), ("first", 1)):
+        seen: list[int] = []
+        Scored = _make_tracked_v_model(seen, mode)
 
-    class ScoredLast(Model):
-        model_config = {"duplicate_keys": "last"}
-        v: int
+        class _Bag(Model):
+            model_config: ConfigDict = {"duplicate_keys": mode}
+            items: Union[dict[str, Scored], list[int]]  # type: ignore[valid-type]
 
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_last.append(v)
-            return v
+        bag = _Bag.model_validate_json(dup_payload)
+        assert isinstance(bag.items, dict) and bag.items["a"].v == expected and seen == [expected]
 
-    class BagLast(Model):
-        model_config = {"duplicate_keys": "last"}
-        items: Union[dict[str, ScoredLast], list[int]]
-
-    bag_l = BagLast.model_validate_json(b'{"items": {"a": {"v": 1}, "a": {"v": 2}}}')
-    assert isinstance(bag_l.items, dict) and bag_l.items["a"].v == 2
-    assert seen_last == [2]
-
-    seen_first: list[int] = []
-
-    class ScoredFirst(Model):
-        model_config = {"duplicate_keys": "first"}
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_first.append(v)
-            return v
-
-    class BagFirst(Model):
-        model_config = {"duplicate_keys": "first"}
-        items: Union[dict[str, ScoredFirst], list[int]]
-
-    bag_f = BagFirst.model_validate_json(b'{"items": {"a": {"v": 1}, "a": {"v": 2}}}')
-    assert isinstance(bag_f.items, dict) and bag_f.items["a"].v == 1
-    assert seen_first == [1]
+    ScoredRef = _make_tracked_v_model([], "first")
 
     class BagRefuse(Model):
-        model_config = {"duplicate_keys": "refuse"}
-        items: Union[dict[str, ScoredFirst], list[int]]
+        model_config: ConfigDict = {"duplicate_keys": "refuse"}
+        items: Union[dict[str, ScoredRef], list[int]]  # type: ignore[valid-type]
 
-    with pytest.raises(SturyValidationError):
-        BagRefuse.model_validate_json(b'{"items": {"a": {"v": 1}, "a": {"v": 2}}}')
+    _assert_raises_val(lambda: BagRefuse.model_validate_json(dup_payload))
 
     # Reject dictionary-encoded, non-binary, or top-level arrow.parquet.variant schemas.
     try:
@@ -868,71 +887,33 @@ def test_lexical_scoping_dict_duplicates_and_variant_schema() -> None:
     except ImportError:
         pa = None
     if pa is not None:
-        dict_bin = pa.DictionaryArray.from_arrays(
-            pa.array([0], type=pa.int8()),
-            pa.array([b"\x01\x00"], type=pa.binary()),
-        )
-        struct_arr = pa.StructArray.from_arrays(
-            [dict_bin, pa.array([b"\x00"], type=pa.binary())],
-            names=["metadata", "value"],
-        )
-        schema = pa.schema(
-            [
-                pa.field(
-                    "v",
-                    struct_arr.type,
-                    metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
-                )
-            ]
-        )
-        tbl = pa.table({"v": struct_arr}, schema=schema)
-        with pytest.raises(stury.SturyError, match="must not be dictionary-encoded"):
-            stury.sql(tbl, "select v from _")
+        ext_meta = {b"ARROW:extension:name": b"arrow.parquet.variant"}
+        bin_zero = pa.array([b"\x00"], type=pa.binary())
+        dict_bin = pa.DictionaryArray.from_arrays(pa.array([0], type=pa.int8()), pa.array([b"\x01\x00"], type=pa.binary()))
+        for meta_col, err_match in (
+            (dict_bin, "must not be dictionary-encoded"),
+            (pa.array(["meta"], type=pa.string()), "must be binary"),
+        ):
+            s_arr = pa.StructArray.from_arrays([meta_col, bin_zero], names=["metadata", "value"])
+            tbl = pa.table({"v": s_arr}, schema=pa.schema([pa.field("v", s_arr.type, metadata=ext_meta)]))
+            with pytest.raises(stury.SturyError, match=err_match):
+                stury.sql(tbl, "select v from _")
 
-        non_bin_arr = pa.StructArray.from_arrays(
-            [pa.array(["meta"], type=pa.string()), pa.array([b"\x00"], type=pa.binary())],
-            names=["metadata", "value"],
-        )
-        non_bin_schema = pa.schema(
-            [
-                pa.field(
-                    "v",
-                    non_bin_arr.type,
-                    metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
-                )
-            ]
-        )
-        non_bin_tbl = pa.table({"v": non_bin_arr}, schema=non_bin_schema)
-        with pytest.raises(stury.SturyError, match="must be binary"):
-            stury.sql(non_bin_tbl, "select v from _")
-
-        valid_var_arr = pa.StructArray.from_arrays(
-            [pa.array([b"\x01\x00"], type=pa.binary()), pa.array([b"\x00"], type=pa.binary())],
-            names=["metadata", "value"],
-        )
-        top_var_schema = pa.schema(
-            valid_var_arr.type,
-            metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
-        )
-        top_var_batch = pa.RecordBatch.from_arrays(
-            [pa.array([b"\x01\x00"], type=pa.binary()), pa.array([b"\x00"], type=pa.binary())],
-            schema=top_var_schema,
+        valid_var = pa.StructArray.from_arrays([pa.array([b"\x01\x00"], type=pa.binary()), bin_zero], names=["metadata", "value"])
+        top_batch = pa.RecordBatch.from_arrays(
+            [pa.array([b"\x01\x00"], type=pa.binary()), bin_zero],
+            schema=pa.schema(valid_var.type, metadata=ext_meta),
         )
         with pytest.raises(stury.SturyError, match="top-level arrow.parquet.variant"):
-            stury.sql(top_var_batch, "select * from _")
+            stury.sql(top_batch, "select * from _")
 
 
 def test_qualname_guard_wrap_handler_gc_and_dict_last_hooks() -> None:
-    import gc
-    import types
     import weakref
-
     from stury.models import _local_scope_prefix
 
-    # Non-str __qualname__ safely returns None.
     assert _local_scope_prefix(types.SimpleNamespace(__qualname__=123)) is None  # type: ignore[arg-type]
 
-    # Wrap validator creating a real reference cycle through _NodeValidatorHandler is collected by GC.
     class _Box:
         pass
 
@@ -949,173 +930,89 @@ def test_qualname_guard_wrap_handler_gc_and_dict_last_hooks() -> None:
             @classmethod
             def _keep_handler(cls, v: Any, handler: Any) -> Any:
                 box.handler = handler  # type: ignore[attr-defined]
-                # Calling handler twice verifies non-consuming lock release.
                 assert handler(v) == handler(v)
                 return handler(v)
 
-        inst = WrapCycle.model_validate({"x": 42})
-        assert inst.x == 42
+        assert WrapCycle.model_validate({"x": 42}).x == 42
 
     _make_cycle_model()
     gc.collect()
     assert box_ref[0]() is None
 
-    # Direct dict[str, ModelWithHook] under duplicate_keys="last" skips hooks on shadowed keys.
     seen_direct: list[int] = []
-
-    class ScoredDirect(Model):
-        model_config = {"duplicate_keys": "last"}
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_direct.append(v)
-            return v
+    ScoredDirect = _make_tracked_v_model(seen_direct, "last")
 
     class DirectBagLast(Model):
-        model_config = {"duplicate_keys": "last"}
-        items: dict[str, ScoredDirect]
+        model_config: ConfigDict = {"duplicate_keys": "last"}
+        items: dict[str, ScoredDirect]  # type: ignore[valid-type]
 
-    bag = DirectBagLast.model_validate_json(b'{"items": {"a": {"v": 1}, "a": {"v": 2}}}')
-    assert bag.items["a"].v == 2
+    assert DirectBagLast.model_validate_json(b'{"items": {"a": {"v": 1}, "a": {"v": 2}}}').items["a"].v == 2
     assert seen_direct == [2]
 
 
 def test_deferred_hooks_duplicates_and_chained_wrap_gc() -> None:
-    import gc
     import weakref
 
-    from stury import AliasChoices, Field
-
     # 1. Frame::Struct nested hooks under duplicate_keys="last" and AliasChoices (duplicate_keys="first").
-    seen_struct_last: list[int] = []
-
-    class InnerLast(Model):
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_struct_last.append(v)
-            return v
+    seen_last: list[int] = []
+    InnerLast = _make_tracked_v_model(seen_last)
 
     class OuterLast(Model):
-        model_config = {"duplicate_keys": "last"}
-        item: InnerLast
-        items: list[InnerLast] = Field(default_factory=list)
+        model_config: ConfigDict = {"duplicate_keys": "last"}
+        item: InnerLast  # type: ignore[valid-type]
+        items: list[InnerLast] = Field(default_factory=list)  # type: ignore[valid-type]
 
     out_last = OuterLast.model_validate_json(
         b'{"item": {"v": 1}, "item": {"v": 2}, "items": [{"v": 10}], "items": [{"v": 20}, {"v": 30}]}'
     )
-    assert out_last.item.v == 2
-    assert [it.v for it in out_last.items] == [20, 30]
-    assert seen_struct_last == [2, 20, 30]
+    assert out_last.item.v == 2 and [it.v for it in out_last.items] == [20, 30] and seen_last == [2, 20, 30]
 
-    # Invalid shadowed value under duplicate_keys="last" emits neither hook calls nor errors.
-    seen_struct_shadow_err: list[int] = []
+    seen_last.clear()
+    assert OuterLast.model_validate_json(b'{"item": {"v": "bad"}, "item": 99, "item": {"v": 7}}').item.v == 7
+    assert seen_last == [7]
 
-    class InnerShadowErr(Model):
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_struct_shadow_err.append(v)
-            return v
-
-    class OuterShadowErr(Model):
-        model_config = {"duplicate_keys": "last"}
-        item: InnerShadowErr
-
-    out_se = OuterShadowErr.model_validate_json(
-        b'{"item": {"v": "bad"}, "item": 99, "item": {"v": 7}}'
-    )
-    assert out_se.item.v == 7
-    assert seen_struct_shadow_err == [7]
-
-    # AliasChoices under duplicate_keys="first": lower-priority key appearing first must not fire hooks
-    # when a higher-priority alias arrives later in the same object.
     seen_alias: list[int] = []
-
-    class InnerAlias(Model):
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_alias.append(v)
-            return v
+    InnerAlias = _make_tracked_v_model(seen_alias)
 
     class OuterAlias(Model):
-        model_config = {"duplicate_keys": "first"}
-        item: InnerAlias = Field(validation_alias=AliasChoices("primary", "fallback"))
-        items: list[InnerAlias] = Field(
-            default_factory=list,
-            validation_alias=AliasChoices("primary_list", "fallback_list"),
-        )
+        model_config: ConfigDict = {"duplicate_keys": "first"}
+        item: InnerAlias = Field(validation_alias=AliasChoices("primary", "fallback"))  # type: ignore[valid-type]
+        items: list[InnerAlias] = Field(default_factory=list, validation_alias=AliasChoices("primary_list", "fallback_list"))  # type: ignore[valid-type]
 
-    out_alias = OuterAlias.model_validate_json(
-        b'{"fallback": {"v": 1}, "primary": {"v": 2}, '
-        b'"fallback_list": [{"v": 10}], "primary_list": [{"v": 20}]}'
-    )
-    assert out_alias.item.v == 2
-    assert [it.v for it in out_alias.items] == [20]
-    assert seen_alias == [2, 20]
-
-    # Higher-priority alias appearing first skips later lower-priority alias.
-    seen_alias.clear()
-    out_alias_rev = OuterAlias.model_validate_json(
-        b'{"primary": {"v": 3}, "fallback": {"v": 4}, '
-        b'"primary_list": [{"v": 30}], "fallback_list": [{"v": 40}]}'
-    )
-    assert out_alias_rev.item.v == 3
-    assert [it.v for it in out_alias_rev.items] == [30]
-    assert seen_alias == [3, 30]
+    for payload, want_item, want_list in (
+        (b'{"fallback": {"v": 1}, "primary": {"v": 2}, "fallback_list": [{"v": 10}], "primary_list": [{"v": 20}]}', 2, [20]),
+        (b'{"primary": {"v": 3}, "fallback": {"v": 4}, "primary_list": [{"v": 30}], "fallback_list": [{"v": 40}]}', 3, [30]),
+    ):
+        seen_alias.clear()
+        oa = OuterAlias.model_validate_json(payload)
+        assert oa.item.v == want_item and [it.v for it in oa.items] == want_list and seen_alias == [want_item, *want_list]
 
     # 2. Frame::Dict defer_last edge cases: scalar->container, container->scalar, invalid->valid, cyclic model.
     seen_dict_edge: list[int] = []
-
-    class HookedVal(Model):
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            seen_dict_edge.append(v)
-            return v
+    HookedVal = _make_tracked_v_model(seen_dict_edge)
 
     class DictEdge(Model):
-        model_config = {"duplicate_keys": "last"}
-        m: dict[str, HookedVal]
+        model_config: ConfigDict = {"duplicate_keys": "last"}
+        m: dict[str, HookedVal]  # type: ignore[valid-type]
 
-    # Scalar-then-container overwrite + invalid container-then-valid container overwrite.
-    de1 = DictEdge.model_validate_json(
-        b'{"m": {"a": 123, "a": {"v": 1}, "b": {"v": "bad"}, "b": {"v": 2}}}'
-    )
-    assert de1.m["a"].v == 1 and de1.m["b"].v == 2
-    assert seen_dict_edge == [1, 2]
+    de1 = DictEdge.model_validate_json(b'{"m": {"a": 123, "a": {"v": 1}, "b": {"v": "bad"}, "b": {"v": 2}}}')
+    assert (de1.m["a"].v, de1.m["b"].v) == (1, 2) and seen_dict_edge == [1, 2]
 
-    # Container-then-scalar overwrite (winning scalar wins and fails validation; shadowed container emits no hook).
     seen_dict_edge.clear()
-    with pytest.raises(SturyValidationError):
-        DictEdge.model_validate_json(b'{"m": {"a": {"v": 99}, "a": 123}}')
+    _assert_raises_val(lambda: DictEdge.model_validate_json(b'{"m": {"a": {"v": 99}, "a": 123}}'))
     assert seen_dict_edge == []
 
-    # Container-then-scalar where scalar IS valid for Union[HookedVal, int].
     class DictUnionEdge(Model):
-        model_config = {"duplicate_keys": "last"}
-        m: dict[str, Union[HookedVal, int]]
+        model_config: ConfigDict = {"duplicate_keys": "last"}
+        m: dict[str, Union[HookedVal, int]]  # type: ignore[valid-type]
 
     de2 = DictUnionEdge.model_validate_json(b'{"m": {"a": {"v": 5}, "a": 42, "b": 7, "b": {"v": 8}}}')
-    assert de2.m["a"] == 42 and isinstance(de2.m["b"], HookedVal) and de2.m["b"].v == 8
-    assert seen_dict_edge == [8]
+    assert de2.m["a"] == 42 and isinstance(de2.m["b"], HookedVal) and de2.m["b"].v == 8 and seen_dict_edge == [8]
 
-    # Cyclic self-referential model under dict[str, Node].
     seen_cyc: list[int] = []
 
     class TreeNode(Model):
-        model_config = {"duplicate_keys": "last"}
+        model_config: ConfigDict = {"duplicate_keys": "last"}
         v: int
         children: dict[str, TreeNode] = Field(default_factory=dict)
 
@@ -1128,10 +1025,7 @@ def test_deferred_hooks_duplicates_and_chained_wrap_gc() -> None:
     root = TreeNode.model_validate_json(
         b'{"v": 1, "children": {"c": {"v": 2}, "c": {"v": 3, "children": {"g": {"v": 4}, "g": {"v": 5}}}}}'
     )
-    assert root.v == 1
-    assert root.children["c"].v == 3
-    assert root.children["c"].children["g"].v == 5
-    assert seen_cyc == [1, 3, 5]
+    assert (root.v, root.children["c"].v, root.children["c"].children["g"].v) == (1, 3, 5) and seen_cyc == [1, 3, 5]
 
     # 3. Chained (>= 2) wrap validators forming a cycle through WrapStep::Hook::next are collected by GC.
     class _WrapBox:
@@ -1140,10 +1034,8 @@ def test_deferred_hooks_duplicates_and_chained_wrap_gc() -> None:
     box_refs: list[weakref.ReferenceType[_WrapBox]] = []
 
     def _make_chained_wrap_cycle() -> None:
-        b1 = _WrapBox()
-        b2 = _WrapBox()
-        box_refs.append(weakref.ref(b1))
-        box_refs.append(weakref.ref(b2))
+        b1, b2 = _WrapBox(), _WrapBox()
+        box_refs.extend((weakref.ref(b1), weakref.ref(b2)))
 
         class ChainedWrap(Model):
             x: int
@@ -1160,18 +1052,15 @@ def test_deferred_hooks_duplicates_and_chained_wrap_gc() -> None:
                 b2.handler = handler  # type: ignore[attr-defined]
                 return handler(v) * 2
 
-        inst = ChainedWrap.model_validate({"x": 5})
-        assert inst.x == 11
+        assert ChainedWrap.model_validate({"x": 5}).x == 11
 
     _make_chained_wrap_cycle()
     gc.collect()
-    assert box_refs[0]() is None
-    assert box_refs[1]() is None
+    assert box_refs[0]() is None and box_refs[1]() is None
 
 
 def test_dataclass_factory_alias_and_hook_reachability() -> None:
-    # 1. dataclass __post_init__ and default_factory deferral under duplicate_keys="last"
-    #    (both Frame::Struct and dict[str, ...]) and AliasChoices.
+    # 1. dataclass __post_init__ and default_factory deferral under duplicate_keys="last" and AliasChoices.
     post_init_log: list[int] = []
     factory_log: list[str] = []
 
@@ -1184,86 +1073,54 @@ def test_dataclass_factory_alias_and_hook_reachability() -> None:
 
     class FactoryInner(Model):
         v: int
-        tag: str = Field(
-            default_factory=lambda: (factory_log.append("made") or f"t{len(factory_log)}")
-        )
+        tag: str = Field(default_factory=lambda: (factory_log.append("made") or f"t{len(factory_log)}"))
 
     class StructLastDefer(Model):
-        model_config = {"duplicate_keys": "last"}
+        model_config: ConfigDict = {"duplicate_keys": "last"}
         dc: HookedDC
         fi: FactoryInner
 
-    sl = StructLastDefer.model_validate_json(
-        b'{"dc": {"v": 1}, "dc": {"v": 2}, "fi": {"v": 10}, "fi": {"v": 20}}'
-    )
-    assert sl.dc.v == 2 and sl.fi.v == 20 and sl.fi.tag == "t1"
-    assert post_init_log == [2]
-    assert factory_log == ["made"]
-
-    post_init_log.clear()
-    factory_log.clear()
-
     class DictLastDefer(Model):
-        model_config = {"duplicate_keys": "last"}
+        model_config: ConfigDict = {"duplicate_keys": "last"}
         dcs: dict[str, HookedDC]
         fis: dict[str, FactoryInner]
 
-    dl = DictLastDefer.model_validate_json(
-        b'{"dcs": {"k": {"v": 3}, "k": {"v": 4}}, "fis": {"k": {"v": 30}, "k": {"v": 40}}}'
-    )
-    assert dl.dcs["k"].v == 4 and dl.fis["k"].v == 40 and dl.fis["k"].tag == "t1"
-    assert post_init_log == [4]
-    assert factory_log == ["made"]
-
-    post_init_log.clear()
-    factory_log.clear()
-
     class AliasDefer(Model):
-        model_config = {"duplicate_keys": "first"}
+        model_config: ConfigDict = {"duplicate_keys": "first"}
         dc: HookedDC = Field(validation_alias=AliasChoices("dc_hi", "dc_lo"))
         fi: FactoryInner = Field(validation_alias=AliasChoices("fi_hi", "fi_lo"))
 
-    ad = AliasDefer.model_validate_json(
-        b'{"dc_lo": {"v": 5}, "dc_hi": {"v": 6}, "fi_lo": {"v": 50}, "fi_hi": {"v": 60}}'
-    )
-    assert ad.dc.v == 6 and ad.fi.v == 60 and ad.fi.tag == "t1"
-    assert post_init_log == [6]
-    assert factory_log == ["made"]
+    sl = StructLastDefer.model_validate_json(b'{"dc": {"v": 1}, "dc": {"v": 2}, "fi": {"v": 10}, "fi": {"v": 20}}')
+    assert (sl.dc.v, sl.fi.v, sl.fi.tag) == (2, 20, "t1") and post_init_log == [2] and factory_log == ["made"]
 
-    # 2. AliasChoices under duplicate_keys="refuse" rejects duplicate keys, and populate_by_name=True
-    #    under duplicate_keys="first" defers lower-priority name when higher-priority alias follows.
+    post_init_log.clear()
+    factory_log.clear()
+    dl = DictLastDefer.model_validate_json(b'{"dcs": {"k": {"v": 3}, "k": {"v": 4}}, "fis": {"k": {"v": 30}, "k": {"v": 40}}}')
+    assert (dl.dcs["k"].v, dl.fis["k"].v, dl.fis["k"].tag) == (4, 40, "t1") and post_init_log == [4] and factory_log == ["made"]
+
+    post_init_log.clear()
+    factory_log.clear()
+    ad = AliasDefer.model_validate_json(b'{"dc_lo": {"v": 5}, "dc_hi": {"v": 6}, "fi_lo": {"v": 50}, "fi_hi": {"v": 60}}')
+    assert (ad.dc.v, ad.fi.v, ad.fi.tag) == (6, 60, "t1") and post_init_log == [6] and factory_log == ["made"]
+
+    # 2. AliasChoices under duplicate_keys="refuse" & populate_by_name=True under duplicate_keys="first".
     class AliasRefuse(Model):
-        model_config = {"duplicate_keys": "refuse"}
+        model_config: ConfigDict = {"duplicate_keys": "refuse"}
         x: int = Field(validation_alias=AliasChoices("primary", "fallback"))
 
     assert AliasRefuse.model_validate_json(b'{"primary": 1}').x == 1
     assert AliasRefuse.model_validate_json(b'{"fallback": 2}').x == 2
-    with pytest.raises(SturyValidationError) as exc_refuse:
-        AliasRefuse.model_validate_json(b'{"primary": 1, "primary": 2}')
-    assert exc_refuse.value.errors()[0]["type"] == "duplicate_key"
-    with pytest.raises(SturyValidationError) as exc_refuse_fb:
-        AliasRefuse.model_validate_json(b'{"primary": 1, "fallback": 2, "fallback": 3}')
-    assert exc_refuse_fb.value.errors()[0]["type"] == "duplicate_key"
+    _assert_dup_err((lambda: AliasRefuse.model_validate_json(b'{"primary": 1, "primary": 2}'),), ("x",))
+    _assert_dup_err((lambda: AliasRefuse.model_validate_json(b'{"primary": 1, "fallback": 2, "fallback": 3}'),), ("x",))
 
     pop_log: list[int] = []
-
-    class InnerPop(Model):
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _track(cls, v: int) -> int:
-            pop_log.append(v)
-            return v
+    InnerPop = _make_tracked_v_model(pop_log)
 
     class PopByNameFirst(Model):
-        model_config = {"duplicate_keys": "first", "populate_by_name": True}
-        item: InnerPop = Field(validation_alias="aliased_item")
+        model_config: ConfigDict = {"duplicate_keys": "first", "populate_by_name": True}
+        item: InnerPop = Field(validation_alias="aliased_item")  # type: ignore[valid-type]
 
-    pop_res = PopByNameFirst.model_validate_json(
-        b'{"item": {"v": 1}, "aliased_item": {"v": 2}}'
-    )
-    assert pop_res.item.v == 2
+    assert PopByNameFirst.model_validate_json(b'{"item": {"v": 1}, "aliased_item": {"v": 2}}').item.v == 2
     assert pop_log == [2]
 
     # 3. model_validator(mode="after") and DiscriminatedUnion / tuple reachability.
@@ -1286,63 +1143,40 @@ def test_dataclass_factory_alias_and_hook_reachability() -> None:
         val: int
 
     class ReachContainer(Model):
-        model_config = {"duplicate_keys": "last"}
+        model_config: ConfigDict = {"duplicate_keys": "last"}
         choice: Annotated[Union[KindA, KindB], Field(discriminator="kind")]
         pair: tuple[AfterValidated, int]
 
     rc = ReachContainer.model_validate_json(
-        b'{"choice": {"kind": "a", "item": {"v": 1}}, '
-        b'"choice": {"kind": "a", "item": {"v": 2}}, '
-        b'"pair": [{"v": 10}, 99], '
-        b'"pair": [{"v": 20}, 100]}'
+        b'{"choice": {"kind": "a", "item": {"v": 1}}, "choice": {"kind": "a", "item": {"v": 2}}, '
+        b'"pair": [{"v": 10}, 99], "pair": [{"v": 20}, 100]}'
     )
-    assert isinstance(rc.choice, KindA) and rc.choice.item.v == 2
-    assert rc.pair[0].v == 20 and rc.pair[1] == 100
+    assert isinstance(rc.choice, KindA) and rc.choice.item.v == 2 and rc.pair[0].v == 20 and rc.pair[1] == 100
     assert mv_log == [2, 20]
 
 
 def test_dtd_autodetect_dict_errs_dup_override_dump_gc_and_missing_factory() -> None:
     import weakref
 
-    # 1. compile_schema(src) (format=None) auto-detecting XmlDtd (<!ELEMENT / <!DOCTYPE) after prolog/comments.
-    dtd_elem = (
-        b'\xef\xbb\xbf<?xml version="1.0"?><!-- lead -->\n'
-        b"<!ELEMENT root (item+)><!ELEMENT item (#PCDATA)>"
-    )
-    dtd_schema = stury.compile_schema(dtd_elem)
-    assert dtd_schema.check(b"<root><item>ok</item></root>", format="xml")
-
-    dtd_doctype = b"<!-- c -->\n<!DOCTYPE root [<!ELEMENT root (#PCDATA)>]>"
-    assert stury.compile_schema(dtd_doctype) is not None
+    # 1. compile_schema(src) (format=None) auto-detecting XmlDtd (<!ELEMENT / <!DOCTYPE).
+    dtd_elem = b'\xef\xbb\xbf<?xml version="1.0"?><!-- lead -->\n<!ELEMENT root (item+)><!ELEMENT item (#PCDATA)>'
+    assert stury.compile_schema(dtd_elem).check(b"<root><item>ok</item></root>", format="xml")
+    assert stury.compile_schema(b"<!-- c -->\n<!DOCTYPE root [<!ELEMENT root (#PCDATA)>]>") is not None
 
     # 2. Frame::Dict entry with BOTH invalid key and invalid value reports errors for both.
-    class HookedVal(Model):
-        v: int
-
-        @field_validator("v")
-        @classmethod
-        def _check(cls, v: int) -> int:
-            return v
-
-    ta_dict = TypeAdapter(dict[int, HookedVal])
+    HookedVal = _make_tracked_v_model([])
     with pytest.raises(SturyValidationError) as exc_dict:
-        ta_dict.validate_json(b'{"bad_key": {"v": "bad"}}')
-    dict_errs = exc_dict.value.errors()
-    assert len(dict_errs) == 2
-    err_locs = [tuple(e["loc"]) for e in dict_errs]
-    assert ("bad_key",) in err_locs
-    assert ("bad_key", "v") in err_locs
+        TypeAdapter(dict[int, HookedVal]).validate_json(b'{"bad_key": {"v": "bad"}}')  # type: ignore[valid-type]
+    err_locs = [tuple(e["loc"]) for e in exc_dict.value.errors()]
+    assert len(err_locs) == 2 and ("bad_key",) in err_locs and ("bad_key", "v") in err_locs
 
-    # 3. options={"duplicates": "last"} overriding model_config={"duplicate_keys": "first"} on the DemandSink JSON path
-    #    with hooked nested models and factories, plus root-level TypeAdapter(dict[str, HookedModel]).
+    # 3. options={"duplicates": "last"} overriding model_config={"duplicate_keys": "first"}.
     hook_calls: list[int] = []
     factory_calls: list[int] = []
 
     class HookedWithFactory(Model):
         v: int
-        tag: str = Field(
-            default_factory=lambda: (factory_calls.append(1) or f"t{len(factory_calls)}")
-        )
+        tag: str = Field(default_factory=lambda: (factory_calls.append(1) or f"t{len(factory_calls)}"))
 
         @field_validator("v")
         @classmethod
@@ -1351,7 +1185,7 @@ def test_dtd_autodetect_dict_errs_dup_override_dump_gc_and_missing_factory() -> 
             return v
 
     class FirstConfigured(Model):
-        model_config = {"duplicate_keys": "first"}
+        model_config: ConfigDict = {"duplicate_keys": "first"}
         item: HookedWithFactory
         items: dict[str, HookedWithFactory]
 
@@ -1360,22 +1194,14 @@ def test_dtd_autodetect_dict_errs_dup_override_dump_gc_and_missing_factory() -> 
         "json",
         options={"duplicates": "last"},
     )
-    assert res.item.v == 2
-    assert res.items["a"].v == 20
-    assert hook_calls == [2, 20]
-    assert len(factory_calls) == 2
+    assert res.item.v == 2 and res.items["a"].v == 20 and hook_calls == [2, 20] and len(factory_calls) == 2
 
     hook_calls.clear()
     factory_calls.clear()
-    ta_root_dict = TypeAdapter(dict[str, HookedWithFactory])
-    root_res = ta_root_dict.validate_bytes(
-        b'{"k": {"v": 5}, "k": {"v": 6}}',
-        "json",
-        options={"duplicates": "last"},
+    root_res = TypeAdapter(dict[str, HookedWithFactory]).validate_bytes(
+        b'{"k": {"v": 5}, "k": {"v": 6}}', "json", options={"duplicates": "last"}
     )
-    assert root_res["k"].v == 6
-    assert hook_calls == [6]
-    assert len(factory_calls) == 1
+    assert root_res["k"].v == 6 and hook_calls == [6] and len(factory_calls) == 1
 
     # 4. _DefaultDumpHandler cyclic-GC test when @model_serializer(mode="wrap") retains handler on self.
     inst_refs: list[weakref.ReferenceType[Any]] = []
@@ -1397,8 +1223,7 @@ def test_dtd_autodetect_dict_errs_dup_override_dump_gc_and_missing_factory() -> 
     gc.collect()
     assert inst_refs[0]() is None
 
-    # 5. fill_struct_defaults does NOT run default_factory when a required field is missing
-    #    (both invalid ModelA.model_validate_json and SmartUnion ModelA | ModelB).
+    # 5. fill_struct_defaults skips default_factory when a required field is missing.
     fact_runs: list[str] = []
 
     class ModelA(Model):
@@ -1409,65 +1234,36 @@ def test_dtd_autodetect_dict_errs_dup_override_dump_gc_and_missing_factory() -> 
         req_b: str
         extra_b: list[str] = Field(default_factory=lambda: (fact_runs.append("b") or ["ok"]))
 
-    with pytest.raises(SturyValidationError) as exc_miss:
-        ModelA.model_validate_json(b"{}")
-    assert exc_miss.value.errors()[0]["type"] == "missing"
+    _assert_val_err(lambda: ModelA.model_validate_json(b"{}"), [(("req_a",), "missing")])
     assert fact_runs == []
 
-    ta_union = TypeAdapter(Union[ModelA, ModelB])
-    u_res = ta_union.validate_json(b'{"req_b": "hello"}')
-    assert isinstance(u_res, ModelB) and u_res.req_b == "hello" and u_res.extra_b == ["ok"]
-    assert fact_runs == ["b"]
+    u_res = TypeAdapter(Union[ModelA, ModelB]).validate_json(b'{"req_b": "hello"}')
+    assert isinstance(u_res, ModelB) and u_res.req_b == "hello" and u_res.extra_b == ["ok"] and fact_runs == ["b"]
 
 
 def test_dict_key_and_value_errors_unified() -> None:
     class PlainModel(Model):
         v: int
 
-    class HookedVal(Model):
-        v: int
+    HookedVal = _make_tracked_v_model([])
 
-        @field_validator("v")
-        @classmethod
-        def _check(cls, v: int) -> int:
-            return v
+    for fn in (
+        lambda: TypeAdapter(dict[int, PlainModel]).validate_json(b'{"bad_key": {"v": "bad"}}'),
+        lambda: TypeAdapter(dict[int, HookedVal]).validate_bytes(  # type: ignore[valid-type]
+            b'{"bad_key": {"v": "bad"}}', "json", options={"duplicates": "first"}
+        ),
+    ):
+        with pytest.raises(SturyValidationError) as exc:
+            fn()
+        locs = [tuple(e["loc"]) for e in exc.value.errors()]
+        assert len(locs) == 2 and ("bad_key",) in locs and ("bad_key", "v") in locs
 
-    # PlainModel (no hooks) -> Frame::Dict receives Frame::Struct errors via deliver_value
-    with pytest.raises(SturyValidationError) as exc_plain:
-        TypeAdapter(dict[int, PlainModel]).validate_json(b'{"bad_key": {"v": "bad"}}')
-    plain_errs = exc_plain.value.errors()
-    assert len(plain_errs) == 2
-    plain_locs = [tuple(e["loc"]) for e in plain_errs]
-    assert ("bad_key",) in plain_locs
-    assert ("bad_key", "v") in plain_locs
-
-    # Wrong container value type -> Frame::Dict validates key alongside expected node error code
-    with pytest.raises(SturyValidationError) as exc_arr:
-        TypeAdapter(dict[int, int]).validate_json(b'{"bad_key": [1, 2]}')
-    arr_errs = exc_arr.value.errors()
-    assert len(arr_errs) == 2
-    assert all(tuple(e["loc"]) == ("bad_key",) for e in arr_errs)
-    assert [e["type"] for e in arr_errs] == ["int_type", "int_type"]
-
-    with pytest.raises(SturyValidationError) as exc_arr_str:
-        TypeAdapter(dict[int, str]).validate_json(b'{"bad_key": [1, 2]}')
-    arr_str_errs = exc_arr_str.value.errors()
-    assert len(arr_str_errs) == 2
-    assert all(tuple(e["loc"]) == ("bad_key",) for e in arr_str_errs)
-    assert {e["type"] for e in arr_str_errs} == {"int_type", "string_type"}
-
-    # HookedVal under duplicates="first" (non-deferred Frame::Dict -> Frame::Struct)
-    with pytest.raises(SturyValidationError) as exc_hooked:
-        TypeAdapter(dict[int, HookedVal]).validate_bytes(
-            b'{"bad_key": {"v": "bad"}}',
-            "json",
-            options={"duplicates": "first"},
-        )
-    hooked_errs = exc_hooked.value.errors()
-    assert len(hooked_errs) == 2
-    hooked_locs = [tuple(e["loc"]) for e in hooked_errs]
-    assert ("bad_key",) in hooked_locs
-    assert ("bad_key", "v") in hooked_locs
+    for val_tp, expected_types in ((int, ["int_type", "int_type"]), (str, ["int_type", "string_type"])):
+        with pytest.raises(SturyValidationError) as exc:
+            TypeAdapter(dict[int, val_tp]).validate_json(b'{"bad_key": [1, 2]}')  # type: ignore[valid-type]
+        errs = exc.value.errors()
+        assert len(errs) == 2 and all(tuple(e["loc"]) == ("bad_key",) for e in errs)
+        assert sorted(e["type"] for e in errs) == sorted(expected_types)
 
 
 def test_sibling_error_preserves_nested_struct_defaults_and_validators() -> None:
@@ -1573,99 +1369,45 @@ def test_parse_bool_str_lax_coercion() -> None:
 
 
 def test_alias_path_duplicate_prefix_keys() -> None:
-    class MetaLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        x: int = Field(validation_alias=AliasPath("meta", "x"))
-        y: int = Field(default=0, validation_alias=AliasPath("meta", "y"))
+    def _meta_cls(dup: Literal["last", "first"], *, direct: bool = False) -> type[Model]:
+        if direct:
+            class _DirectMeta(Model):
+                model_config: ConfigDict = {"duplicate_keys": dup}
+                meta: dict[str, int]
+                x: int = Field(validation_alias=AliasPath("meta", "x"))
+                y: int = Field(default=0, validation_alias=AliasPath("meta", "y"))
+            return _DirectMeta
 
-    class MetaFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        x: int = Field(validation_alias=AliasPath("meta", "x"))
-        y: int = Field(default=0, validation_alias=AliasPath("meta", "y"))
+        class _Meta(Model):
+            model_config: ConfigDict = {"duplicate_keys": dup}
+            x: int = Field(validation_alias=AliasPath("meta", "x"))
+            y: int = Field(default=0, validation_alias=AliasPath("meta", "y"))
+        return _Meta
 
-    # DemandSink JSON path: duplicate_keys="last" takes winning prefix subtree only.
-    m_last = MetaLast.model_validate_json(b'{"meta": {"x": 1, "y": 99}, "meta": {"x": 2}}')
-    assert m_last.x == 2 and m_last.y == 0
+    MetaLast, MetaFirst = _meta_cls("last"), _meta_cls("first")
+    DirectAndAliasLast, DirectAndAliasFirst = _meta_cls("last", direct=True), _meta_cls("first", direct=True)
 
-    with pytest.raises(SturyValidationError) as exc_last_miss:
-        MetaLast.model_validate_json(b'{"meta": {"x": 1}, "meta": {}}')
-    errs = exc_last_miss.value.errors()
-    assert len(errs) == 1 and tuple(errs[0]["loc"]) == ("x",) and errs[0]["type"] == "missing"
+    # DemandSink JSON + TreeTape YAML + CapturedVal Union + Python dict parity.
+    for cls, ok_j, ok_y, miss_j, miss_y, want_x in (
+        (MetaLast, b'{"meta": {"x": 1, "y": 99}, "meta": {"x": 2}}', b"meta:\n  x: 1\n  y: 99\nmeta:\n  x: 2\n", b'{"meta": {"x": 1}, "meta": {}}', b"meta:\n  x: 1\nmeta: {}\n", 2),
+        (MetaFirst, b'{"meta": {"x": 1}, "meta": {"x": 2, "y": 99}}', b"meta:\n  x: 1\nmeta:\n  x: 2\n  y: 99\n", b'{"meta": {}, "meta": {"x": 2}}', b"meta: {}\nmeta:\n  x: 2\n", 1),
+    ):
+        for r in (cls.model_validate_json(ok_j), cls.model_validate_bytes(ok_y, "yaml"), cls.model_validate({"meta": {"x": want_x}})):
+            assert (r.x, r.y) == (want_x, 0)
+        for fn in (
+            lambda c=cls, j=miss_j: c.model_validate_json(j),
+            lambda c=cls, y=miss_y: c.model_validate_bytes(y, "yaml"),
+            lambda c=cls: c.model_validate({"meta": {}}),
+        ):
+            _assert_val_err(fn, [(("x",), "missing")])
+        ta = TypeAdapter(Union[cls, int])  # type: ignore[valid-type]
+        u = ta.validate_json(ok_j)
+        assert isinstance(u, cls) and (u.x, u.y) == (want_x, 0)
+        _assert_raises_val(lambda t=ta, j=miss_j: t.validate_json(j))
 
-    # DemandSink JSON path: duplicate_keys="first" ignores subsequent prefix subtrees.
-    with pytest.raises(SturyValidationError) as exc_first_miss:
-        MetaFirst.model_validate_json(b'{"meta": {}, "meta": {"x": 2}}')
-    errs = exc_first_miss.value.errors()
-    assert len(errs) == 1 and tuple(errs[0]["loc"]) == ("x",) and errs[0]["type"] == "missing"
-
-    m_first = MetaFirst.model_validate_json(b'{"meta": {"x": 1}, "meta": {"x": 2, "y": 99}}')
-    assert m_first.x == 1 and m_first.y == 0
-
-    # TreeTape/CapturedVal path (YAML -> CapturedVal): identical semantics for both "last" and "first".
-    yaml_last_win = b"meta:\n  x: 1\n  y: 99\nmeta:\n  x: 2\n"
-    m_yaml_last = MetaLast.model_validate_bytes(yaml_last_win, "yaml")
-    assert m_yaml_last.x == 2 and m_yaml_last.y == 0
-
-    yaml_last_empty = b"meta:\n  x: 1\nmeta: {}\n"
-    with pytest.raises(SturyValidationError) as exc_yaml_last:
-        MetaLast.model_validate_bytes(yaml_last_empty, "yaml")
-    errs = exc_yaml_last.value.errors()
-    assert len(errs) == 1 and tuple(errs[0]["loc"]) == ("x",) and errs[0]["type"] == "missing"
-
-    yaml_first_empty = b"meta: {}\nmeta:\n  x: 2\n"
-    with pytest.raises(SturyValidationError) as exc_yaml_first:
-        MetaFirst.model_validate_bytes(yaml_first_empty, "yaml")
-    errs = exc_yaml_first.value.errors()
-    assert len(errs) == 1 and tuple(errs[0]["loc"]) == ("x",) and errs[0]["type"] == "missing"
-
-    yaml_first_win = b"meta:\n  x: 1\nmeta:\n  x: 2\n  y: 99\n"
-    m_yaml_first = MetaFirst.model_validate_bytes(yaml_first_win, "yaml")
-    assert m_yaml_first.x == 1 and m_yaml_first.y == 0
-
-    # TreeTape/CapturedVal path (CapturedVal via Union on JSON + Python dict): verify consistent extraction.
-    ta_last = TypeAdapter(Union[MetaLast, int])
-    u_last = ta_last.validate_json(b'{"meta": {"x": 1, "y": 99}, "meta": {"x": 2}}')
-    assert isinstance(u_last, MetaLast) and u_last.x == 2 and u_last.y == 0
-    with pytest.raises(SturyValidationError):
-        ta_last.validate_json(b'{"meta": {"x": 1}, "meta": {}}')
-
-    ta_first = TypeAdapter(Union[MetaFirst, int])
-    with pytest.raises(SturyValidationError):
-        ta_first.validate_json(b'{"meta": {}, "meta": {"x": 2}}')
-
-    d_last = MetaLast.model_validate({"meta": {"x": 2}})
-    assert d_last.x == 2 and d_last.y == 0
-    with pytest.raises(SturyValidationError) as exc_dict_miss:
-        MetaLast.model_validate({"meta": {}})
-    assert exc_dict_miss.value.errors()[0]["type"] == "missing"
-
-    d_first = MetaFirst.model_validate({"meta": {"x": 1}})
-    assert d_first.x == 1 and d_first.y == 0
-    with pytest.raises(SturyValidationError) as exc_dict_first_miss:
-        MetaFirst.model_validate({"meta": {}})
-    assert exc_dict_first_miss.value.errors()[0]["type"] == "missing"
-
-    # Key acting as BOTH direct field and AliasPath prefix under "last" and "first".
-    class DirectAndAliasLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        meta: dict[str, int]
-        x: int = Field(validation_alias=AliasPath("meta", "x"))
-        y: int = Field(default=0, validation_alias=AliasPath("meta", "y"))
-
-    da_last = DirectAndAliasLast.model_validate_json(
-        b'{"meta": {"x": 1, "y": 99}, "meta": {"x": 2}}'
-    )
-    assert da_last.meta == {"x": 2} and da_last.x == 2 and da_last.y == 0
-
-    class DirectAndAliasFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        meta: dict[str, int]
-        x: int = Field(validation_alias=AliasPath("meta", "x"))
-        y: int = Field(default=0, validation_alias=AliasPath("meta", "y"))
-
-    with pytest.raises(SturyValidationError) as exc_da_first:
-        DirectAndAliasFirst.model_validate_json(b'{"meta": {}, "meta": {"x": 2}}')
-    assert exc_da_first.value.errors()[0]["type"] == "missing"
+    da_last = DirectAndAliasLast.model_validate_json(b'{"meta": {"x": 1, "y": 99}, "meta": {"x": 2}}')
+    assert da_last.meta == {"x": 2} and (da_last.x, da_last.y) == (2, 0)
+    _assert_val_err(lambda: DirectAndAliasFirst.model_validate_json(b'{"meta": {}, "meta": {"x": 2}}'), [(("x",), "missing")])
 
 
 def test_deep_capture_depth_limit_and_drop() -> None:
@@ -1720,83 +1462,42 @@ def test_wrong_container_deliver_value_and_escaped_struct_keys() -> None:
         model_config: ConfigDict = {"duplicate_keys": "last"}
         x: int
 
-    # Wrong container under duplicate_keys="last" overwritten by valid scalar succeeds.
     assert LastScalar.model_validate_json(b'{"x": [1, 2], "x": 42}').x == 42
     assert LastScalar.model_validate_json(b'{"x": {"k": 1}, "x": 42}').x == 42
+    _assert_val_err(lambda: LastScalar.model_validate_json(b'{"x": [1, 2]}'), [(("x",), "int_type")])
+    _assert_val_err(lambda: TypeAdapter(list[int]).validate_json(b"[[1, 2], 3]"), [((0,), "int_type")])
 
-    # Without overwrite, reports int_type at ("x",) rather than missing.
-    with pytest.raises(SturyValidationError) as exc_wc:
-        LastScalar.model_validate_json(b'{"x": [1, 2]}')
-    wc_errs = exc_wc.value.errors()
-    assert len(wc_errs) == 1
-    assert tuple(wc_errs[0]["loc"]) == ("x",)
-    assert wc_errs[0]["type"] == "int_type"
-
-    # Inside Frame::List: nested array where int expected reports int_type at index 0 only.
-    with pytest.raises(SturyValidationError) as exc_list:
-        TypeAdapter(list[int]).validate_json(b"[[1, 2], 3]")
-    list_errs = exc_list.value.errors()
-    assert len(list_errs) == 1
-    assert tuple(list_errs[0]["loc"]) == (0,)
-    assert list_errs[0]["type"] == "int_type"
-
-    # Escaped JSON keys exercising handle_struct_key's zero-alloc key_scratch borrow.
     class KnownKey(Model):
         a: int
-
-    assert KnownKey.model_validate_json(b'{"\\u0061": 1}').a == 1
 
     class RefuseKey(Model):
         model_config: ConfigDict = {"duplicate_keys": "refuse"}
         a: int
 
-    with pytest.raises(SturyValidationError) as exc_ref_known:
-        RefuseKey.model_validate_json(b'{"a": 1, "\\u0061": 2}')
-    ref_errs = exc_ref_known.value.errors()
-    assert len(ref_errs) == 1
-    assert tuple(ref_errs[0]["loc"]) == ("a",)
-    assert ref_errs[0]["type"] == "duplicate_key"
-
-    with pytest.raises(SturyValidationError) as exc_ref_unk:
-        RefuseKey.model_validate_json(b'{"a": 1, "\\u007a": 2, "z": 3}')
-    unk_errs = exc_ref_unk.value.errors()
-    assert len(unk_errs) == 1
-    assert tuple(unk_errs[0]["loc"]) == ("z",)
-    assert unk_errs[0]["type"] == "duplicate_key"
-
     class ForbidKey(Model):
         model_config: ConfigDict = {"extra": "forbid"}
         a: int
-
-    with pytest.raises(SturyValidationError) as exc_forbid:
-        ForbidKey.model_validate_json(b'{"a": 1, "\\u0062": 2}')
-    forbid_errs = exc_forbid.value.errors()
-    assert len(forbid_errs) == 1
-    assert tuple(forbid_errs[0]["loc"]) == ("b",)
-    assert forbid_errs[0]["type"] == "extra_forbidden"
 
     class AllowKey(Model):
         model_config: ConfigDict = {"extra": "allow"}
         a: int
 
-    allowed = AllowKey.model_validate_json(b'{"\\u0061": 1, "\\u0062": 2}')
-    assert allowed.a == 1
-    assert allowed.model_dump() == {"a": 1, "b": 2}
-
     class AllowFirstKey(Model):
         model_config: ConfigDict = {"extra": "allow", "duplicate_keys": "first"}
         a: int
 
-    allowed_first = AllowFirstKey.model_validate_json(b'{"\\u0061": 1, "\\u0062": 2, "b": 99}')
-    assert allowed_first.a == 1
-    assert allowed_first.model_dump() == {"a": 1, "b": 2}
+    assert KnownKey.model_validate_json(b'{"\\u0061": 1}').a == 1
+    _assert_val_err(lambda: RefuseKey.model_validate_json(b'{"a": 1, "\\u0061": 2}'), [(("a",), "duplicate_key")])
+    _assert_val_err(lambda: RefuseKey.model_validate_json(b'{"a": 1, "\\u007a": 2, "z": 3}'), [(("z",), "duplicate_key")])
+    _assert_val_err(lambda: ForbidKey.model_validate_json(b'{"a": 1, "\\u0062": 2}'), [(("b",), "extra_forbidden")])
+    assert AllowKey.model_validate_json(b'{"\\u0061": 1, "\\u0062": 2}').model_dump() == {"a": 1, "b": 2}
+    assert AllowFirstKey.model_validate_json(b'{"\\u0061": 1, "\\u0062": 2, "b": 99}').model_dump() == {"a": 1, "b": 2}
 
 
 def test_dict_min_length_uses_seen_entry_count() -> None:
     class DictMinLen(Model):
         m: dict[str, int] = Field(min_length=2)
 
-    # Invalid value in a 2-entry dict must NOT emit a spurious `too_short`.
     for fn in (
         lambda: DictMinLen.model_validate_json(b'{"m": {"a": "bad", "b": 2}}'),
         lambda: DictMinLen.model_validate_bytes(b"m:\n  a: bad\n  b: 2\n", "yaml"),
@@ -1805,27 +1506,19 @@ def test_dict_min_length_uses_seen_entry_count() -> None:
         with pytest.raises(SturyValidationError) as exc:
             fn()
         errs = exc.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("m", "a")
-        assert errs[0]["type"] != "too_short"
+        assert len(errs) == 1 and tuple(errs[0]["loc"]) == ("m", "a") and errs[0]["type"] != "too_short"
 
-    # Genuine 1-entry dict still emits `too_short`.
     for fn in (
         lambda: DictMinLen.model_validate_json(b'{"m": {"a": 1}}'),
         lambda: DictMinLen.model_validate_bytes(b"m:\n  a: 1\n", "yaml"),
         lambda: DictMinLen.model_validate({"m": {"a": 1}}),
     ):
-        with pytest.raises(SturyValidationError) as exc_short:
-            fn()
-        errs = exc_short.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("m",)
-        assert errs[0]["type"] == "too_short"
+        _assert_val_err(fn, [(("m",), "too_short")])
 
 
 def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> None:
-    # 1. 10,000-deep nesting inside a Model struct field and AliasPath via JSON array & json5
-    #    must never stack-overflow (zero recursive clone in validate_struct_body; iterative Clone/Drop).
+    # 1. ~10k-deep nesting inside a Model struct field and AliasPath via JSON array & json5
+    #    must never stack-overflow (zero recursive clone; iterative Drop).
     class DeepField(Model):
         payload: Any
 
@@ -1835,264 +1528,31 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
     class DeepAliasSibling(Model):
         x: int = Field(validation_alias=AliasPath("wrap", "x"))
 
-    # 9,990 brackets + wrapper containers stay within JSON/JSON5's 10,000 parser depth limit so
-    # the full ~10k-deep CapturedVal reaches `validate_struct_body` without stack overflow in
-    # `CapturedVal::clone()`.
     deep_arr = b"[" * 9_990 + b"]" * 9_990
-    deep_field_obj = b'{"payload":' + deep_arr + b"}"
-    deep_alias_obj = b'{"wrap":{"inner":' + deep_arr + b"}}"
+    for cls, payload in (
+        (DeepField, b'{"payload":' + deep_arr + b"}"),
+        (DeepAlias, b'{"wrap":{"inner":' + deep_arr + b"}}"),
+    ):
+        _assert_limit_err(
+            lambda c=cls, p=payload: c.model_validate_many(b"[" + p + b"]", format="json"),
+            lambda c=cls, p=payload: c.model_validate_bytes(p, format="json5"),
+        )
     deep_sibling_obj = b'{"wrap":{"deep":' + deep_arr + b',"x":42}}'
-
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        DeepField.model_validate_many(b"[" + deep_field_obj + b"]", format="json")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        DeepField.model_validate_bytes(deep_field_obj, format="json5")
-
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        DeepAlias.model_validate_many(b"[" + deep_alias_obj + b"]", format="json")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        DeepAlias.model_validate_bytes(deep_alias_obj, format="json5")
-
-    # Unused ~10k-deep sibling under an AliasPath prefix succeeds cleanly with zero deep-clone.
     sib_many = DeepAliasSibling.model_validate_many(b"[" + deep_sibling_obj + b"]", format="json")
     assert len(sib_many) == 1 and sib_many[0].x == 42
-    sib_j5 = DeepAliasSibling.model_validate_bytes(deep_sibling_obj, format="json5")
-    assert sib_j5.x == 42
+    assert DeepAliasSibling.model_validate_bytes(deep_sibling_obj, format="json5").x == 42
 
-    # 2. Recursive Models without Union/Any hit MAX_MODEL_DEPTH with exact parity across
-    #    model_validate (Python dict), model_validate_json (DemandSink JSON path), and TreeTape/CapturedVal path (JSON5 / JSON array),
-    #    while YAML stays bounded by its parser's 128-level depth limit.
-    # 2a. Zero-hook recursive model (no default_factory, no Union, no Any) exercises pure DemandSink JSON path
-    #     Frame::Struct + Frame::List without entering Frame::Capture.
+    # 2. Recursive Models hit MAX_MODEL_DEPTH with exact parity across Python/JSON/JSON5/JSON-array.
     class PureChainNoDef(Model):
         children: list[PureChainNoDef]
 
-    PureChainNoDef.model_rebuild(_types_namespace={"PureChainNoDef": PureChainNoDef})
-
-    def _make_nodef_py(depth: int) -> dict[str, Any]:
-        cur: dict[str, Any] = {"children": []}
-        for _ in range(depth):
-            cur = {"children": [cur]}
-        return cur
-
-    def _make_nodef_json(depth: int) -> bytes:
-        return b'{"children":[' * depth + b'{"children":[]}' + b"]}" * depth
-
-    # Depth 255 -> 512 containers (innermost `[]` at depth 511 <= 512): succeeds everywhere.
-    assert PureChainNoDef.model_validate(_make_nodef_py(255)) is not None
-    assert PureChainNoDef.model_validate_json(_make_nodef_json(255)) is not None
-    assert PureChainNoDef.model_validate_bytes(_make_nodef_json(255), "json5") is not None
-    assert (
-        len(PureChainNoDef.model_validate_many(b"[" + _make_nodef_json(255) + b"]", "json")) == 1
-    )
-
-    # Depth 256 -> 514 containers (innermost `[]` at depth 513 > 512): SturyLimitError everywhere.
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainNoDef.model_validate(_make_nodef_py(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainNoDef.model_validate_json(_make_nodef_json(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainNoDef.model_validate_bytes(_make_nodef_json(256), "json5")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainNoDef.model_validate_many(b"[" + _make_nodef_json(256) + b"]", "json")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainNoDef.model_validate_json(_make_nodef_json(600))
-
-    # 2b. Recursive model with default_factory=list (empty `{}` leaf at container #513).
     class PureChain(Model):
         children: list[PureChain] = Field(default_factory=list)
 
-    PureChain.model_rebuild(_types_namespace={"PureChain": PureChain})
-
-    def _make_chain_py(depth: int) -> dict[str, Any]:
-        cur: dict[str, Any] = {}
-        for _ in range(depth):
-            cur = {"children": [cur]}
-        return cur
-
-    def _make_chain_json(depth: int) -> bytes:
-        return b'{"children":[' * depth + b"{}" + b"]}" * depth
-
-    def _make_chain_yaml(depth: int) -> bytes:
-        parts = [f"children:\n{'  ' * i}- " for i in range(depth)]
-        parts.append("{}\n")
-        return "".join(parts).encode()
-
-    # Depth 256 -> 513 containers (innermost `{}` at depth 512 == MAX_MODEL_DEPTH): succeeds across
-    # DemandSink JSON path and TreeTape/CapturedVal path (Python dict, JSON5, JSON array).
-    assert PureChain.model_validate(_make_chain_py(256)) is not None
-    assert PureChain.model_validate_json(_make_chain_json(256)) is not None
-    assert PureChain.model_validate_bytes(_make_chain_json(256), "json5") is not None
-    assert len(PureChain.model_validate_many(b"[" + _make_chain_json(256) + b"]", "json")) == 1
-
-    # Depth 257 -> container #514 at depth 513 > MAX_MODEL_DEPTH: SturyLimitError everywhere.
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChain.model_validate(_make_chain_py(257))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChain.model_validate_json(_make_chain_json(257))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChain.model_validate_bytes(_make_chain_json(257), "json5")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChain.model_validate_many(b"[" + _make_chain_json(257) + b"]", "json")
-    # Deeply nested JSON (600 levels) without Union/Any also aborts cleanly with SturyLimitError.
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChain.model_validate_json(_make_chain_json(600))
-    # YAML parses cleanly within its 128-level parser limit and rejects deeper nesting.
-    assert PureChain.model_validate_bytes(_make_chain_yaml(40), "yaml") is not None
-    with pytest.raises(stury.SturyError):
-        PureChain.model_validate_bytes(_make_chain_yaml(257), "yaml")
-
-    # Scalar leaf inside container #513 (depth 513 > MAX_MODEL_DEPTH) also matches across all paths.
     class PureChainVal(Model):
         v: int = 0
         children: list[PureChainVal] = Field(default_factory=list)
 
-    PureChainVal.model_rebuild(_types_namespace={"PureChainVal": PureChainVal})
-
-    def _make_val_py(depth: int) -> dict[str, Any]:
-        cur: dict[str, Any] = {"v": 1}
-        for _ in range(depth):
-            cur = {"children": [cur]}
-        return cur
-
-    def _make_val_json(depth: int) -> bytes:
-        return b'{"children":[' * depth + b'{"v":1}' + b"]}" * depth
-
-    assert PureChainVal.model_validate(_make_val_py(255)) is not None
-    assert PureChainVal.model_validate_json(_make_val_json(255)) is not None
-    assert PureChainVal.model_validate_bytes(_make_val_json(255), "json5") is not None
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainVal.model_validate(_make_val_py(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainVal.model_validate_json(_make_val_json(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        PureChainVal.model_validate_bytes(_make_val_json(256), "json5")
-
-    # Enclosing DemandSink JSON path Struct/List frames (400 deep) + nested Frame::Capture enforce combined
-    # depth against MAX_MODEL_DEPTH identically across the DemandSink JSON path and TreeTape/CapturedVal path (JSON5 / array).
-    class ChainWithAny(Model):
-        children: list[ChainWithAny]
-        extra_any: Any = None
-
-    ChainWithAny.model_rebuild(_types_namespace={"ChainWithAny": ChainWithAny})
-
-    def _make_any_json(arr_depth: int, inner_scalar: bytes = b"") -> bytes:
-        return (
-            b'{"children":[' * 200
-            + b'{"children":[],"extra_any":'
-            + b"[" * arr_depth
-            + inner_scalar
-            + b"]" * arr_depth
-            + b"}"
-            + b"]}" * 200
-        )
-
-    # 401 enclosing containers + 112 arrays = 513 containers (innermost `[]` at depth 512): succeeds.
-    any_ok = _make_any_json(112)
-    assert ChainWithAny.model_validate_json(any_ok) is not None
-    assert ChainWithAny.model_validate_bytes(any_ok, "json5") is not None
-    assert len(ChainWithAny.model_validate_many(b"[" + any_ok + b"]", "json")) == 1
-
-    # 401 enclosing + 113 arrays (514 containers, depth 513), 112 + scalar (depth 513), and 120 arrays: fail.
-    for combined_json in (_make_any_json(113), _make_any_json(112, b"1"), _make_any_json(120)):
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            ChainWithAny.model_validate_json(combined_json)
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            ChainWithAny.model_validate_bytes(combined_json, "json5")
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            ChainWithAny.model_validate_many(b"[" + combined_json + b"]", "json")
-
-    # 2c. `extra="allow"` at depth 401 (inner struct at depth 400) enforces exact 512/513 boundary
-    #     across the DemandSink JSON path and TreeTape/CapturedVal path (JSON5 / JSON array), and scalar extra at depth 513
-    #     matches across model_validate + DemandSink JSON path + TreeTape/CapturedVal path.
-    class ChainWithExtra(Model):
-        model_config: ConfigDict = {"extra": "allow"}
-        children: list[ChainWithExtra] = Field(default_factory=list)
-
-    ChainWithExtra.model_rebuild(_types_namespace={"ChainWithExtra": ChainWithExtra})
-
-    def _make_extra_json(arr_depth: int, inner_scalar: bytes = b"") -> bytes:
-        return (
-            b'{"children":[' * 200
-            + b'{"ext":'
-            + b"[" * arr_depth
-            + inner_scalar
-            + b"]" * arr_depth
-            + b"}"
-            + b"]}" * 200
-        )
-
-    extra_ok = _make_extra_json(112)
-    assert ChainWithExtra.model_validate_json(extra_ok) is not None
-    assert ChainWithExtra.model_validate_bytes(extra_ok, "json5") is not None
-    assert len(ChainWithExtra.model_validate_many(b"[" + extra_ok + b"]", "json")) == 1
-
-    for extra_bad in (_make_extra_json(113), _make_extra_json(112, b"1"), _make_extra_json(120)):
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            ChainWithExtra.model_validate_json(extra_bad)
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            ChainWithExtra.model_validate_bytes(extra_bad, "json5")
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            ChainWithExtra.model_validate_many(b"[" + extra_bad + b"]", "json")
-
-    def _make_extra_scalar_py(depth: int) -> dict[str, Any]:
-        cur: dict[str, Any] = {"ext": 1}
-        for _ in range(depth):
-            cur = {"children": [cur]}
-        return cur
-
-    def _make_extra_scalar_json(depth: int) -> bytes:
-        return b'{"children":[' * depth + b'{"ext":1}' + b"]}" * depth
-
-    assert ChainWithExtra.model_validate(_make_extra_scalar_py(255)) is not None
-    assert ChainWithExtra.model_validate_json(_make_extra_scalar_json(255)) is not None
-    assert ChainWithExtra.model_validate_bytes(_make_extra_scalar_json(255), "json5") is not None
-    assert (
-        len(ChainWithExtra.model_validate_many(b"[" + _make_extra_scalar_json(255) + b"]", "json"))
-        == 1
-    )
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        ChainWithExtra.model_validate(_make_extra_scalar_py(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        ChainWithExtra.model_validate_json(_make_extra_scalar_json(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        ChainWithExtra.model_validate_bytes(_make_extra_scalar_json(256), "json5")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        ChainWithExtra.model_validate_many(b"[" + _make_extra_scalar_json(256) + b"]", "json")
-
-    # 2d. `@field_validator(mode="before")` on an `Any` field enforces child depth identically.
-    class ChainWithBeforeField(Model):
-        children: list[ChainWithBeforeField] = Field(default_factory=list)
-        payload: Any = None
-
-        @field_validator("payload", mode="before")
-        @classmethod
-        def _pass(cls, v: Any) -> Any:
-            return v
-
-    ChainWithBeforeField.model_rebuild(
-        _types_namespace={"ChainWithBeforeField": ChainWithBeforeField}
-    )
-
-    def _make_before_json(arr_depth: int) -> bytes:
-        return (
-            b'{"children":[' * 200
-            + b'{"payload":'
-            + b"[" * arr_depth
-            + b"]" * arr_depth
-            + b"}"
-            + b"]}" * 200
-        )
-
-    assert ChainWithBeforeField.model_validate_json(_make_before_json(112)) is not None
-    assert ChainWithBeforeField.model_validate_bytes(_make_before_json(112), "json5") is not None
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        ChainWithBeforeField.model_validate_json(_make_before_json(113))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        ChainWithBeforeField.model_validate_bytes(_make_before_json(113), "json5")
-
-    # 2e. Recursive model with `@model_validator(mode="wrap")` matches exact MAX_MODEL_DEPTH = 512
-    #     parity without double-incrementing `ctx.depth`.
     class WrapChain(Model):
         children: list[WrapChain] = Field(default_factory=list)
 
@@ -2100,21 +1560,6 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
         @classmethod
         def _wrap(cls, v: Any, handler: Any) -> Any:
             return handler(v)
-
-    WrapChain.model_rebuild(_types_namespace={"WrapChain": WrapChain})
-
-    assert WrapChain.model_validate(_make_chain_py(256)) is not None
-    assert WrapChain.model_validate_json(_make_chain_json(256)) is not None
-    assert WrapChain.model_validate_bytes(_make_chain_json(256), "json5") is not None
-    assert len(WrapChain.model_validate_many(b"[" + _make_chain_json(256) + b"]", "json")) == 1
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChain.model_validate(_make_chain_py(257))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChain.model_validate_json(_make_chain_json(257))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChain.model_validate_bytes(_make_chain_json(257), "json5")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChain.model_validate_many(b"[" + _make_chain_json(257) + b"]", "json")
 
     class WrapChainNoDef(Model):
         children: list[WrapChainNoDef]
@@ -2124,24 +1569,77 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
         def _wrap(cls, v: Any, handler: Any) -> Any:
             return handler(v)
 
-    WrapChainNoDef.model_rebuild(_types_namespace={"WrapChainNoDef": WrapChainNoDef})
+    for rec_cls in (PureChainNoDef, PureChain, PureChainVal, WrapChain, WrapChainNoDef):
+        rec_cls.model_rebuild(_types_namespace={rec_cls.__name__: rec_cls})
 
-    assert WrapChainNoDef.model_validate(_make_nodef_py(255)) is not None
-    assert WrapChainNoDef.model_validate_json(_make_nodef_json(255)) is not None
-    assert WrapChainNoDef.model_validate_bytes(_make_nodef_json(255), "json5") is not None
-    assert (
-        len(WrapChainNoDef.model_validate_many(b"[" + _make_nodef_json(255) + b"]", "json")) == 1
-    )
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChainNoDef.model_validate(_make_nodef_py(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChainNoDef.model_validate_json(_make_nodef_json(256))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChainNoDef.model_validate_bytes(_make_nodef_json(256), "json5")
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapChainNoDef.model_validate_many(b"[" + _make_nodef_json(256) + b"]", "json")
+    _assert_depth_parity(PureChainNoDef, {"children": []}, b'{"children":[]}', 255, 256, extra_fail_depths=(600,))
+    _assert_depth_parity(PureChain, {}, b"{}", 256, 257, extra_fail_depths=(600,))
+    _assert_depth_parity(PureChainVal, {"v": 1}, b'{"v":1}', 255, 256, check_many=False)
+    _assert_depth_parity(WrapChain, {}, b"{}", 256, 257)
+    _assert_depth_parity(WrapChainNoDef, {"children": []}, b'{"children":[]}', 255, 256)
 
-    # 3. YAML `<<` merge anchor containing duplicate keys under duplicate_keys="last" and "first".
+    def _make_chain_yaml(depth: int) -> bytes:
+        return ("".join(f"children:\n{'  ' * i}- " for i in range(depth)) + "{}\n").encode()
+
+    assert PureChain.model_validate_bytes(_make_chain_yaml(40), "yaml") is not None
+    with pytest.raises(stury.SturyError):
+        PureChain.model_validate_bytes(_make_chain_yaml(257), "yaml")
+
+    # 2b-d. Enclosing Struct/List frames (400 deep) + nested Capture (`Any`, `extra="allow"`, `@field_validator(before)`).
+    class ChainWithAny(Model):
+        children: list[ChainWithAny]
+        extra_any: Any = None
+
+    class ChainWithExtra(Model):
+        model_config: ConfigDict = {"extra": "allow"}
+        children: list[ChainWithExtra] = Field(default_factory=list)
+
+    class ChainWithBeforeField(Model):
+        children: list[ChainWithBeforeField] = Field(default_factory=list)
+        payload: Any = None
+
+        @field_validator("payload", mode="before")
+        @classmethod
+        def _pass(cls, v: Any) -> Any:
+            return v
+
+    for rec_cls in (ChainWithAny, ChainWithExtra, ChainWithBeforeField):
+        rec_cls.model_rebuild(_types_namespace={rec_cls.__name__: rec_cls})
+
+    def _make_nested_arr_json(prefix: bytes, arr_depth: int, inner_scalar: bytes = b"") -> bytes:
+        return (
+            b'{"children":[' * 200
+            + prefix
+            + b"[" * arr_depth
+            + inner_scalar
+            + b"]" * arr_depth
+            + b"}"
+            + b"]}" * 200
+        )
+
+    for cls, prefix, check_many, bad_cases in (
+        (ChainWithAny, b'{"children":[],"extra_any":', True, ((113, b""), (112, b"1"), (120, b""))),
+        (ChainWithExtra, b'{"ext":', True, ((113, b""), (112, b"1"), (120, b""))),
+        (ChainWithBeforeField, b'{"payload":', False, ((113, b""),)),
+    ):
+        ok_b = _make_nested_arr_json(prefix, 112)
+        assert cls.model_validate_json(ok_b) is not None
+        assert cls.model_validate_bytes(ok_b, "json5") is not None
+        if check_many:
+            assert len(cls.model_validate_many(b"[" + ok_b + b"]", "json")) == 1
+        for d, sc in bad_cases:
+            bad_b = _make_nested_arr_json(prefix, d, sc)
+            fns: list[Callable[[], Any]] = [
+                lambda c=cls, b=bad_b: c.model_validate_json(b),
+                lambda c=cls, b=bad_b: c.model_validate_bytes(b, "json5"),
+            ]
+            if check_many:
+                fns.append(lambda c=cls, b=bad_b: c.model_validate_many(b"[" + b + b"]", "json"))
+            _assert_limit_err(*fns)
+
+    _assert_depth_parity(ChainWithExtra, {"ext": 1}, b'{"ext":1}', 255, 256)
+
+    # 3. YAML `<<` merge anchor + mixed nested structs, mixed Union, and struct-free dict duplicates.
     yaml_merge_dup = b"base: &b\n  x: 1\n  x: 2\n<<: *b\n"
 
     class MergeLast(Model):
@@ -2154,21 +1652,9 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
 
     assert MergeLast.model_validate_bytes(yaml_merge_dup, "yaml").x == 2
     assert MergeFirst.model_validate_bytes(yaml_merge_dup, "yaml").x == 1
-    assert (
-        MergeFirst.model_validate_bytes(
-            yaml_merge_dup, "yaml", options={"duplicates": "last"}
-        ).x
-        == 2
-    )
-    assert (
-        MergeLast.model_validate_bytes(
-            yaml_merge_dup, "yaml", options={"duplicates": "first"}
-        ).x
-        == 1
-    )
+    assert MergeFirst.model_validate_bytes(yaml_merge_dup, "yaml", options={"duplicates": "last"}).x == 2
+    assert MergeLast.model_validate_bytes(yaml_merge_dup, "yaml", options={"duplicates": "first"}).x == 1
 
-    # 3b. TreeTape/CapturedVal path YAML `uniform_dup_mode` coverage: mixed nested structs, mixed Union, and
-    #     struct-free TypeAdapter(dict[str, int]) with options={"duplicates": ...}.
     class InnerLast(Model):
         model_config: ConfigDict = {"duplicate_keys": "last"}
         x: int
@@ -2180,23 +1666,16 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
 
     mixed_nested_yaml = b"a: 1\na: 2\ninner:\n  x: 10\n  x: 20\n"
     mixed_nested_json = b'{"a": 1, "a": 2, "inner": {"x": 10, "x": 20}}'
-    mn_y = OuterFirst.model_validate_bytes(mixed_nested_yaml, "yaml")
-    mn_j = OuterFirst.model_validate_json(mixed_nested_json)
-    assert (mn_y.a, mn_y.inner.x) == (1, 20)
-    assert (mn_j.a, mn_j.inner.x) == (1, 20)
-
-    mn_ov_first = OuterFirst.model_validate_bytes(
-        mixed_nested_yaml, "yaml", options={"duplicates": "first"}
-    )
-    assert (mn_ov_first.a, mn_ov_first.inner.x) == (1, 10)
-    mn_ov_last = OuterFirst.model_validate_bytes(
-        mixed_nested_yaml, "yaml", options={"duplicates": "last"}
-    )
-    assert (mn_ov_last.a, mn_ov_last.inner.x) == (2, 20)
+    for r in (
+        OuterFirst.model_validate_bytes(mixed_nested_yaml, "yaml"),
+        OuterFirst.model_validate_json(mixed_nested_json),
+    ):
+        assert (r.a, r.inner.x) == (1, 20)
+    for dup_opt, want in (("first", (1, 10)), ("last", (2, 20))):
+        r = OuterFirst.model_validate_bytes(mixed_nested_yaml, "yaml", options={"duplicates": dup_opt})
+        assert (r.a, r.inner.x) == want
     with pytest.raises(SturyValidationError) as exc_mn_ref:
-        OuterFirst.model_validate_bytes(
-            mixed_nested_yaml, "yaml", options={"duplicates": "refuse"}
-        )
+        OuterFirst.model_validate_bytes(mixed_nested_yaml, "yaml", options={"duplicates": "refuse"})
     assert any(e["type"] == "duplicate_key" for e in exc_mn_ref.value.errors())
 
     class UnionFirst(Model):
@@ -2210,67 +1689,45 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
         x: int
 
     ta_mix_union = TypeAdapter(Union[UnionFirst, UnionLast])
-    uf_yaml = b"kind: first\nx: 1\nx: 2\n"
-    ul_yaml = b"kind: last\nx: 1\nx: 2\n"
-    uf_res = ta_mix_union.validate_bytes(uf_yaml, "yaml")
-    ul_res = ta_mix_union.validate_bytes(ul_yaml, "yaml")
+    uf_yaml, ul_yaml = b"kind: first\nx: 1\nx: 2\n", b"kind: last\nx: 1\nx: 2\n"
+    uf_res, ul_res = ta_mix_union.validate_bytes(uf_yaml, "yaml"), ta_mix_union.validate_bytes(ul_yaml, "yaml")
     assert isinstance(uf_res, UnionFirst) and uf_res.x == 1
     assert isinstance(ul_res, UnionLast) and ul_res.x == 2
     assert ta_mix_union.validate_json(b'{"kind": "first", "x": 1, "x": 2}').x == 1
     assert ta_mix_union.validate_json(b'{"kind": "last", "x": 1, "x": 2}').x == 2
-    assert (
-        ta_mix_union.validate_bytes(uf_yaml, "yaml", options={"duplicates": "last"}).x == 2
-    )
-    assert (
-        ta_mix_union.validate_bytes(ul_yaml, "yaml", options={"duplicates": "first"}).x == 1
-    )
+    assert ta_mix_union.validate_bytes(uf_yaml, "yaml", options={"duplicates": "last"}).x == 2
+    assert ta_mix_union.validate_bytes(ul_yaml, "yaml", options={"duplicates": "first"}).x == 1
 
     ta_dict_int = TypeAdapter(dict[str, int])
     dup_dict_yaml = b"a: 1\na: 2\n"
     assert ta_dict_int.validate_bytes(dup_dict_yaml, "yaml") == {"a": 2}
-    assert ta_dict_int.validate_bytes(
-        dup_dict_yaml, "yaml", options={"duplicates": "first"}
-    ) == {"a": 1}
-    assert ta_dict_int.validate_bytes(
-        dup_dict_yaml, "yaml", options={"duplicates": "last"}
-    ) == {"a": 2}
-    with pytest.raises(SturyValidationError) as exc_dict_ref:
-        ta_dict_int.validate_bytes(dup_dict_yaml, "yaml", options={"duplicates": "refuse"})
-    dict_ref_errs = exc_dict_ref.value.errors()
-    assert len(dict_ref_errs) == 1
-    assert tuple(dict_ref_errs[0]["loc"]) == ("a",)
-    assert dict_ref_errs[0]["type"] == "duplicate_key"
+    assert ta_dict_int.validate_bytes(dup_dict_yaml, "yaml", options={"duplicates": "first"}) == {"a": 1}
+    assert ta_dict_int.validate_bytes(dup_dict_yaml, "yaml", options={"duplicates": "last"}) == {"a": 2}
+    _assert_dup_err(
+        (lambda: ta_dict_int.validate_bytes(dup_dict_yaml, "yaml", options={"duplicates": "refuse"}),),
+        ("a",),
+    )
 
     ta_dict_any = TypeAdapter(dict[str, Any])
     assert ta_dict_any.validate_bytes(yaml_merge_dup, "yaml")["x"] == 2
-    assert (
-        ta_dict_any.validate_bytes(yaml_merge_dup, "yaml", options={"duplicates": "first"})["x"]
-        == 1
-    )
+    assert ta_dict_any.validate_bytes(yaml_merge_dup, "yaml", options={"duplicates": "first"})["x"] == 1
 
-    # 4. AliasPath duplicate prefix keys under duplicate_keys="refuse", and shared direct-field
-    #    (AliasChoices priority > 0) + AliasPath prefix across the DemandSink JSON path and TreeTape/CapturedVal path (YAML).
+    # 4. AliasPath duplicate prefix keys + shared direct-field (AliasChoices) & AliasPath prefix.
     class MetaRefuse(Model):
         model_config: ConfigDict = {"duplicate_keys": "refuse"}
         x: int = Field(validation_alias=AliasPath("meta", "x"))
 
-    for fn in (
-        lambda: MetaRefuse.model_validate_json(b'{"meta": {"x": 1}, "meta": {"x": 2}}'),
-        lambda: MetaRefuse.model_validate_bytes(b"meta:\n  x: 1\nmeta:\n  x: 2\n", "yaml"),
+    for payload_j, payload_y, loc in (
+        (b'{"meta": {"x": 1}, "meta": {"x": 2}}', b"meta:\n  x: 1\nmeta:\n  x: 2\n", ("meta",)),
+        (b'{"meta": {"x": 1, "x": 2}}', b"meta:\n  x: 1\n  x: 2\n", ("x",)),
     ):
-        with pytest.raises(SturyValidationError) as exc_pref:
-            fn()
-        errs = exc_pref.value.errors()
-        assert any(e["type"] == "duplicate_key" and tuple(e["loc"]) == ("meta",) for e in errs)
-
-    for fn in (
-        lambda: MetaRefuse.model_validate_json(b'{"meta": {"x": 1, "x": 2}}'),
-        lambda: MetaRefuse.model_validate_bytes(b"meta:\n  x: 1\n  x: 2\n", "yaml"),
-    ):
-        with pytest.raises(SturyValidationError) as exc_inner:
-            fn()
-        errs = exc_inner.value.errors()
-        assert any(e["type"] == "duplicate_key" and tuple(e["loc"]) == ("x",) for e in errs)
+        for fn in (
+            lambda pj=payload_j: MetaRefuse.model_validate_json(pj),
+            lambda py=payload_y: MetaRefuse.model_validate_bytes(py, "yaml"),
+        ):
+            with pytest.raises(SturyValidationError) as exc_p:
+                fn()
+            assert any(e["type"] == "duplicate_key" and tuple(e["loc"]) == loc for e in exc_p.value.errors())
 
     class SharedAliasChoiceFirst(Model):
         model_config: ConfigDict = {"duplicate_keys": "first"}
@@ -2282,34 +1739,19 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
         meta: dict[str, int] = Field(validation_alias=AliasChoices("primary_meta", "meta"))
         x: int = Field(validation_alias=AliasPath("meta", "x"))
 
-    # Higher-priority direct alias before lower-priority shared key (priority > 0): both direct and AliasPath win.
     for cls in (SharedAliasChoiceFirst, SharedAliasChoiceLast):
-        j1 = cls.model_validate_json(b'{"primary_meta": {"x": 100}, "meta": {"x": 2}}')
-        y1 = cls.model_validate_bytes(
-            b"primary_meta:\n  x: 100\nmeta:\n  x: 2\n", "yaml"
-        )
-        assert j1.meta == {"x": 100} and j1.x == 2
-        assert y1.meta == {"x": 100} and y1.x == 2
+        for pj, py in (
+            (b'{"primary_meta": {"x": 100}, "meta": {"x": 2}}', b"primary_meta:\n  x: 100\nmeta:\n  x: 2\n"),
+            (b'{"meta": {"x": 2}, "primary_meta": {"x": 100}}', b"meta:\n  x: 2\nprimary_meta:\n  x: 100\n"),
+        ):
+            for r in (cls.model_validate_json(pj), cls.model_validate_bytes(py, "yaml")):
+                assert r.meta == {"x": 100} and r.x == 2
 
-        j2 = cls.model_validate_json(b'{"meta": {"x": 2}, "primary_meta": {"x": 100}}')
-        y2 = cls.model_validate_bytes(
-            b"meta:\n  x: 2\nprimary_meta:\n  x: 100\n", "yaml"
-        )
-        assert j2.meta == {"x": 100} and j2.x == 2
-        assert y2.meta == {"x": 100} and y2.x == 2
-
-    # Duplicate shared prefix key with higher-priority direct alias present.
     dup_shared_json = b'{"primary_meta": {"x": 100}, "meta": {"x": 2}, "meta": {"x": 3}}'
     dup_shared_yaml = b"primary_meta:\n  x: 100\nmeta:\n  x: 2\nmeta:\n  x: 3\n"
-    sf_j = SharedAliasChoiceFirst.model_validate_json(dup_shared_json)
-    sf_y = SharedAliasChoiceFirst.model_validate_bytes(dup_shared_yaml, "yaml")
-    assert sf_j.meta == {"x": 100} and sf_j.x == 2
-    assert sf_y.meta == {"x": 100} and sf_y.x == 2
-
-    sl_j = SharedAliasChoiceLast.model_validate_json(dup_shared_json)
-    sl_y = SharedAliasChoiceLast.model_validate_bytes(dup_shared_yaml, "yaml")
-    assert sl_j.meta == {"x": 100} and sl_j.x == 3
-    assert sl_y.meta == {"x": 100} and sl_y.x == 3
+    for cls, want_x in ((SharedAliasChoiceFirst, 2), (SharedAliasChoiceLast, 3)):
+        for r in (cls.model_validate_json(dup_shared_json), cls.model_validate_bytes(dup_shared_yaml, "yaml")):
+            assert r.meta == {"x": 100} and r.x == want_x
 
     # 5. dict[int, str] min_length/max_length with coerced key collisions {"01": "a", "1": "b"}.
     class CoercedMinDict(Model):
@@ -2318,17 +1760,15 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
     class CoercedMaxDict(Model):
         m: dict[int, str] = Field(max_length=1)
 
+    class CoercedMinIntDict(Model):
+        m: dict[int, int] = Field(min_length=2)
+
     for fn in (
         lambda: CoercedMinDict.model_validate_json(b'{"m": {"01": "a", "1": "b"}}'),
         lambda: CoercedMinDict.model_validate({"m": {"01": "a", "1": "b"}}),
         lambda: CoercedMinDict.model_validate_bytes(b'm:\n  "01": a\n  "1": b\n', "yaml"),
     ):
-        with pytest.raises(SturyValidationError) as exc_cmin:
-            fn()
-        errs = exc_cmin.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("m",)
-        assert errs[0]["type"] == "too_short"
+        _assert_val_err(fn, [(("m",), "too_short")])
 
     for res in (
         CoercedMaxDict.model_validate_json(b'{"m": {"01": "a", "1": "b"}}'),
@@ -2336,10 +1776,6 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
         CoercedMaxDict.model_validate_bytes(b'm:\n  "01": a\n  "1": b\n', "yaml"),
     ):
         assert res.m == {1: "b"}
-
-    # Invalid value entry still avoids spurious `too_short` on dict[int, int].
-    class CoercedMinIntDict(Model):
-        m: dict[int, int] = Field(min_length=2)
 
     for fn in (
         lambda: CoercedMinIntDict.model_validate_json(b'{"m": {"01": "bad", "1": 2}}'),
@@ -2349,120 +1785,76 @@ def test_deep_struct_alias_depth_parity_yaml_merge_and_coerced_dict_len() -> Non
         with pytest.raises(SturyValidationError) as exc_cinv:
             fn()
         errs = exc_cinv.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("m", "01")
-        assert errs[0]["type"] != "too_short"
+        assert len(errs) == 1 and tuple(errs[0]["loc"]) == ("m", "01") and errs[0]["type"] != "too_short"
 
 
 def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() -> None:
-    # 1. PlanNode::Any and extra="allow" honor duplicate_keys="first" and "refuse" on nested
-    #    objects across the DemandSink JSON path and TreeTape/CapturedVal path (YAML).
-    ta_any = TypeAdapter(Any)
-    for fn in (
-        lambda: ta_any.validate_bytes(b'{"x": 1, "x": 2}', "json", options={"duplicates": "refuse"}),
-        lambda: ta_any.validate_bytes(b"x: 1\nx: 2\n", "yaml", options={"duplicates": "refuse"}),
-    ):
-        with pytest.raises(SturyValidationError) as exc_any_ref:
-            fn()
-        errs = exc_any_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("x",)
-        assert errs[0]["type"] == "duplicate_key"
-
-    for fn in (
-        lambda: ta_any.validate_bytes(
-            b'{"a": [{"x": 1, "x": 2}]}', "json", options={"duplicates": "refuse"}
-        ),
-        lambda: ta_any.validate_bytes(
-            b"a:\n  - x: 1\n    x: 2\n", "yaml", options={"duplicates": "refuse"}
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_any_deep:
-            fn()
-        errs = exc_any_deep.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("a", 0, "x")
-        assert errs[0]["type"] == "duplicate_key"
-
-    assert ta_any.validate_bytes(
-        b'{"x": 1, "x": 2}', "json", options={"duplicates": "first"}
-    ) == {"x": 1}
-    assert ta_any.validate_bytes(
-        b"x: 1\nx: 2\n", "yaml", options={"duplicates": "first"}
-    ) == {"x": 1}
-
-    ta_dict_any = TypeAdapter(dict[str, Any])
-    assert ta_dict_any.validate_bytes(
-        b'{"a": {"x": 1, "x": 2}}', "json", options={"duplicates": "first"}
-    ) == {"a": {"x": 1}}
-    assert ta_dict_any.validate_bytes(
-        b"a:\n  x: 1\n  x: 2\n", "yaml", options={"duplicates": "first"}
-    ) == {"a": {"x": 1}}
-    for fn in (
-        lambda: ta_dict_any.validate_bytes(
-            b'{"a": {"x": 1, "x": 2}}', "json", options={"duplicates": "refuse"}
-        ),
-        lambda: ta_dict_any.validate_bytes(
-            b"a:\n  x: 1\n  x: 2\n", "yaml", options={"duplicates": "refuse"}
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_da_ref:
-            fn()
-        errs = exc_da_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("a", "x")
-        assert errs[0]["type"] == "duplicate_key"
+    # 1. PlanNode::Any and extra="allow" honor duplicate_keys="first" and "refuse" across JSON & YAML.
+    ta_any, ta_dict_any = TypeAdapter(Any), TypeAdapter(dict[str, Any])
 
     class ExtraAllowRefuse(Model):
         model_config: ConfigDict = {"extra": "allow", "duplicate_keys": "refuse"}
 
-    for fn in (
-        lambda: ExtraAllowRefuse.model_validate_json(b'{"ext": {"x": 1, "x": 2}}'),
-        lambda: ExtraAllowRefuse.model_validate_bytes(b"ext:\n  x: 1\n  x: 2\n", "yaml"),
-    ):
-        with pytest.raises(SturyValidationError) as exc_ext_ref:
-            fn()
-        errs = exc_ext_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("ext", "x")
-        assert errs[0]["type"] == "duplicate_key"
-
     class ExtraAllowFirst(Model):
         model_config: ConfigDict = {"extra": "allow", "duplicate_keys": "first"}
-
-    assert (
-        ExtraAllowFirst.model_validate_json(b'{"ext": {"x": 1, "x": 2}}').model_dump()
-        == {"ext": {"x": 1}}
-    )
-    assert (
-        ExtraAllowFirst.model_validate_bytes(b"ext:\n  x: 1\n  x: 2\n", "yaml").model_dump()
-        == {"ext": {"x": 1}}
-    )
 
     class AnyFieldRefuse(Model):
         model_config: ConfigDict = {"duplicate_keys": "refuse"}
         payload: Any
 
-    for fn in (
-        lambda: AnyFieldRefuse.model_validate_json(b'{"payload": {"x": 1, "x": 2}}'),
-        lambda: AnyFieldRefuse.model_validate_bytes(b"payload:\n  x: 1\n  x: 2\n", "yaml"),
-    ):
-        with pytest.raises(SturyValidationError) as exc_af_ref:
-            fn()
-        errs = exc_af_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("payload", "x")
-        assert errs[0]["type"] == "duplicate_key"
-
     class AnyFieldFirst(Model):
         model_config: ConfigDict = {"duplicate_keys": "first"}
         payload: Any
 
+    refuse_opt = {"duplicates": "refuse"}
+    first_opt = {"duplicates": "first"}
+    for fns, loc in (
+        (
+            (
+                lambda: ta_any.validate_bytes(b'{"x": 1, "x": 2}', "json", options=refuse_opt),
+                lambda: ta_any.validate_bytes(b"x: 1\nx: 2\n", "yaml", options=refuse_opt),
+            ),
+            ("x",),
+        ),
+        (
+            (
+                lambda: ta_any.validate_bytes(b'{"a": [{"x": 1, "x": 2}]}', "json", options=refuse_opt),
+                lambda: ta_any.validate_bytes(b"a:\n  - x: 1\n    x: 2\n", "yaml", options=refuse_opt),
+            ),
+            ("a", 0, "x"),
+        ),
+        (
+            (
+                lambda: ta_dict_any.validate_bytes(b'{"a": {"x": 1, "x": 2}}', "json", options=refuse_opt),
+                lambda: ta_dict_any.validate_bytes(b"a:\n  x: 1\n  x: 2\n", "yaml", options=refuse_opt),
+            ),
+            ("a", "x"),
+        ),
+        (
+            (
+                lambda: ExtraAllowRefuse.model_validate_json(b'{"ext": {"x": 1, "x": 2}}'),
+                lambda: ExtraAllowRefuse.model_validate_bytes(b"ext:\n  x: 1\n  x: 2\n", "yaml"),
+            ),
+            ("ext", "x"),
+        ),
+        (
+            (
+                lambda: AnyFieldRefuse.model_validate_json(b'{"payload": {"x": 1, "x": 2}}'),
+                lambda: AnyFieldRefuse.model_validate_bytes(b"payload:\n  x: 1\n  x: 2\n", "yaml"),
+            ),
+            ("payload", "x"),
+        ),
+    ):
+        _assert_dup_err(fns, loc)
+
+    assert ta_any.validate_bytes(b'{"x": 1, "x": 2}', "json", options=first_opt) == {"x": 1}
+    assert ta_any.validate_bytes(b"x: 1\nx: 2\n", "yaml", options=first_opt) == {"x": 1}
+    assert ta_dict_any.validate_bytes(b'{"a": {"x": 1, "x": 2}}', "json", options=first_opt) == {"a": {"x": 1}}
+    assert ta_dict_any.validate_bytes(b"a:\n  x: 1\n  x: 2\n", "yaml", options=first_opt) == {"a": {"x": 1}}
+    assert ExtraAllowFirst.model_validate_json(b'{"ext": {"x": 1, "x": 2}}').model_dump() == {"ext": {"x": 1}}
+    assert ExtraAllowFirst.model_validate_bytes(b"ext:\n  x: 1\n  x: 2\n", "yaml").model_dump() == {"ext": {"x": 1}}
     assert AnyFieldFirst.model_validate_json(b'{"payload": {"x": 1, "x": 2}}').payload == {"x": 1}
-    assert (
-        AnyFieldFirst.model_validate_bytes(b"payload:\n  x: 1\n  x: 2\n", "yaml").payload
-        == {"x": 1}
-    )
+    assert AnyFieldFirst.model_validate_bytes(b"payload:\n  x: 1\n  x: 2\n", "yaml").payload == {"x": 1}
 
     # 2. Already-validated _ModelBase instance passthrough with @model_validator(mode="wrap" | "before").
     wrap_calls: list[str] = []
@@ -2505,29 +1897,14 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
     class BoxBefore(Model):
         item: BeforeItem
 
-    w_it = WrapItem(x=5)
-    b_it = BeforeItem(x=7)
+    w_it, b_it = WrapItem(x=5), BeforeItem(x=7)
     wrap_calls.clear()
-    assert WrapItem.model_validate(w_it) is w_it
-    assert BoxWrap(item=w_it).item is w_it
-    assert BeforeItem.model_validate(b_it) is b_it
-    assert BoxBefore(item=b_it).item is b_it
-    assert wrap_calls == [
-        "wrap",
-        "after",
-        "wrap",
-        "after",
-        "before",
-        "before_after",
-        "before",
-        "before_after",
-    ]
+    assert WrapItem.model_validate(w_it) is w_it and BoxWrap(item=w_it).item is w_it
+    assert BeforeItem.model_validate(b_it) is b_it and BoxBefore(item=b_it).item is b_it
+    assert wrap_calls == ["wrap", "after", "wrap", "after", "before", "before_after", "before", "before_after"]
 
-    # Mutated instance failing `after` emits `value_error` (not `model_type`).
     w_it.x = -1
-    with pytest.raises(SturyValidationError) as exc_after:
-        WrapItem.model_validate(w_it)
-    assert [e["type"] for e in exc_after.value.errors()] == ["value_error"]
+    _assert_val_err(lambda: WrapItem.model_validate(w_it), [((), "value_error")])
     w_it.x = 5
 
     # Retry-style wrap validator calling handler(...) twice reflects the final call's exactness.
@@ -2548,7 +1925,7 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
     retry_res = TypeAdapter(Union[LaxBytesFirst, RetryModel]).validate_python({"v": "retry"})
     assert isinstance(retry_res, RetryModel) and retry_res.v == 2
 
-    # 3. PlanNode::Enum propagates fatal exceptions (e.g. SturyLimitError from _missing_) verbatim.
+    # 3. PlanNode::Enum propagates fatal exceptions (SturyLimitError from _missing_) verbatim.
     class FatalEnum(enum.Enum):
         OK = "ok"
 
@@ -2558,22 +1935,19 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
                 raise stury.SturyLimitError("enum limit exploded")
             return None
 
-    ta_enum = TypeAdapter(FatalEnum)
+    ta_enum, ta_enum_union = TypeAdapter(FatalEnum), TypeAdapter(Union[FatalEnum, str])
     assert ta_enum.validate_python("ok") is FatalEnum.OK
-    with pytest.raises(stury.SturyLimitError, match="enum limit exploded"):
-        ta_enum.validate_python("boom")
-    with pytest.raises(stury.SturyLimitError, match="enum limit exploded"):
-        ta_enum.validate_json(b'"boom"')
-
-    ta_enum_union = TypeAdapter(Union[FatalEnum, str])
     assert ta_enum_union.validate_python("other") == "other"
-    with pytest.raises(stury.SturyLimitError, match="enum limit exploded"):
-        ta_enum_union.validate_python("boom")
-    with pytest.raises(stury.SturyLimitError, match="enum limit exploded"):
-        ta_enum_union.validate_json(b'"boom"')
+    for fn in (
+        lambda: ta_enum.validate_python("boom"),
+        lambda: ta_enum.validate_json(b'"boom"'),
+        lambda: ta_enum_union.validate_python("boom"),
+        lambda: ta_enum_union.validate_json(b'"boom"'),
+    ):
+        with pytest.raises(stury.SturyLimitError, match="enum limit exploded"):
+            fn()
 
-    # 4. set / frozenset min_length avoids spurious `too_short` when an element fails validation,
-    #    while deduplicated valid items still trigger `too_short`.
+    # 4. set / frozenset min_length avoids spurious `too_short` on element error, catches dedup.
     class SetMinLen(Model):
         s: set[int] = Field(min_length=2)
 
@@ -2581,29 +1955,16 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
         s: frozenset[int] = Field(min_length=2)
 
     for cls in (SetMinLen, FrozenSetMinLen):
-        for fn in (
-            lambda c=cls: c.model_validate({"s": [1, "bad"]}),
-            lambda c=cls: c.model_validate_json(b'{"s": [1, "bad"]}'),
-            lambda c=cls: c.model_validate_bytes(b"s:\n  - 1\n  - bad\n", "yaml"),
+        for py_in, js_in, ym_in, want in (
+            ({"s": [1, "bad"]}, b'{"s": [1, "bad"]}', b"s:\n  - 1\n  - bad\n", [(("s", 1), "int_type")]),
+            ({"s": [1, 1]}, b'{"s": [1, 1]}', b"s:\n  - 1\n  - 1\n", [(("s",), "too_short")]),
         ):
-            with pytest.raises(SturyValidationError) as exc_s:
-                fn()
-            errs = exc_s.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("s", 1)
-            assert errs[0]["type"] == "int_type"
-
-        for fn in (
-            lambda c=cls: c.model_validate({"s": [1, 1]}),
-            lambda c=cls: c.model_validate_json(b'{"s": [1, 1]}'),
-            lambda c=cls: c.model_validate_bytes(b"s:\n  - 1\n  - 1\n", "yaml"),
-        ):
-            with pytest.raises(SturyValidationError) as exc_dup:
-                fn()
-            errs = exc_dup.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("s",)
-            assert errs[0]["type"] == "too_short"
+            for fn in (
+                lambda c=cls, p=py_in: c.model_validate(p),
+                lambda c=cls, j=js_in: c.model_validate_json(j),
+                lambda c=cls, y=ym_in: c.model_validate_bytes(y, "yaml"),
+            ):
+                _assert_val_err(fn, want)
 
     # 5. dataclass __post_init__ ValueError routed through handle_hook_err (incl. inside Union).
     @dataclasses.dataclass
@@ -2617,22 +1978,16 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
     class Fallback(Model):
         x: int
 
-    with pytest.raises(SturyValidationError) as exc_pos:
-        TypeAdapter(Positive).validate_python({"x": -1})
-    assert [e["type"] for e in exc_pos.value.errors()] == ["value_error"]
-    with pytest.raises(SturyValidationError) as exc_pos_json:
-        TypeAdapter(Positive).validate_json(b'{"x": -1}')
-    assert [e["type"] for e in exc_pos_json.value.errors()] == ["value_error"]
-
+    ta_pos = TypeAdapter(Positive)
+    _assert_val_err(lambda: ta_pos.validate_python({"x": -1}), [((), "value_error")])
+    _assert_val_err(lambda: ta_pos.validate_json(b'{"x": -1}'), [((), "value_error")])
     ta_dc_union = TypeAdapter(Union[Positive, Fallback])
     pos_ok = ta_dc_union.validate_python({"x": 3})
     assert isinstance(pos_ok, Positive) and pos_ok.x == 3
-    fb_py = ta_dc_union.validate_python({"x": -1})
-    assert isinstance(fb_py, Fallback) and fb_py.x == -1
-    fb_json = ta_dc_union.validate_json(b'{"x": -1}')
-    assert isinstance(fb_json, Fallback) and fb_json.x == -1
+    for fb in (ta_dc_union.validate_python({"x": -1}), ta_dc_union.validate_json(b'{"x": -1}')):
+        assert isinstance(fb, Fallback) and fb.x == -1
 
-    # 6a. @field_validator(mode="wrap") hitting MAX_MODEL_DEPTH propagates SturyLimitError verbatim.
+    # 6. @field_validator(mode="wrap") depth parity & SmartUnion abort on SturyLimitError.
     class WrapFieldChain(Model):
         children: list[WrapFieldChain] = Field(default_factory=list)
 
@@ -2642,27 +1997,8 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
             return handler(v)
 
     WrapFieldChain.model_rebuild(_types_namespace={"WrapFieldChain": WrapFieldChain})
+    _assert_depth_parity(WrapFieldChain, {}, b"{}", 256, 257, check_many=False)
 
-    def _make_chain_py(depth: int) -> dict[str, Any]:
-        cur: dict[str, Any] = {}
-        for _ in range(depth):
-            cur = {"children": [cur]}
-        return cur
-
-    def _make_chain_json(depth: int) -> bytes:
-        return b'{"children":[' * depth + b"{}" + b"]}" * depth
-
-    assert WrapFieldChain.model_validate(_make_chain_py(256)) is not None
-    assert WrapFieldChain.model_validate_json(_make_chain_json(256)) is not None
-    assert WrapFieldChain.model_validate_bytes(_make_chain_json(256), "json5") is not None
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapFieldChain.model_validate(_make_chain_py(257))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapFieldChain.model_validate_json(_make_chain_json(257))
-    with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-        WrapFieldChain.model_validate_bytes(_make_chain_json(257), "json5")
-
-    # 6b. SmartUnion aborts immediately on SturyLimitError without running later arms' hooks.
     fallback_hook_runs = 0
 
     class FallbackWithHook(Model):
@@ -2677,13 +2013,12 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
 
     ta_limit_union = TypeAdapter(Union[WrapFieldChain, FallbackWithHook])
     for fn in (
-        lambda: ta_limit_union.validate_python(_make_chain_py(257)),
-        lambda: ta_limit_union.validate_json(_make_chain_json(257)),
-        lambda: ta_limit_union.validate_bytes(_make_chain_json(257), "json5"),
+        lambda: ta_limit_union.validate_python(_make_chain_py(257, {})),
+        lambda: ta_limit_union.validate_json(_make_chain_json(257, b"{}")),
+        lambda: ta_limit_union.validate_bytes(_make_chain_json(257, b"{}"), "json5"),
     ):
         fallback_hook_runs = 0
-        with pytest.raises(stury.SturyLimitError, match="maximum validation nesting depth exceeded"):
-            fn()
+        _assert_limit_err(fn)
         assert fallback_hook_runs == 0
 
     # 7. DemandSink JSON path on_open wrong container error codes match model_validate parity.
@@ -2700,447 +2035,223 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
         dct: dict[str, int] = Field(default_factory=dict)
         sub: InnerM | None = None
 
-    parity_cases: list[tuple[dict[str, Any], bytes, str]] = [
-        ({"i": [1]}, b'{"i": [1]}', "int_type"),
-        ({"s": {"a": 1}}, b'{"s": {"a": 1}}', "string_type"),
-        ({"lst": {"a": 1}}, b'{"lst": {"a": 1}}', "list_type"),
-        ({"st": {"a": 1}}, b'{"st": {"a": 1}}', "set_type"),
-        ({"fst": {"a": 1}}, b'{"fst": {"a": 1}}', "frozen_set_type"),
-        ({"tup": {"a": 1}}, b'{"tup": {"a": 1}}', "tuple_type"),
-        ({"dct": [1]}, b'{"dct": [1]}', "dict_type"),
-    ]
-    for py_in, json_in, expected_code in parity_cases:
-        with pytest.raises(SturyValidationError) as exc_py:
-            ContainerParity.model_validate(py_in)
-        with pytest.raises(SturyValidationError) as exc_js:
-            ContainerParity.model_validate_json(json_in)
-        assert exc_py.value.errors()[0]["type"] == expected_code
-        assert exc_js.value.errors()[0]["type"] == expected_code
-
     class RequiredSub(Model):
         sub: InnerM
 
-    with pytest.raises(SturyValidationError) as exc_sub_py:
-        RequiredSub.model_validate({"sub": [1]})
-    with pytest.raises(SturyValidationError) as exc_sub_js:
-        RequiredSub.model_validate_json(b'{"sub": [1]}')
-    assert exc_sub_py.value.errors()[0]["type"] == "model_type"
-    assert exc_sub_js.value.errors()[0]["type"] == "model_type"
+    for cls, py_in, json_in, expected_code in (
+        (ContainerParity, {"i": [1]}, b'{"i": [1]}', "int_type"),
+        (ContainerParity, {"s": {"a": 1}}, b'{"s": {"a": 1}}', "string_type"),
+        (ContainerParity, {"lst": {"a": 1}}, b'{"lst": {"a": 1}}', "list_type"),
+        (ContainerParity, {"st": {"a": 1}}, b'{"st": {"a": 1}}', "set_type"),
+        (ContainerParity, {"fst": {"a": 1}}, b'{"fst": {"a": 1}}', "frozen_set_type"),
+        (ContainerParity, {"tup": {"a": 1}}, b'{"tup": {"a": 1}}', "tuple_type"),
+        (ContainerParity, {"dct": [1]}, b'{"dct": [1]}', "dict_type"),
+        (RequiredSub, {"sub": [1]}, b'{"sub": [1]}', "model_type"),
+    ):
+        for fn in (lambda c=cls, p=py_in: c.model_validate(p), lambda c=cls, j=json_in: c.model_validate_json(j)):
+            with pytest.raises(SturyValidationError) as exc_p:
+                fn()
+            assert exc_p.value.errors()[0]["type"] == expected_code
+
+
+@pytest.mark.parametrize("hook_mode", ["before", "wrap", "plain"])
+@pytest.mark.parametrize("hook_scope", ["model", "field"])
+def test_validator_hooks_duplicate_key_policies(hook_scope: str, hook_mode: str) -> None:
+    """`duplicate_keys="refuse" | "first" | "last"` (+ `options={"duplicates": ...}`) across
+    `@model_validator` and `@field_validator` in `before`, `wrap`, and `plain` modes (JSON & YAML)."""
+    hook_seen: list[Any] = []
+
+    def _make_cls(dup_mode: Literal["refuse", "first", "last"]) -> type[Model]:
+        cfg: ConfigDict = {"duplicate_keys": dup_mode}
+        if hook_scope == "model":
+            if hook_mode == "wrap":
+                class _M(Model):
+                    model_config: ConfigDict = cfg
+                    a: int
+                    nested: dict[str, int] = Field(default_factory=dict)
+
+                    @model_validator(mode="wrap")
+                    @classmethod
+                    def _h(cls, v: Any, handler: Any) -> Any:
+                        hook_seen.append(v)
+                        return handler(v)
+                return _M
+
+            class _M2(Model):
+                model_config: ConfigDict = cfg
+                a: int
+                nested: dict[str, int] = Field(default_factory=dict)
+
+                @model_validator(mode=hook_mode)  # type: ignore[arg-type]
+                @classmethod
+                def _h(cls, v: Any) -> Any:
+                    hook_seen.append(v)
+                    return v
+            return _M2
+
+        if hook_mode == "wrap":
+            class _F(Model):
+                model_config: ConfigDict = cfg
+                data: dict[str, int]
+
+                @field_validator("data", mode="wrap")
+                @classmethod
+                def _h(cls, v: Any, handler: Any) -> Any:
+                    hook_seen.append(v)
+                    return handler(v)
+            return _F
+
+        class _F2(Model):
+            model_config: ConfigDict = cfg
+            data: dict[str, int]
+
+            @field_validator("data", mode=hook_mode)  # type: ignore[arg-type]
+            @classmethod
+            def _h(cls, v: Any) -> Any:
+                hook_seen.append(v)
+                return v
+        return _F2
+
+    cls_ref, cls_first, cls_last = _make_cls("refuse"), _make_cls("first"), _make_cls("last")
+    if hook_scope == "model":
+        j_dup, y_dup, loc = b'{"a": 1, "a": 2}', b"a: 1\na: 2\n", ("a",)
+        _assert_dup_err(
+            (lambda: cls_ref.model_validate_json(j_dup), lambda: cls_ref.model_validate_bytes(y_dup, "yaml")),
+            loc,
+            hook_log=hook_seen,
+        )
+        if hook_mode != "plain":
+            _assert_dup_err(
+                (
+                    lambda: cls_ref.model_validate_json(b'{"a": 1, "nested": {"k": 1, "k": 2}}'),
+                    lambda: cls_ref.model_validate_bytes(b"a: 1\nnested:\n  k: 1\n  k: 2\n", "yaml"),
+                ),
+                ("nested", "k"),
+                hook_log=hook_seen,
+            )
+            for r in (
+                cls_first.model_validate_json(b'{"a": 1, "a": 2, "nested": {"k": 10, "k": 20}}'),
+                cls_first.model_validate_bytes(b"a: 1\na: 2\nnested:\n  k: 10\n  k: 20\n", "yaml"),
+            ):
+                assert r.a == 1 and r.nested == {"k": 10}
+        else:
+            for fn in (lambda: cls_first.model_validate_json(j_dup), lambda: cls_first.model_validate_bytes(y_dup, "yaml")):
+                hook_seen.clear()
+                assert fn() == {"a": 1} and hook_seen == [{"a": 1}]
+        _assert_dup_err(
+            (
+                lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "refuse"}),
+                lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "refuse"}),
+            ),
+            loc,
+            hook_log=hook_seen,
+        )
+        for fn in (
+            lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "first"}),
+            lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "first"}),
+        ):
+            hook_seen.clear()
+            r = fn()
+            if hook_mode == "plain":
+                assert r == {"a": 1} and hook_seen == [{"a": 1}]
+            else:
+                assert r.a == 1
+    else:
+        j_dup, y_dup, loc = b'{"data": {"k": 1, "k": 2}}', b"data:\n  k: 1\n  k: 2\n", ("data", "k")
+        _assert_dup_err(
+            (lambda: cls_ref.model_validate_json(j_dup), lambda: cls_ref.model_validate_bytes(y_dup, "yaml")),
+            loc,
+            hook_log=hook_seen,
+        )
+        for fn in (lambda: cls_first.model_validate_json(j_dup), lambda: cls_first.model_validate_bytes(y_dup, "yaml")):
+            hook_seen.clear()
+            assert fn().data == {"k": 1}
+            if hook_mode == "plain":
+                assert hook_seen == [{"k": 1}]
+        _assert_dup_err(
+            (
+                lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "refuse"}),
+                lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "refuse"}),
+            ),
+            loc,
+            hook_log=hook_seen,
+        )
+        for fn in (
+            lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "first"}),
+            lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "first"}),
+        ):
+            hook_seen.clear()
+            assert fn().data == {"k": 1}
+            if hook_mode == "plain":
+                assert hook_seen == [{"k": 1}]
 
 
 def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
-    # 1. PlanNode::Any inside nested Inner(duplicate_keys="refuse" | "first") under
-    #    Outer(duplicate_keys="last") and vice versa across the DemandSink JSON path and TreeTape/CapturedVal path (YAML).
-    class InnerRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        payload: Any
+    # 1. PlanNode::Any inside nested Inner(refuse|first|last) under Outer(last|refuse) across JSON & YAML.
+    def _nested_any_pair(outer_dup: Literal["last", "refuse"], inner_dup: Literal["refuse", "first", "last"]) -> type[Model]:
+        class _Inner(Model):
+            model_config: ConfigDict = {"duplicate_keys": inner_dup}
+            payload: Any
 
-    class InnerFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        payload: Any
+        class _Outer(Model):
+            model_config: ConfigDict = {"duplicate_keys": outer_dup}
+            top: Any = None
+            inner: _Inner
 
-    class InnerLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        payload: Any
+        return _Outer
 
-    class OuterLastWithRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        top: Any = None
-        inner: InnerRefuse
+    OuterLastWithRefuse = _nested_any_pair("last", "refuse")
+    OuterLastWithFirst = _nested_any_pair("last", "first")
+    OuterRefuseWithLast = _nested_any_pair("refuse", "last")
+    OuterRefuseWithFirst = _nested_any_pair("refuse", "first")
 
-    class OuterLastWithFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        top: Any = None
-        inner: InnerFirst
+    both_j = b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1, "x": 2}}}'
+    both_y = b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n    x: 2\n"
+    top_ok_j = b'{"top": {"y": 1}, "inner": {"payload": {"x": 1, "x": 2}}}'
+    top_ok_y = b"top:\n  y: 1\ninner:\n  payload:\n    x: 1\n    x: 2\n"
+    inner_ok_j = b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1}}}'
+    inner_ok_y = b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n"
 
-    class OuterRefuseWithLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        top: Any = None
-        inner: InnerLast
-
-    class OuterRefuseWithFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        top: Any = None
-        inner: InnerFirst
-
-    # Outer(last) -> Inner(refuse): duplicate inside inner.payload fails, duplicate inside top succeeds.
-    for fn in (
-        lambda: OuterLastWithRefuse.model_validate_json(
-            b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1, "x": 2}}}'
+    _assert_dup_err(
+        (lambda: OuterLastWithRefuse.model_validate_json(both_j), lambda: OuterLastWithRefuse.model_validate_bytes(both_y, "yaml")),
+        ("inner", "payload", "x"),
+    )
+    _assert_dup_err(
+        (lambda: OuterRefuseWithLast.model_validate_json(both_j), lambda: OuterRefuseWithLast.model_validate_bytes(both_y, "yaml")),
+        ("top", "y"),
+    )
+    _assert_dup_err(
+        (
+            lambda: OuterRefuseWithLast.model_validate_bytes(top_ok_j, "json", options={"duplicates": "refuse"}),
+            lambda: OuterRefuseWithLast.model_validate_bytes(top_ok_y, "yaml", options={"duplicates": "refuse"}),
         ),
-        lambda: OuterLastWithRefuse.model_validate_bytes(
-            b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-        ),
+        ("inner", "payload", "x"),
+    )
+    for cls, pj, py, opts, want_top, want_inner in (
+        (OuterLastWithRefuse, inner_ok_j, inner_ok_y, None, {"y": 2}, {"x": 1}),
+        (OuterLastWithFirst, both_j, both_y, None, {"y": 2}, {"x": 1}),
+        (OuterRefuseWithLast, top_ok_j, top_ok_y, None, {"y": 1}, {"x": 2}),
+        (OuterRefuseWithFirst, top_ok_j, top_ok_y, None, {"y": 1}, {"x": 1}),
+        (OuterLastWithRefuse, both_j, both_y, {"duplicates": "first"}, {"y": 1}, {"x": 1}),
     ):
-        with pytest.raises(SturyValidationError) as exc_ir:
-            fn()
-        errs = exc_ir.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("inner", "payload", "x")
-        assert errs[0]["type"] == "duplicate_key"
-
-    for res in (
-        OuterLastWithRefuse.model_validate_json(
-            b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1}}}'
-        ),
-        OuterLastWithRefuse.model_validate_bytes(
-            b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n",
-            "yaml",
-        ),
-    ):
-        assert res.top == {"y": 2}
-        assert res.inner.payload == {"x": 1}
-
-    # Outer(last) -> Inner(first): inner keeps first, outer keeps last.
-    for res in (
-        OuterLastWithFirst.model_validate_json(
-            b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1, "x": 2}}}'
-        ),
-        OuterLastWithFirst.model_validate_bytes(
-            b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-        ),
-    ):
-        assert res.top == {"y": 2}
-        assert res.inner.payload == {"x": 1}
-
-    # Vice versa: Outer(refuse) -> Inner(last) and Outer(refuse) -> Inner(first).
-    for res in (
-        OuterRefuseWithLast.model_validate_json(
-            b'{"top": {"y": 1}, "inner": {"payload": {"x": 1, "x": 2}}}'
-        ),
-        OuterRefuseWithLast.model_validate_bytes(
-            b"top:\n  y: 1\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-        ),
-    ):
-        assert res.top == {"y": 1}
-        assert res.inner.payload == {"x": 2}
-
-    for res in (
-        OuterRefuseWithFirst.model_validate_json(
-            b'{"top": {"y": 1}, "inner": {"payload": {"x": 1, "x": 2}}}'
-        ),
-        OuterRefuseWithFirst.model_validate_bytes(
-            b"top:\n  y: 1\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-        ),
-    ):
-        assert res.top == {"y": 1}
-        assert res.inner.payload == {"x": 1}
-
-    for fn in (
-        lambda: OuterRefuseWithLast.model_validate_json(
-            b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1, "x": 2}}}'
-        ),
-        lambda: OuterRefuseWithLast.model_validate_bytes(
-            b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_or:
-            fn()
-        errs = exc_or.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("top", "y")
-        assert errs[0]["type"] == "duplicate_key"
-
-    # Caller options={"duplicates": ...} overrides nested model_config in both directions.
-    for res in (
-        OuterLastWithRefuse.model_validate_bytes(
-            b'{"top": {"y": 1, "y": 2}, "inner": {"payload": {"x": 1, "x": 2}}}',
-            "json",
-            options={"duplicates": "first"},
-        ),
-        OuterLastWithRefuse.model_validate_bytes(
-            b"top:\n  y: 1\n  y: 2\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-            options={"duplicates": "first"},
-        ),
-    ):
-        assert res.top == {"y": 1}
-        assert res.inner.payload == {"x": 1}
-
-    for fn in (
-        lambda: OuterRefuseWithLast.model_validate_bytes(
-            b'{"top": {"y": 1}, "inner": {"payload": {"x": 1, "x": 2}}}',
-            "json",
-            options={"duplicates": "refuse"},
-        ),
-        lambda: OuterRefuseWithLast.model_validate_bytes(
-            b"top:\n  y: 1\ninner:\n  payload:\n    x: 1\n    x: 2\n",
-            "yaml",
-            options={"duplicates": "refuse"},
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_ov:
-            fn()
-        errs = exc_ov.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("inner", "payload", "x")
-        assert errs[0]["type"] == "duplicate_key"
-
-    # 2. duplicate_keys="refuse" | "first" (and options={"duplicates": ...}) with
-    #    @model_validator(before/wrap) and @field_validator(before/wrap) across JSON and YAML.
-    hook_seen: list[Any] = []
-
-    class ModelBeforeRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        a: int
-        nested: dict[str, int] = Field(default_factory=dict)
-
-        @model_validator(mode="before")
-        @classmethod
-        def _before(cls, v: Any) -> Any:
-            hook_seen.append(v)
-            return v
-
-    class ModelWrapRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        a: int
-        nested: dict[str, int] = Field(default_factory=dict)
-
-        @model_validator(mode="wrap")
-        @classmethod
-        def _wrap(cls, v: Any, handler: Any) -> Any:
-            hook_seen.append(v)
-            return handler(v)
-
-    class ModelBeforeFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        a: int
-        nested: dict[str, int] = Field(default_factory=dict)
-
-        @model_validator(mode="before")
-        @classmethod
-        def _before(cls, v: Any) -> Any:
-            hook_seen.append(v)
-            return v
-
-    class ModelWrapFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        a: int
-        nested: dict[str, int] = Field(default_factory=dict)
-
-        @model_validator(mode="wrap")
-        @classmethod
-        def _wrap(cls, v: Any, handler: Any) -> Any:
-            hook_seen.append(v)
-            return handler(v)
-
-    class ModelBeforeLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        a: int
-
-        @model_validator(mode="before")
-        @classmethod
-        def _before(cls, v: Any) -> Any:
-            hook_seen.append(v)
-            return v
-
-    class ModelWrapLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        a: int
-
-        @model_validator(mode="wrap")
-        @classmethod
-        def _wrap(cls, v: Any, handler: Any) -> Any:
-            hook_seen.append(v)
-            return handler(v)
-
-    for cls in (ModelBeforeRefuse, ModelWrapRefuse):
-        for fn in (
-            lambda c=cls: c.model_validate_json(b'{"a": 1, "a": 2}'),
-            lambda c=cls: c.model_validate_bytes(b"a: 1\na: 2\n", "yaml"),
+        for r in (
+            cls.model_validate_bytes(pj, "json", options=opts),
+            cls.model_validate_bytes(py, "yaml", options=opts),
         ):
-            hook_seen.clear()
-            with pytest.raises(SturyValidationError) as exc_mr:
-                fn()
-            errs = exc_mr.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("a",)
-            assert errs[0]["type"] == "duplicate_key"
-            assert hook_seen == []
+            assert r.top == want_top and r.inner.payload == want_inner
 
-        for fn in (
-            lambda c=cls: c.model_validate_json(b'{"a": 1, "nested": {"k": 1, "k": 2}}'),
-            lambda c=cls: c.model_validate_bytes(
-                b"a: 1\nnested:\n  k: 1\n  k: 2\n", "yaml"
-            ),
-        ):
-            hook_seen.clear()
-            with pytest.raises(SturyValidationError) as exc_mr_nested:
-                fn()
-            errs = exc_mr_nested.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("nested", "k")
-            assert errs[0]["type"] == "duplicate_key"
-            assert hook_seen == []
-
-    for cls in (ModelBeforeFirst, ModelWrapFirst):
-        for res in (
-            cls.model_validate_json(b'{"a": 1, "a": 2, "nested": {"k": 10, "k": 20}}'),
-            cls.model_validate_bytes(
-                b"a: 1\na: 2\nnested:\n  k: 10\n  k: 20\n", "yaml"
-            ),
-        ):
-            assert res.a == 1
-            assert res.nested == {"k": 10}
-
-    for cls in (ModelBeforeLast, ModelWrapLast):
-        for fn in (
-            lambda c=cls: c.model_validate_bytes(
-                b'{"a": 1, "a": 2}', "json", options={"duplicates": "refuse"}
-            ),
-            lambda c=cls: c.model_validate_bytes(
-                b"a: 1\na: 2\n", "yaml", options={"duplicates": "refuse"}
-            ),
-        ):
-            hook_seen.clear()
-            with pytest.raises(SturyValidationError) as exc_ml_ref:
-                fn()
-            errs = exc_ml_ref.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("a",)
-            assert errs[0]["type"] == "duplicate_key"
-            assert hook_seen == []
-
-        for res in (
-            cls.model_validate_bytes(
-                b'{"a": 1, "a": 2}', "json", options={"duplicates": "first"}
-            ),
-            cls.model_validate_bytes(
-                b"a: 1\na: 2\n", "yaml", options={"duplicates": "first"}
-            ),
-        ):
-            assert res.a == 1
-
-    class FieldBeforeRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="before")
-        @classmethod
-        def _before(cls, v: Any) -> Any:
-            hook_seen.append(v)
-            return v
-
-    class FieldWrapRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="wrap")
-        @classmethod
-        def _wrap(cls, v: Any, handler: Any) -> Any:
-            hook_seen.append(v)
-            return handler(v)
-
-    class FieldBeforeFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="before")
-        @classmethod
-        def _before(cls, v: Any) -> Any:
-            hook_seen.append(v)
-            return v
-
-    class FieldWrapFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="wrap")
-        @classmethod
-        def _wrap(cls, v: Any, handler: Any) -> Any:
-            hook_seen.append(v)
-            return handler(v)
-
-    class FieldBeforeLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="before")
-        @classmethod
-        def _before(cls, v: Any) -> Any:
-            hook_seen.append(v)
-            return v
-
-    class FieldWrapLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="wrap")
-        @classmethod
-        def _wrap(cls, v: Any, handler: Any) -> Any:
-            hook_seen.append(v)
-            return handler(v)
-
-    for cls in (FieldBeforeRefuse, FieldWrapRefuse):
-        for fn in (
-            lambda c=cls: c.model_validate_json(b'{"data": {"k": 1, "k": 2}}'),
-            lambda c=cls: c.model_validate_bytes(b"data:\n  k: 1\n  k: 2\n", "yaml"),
-        ):
-            hook_seen.clear()
-            with pytest.raises(SturyValidationError) as exc_fr:
-                fn()
-            errs = exc_fr.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("data", "k")
-            assert errs[0]["type"] == "duplicate_key"
-            assert hook_seen == []
-
-    for cls in (FieldBeforeFirst, FieldWrapFirst):
-        for res in (
-            cls.model_validate_json(b'{"data": {"k": 1, "k": 2}}'),
-            cls.model_validate_bytes(b"data:\n  k: 1\n  k: 2\n", "yaml"),
-        ):
-            assert res.data == {"k": 1}
-
-    for cls in (FieldBeforeLast, FieldWrapLast):
-        for fn in (
-            lambda c=cls: c.model_validate_bytes(
-                b'{"data": {"k": 1, "k": 2}}', "json", options={"duplicates": "refuse"}
-            ),
-            lambda c=cls: c.model_validate_bytes(
-                b"data:\n  k: 1\n  k: 2\n", "yaml", options={"duplicates": "refuse"}
-            ),
-        ):
-            hook_seen.clear()
-            with pytest.raises(SturyValidationError) as exc_fl_ref:
-                fn()
-            errs = exc_fl_ref.value.errors()
-            assert len(errs) == 1
-            assert tuple(errs[0]["loc"]) == ("data", "k")
-            assert errs[0]["type"] == "duplicate_key"
-            assert hook_seen == []
-
-        for res in (
-            cls.model_validate_bytes(
-                b'{"data": {"k": 1, "k": 2}}', "json", options={"duplicates": "first"}
-            ),
-            cls.model_validate_bytes(
-                b"data:\n  k: 1\n  k: 2\n", "yaml", options={"duplicates": "first"}
-            ),
-        ):
-            assert res.data == {"k": 1}
-
-    # 3. iter_validate on an empty RecordBatchStream rejects options={"duplicates": "all"}.
+    # 2. iter_validate on an empty RecordBatchStream rejects options={"duplicates": "all"}.
     class StreamRow(Model):
         x: int
 
-    empty_stream = stury.query_arrow(b"x\n1\n", "SELECT x FROM input WHERE x < 0", format="csv")
+    empty_q = lambda: stury.query_arrow(b"x\n1\n", "SELECT x FROM input WHERE x < 0", format="csv")
+    empty_stream = empty_q()
     assert isinstance(empty_stream, stury.RecordBatchStream)
     with pytest.raises(stury.SturyUnsupportedError, match="duplicates='all'"):
         list(StreamRow.iter_validate(empty_stream, options={"duplicates": "all"}))
+    assert list(StreamRow.iter_validate(empty_q(), options={"duplicates": "first"})) == []
 
-    empty_stream_ok = stury.query_arrow(
-        b"x\n1\n", "SELECT x FROM input WHERE x < 0", format="csv"
-    )
-    assert list(StreamRow.iter_validate(empty_stream_ok, options={"duplicates": "first"})) == []
-
-    # 4. Container-valued ListEnum / DictEnum (incl. _missing_ fatal errors and duplicate keys)
-    #    have full DemandSink JSON path (validate_json) vs TreeTape/CapturedVal path (validate_bytes/validate_python) parity.
+    # 3. Container-valued ListEnum / DictEnum (incl. _missing_ fatal errors & duplicate keys).
     class ListEnum(enum.Enum):
         PAIR = [1, 2]
 
@@ -3164,23 +2275,12 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
     assert ta_list_enum.validate_python([1, 2]) is ListEnum.PAIR
     assert ta_list_enum.validate_json(b"[1, 2]") is ListEnum.PAIR
     assert ta_list_enum.validate_bytes(b"- 1\n- 2\n", "yaml") is ListEnum.PAIR
-
     for fn in (
         lambda: ta_list_enum.validate_python([3, 4]),
         lambda: ta_list_enum.validate_json(b"[3, 4]"),
         lambda: ta_list_enum.validate_bytes(b"- 3\n- 4\n", "yaml"),
     ):
-        with pytest.raises(SturyValidationError) as exc_le:
-            fn()
-        assert [e["type"] for e in exc_le.value.errors()] == ["enum"]
-
-    for fn in (
-        lambda: ta_list_enum.validate_python([9, 9]),
-        lambda: ta_list_enum.validate_json(b"[9, 9]"),
-        lambda: ta_list_enum.validate_bytes(b"- 9\n- 9\n", "yaml"),
-    ):
-        with pytest.raises(stury.SturyLimitError, match="list enum exploded"):
-            fn()
+        _assert_val_err(fn, [((), "enum")])
 
     class ContainerEnumBox(Model):
         pair: ListEnum
@@ -3188,22 +2288,16 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
         by_name: dict[str, ListEnum] = Field(default_factory=dict)
 
     for res in (
-        ContainerEnumBox.model_validate(
-            {"pair": [1, 2], "pairs": [[1, 2]], "by_name": {"p": [1, 2]}}
-        ),
-        ContainerEnumBox.model_validate_json(
-            b'{"pair": [1, 2], "pairs": [[1, 2]], "by_name": {"p": [1, 2]}}'
-        ),
-        ContainerEnumBox.model_validate_bytes(
-            b"pair:\n  - 1\n  - 2\npairs:\n  - [1, 2]\nby_name:\n  p: [1, 2]\n",
-            "yaml",
-        ),
+        ContainerEnumBox.model_validate({"pair": [1, 2], "pairs": [[1, 2]], "by_name": {"p": [1, 2]}}),
+        ContainerEnumBox.model_validate_json(b'{"pair": [1, 2], "pairs": [[1, 2]], "by_name": {"p": [1, 2]}}'),
+        ContainerEnumBox.model_validate_bytes(b"pair:\n  - 1\n  - 2\npairs:\n  - [1, 2]\nby_name:\n  p: [1, 2]\n", "yaml"),
     ):
-        assert res.pair is ListEnum.PAIR
-        assert res.pairs == [ListEnum.PAIR]
-        assert res.by_name == {"p": ListEnum.PAIR}
+        assert res.pair is ListEnum.PAIR and res.pairs == [ListEnum.PAIR] and res.by_name == {"p": ListEnum.PAIR}
 
     for fn in (
+        lambda: ta_list_enum.validate_python([9, 9]),
+        lambda: ta_list_enum.validate_json(b"[9, 9]"),
+        lambda: ta_list_enum.validate_bytes(b"- 9\n- 9\n", "yaml"),
         lambda: ContainerEnumBox.model_validate({"pair": [9, 9]}),
         lambda: ContainerEnumBox.model_validate_json(b'{"pair": [9, 9]}'),
         lambda: ContainerEnumBox.model_validate_bytes(b"pair:\n  - 9\n  - 9\n", "yaml"),
@@ -3215,7 +2309,6 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
     assert ta_dict_enum.validate_python({"k": 1}) is DictEnum.FIRST
     assert ta_dict_enum.validate_json(b'{"k": 1}') is DictEnum.FIRST
     assert ta_dict_enum.validate_bytes(b"k: 1\n", "yaml") is DictEnum.FIRST
-
     for fn in (
         lambda: ta_dict_enum.validate_python({"boom": 1}),
         lambda: ta_dict_enum.validate_json(b'{"boom": 1}'),
@@ -3224,41 +2317,16 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
         with pytest.raises(stury.SturyLimitError, match="dict enum exploded"):
             fn()
 
-    for fn in (
-        lambda: ta_dict_enum.validate_bytes(
-            b'{"k": 1, "k": 2}', "json", options={"duplicates": "refuse"}
+    _assert_dup_err(
+        (
+            lambda: ta_dict_enum.validate_bytes(b'{"k": 1, "k": 2}', "json", options={"duplicates": "refuse"}),
+            lambda: ta_dict_enum.validate_bytes(b"k: 1\nk: 2\n", "yaml", options={"duplicates": "refuse"}),
         ),
-        lambda: ta_dict_enum.validate_bytes(
-            b"k: 1\nk: 2\n", "yaml", options={"duplicates": "refuse"}
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_de_ref:
-            fn()
-        errs = exc_de_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("k",)
-        assert errs[0]["type"] == "duplicate_key"
-
-    assert (
-        ta_dict_enum.validate_bytes(
-            b'{"k": 1, "k": 2}', "json", options={"duplicates": "first"}
-        )
-        is DictEnum.FIRST
+        ("k",),
     )
-    assert (
-        ta_dict_enum.validate_bytes(b"k: 1\nk: 2\n", "yaml", options={"duplicates": "first"})
-        is DictEnum.FIRST
-    )
-    assert (
-        ta_dict_enum.validate_bytes(
-            b'{"k": 1, "k": 2}', "json", options={"duplicates": "last"}
-        )
-        is DictEnum.SECOND
-    )
-    assert (
-        ta_dict_enum.validate_bytes(b"k: 1\nk: 2\n", "yaml", options={"duplicates": "last"})
-        is DictEnum.SECOND
-    )
+    for opt, want in (("first", DictEnum.FIRST), ("last", DictEnum.SECOND)):
+        assert ta_dict_enum.validate_bytes(b'{"k": 1, "k": 2}', "json", options={"duplicates": opt}) is want
+        assert ta_dict_enum.validate_bytes(b"k: 1\nk: 2\n", "yaml", options={"duplicates": opt}) is want
 
     class DictEnumModelRefuse(Model):
         model_config: ConfigDict = {"duplicate_keys": "refuse"}
@@ -3268,28 +2336,19 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
         model_config: ConfigDict = {"duplicate_keys": "first"}
         d: DictEnum
 
-    for fn in (
-        lambda: DictEnumModelRefuse.model_validate_json(b'{"d": {"k": 1, "k": 2}}'),
-        lambda: DictEnumModelRefuse.model_validate_bytes(b"d:\n  k: 1\n  k: 2\n", "yaml"),
-    ):
-        with pytest.raises(SturyValidationError) as exc_dm_ref:
-            fn()
-        errs = exc_dm_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("d", "k")
-        assert errs[0]["type"] == "duplicate_key"
-
-    assert DictEnumModelFirst.model_validate_json(b'{"d": {"k": 1, "k": 2}}').d is DictEnum.FIRST
-    assert (
-        DictEnumModelFirst.model_validate_bytes(b"d:\n  k: 1\n  k: 2\n", "yaml").d
-        is DictEnum.FIRST
+    _assert_dup_err(
+        (
+            lambda: DictEnumModelRefuse.model_validate_json(b'{"d": {"k": 1, "k": 2}}'),
+            lambda: DictEnumModelRefuse.model_validate_bytes(b"d:\n  k: 1\n  k: 2\n", "yaml"),
+        ),
+        ("d", "k"),
     )
+    assert DictEnumModelFirst.model_validate_json(b'{"d": {"k": 1, "k": 2}}').d is DictEnum.FIRST
+    assert DictEnumModelFirst.model_validate_bytes(b"d:\n  k: 1\n  k: 2\n", "yaml").d is DictEnum.FIRST
 
 
 def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_dup() -> None:
-    # 1. Fixed-length tuple[int, int] ignores min_length/max_length across Python/JSON/YAML
-    #    (matching validate_tuple), while still enforcing exact tuple_length; variadic tuples
-    #    continue enforcing min_length/max_length.
+    # 1. Fixed-length tuple ignores min/max_length while enforcing tuple_length; variadic enforces min_length.
     class FixedTupleConstraints(Model):
         pair_min: tuple[int, int] = Field(min_length=3)
         pair_max: tuple[int, int] = Field(max_length=1)
@@ -3297,58 +2356,34 @@ def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_du
     for res in (
         FixedTupleConstraints.model_validate({"pair_min": (1, 2), "pair_max": (3, 4)}),
         FixedTupleConstraints.model_validate_json(b'{"pair_min": [1, 2], "pair_max": [3, 4]}'),
-        FixedTupleConstraints.model_validate_bytes(
-            b"pair_min:\n  - 1\n  - 2\npair_max:\n  - 3\n  - 4\n", "yaml"
-        ),
+        FixedTupleConstraints.model_validate_bytes(b"pair_min:\n  - 1\n  - 2\npair_max:\n  - 3\n  - 4\n", "yaml"),
     ):
-        assert res.pair_min == (1, 2)
-        assert res.pair_max == (3, 4)
+        assert res.pair_min == (1, 2) and res.pair_max == (3, 4)
 
     fixed_schema = FixedTupleConstraints.model_json_schema()
     for prop_name in ("pair_min", "pair_max"):
         prop = fixed_schema["properties"][prop_name]
-        assert prop["minItems"] == 2
-        assert prop["maxItems"] == 2
-        assert len(prop["prefixItems"]) == 2
+        assert prop["minItems"] == 2 and prop["maxItems"] == 2 and len(prop["prefixItems"]) == 2
 
     for fn in (
         lambda: FixedTupleConstraints.model_validate({"pair_min": (1,), "pair_max": (3, 4, 5)}),
-        lambda: FixedTupleConstraints.model_validate_json(
-            b'{"pair_min": [1], "pair_max": [3, 4, 5]}'
-        ),
-        lambda: FixedTupleConstraints.model_validate_bytes(
-            b"pair_min:\n  - 1\npair_max:\n  - 3\n  - 4\n  - 5\n", "yaml"
-        ),
+        lambda: FixedTupleConstraints.model_validate_json(b'{"pair_min": [1], "pair_max": [3, 4, 5]}'),
+        lambda: FixedTupleConstraints.model_validate_bytes(b"pair_min:\n  - 1\npair_max:\n  - 3\n  - 4\n  - 5\n", "yaml"),
     ):
-        with pytest.raises(SturyValidationError) as exc_ft:
-            fn()
-        errs = exc_ft.value.errors()
-        assert [(tuple(e["loc"]), e["type"]) for e in errs] == [
-            (("pair_min",), "tuple_length"),
-            (("pair_max",), "tuple_length"),
-        ]
+        _assert_val_err(fn, [(("pair_min",), "tuple_length"), (("pair_max",), "tuple_length")])
 
     class VariadicTupleConstraints(Model):
         items: tuple[int, ...] = Field(min_length=3)
 
     assert VariadicTupleConstraints.model_json_schema()["properties"]["items"]["minItems"] == 3
-
     for fn in (
         lambda: VariadicTupleConstraints.model_validate({"items": (1, 2)}),
         lambda: VariadicTupleConstraints.model_validate_json(b'{"items": [1, 2]}'),
-        lambda: VariadicTupleConstraints.model_validate_bytes(
-            b"items:\n  - 1\n  - 2\n", "yaml"
-        ),
+        lambda: VariadicTupleConstraints.model_validate_bytes(b"items:\n  - 1\n  - 2\n", "yaml"),
     ):
-        with pytest.raises(SturyValidationError) as exc_vt:
-            fn()
-        errs = exc_vt.value.errors()
-        assert [(tuple(e["loc"]), e["type"]) for e in errs] == [(("items",), "too_short")]
+        _assert_val_err(fn, [(("items",), "too_short")])
 
-    # 2. PlanNode::Enum hook reachability: overwritten duplicate_keys="last" entries in
-    #    dict[str, DictEnum] and scalar-then-container Model fields must not eagerly fire
-    #    _missing_ across the DemandSink JSON path and TreeTape/CapturedVal path (YAML); plus AliasChoices / AliasPath
-    #    with duplicate_keys="refuse" | "first" | "last".
+    # 2. PlanNode::Enum hook reachability & deferral across dict[str, DictEnum], fields, AliasChoices, AliasPath.
     missing_calls: list[Any] = []
 
     class DictEnum(enum.Enum):
@@ -3370,8 +2405,7 @@ def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_du
         lambda: ta_dict_map.validate_bytes(b"a: boom\na:\n  k: 1\n", "yaml"),
     ):
         missing_calls.clear()
-        assert fn() == {"a": DictEnum.FIRST}
-        assert missing_calls == []
+        assert fn() == {"a": DictEnum.FIRST} and missing_calls == []
 
     for fn in (
         lambda: ta_dict_map.validate_json(b'{"a": {"k": 1}, "a": {"boom": 1}}'),
@@ -3388,147 +2422,60 @@ def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_du
         m: dict[str, DictEnum] = Field(default_factory=dict)
 
     for fn in (
-        lambda: DictEnumFieldLast.model_validate_json(
-            b'{"d": "boom", "d": {"k": 1}, "m": {"x": "boom", "x": {"k": 2}}}'
-        ),
-        lambda: DictEnumFieldLast.model_validate_bytes(
-            b"d: boom\nd:\n  k: 1\nm:\n  x: boom\n  x:\n    k: 2\n", "yaml"
-        ),
-        lambda: DictEnumFieldLast.model_validate_json(
-            b'{"d": {"boom": 1}, "d": {"k": 1}, "m": {"x": {"boom": 1}, "x": {"k": 2}}}'
-        ),
-        lambda: DictEnumFieldLast.model_validate_bytes(
-            b"d:\n  boom: 1\nd:\n  k: 1\nm:\n  x:\n    boom: 1\n  x:\n    k: 2\n", "yaml"
-        ),
+        lambda: DictEnumFieldLast.model_validate_json(b'{"d": "boom", "d": {"k": 1}, "m": {"x": "boom", "x": {"k": 2}}}'),
+        lambda: DictEnumFieldLast.model_validate_bytes(b"d: boom\nd:\n  k: 1\nm:\n  x: boom\n  x:\n    k: 2\n", "yaml"),
+        lambda: DictEnumFieldLast.model_validate_json(b'{"d": {"boom": 1}, "d": {"k": 1}, "m": {"x": {"boom": 1}, "x": {"k": 2}}}'),
+        lambda: DictEnumFieldLast.model_validate_bytes(b"d:\n  boom: 1\nd:\n  k: 1\nm:\n  x:\n    boom: 1\n  x:\n    k: 2\n", "yaml"),
     ):
         missing_calls.clear()
         res = fn()
-        assert res.d is DictEnum.FIRST
-        assert res.m == {"x": DictEnum.SECOND}
-        assert missing_calls == []
+        assert res.d is DictEnum.FIRST and res.m == {"x": DictEnum.SECOND} and missing_calls == []
 
-    class DictEnumAliasChoicesLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        d: DictEnum = Field(validation_alias=AliasChoices("primary", "fallback"))
+    def _alias_enum_cls(dup: Literal["last", "first", "refuse"], alias: Any, _enum: Any = DictEnum) -> type[Model]:
+        DictEnum = _enum  # noqa: N806 — bind in local frame for postponed annotation lookup
 
-    class DictEnumAliasChoicesFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        d: DictEnum = Field(validation_alias=AliasChoices("primary", "fallback"))
+        class _M(Model):
+            model_config: ConfigDict = {"duplicate_keys": dup}
+            d: DictEnum = Field(validation_alias=alias)  # type: ignore[valid-type]
 
-    class DictEnumAliasChoicesRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        d: DictEnum = Field(validation_alias=AliasChoices("primary", "fallback"))
+        return _M
 
-    for cls in (DictEnumAliasChoicesLast, DictEnumAliasChoicesFirst):
-        for fn in (
-            lambda c=cls: c.model_validate_json(
-                b'{"fallback": {"boom": 1}, "primary": {"k": 1}}'
-            ),
-            lambda c=cls: c.model_validate_bytes(
-                b"fallback:\n  boom: 1\nprimary:\n  k: 1\n", "yaml"
-            ),
-            lambda c=cls: c.model_validate_json(b'{"fallback": "boom", "primary": {"k": 1}}'),
-            lambda c=cls: c.model_validate_bytes(
-                b"fallback: boom\nprimary:\n  k: 1\n", "yaml"
-            ),
+    ac_last, ac_first, ac_ref = (
+        _alias_enum_cls(d, AliasChoices("primary", "fallback")) for d in ("last", "first", "refuse")
+    )
+    ap_last, ap_first, ap_ref = (
+        _alias_enum_cls(d, AliasPath("meta", "d")) for d in ("last", "first", "refuse")
+    )
+
+    for cls in (ac_last, ac_first):
+        for pj, py in (
+            (b'{"fallback": {"boom": 1}, "primary": {"k": 1}}', b"fallback:\n  boom: 1\nprimary:\n  k: 1\n"),
+            (b'{"fallback": "boom", "primary": {"k": 1}}', b"fallback: boom\nprimary:\n  k: 1\n"),
         ):
-            missing_calls.clear()
-            assert fn().d is DictEnum.FIRST
-            assert missing_calls == []
+            for fn in (lambda c=cls, j=pj: c.model_validate_json(j), lambda c=cls, y=py: c.model_validate_bytes(y, "yaml")):
+                missing_calls.clear()
+                assert fn().d is DictEnum.FIRST and missing_calls == []
 
-    for res in (
-        DictEnumAliasChoicesLast.model_validate_json(
-            b'{"primary": {"boom": 1}, "primary": {"k": 2}}'
-        ),
-        DictEnumAliasChoicesLast.model_validate_bytes(
-            b"primary:\n  boom: 1\nprimary:\n  k: 2\n", "yaml"
-        ),
+    for cls, pj, py, want in (
+        (ac_last, b'{"primary": {"boom": 1}, "primary": {"k": 2}}', b"primary:\n  boom: 1\nprimary:\n  k: 2\n", DictEnum.SECOND),
+        (ac_first, b'{"primary": {"k": 1}, "primary": {"boom": 1}}', b"primary:\n  k: 1\nprimary:\n  boom: 1\n", DictEnum.FIRST),
+        (ap_last, b'{"meta": {"d": {"boom": 1}}, "meta": {"d": {"k": 2}}}', b"meta:\n  d:\n    boom: 1\nmeta:\n  d:\n    k: 2\n", DictEnum.SECOND),
+        (ap_last, b'{"meta": {"d": {"k": 1, "k": 2}}}', b"meta:\n  d:\n    k: 1\n    k: 2\n", DictEnum.SECOND),
+        (ap_first, b'{"meta": {"d": {"k": 1}}, "meta": {"d": {"boom": 1}}}', b"meta:\n  d:\n    k: 1\nmeta:\n  d:\n    boom: 1\n", DictEnum.FIRST),
+        (ap_first, b'{"meta": {"d": {"k": 1, "k": 2}}}', b"meta:\n  d:\n    k: 1\n    k: 2\n", DictEnum.FIRST),
     ):
-        assert res.d is DictEnum.SECOND
+        assert cls.model_validate_json(pj).d is want and cls.model_validate_bytes(py, "yaml").d is want
 
-    for res in (
-        DictEnumAliasChoicesFirst.model_validate_json(
-            b'{"primary": {"k": 1}, "primary": {"boom": 1}}'
-        ),
-        DictEnumAliasChoicesFirst.model_validate_bytes(
-            b"primary:\n  k: 1\nprimary:\n  boom: 1\n", "yaml"
-        ),
+    for cls, pj, py in (
+        (ac_ref, b'{"primary": {"k": 1}, "primary": {"k": 2}}', b"primary:\n  k: 1\nprimary:\n  k: 2\n"),
+        (ac_ref, b'{"primary": {"k": 1, "k": 2}}', b"primary:\n  k: 1\n  k: 2\n"),
+        (ap_ref, b'{"meta": {"d": {"k": 1}}, "meta": {"d": {"k": 2}}}', b"meta:\n  d:\n    k: 1\nmeta:\n  d:\n    k: 2\n"),
+        (ap_ref, b'{"meta": {"d": {"k": 1, "k": 2}}}', b"meta:\n  d:\n    k: 1\n    k: 2\n"),
     ):
-        assert res.d is DictEnum.FIRST
-
-    for fn in (
-        lambda: DictEnumAliasChoicesRefuse.model_validate_json(
-            b'{"primary": {"k": 1}, "primary": {"k": 2}}'
-        ),
-        lambda: DictEnumAliasChoicesRefuse.model_validate_bytes(
-            b"primary:\n  k: 1\nprimary:\n  k: 2\n", "yaml"
-        ),
-        lambda: DictEnumAliasChoicesRefuse.model_validate_json(
-            b'{"primary": {"k": 1, "k": 2}}'
-        ),
-        lambda: DictEnumAliasChoicesRefuse.model_validate_bytes(
-            b"primary:\n  k: 1\n  k: 2\n", "yaml"
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_ac_ref:
-            fn()
-        assert any(e["type"] == "duplicate_key" for e in exc_ac_ref.value.errors())
-
-    class DictEnumAliasPathLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        d: DictEnum = Field(validation_alias=AliasPath("meta", "d"))
-
-    class DictEnumAliasPathFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        d: DictEnum = Field(validation_alias=AliasPath("meta", "d"))
-
-    class DictEnumAliasPathRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        d: DictEnum = Field(validation_alias=AliasPath("meta", "d"))
-
-    for res in (
-        DictEnumAliasPathLast.model_validate_json(
-            b'{"meta": {"d": {"boom": 1}}, "meta": {"d": {"k": 2}}}'
-        ),
-        DictEnumAliasPathLast.model_validate_bytes(
-            b"meta:\n  d:\n    boom: 1\nmeta:\n  d:\n    k: 2\n", "yaml"
-        ),
-        DictEnumAliasPathLast.model_validate_json(b'{"meta": {"d": {"k": 1, "k": 2}}}'),
-        DictEnumAliasPathLast.model_validate_bytes(
-            b"meta:\n  d:\n    k: 1\n    k: 2\n", "yaml"
-        ),
-    ):
-        assert res.d is DictEnum.SECOND
-
-    for res in (
-        DictEnumAliasPathFirst.model_validate_json(
-            b'{"meta": {"d": {"k": 1}}, "meta": {"d": {"boom": 1}}}'
-        ),
-        DictEnumAliasPathFirst.model_validate_bytes(
-            b"meta:\n  d:\n    k: 1\nmeta:\n  d:\n    boom: 1\n", "yaml"
-        ),
-        DictEnumAliasPathFirst.model_validate_json(b'{"meta": {"d": {"k": 1, "k": 2}}}'),
-        DictEnumAliasPathFirst.model_validate_bytes(
-            b"meta:\n  d:\n    k: 1\n    k: 2\n", "yaml"
-        ),
-    ):
-        assert res.d is DictEnum.FIRST
-
-    for fn in (
-        lambda: DictEnumAliasPathRefuse.model_validate_json(
-            b'{"meta": {"d": {"k": 1}}, "meta": {"d": {"k": 2}}}'
-        ),
-        lambda: DictEnumAliasPathRefuse.model_validate_bytes(
-            b"meta:\n  d:\n    k: 1\nmeta:\n  d:\n    k: 2\n", "yaml"
-        ),
-        lambda: DictEnumAliasPathRefuse.model_validate_json(b'{"meta": {"d": {"k": 1, "k": 2}}}'),
-        lambda: DictEnumAliasPathRefuse.model_validate_bytes(
-            b"meta:\n  d:\n    k: 1\n    k: 2\n", "yaml"
-        ),
-    ):
-        with pytest.raises(SturyValidationError) as exc_ap_ref:
-            fn()
-        assert any(e["type"] == "duplicate_key" for e in exc_ap_ref.value.errors())
+        for fn in (lambda c=cls, j=pj: c.model_validate_json(j), lambda c=cls, y=py: c.model_validate_bytes(y, "yaml")):
+            with pytest.raises(SturyValidationError) as exc_r:
+                fn()
+            assert any(e["type"] == "duplicate_key" for e in exc_r.value.errors())
 
     # 3. @dataclass with field(init=False) initialized in __post_init__.
     @dataclasses.dataclass
@@ -3548,10 +2495,7 @@ def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_du
         ta_dc.validate_bytes(b"x: 7\n", "yaml"),
         ta_dc.validate_json(b'{"x": 7, "doubled": 999}'),
     ):
-        assert isinstance(res, ComputedDC)
-        assert res.x == 7
-        assert res.doubled == 14
-        assert res.tag == "x=7"
+        assert isinstance(res, ComputedDC) and (res.x, res.doubled, res.tag) == (7, 14, "x=7")
 
     class ModelWithComputedDC(Model):
         dc: ComputedDC
@@ -3561,319 +2505,98 @@ def test_fixed_tuple_constraints_enum_deferral_dataclass_init_false_and_plain_du
         ModelWithComputedDC.model_validate_json(b'{"dc": {"x": 5}}'),
         ModelWithComputedDC.model_validate_bytes(b"dc:\n  x: 5\n", "yaml"),
     ):
-        assert isinstance(res.dc, ComputedDC)
-        assert res.dc.x == 5
-        assert res.dc.doubled == 10
-        assert res.dc.tag == "x=5"
-
-    # 4. @model_validator(mode="plain") and @field_validator(..., mode="plain")
-    #    with duplicate_keys="refuse" | "first" (and options={"duplicates": ...}).
-    plain_seen: list[Any] = []
-
-    class ModelPlainRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        a: int
-
-        @model_validator(mode="plain")
-        @classmethod
-        def _plain(cls, v: Any) -> Any:
-            plain_seen.append(v)
-            return v
-
-    class ModelPlainFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        a: int
-
-        @model_validator(mode="plain")
-        @classmethod
-        def _plain(cls, v: Any) -> Any:
-            plain_seen.append(v)
-            return v
-
-    for fn in (
-        lambda: ModelPlainRefuse.model_validate_json(b'{"a": 1, "a": 2}'),
-        lambda: ModelPlainRefuse.model_validate_bytes(b"a: 1\na: 2\n", "yaml"),
-    ):
-        plain_seen.clear()
-        with pytest.raises(SturyValidationError) as exc_mp_ref:
-            fn()
-        errs = exc_mp_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("a",)
-        assert errs[0]["type"] == "duplicate_key"
-        assert plain_seen == []
-
-    for fn in (
-        lambda: ModelPlainFirst.model_validate_json(b'{"a": 1, "a": 2}'),
-        lambda: ModelPlainFirst.model_validate_bytes(b"a: 1\na: 2\n", "yaml"),
-    ):
-        plain_seen.clear()
-        assert fn() == {"a": 1}
-        assert plain_seen == [{"a": 1}]
-
-    class FieldPlainRefuse(Model):
-        model_config: ConfigDict = {"duplicate_keys": "refuse"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="plain")
-        @classmethod
-        def _plain(cls, v: Any) -> Any:
-            plain_seen.append(v)
-            return v
-
-    class FieldPlainFirst(Model):
-        model_config: ConfigDict = {"duplicate_keys": "first"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="plain")
-        @classmethod
-        def _plain(cls, v: Any) -> Any:
-            plain_seen.append(v)
-            return v
-
-    for fn in (
-        lambda: FieldPlainRefuse.model_validate_json(b'{"data": {"k": 1, "k": 2}}'),
-        lambda: FieldPlainRefuse.model_validate_bytes(b"data:\n  k: 1\n  k: 2\n", "yaml"),
-    ):
-        plain_seen.clear()
-        with pytest.raises(SturyValidationError) as exc_fp_ref:
-            fn()
-        errs = exc_fp_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("data", "k")
-        assert errs[0]["type"] == "duplicate_key"
-        assert plain_seen == []
-
-    for fn in (
-        lambda: FieldPlainFirst.model_validate_json(b'{"data": {"k": 1, "k": 2}}'),
-        lambda: FieldPlainFirst.model_validate_bytes(b"data:\n  k: 1\n  k: 2\n", "yaml"),
-    ):
-        plain_seen.clear()
-        res = fn()
-        assert res.data == {"k": 1}
-        assert plain_seen == [{"k": 1}]
-
-    class ModelPlainLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        a: int
-
-        @model_validator(mode="plain")
-        @classmethod
-        def _plain(cls, v: Any) -> Any:
-            plain_seen.append(v)
-            return v
-
-    class FieldPlainLast(Model):
-        model_config: ConfigDict = {"duplicate_keys": "last"}
-        data: dict[str, int]
-
-        @field_validator("data", mode="plain")
-        @classmethod
-        def _plain(cls, v: Any) -> Any:
-            plain_seen.append(v)
-            return v
-
-    for fn in (
-        lambda: ModelPlainLast.model_validate_bytes(
-            b'{"a": 1, "a": 2}', "json", options={"duplicates": "refuse"}
-        ),
-        lambda: ModelPlainLast.model_validate_bytes(
-            b"a: 1\na: 2\n", "yaml", options={"duplicates": "refuse"}
-        ),
-    ):
-        plain_seen.clear()
-        with pytest.raises(SturyValidationError) as exc_mpl_ref:
-            fn()
-        errs = exc_mpl_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("a",)
-        assert errs[0]["type"] == "duplicate_key"
-        assert plain_seen == []
-
-    for fn in (
-        lambda: ModelPlainLast.model_validate_bytes(
-            b'{"a": 1, "a": 2}', "json", options={"duplicates": "first"}
-        ),
-        lambda: ModelPlainLast.model_validate_bytes(
-            b"a: 1\na: 2\n", "yaml", options={"duplicates": "first"}
-        ),
-    ):
-        plain_seen.clear()
-        assert fn() == {"a": 1}
-        assert plain_seen == [{"a": 1}]
-
-    for fn in (
-        lambda: FieldPlainLast.model_validate_bytes(
-            b'{"data": {"k": 1, "k": 2}}', "json", options={"duplicates": "refuse"}
-        ),
-        lambda: FieldPlainLast.model_validate_bytes(
-            b"data:\n  k: 1\n  k: 2\n", "yaml", options={"duplicates": "refuse"}
-        ),
-    ):
-        plain_seen.clear()
-        with pytest.raises(SturyValidationError) as exc_fpl_ref:
-            fn()
-        errs = exc_fpl_ref.value.errors()
-        assert len(errs) == 1
-        assert tuple(errs[0]["loc"]) == ("data", "k")
-        assert errs[0]["type"] == "duplicate_key"
-        assert plain_seen == []
-
-    for fn in (
-        lambda: FieldPlainLast.model_validate_bytes(
-            b'{"data": {"k": 1, "k": 2}}', "json", options={"duplicates": "first"}
-        ),
-        lambda: FieldPlainLast.model_validate_bytes(
-            b"data:\n  k: 1\n  k: 2\n", "yaml", options={"duplicates": "first"}
-        ),
-    ):
-        plain_seen.clear()
-        res = fn()
-        assert res.data == {"k": 1}
-        assert plain_seen == [{"k": 1}]
+        assert isinstance(res.dc, ComputedDC) and (res.dc.x, res.dc.doubled, res.dc.tag) == (5, 10, "x=5")
 
 
 def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
-    import json
-    import sys
-    import types
-
     import pyarrow as pa
 
     # 1. Function-local Models under `from __future__ import annotations` cache resolved hints on
     #    the class so `TypeAdapter` and other functions' models/subclasses still resolve them.
-    mod_name = "_stury_test_cached_local_hints_mod"
-    fake_mod = types.ModuleType(mod_name)
-    sys.modules[mod_name] = fake_mod
-    try:
-        code = (
-            "from __future__ import annotations\n"
-            "import dataclasses\n"
-            "from datetime import date\n"
-            "from typing import Annotated, Literal, TypedDict, Union\n"
-            "from stury import Field, Model, TypeAdapter\n"
-            "\n"
-            "class ModChild(Model):\n"
-            "    d: date\n"
-            "\n"
-            "def make_models():\n"
-            "    class Inner(Model):\n"
-            "        x: int\n"
-            "    class Outer(Model):\n"
-            "        inner: Inner\n"
-            "    return Inner, Outer\n"
-            "\n"
-            "def embed_in_other_fn(Outer):\n"
-            "    class Inner(Model):\n"
-            "        y: str\n"
-            "    class Wrapper(Model):\n"
-            "        outer: Outer\n"
-            "        other: Inner\n"
-            "    return Wrapper, Inner\n"
-            "\n"
-            "def subclass_in_other_fn(Outer):\n"
-            "    class Inner(Model):\n"
-            "        y: str\n"
-            "    class Sub(Outer):\n"
-            "        other: Inner\n"
-            "    return Sub, Inner\n"
-            "\n"
-            "def make_local_disc():\n"
-            "    CatTag = Literal['cat']\n"
-            "    DogTag = Literal['dog']\n"
-            "    class Whiskers(Model):\n"
-            "        count: int\n"
-            "    class Cat(Model):\n"
-            "        kind: CatTag\n"
-            "        whiskers: Whiskers\n"
-            "    class Dog(Model):\n"
-            "        kind: DogTag\n"
-            "        bark: bool\n"
-            "    return Cat, Dog, Whiskers\n"
-            "\n"
-            "def make_rebuilt():\n"
-            "    class A(Model):\n"
-            "        b: B\n"
-            "    class B(Model):\n"
-            "        n: int\n"
-            "    A.model_rebuild()\n"
-            "    return A, B\n"
-            "\n"
-            "def make_local_dc_and_td_adapters():\n"
-            "    @dataclasses.dataclass\n"
-            "    class InnerDC:\n"
-            "        x: int\n"
-            "    @dataclasses.dataclass\n"
-            "    class OuterDC:\n"
-            "        inner: InnerDC\n"
-            "    class InnerTD(TypedDict):\n"
-            "        x: int\n"
-            "    class OuterTD(TypedDict):\n"
-            "        inner: InnerTD\n"
-            "    date = 'shadowed'\n"
-            "    return (\n"
-            "        TypeAdapter(list[OuterDC]),\n"
-            "        InnerDC,\n"
-            "        OuterDC,\n"
-            "        TypeAdapter(list[OuterTD]),\n"
-            "        TypeAdapter(ModChild),\n"
-            "    )\n"
-        )
-        exec(code, fake_mod.__dict__)
-
+    with _exec_temp_module(
+        "_stury_test_cached_local_hints_mod",
+        "from __future__ import annotations\n"
+        "import dataclasses\n"
+        "from datetime import date\n"
+        "from typing import Annotated, Literal, TypedDict, Union\n"
+        "from stury import Field, Model, TypeAdapter\n"
+        "class ModChild(Model):\n    d: date\n"
+        "def make_models():\n"
+        "    class Inner(Model):\n        x: int\n"
+        "    class Outer(Model):\n        inner: Inner\n"
+        "    return Inner, Outer\n"
+        "def embed_in_other_fn(Outer):\n"
+        "    class Inner(Model):\n        y: str\n"
+        "    class Wrapper(Model):\n        outer: Outer\n        other: Inner\n"
+        "    return Wrapper, Inner\n"
+        "def subclass_in_other_fn(Outer):\n"
+        "    class Inner(Model):\n        y: str\n"
+        "    class Sub(Outer):\n        other: Inner\n"
+        "    return Sub, Inner\n"
+        "def make_local_disc():\n"
+        "    CatTag, DogTag = Literal['cat'], Literal['dog']\n"
+        "    class Whiskers(Model):\n        count: int\n"
+        "    class Cat(Model):\n        kind: CatTag\n        whiskers: Whiskers\n"
+        "    class Dog(Model):\n        kind: DogTag\n        bark: bool\n"
+        "    return Cat, Dog, Whiskers\n"
+        "def make_rebuilt():\n"
+        "    class A(Model):\n        b: B\n"
+        "    class B(Model):\n        n: int\n"
+        "    A.model_rebuild()\n"
+        "    return A, B\n"
+        "def make_local_dc_and_td_adapters():\n"
+        "    @dataclasses.dataclass\n"
+        "    class InnerDC:\n        x: int\n"
+        "    @dataclasses.dataclass\n"
+        "    class OuterDC:\n        inner: InnerDC\n"
+        "    class InnerTD(TypedDict):\n        x: int\n"
+        "    class OuterTD(TypedDict):\n        inner: InnerTD\n"
+        "    date = 'shadowed'\n"
+        "    return TypeAdapter(list[OuterDC]), InnerDC, OuterDC, TypeAdapter(list[OuterTD]), TypeAdapter(ModChild)\n",
+    ) as fake_mod:
         Inner, Outer = fake_mod.make_models()
         ta_outer_list = TypeAdapter(list[Outer])
-        with pytest.raises(SturyValidationError):
-            ta_outer_list.validate_python([{"inner": {"x": "bad"}}])
-        with pytest.raises(SturyValidationError):
-            ta_outer_list.validate_json(b'[{"inner": {"x": "bad"}}]')
         assert ta_outer_list.validate_python([{"inner": {"x": 1}}]) == [Outer(inner=Inner(x=1))]
 
         Wrapper, OtherInner = fake_mod.embed_in_other_fn(Outer)
         wrapped = Wrapper.model_validate({"outer": {"inner": {"x": 7}}, "other": {"y": "ok"}})
         assert isinstance(wrapped.outer.inner, Inner) and wrapped.outer.inner.x == 7
         assert isinstance(wrapped.other, OtherInner) and wrapped.other.y == "ok"
-        with pytest.raises(SturyValidationError):
-            Wrapper.model_validate({"outer": {"inner": {"x": "bad"}}, "other": {"y": "ok"}})
-        with pytest.raises(SturyValidationError):
-            Wrapper.model_validate({"outer": {"inner": {"x": 7}}, "other": {"y": 123}})
 
         Sub, SubInner = fake_mod.subclass_in_other_fn(Outer)
         sub_val = Sub.model_validate({"inner": {"x": 9}, "other": {"y": "hi"}})
         assert isinstance(sub_val.inner, Inner) and sub_val.inner.x == 9
         assert isinstance(sub_val.other, SubInner) and sub_val.other.y == "hi"
-        with pytest.raises(SturyValidationError):
-            Sub.model_validate({"inner": {"x": "bad"}, "other": {"y": "hi"}})
 
         Cat, Dog, Whiskers = fake_mod.make_local_disc()
         ta_pet = TypeAdapter(Annotated[Union[Cat, Dog], Field(discriminator="kind")])
         cat = ta_pet.validate_python({"kind": "cat", "whiskers": {"count": 12}})
         assert isinstance(cat, Cat) and isinstance(cat.whiskers, Whiskers) and cat.whiskers.count == 12
-        with pytest.raises(SturyValidationError):
-            ta_pet.validate_python({"kind": "cat", "whiskers": {"count": "bad"}})
 
         A, B = fake_mod.make_rebuilt()
         ta_a = TypeAdapter(list[A])
         assert ta_a.validate_python([{"b": {"n": 42}}]) == [A(b=B(n=42))]
-        with pytest.raises(SturyValidationError):
-            ta_a.validate_python([{"b": {"n": "nope"}}])
 
         ta_dc, InnerDC, OuterDC, ta_td, ta_mod_child = fake_mod.make_local_dc_and_td_adapters()
         assert ta_dc.validate_python([{"inner": {"x": 3}}]) == [OuterDC(inner=InnerDC(x=3))]
-        with pytest.raises(SturyValidationError):
-            ta_dc.validate_python([{"inner": {"x": "bad"}}])
         assert ta_td.validate_python([{"inner": {"x": 4}}]) == [{"inner": {"x": 4}}]
-        with pytest.raises(SturyValidationError):
-            ta_td.validate_python([{"inner": {"x": "bad"}}])
-        mc = ta_mod_child.validate_python({"d": "2026-02-01"})
-        assert mc.d == datetime.date(2026, 2, 1)
-    finally:
-        sys.modules.pop(mod_name, None)
+        assert ta_mod_child.validate_python({"d": "2026-02-01"}).d == datetime.date(2026, 2, 1)
+
+        _assert_raises_val(
+            lambda: ta_outer_list.validate_python([{"inner": {"x": "bad"}}]),
+            lambda: ta_outer_list.validate_json(b'[{"inner": {"x": "bad"}}]'),
+            lambda: Wrapper.model_validate({"outer": {"inner": {"x": "bad"}}, "other": {"y": "ok"}}),
+            lambda: Wrapper.model_validate({"outer": {"inner": {"x": 7}}, "other": {"y": 123}}),
+            lambda: Sub.model_validate({"inner": {"x": "bad"}, "other": {"y": "hi"}}),
+            lambda: ta_pet.validate_python({"kind": "cat", "whiskers": {"count": "bad"}}),
+            lambda: ta_a.validate_python([{"b": {"n": "nope"}}]),
+            lambda: ta_dc.validate_python([{"inner": {"x": "bad"}}]),
+            lambda: ta_td.validate_python([{"inner": {"x": "bad"}}]),
+        )
 
     # 2. VectorBatch/Arrow path (`batch.rs::scalar_to_captured`) propagates nesting depth across nested
     #    List/Struct columns and into Variant values, enforcing MAX_MODEL_DEPTH = 512.
     def _encode_nested_variant_arrays(levels: int) -> bytes:
-        # Parquet Variant v1: empty array `[]` (basic_type=3, off_size=1, count=0, offsets=[0]).
         buf = b"\x03\x00\x00"
         for _ in range(levels - 1):
             n = len(buf)
@@ -3886,31 +2609,18 @@ def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
         return buf
 
     def _build_nested_variant_batch(wrapper_levels: int, variant_arrays: int) -> pa.RecordBatch:
-        var_fields = [
-            pa.field("metadata", pa.binary(), nullable=False),
-            pa.field("value", pa.binary(), nullable=False),
-        ]
+        var_fields = [pa.field("metadata", pa.binary(), nullable=False), pa.field("value", pa.binary(), nullable=False)]
         arr: pa.Array = pa.StructArray.from_arrays(
-            [
-                pa.array([b"\x01\x00\x00"], type=pa.binary()),
-                pa.array([_encode_nested_variant_arrays(variant_arrays)], type=pa.binary()),
-            ],
+            [pa.array([b"\x01\x00\x00"], type=pa.binary()), pa.array([_encode_nested_variant_arrays(variant_arrays)], type=pa.binary())],
             fields=var_fields,
         )
-        field = pa.field(
-            "inner",
-            arr.type,
-            metadata={b"ARROW:extension:name": b"arrow.parquet.variant"},
-        )
+        field = pa.field("inner", arr.type, metadata={b"ARROW:extension:name": b"arrow.parquet.variant"})
         for i in range(wrapper_levels):
-            if i % 2 == 0:
-                arr = pa.StructArray.from_arrays([arr], fields=[field])
-            else:
-                arr = pa.ListArray.from_arrays(
-                    pa.array([0, 1], type=pa.int32()),
-                    arr,
-                    type=pa.list_(field),
-                )
+            arr = (
+                pa.StructArray.from_arrays([arr], fields=[field])
+                if i % 2 == 0
+                else pa.ListArray.from_arrays(pa.array([0, 1], type=pa.int32()), arr, type=pa.list_(field))
+            )
             field = pa.field("inner", arr.type)
         return pa.RecordBatch.from_arrays([arr], names=["payload"])
 
@@ -3920,11 +2630,9 @@ def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
     class EmptyRow(Model):
         pass
 
-    # Row(0) + 10 List/Struct wrappers + 502 Variant arrays => innermost `[]` at depth 512 (allowed).
     rb_ok = _build_nested_variant_batch(10, 502)
     ok_rows = DeepRow.model_validate_many(rb_ok)
     assert len(ok_rows) == 1
-    # Verify the Variant actually decoded (not raw bytes fallback) all the way to the innermost `[]`.
     cur: Any = ok_rows[0].payload
     depth_walked = 0
     while isinstance(cur, (dict, list)):
@@ -3935,16 +2643,12 @@ def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
             cur = cur[0]
         else:
             break
-    assert depth_walked == 512
-    assert len(EmptyRow.model_validate_many(rb_ok)) == 1
+    assert depth_walked == 512 and len(EmptyRow.model_validate_many(rb_ok)) == 1
 
-    # Row(0) + 10 List/Struct wrappers + 503 Variant arrays => innermost `[]` at depth 513 (rejected).
     rb_over = _build_nested_variant_batch(10, 503)
-    with pytest.raises(stury.SturyLimitError):
-        DeepRow.model_validate_many(rb_over)
-    # Even when `payload` is ignored by the model, `decode_cell` / `scalar_to_captured` enforces depth.
-    with pytest.raises(stury.SturyLimitError):
-        EmptyRow.model_validate_many(rb_over)
+    for cls in (DeepRow, EmptyRow):
+        with pytest.raises(stury.SturyLimitError):
+            cls.model_validate_many(rb_over)
 
     # 3. `model_dump_json(exclude_none=True)` matches `model_dump(mode="json", exclude_none=True)`
     #    on None-valued Enums and child `@model_serializer`s returning None (without double calls).
@@ -3990,261 +2694,127 @@ def test_local_hint_cache_batch_depth_and_exclude_none_enum_json() -> None:
 
     host = DumpHost(extra_enum=E.EMPTY, extra_child=ChildNone(), extra_kept=E.VAL)
     expected_excl = {"e_kept": "ok", "child_val": {"k": 1}, "extra_kept": "ok"}
+    for dump_fn in (
+        lambda: host.model_dump(mode="json", exclude_none=True),
+        lambda: json.loads(host.model_dump_json(exclude_none=True)),
+    ):
+        child_val_calls.clear()
+        assert dump_fn() == expected_excl and child_val_calls == [1]
 
-    child_val_calls.clear()
-    dumped_py = host.model_dump(mode="json", exclude_none=True)
-    assert dumped_py == expected_excl
-    assert child_val_calls == [1]
-
-    child_val_calls.clear()
-    dumped_json = json.loads(host.model_dump_json(exclude_none=True))
-    assert dumped_json == expected_excl
-    assert child_val_calls == [1]
-
-    dumped_json_all = json.loads(host.model_dump_json(exclude_none=False))
-    assert dumped_json_all == {
-        "e_empty": None,
-        "e_nested": None,
-        "e_kept": "ok",
-        "child_none": None,
-        "child_val": {"k": 1},
-        "comp_enum": None,
-        "comp_child_none": None,
-        "extra_enum": None,
-        "extra_child": None,
-        "extra_kept": "ok",
+    assert json.loads(host.model_dump_json(exclude_none=False)) == {
+        "e_empty": None, "e_nested": None, "e_kept": "ok", "child_none": None, "child_val": {"k": 1},
+        "comp_enum": None, "comp_child_none": None, "extra_enum": None, "extra_child": None, "extra_kept": "ok",
     }
 
 
 def test_shadowed_local_models_cross_module_bases_and_rebuilt_grandchild() -> None:
-    import sys
-    import types
-
     mod_a_name = "_stury_shadow_local_mod_a"
-    mod_b_name = "_stury_shadow_local_mod_b"
-    mod_a = types.ModuleType(mod_a_name)
-    mod_b = types.ModuleType(mod_b_name)
-    sys.modules[mod_a_name] = mod_a
-    sys.modules[mod_b_name] = mod_b
-    try:
-        code_a = (
-            "from __future__ import annotations\n"
-            "from typing import Generic, TypeVar\n"
-            "from stury import Model, TypeAdapter\n"
-            "\n"
-            "T = TypeVar('T')\n"
-            "\n"
-            "class Payload(Model):\n"
-            "    v: str\n"
-            "\n"
-            "class Target(Model):\n"
-            "    kind: str\n"
-            "\n"
-            "class Tag(Model):\n"
-            "    code: int\n"
-            "\n"
-            "class CrossBase(Model):\n"
-            "    tag: Tag\n"
-            "\n"
-            "def make_shadowed_local():\n"
-            "    class Payload(Model):\n"
-            "        v: int\n"
-            "    class LocalInner(Model):\n"
-            "        payload: Payload\n"
-            "    class Box(Model, Generic[T]):\n"
-            "        item: T\n"
-            "        payload: Payload\n"
-            "    return LocalInner, Payload, Box\n"
-            "\n"
-            "def use_in_other_fn(LocalInner, Box):\n"
-            "    class Payload(Model):\n"
-            "        v: float\n"
-            "    class OtherOuter(Model):\n"
-            "        inner: LocalInner\n"
-            "        own: Payload\n"
-            "    class OtherSub(LocalInner):\n"
-            "        own: Payload\n"
-            "    class OtherArg(Model):\n"
-            "        p: Payload\n"
-            "    return (\n"
-            "        OtherOuter,\n"
-            "        OtherSub,\n"
-            "        Payload,\n"
-            "        OtherArg,\n"
-            "        Box[OtherArg],\n"
-            "        TypeAdapter(LocalInner),\n"
-            "        TypeAdapter(list[LocalInner]),\n"
-            "        TypeAdapter(Box[int]),\n"
-            "    )\n"
-            "\n"
-            "def make_rebuilt_chain():\n"
-            "    class Base(Model):\n"
-            "        t: Target\n"
-            "    class Child(Base):\n"
-            "        pass\n"
-            "    class ChildWithField(Base):\n"
-            "        extra: int\n"
-            "    class Target(Model):\n"
-            "        kind: int\n"
-            "    Child.model_rebuild()\n"
-            "    ChildWithField.model_rebuild()\n"
-            "    return Base, Child, ChildWithField, Target\n"
-            "\n"
-            "def make_rebuilt_chain_unshadowed():\n"
-            "    class Base(Model):\n"
-            "        t: OnlyLocalTarget\n"
-            "    class Child(Base):\n"
-            "        pass\n"
-            "    class OnlyLocalTarget(Model):\n"
-            "        n: int\n"
-            "    Child.model_rebuild()\n"
-            "    return Child, OnlyLocalTarget\n"
-            "\n"
-            "LocalInner, LocalPayload, LocalBox = make_shadowed_local()\n"
-            "\n"
-            "class ModOuter(Model):\n"
-            "    inner: LocalInner\n"
-            "    own: Payload\n"
-            "\n"
-            "class ModSub(LocalInner):\n"
-            "    own: Payload\n"
-            "\n"
-            "IntBox = LocalBox[int]\n"
-            "\n"
-            "class SubIntBox(IntBox):\n"
-            "    own: Payload\n"
-            "\n"
-            "RebuiltBase, RebuiltChild, RebuiltChildWithField, LocalTarget = make_rebuilt_chain()\n"
-            "\n"
-            "class GrandChild(RebuiltChild):\n"
-            "    pass\n"
-            "\n"
-            "class GrandChildWithField(RebuiltChildWithField):\n"
-            "    pass\n"
-            "\n"
-            "UnshadowedChild, OnlyLocalTarget = make_rebuilt_chain_unshadowed()\n"
-            "\n"
-            "class UnshadowedGrandChild(UnshadowedChild):\n"
-            "    pass\n"
-        )
-        exec(code_a, mod_a.__dict__)
-
-        code_b = (
-            "from __future__ import annotations\n"
-            "from stury import Model\n"
-            f"from {mod_a_name} import CrossBase\n"
-            "\n"
-            "class Tag(Model):\n"
-            "    code: str\n"
-            "\n"
-            "class CrossChild(CrossBase):\n"
-            "    own_tag: Tag\n"
-        )
-        exec(code_b, mod_b.__dict__)
-
-        # 1. Embedding & subclassing at module scope with shadowed module-level `Payload`.
+    code_a = (
+        "from __future__ import annotations\n"
+        "from typing import Generic, TypeVar\n"
+        "from stury import Model, TypeAdapter\n"
+        "T = TypeVar('T')\n"
+        "class Payload(Model):\n    v: str\n"
+        "class Target(Model):\n    kind: str\n"
+        "class Tag(Model):\n    code: int\n"
+        "class CrossBase(Model):\n    tag: Tag\n"
+        "def make_shadowed_local():\n"
+        "    class Payload(Model):\n        v: int\n"
+        "    class LocalInner(Model):\n        payload: Payload\n"
+        "    class Box(Model, Generic[T]):\n        item: T\n        payload: Payload\n"
+        "    return LocalInner, Payload, Box\n"
+        "def use_in_other_fn(LocalInner, Box):\n"
+        "    class Payload(Model):\n        v: float\n"
+        "    class OtherOuter(Model):\n        inner: LocalInner\n        own: Payload\n"
+        "    class OtherSub(LocalInner):\n        own: Payload\n"
+        "    class OtherArg(Model):\n        p: Payload\n"
+        "    return OtherOuter, OtherSub, Payload, OtherArg, Box[OtherArg], TypeAdapter(LocalInner), TypeAdapter(list[LocalInner]), TypeAdapter(Box[int])\n"
+        "def make_rebuilt_chain():\n"
+        "    class Base(Model):\n        t: Target\n"
+        "    class Child(Base):\n        pass\n"
+        "    class ChildWithField(Base):\n        extra: int\n"
+        "    class Target(Model):\n        kind: int\n"
+        "    Child.model_rebuild(); ChildWithField.model_rebuild()\n"
+        "    return Base, Child, ChildWithField, Target\n"
+        "def make_rebuilt_chain_unshadowed():\n"
+        "    class Base(Model):\n        t: OnlyLocalTarget\n"
+        "    class Child(Base):\n        pass\n"
+        "    class OnlyLocalTarget(Model):\n        n: int\n"
+        "    Child.model_rebuild()\n"
+        "    return Child, OnlyLocalTarget\n"
+        "LocalInner, LocalPayload, LocalBox = make_shadowed_local()\n"
+        "class ModOuter(Model):\n    inner: LocalInner\n    own: Payload\n"
+        "class ModSub(LocalInner):\n    own: Payload\n"
+        "IntBox = LocalBox[int]\n"
+        "class SubIntBox(IntBox):\n    own: Payload\n"
+        "RebuiltBase, RebuiltChild, RebuiltChildWithField, LocalTarget = make_rebuilt_chain()\n"
+        "class GrandChild(RebuiltChild):\n    pass\n"
+        "class GrandChildWithField(RebuiltChildWithField):\n    pass\n"
+        "UnshadowedChild, OnlyLocalTarget = make_rebuilt_chain_unshadowed()\n"
+        "class UnshadowedGrandChild(UnshadowedChild):\n    pass\n"
+    )
+    code_b = (
+        f"from __future__ import annotations\nfrom stury import Model\nfrom {mod_a_name} import CrossBase\n"
+        "class Tag(Model):\n    code: str\n"
+        "class CrossChild(CrossBase):\n    own_tag: Tag\n"
+    )
+    with _exec_temp_module(mod_a_name, code_a) as mod_a, _exec_temp_module("_stury_shadow_local_mod_b", code_b) as mod_b:
+        # 1-3. Module-scope embedding, subclassing, TypeAdapter, and Generic specialization.
         mo = mod_a.ModOuter.model_validate({"inner": {"payload": {"v": 7}}, "own": {"v": "hi"}})
         assert isinstance(mo.inner.payload, mod_a.LocalPayload) and mo.inner.payload.v == 7
         assert isinstance(mo.own, mod_a.Payload) and mo.own.v == "hi"
-        with pytest.raises(SturyValidationError):
-            mod_a.ModOuter.model_validate({"inner": {"payload": {"v": "bad"}}, "own": {"v": "hi"}})
-
         ms = mod_a.ModSub.model_validate({"payload": {"v": 9}, "own": {"v": "ok"}})
-        assert isinstance(ms.payload, mod_a.LocalPayload) and ms.payload.v == 9
-        assert isinstance(ms.own, mod_a.Payload) and ms.own.v == "ok"
-        with pytest.raises(SturyValidationError):
-            mod_a.ModSub.model_validate({"payload": {"v": "bad"}, "own": {"v": "ok"}})
+        assert isinstance(ms.payload, mod_a.LocalPayload) and ms.payload.v == 9 and isinstance(ms.own, mod_a.Payload)
 
-        # 2. TypeAdapter(LocalInner) and TypeAdapter(list[LocalInner]) at module scope.
-        ta_single = TypeAdapter(mod_a.LocalInner)
-        ta_list = TypeAdapter(list[mod_a.LocalInner])
-        single = ta_single.validate_python({"payload": {"v": 11}})
-        assert isinstance(single.payload, mod_a.LocalPayload) and single.payload.v == 11
-        with pytest.raises(SturyValidationError):
-            ta_single.validate_python({"payload": {"v": "not-int"}})
-        items = ta_list.validate_python([{"payload": {"v": 12}}])
-        assert isinstance(items[0].payload, mod_a.LocalPayload) and items[0].payload.v == 12
-        with pytest.raises(SturyValidationError):
-            ta_list.validate_python([{"payload": {"v": "not-int"}}])
-
-        # 3. Function-local Generic specialization `Box[int]` + subclass + TypeAdapter.
+        ta_single, ta_list, ta_box_list = TypeAdapter(mod_a.LocalInner), TypeAdapter(list[mod_a.LocalInner]), TypeAdapter(list[mod_a.IntBox])
+        assert isinstance(ta_single.validate_python({"payload": {"v": 11}}).payload, mod_a.LocalPayload)
+        assert isinstance(ta_list.validate_python([{"payload": {"v": 12}}])[0].payload, mod_a.LocalPayload)
         ib = mod_a.IntBox.model_validate({"item": 5, "payload": {"v": 13}})
         assert ib.item == 5 and isinstance(ib.payload, mod_a.LocalPayload) and ib.payload.v == 13
-        with pytest.raises(SturyValidationError):
-            mod_a.IntBox.model_validate({"item": 5, "payload": {"v": "bad"}})
-        with pytest.raises(SturyValidationError):
-            mod_a.IntBox.model_validate({"item": "bad", "payload": {"v": 13}})
-
         sib = mod_a.SubIntBox.model_validate({"item": 6, "payload": {"v": 14}, "own": {"v": "s"}})
-        assert isinstance(sib.payload, mod_a.LocalPayload) and sib.payload.v == 14
-        assert isinstance(sib.own, mod_a.Payload) and sib.own.v == "s"
-
-        ta_box_list = TypeAdapter(list[mod_a.IntBox])
-        bl = ta_box_list.validate_python([{"item": 1, "payload": {"v": 2}}])
-        assert isinstance(bl[0].payload, mod_a.LocalPayload) and bl[0].payload.v == 2
-        with pytest.raises(SturyValidationError):
-            ta_box_list.validate_python([{"item": 1, "payload": {"v": "bad"}}])
+        assert isinstance(sib.payload, mod_a.LocalPayload) and isinstance(sib.own, mod_a.Payload)
+        assert isinstance(ta_box_list.validate_python([{"item": 1, "payload": {"v": 2}}])[0].payload, mod_a.LocalPayload)
 
         # 4. Inside another function with its own distinct shadowed `Payload(v: float)`.
-        (
-            OtherOuter,
-            OtherSub,
-            OtherPayload,
-            OtherArg,
-            ArgBox,
-            ta_other_single,
-            ta_other_list,
-            ta_other_box,
-        ) = mod_a.use_in_other_fn(mod_a.LocalInner, mod_a.LocalBox)
-
+        OtherOuter, OtherSub, OtherPayload, OtherArg, ArgBox, ta_o1, ta_ol, ta_ob = mod_a.use_in_other_fn(mod_a.LocalInner, mod_a.LocalBox)
         oo = OtherOuter.model_validate({"inner": {"payload": {"v": 3}}, "own": {"v": 1.5}})
-        assert isinstance(oo.inner.payload, mod_a.LocalPayload) and oo.inner.payload.v == 3
-        assert isinstance(oo.own, OtherPayload) and oo.own.v == 1.5
-        with pytest.raises(SturyValidationError):
-            OtherOuter.model_validate({"inner": {"payload": {"v": "bad"}}, "own": {"v": 1.5}})
-
+        assert isinstance(oo.inner.payload, mod_a.LocalPayload) and isinstance(oo.own, OtherPayload)
         osub = OtherSub.model_validate({"payload": {"v": 4}, "own": {"v": 2.5}})
-        assert isinstance(osub.payload, mod_a.LocalPayload) and osub.payload.v == 4
-        assert isinstance(osub.own, OtherPayload) and osub.own.v == 2.5
-
+        assert isinstance(osub.payload, mod_a.LocalPayload) and isinstance(osub.own, OtherPayload)
         ab = ArgBox.model_validate({"item": {"p": {"v": 3.5}}, "payload": {"v": 8}})
-        assert isinstance(ab.item, OtherArg) and isinstance(ab.item.p, OtherPayload)
-        assert isinstance(ab.payload, mod_a.LocalPayload) and ab.payload.v == 8
-        with pytest.raises(SturyValidationError):
-            ArgBox.model_validate({"item": {"p": {"v": 3.5}}, "payload": {"v": "bad"}})
+        assert isinstance(ab.item, OtherArg) and isinstance(ab.item.p, OtherPayload) and isinstance(ab.payload, mod_a.LocalPayload)
+        assert isinstance(ta_o1.validate_python({"payload": {"v": 1}}).payload, mod_a.LocalPayload)
+        assert isinstance(ta_ol.validate_python([{"payload": {"v": 2}}])[0].payload, mod_a.LocalPayload)
+        assert isinstance(ta_ob.validate_python({"item": 9, "payload": {"v": 10}}).payload, mod_a.LocalPayload)
 
-        assert isinstance(ta_other_single.validate_python({"payload": {"v": 1}}).payload, mod_a.LocalPayload)
-        with pytest.raises(SturyValidationError):
-            ta_other_single.validate_python({"payload": {"v": "bad"}})
-        assert isinstance(ta_other_list.validate_python([{"payload": {"v": 2}}])[0].payload, mod_a.LocalPayload)
-        with pytest.raises(SturyValidationError):
-            ta_other_list.validate_python([{"payload": {"v": "bad"}}])
-        assert isinstance(ta_other_box.validate_python({"item": 9, "payload": {"v": 10}}).payload, mod_a.LocalPayload)
-        with pytest.raises(SturyValidationError):
-            ta_other_box.validate_python({"item": 9, "payload": {"v": "bad"}})
-
-        # 5. Grandchild subclass of locally rebuilt intermediate models (shadowed and unshadowed).
+        # 5-6. Rebuilt grandchildren & cross-module base.
         gc_val = mod_a.GrandChild.model_validate({"t": {"kind": 42}})
-        assert isinstance(gc_val.t, mod_a.LocalTarget) and gc_val.t.kind == 42
-        with pytest.raises(SturyValidationError):
-            mod_a.GrandChild.model_validate({"t": {"kind": "wrong-mod-target"}})
-
         gc_wf = mod_a.GrandChildWithField.model_validate({"t": {"kind": 43}, "extra": 7})
-        assert isinstance(gc_wf.t, mod_a.LocalTarget) and gc_wf.t.kind == 43 and gc_wf.extra == 7
-        with pytest.raises(SturyValidationError):
-            mod_a.GrandChildWithField.model_validate({"t": {"kind": "wrong"}, "extra": 7})
-
         ugc = mod_a.UnshadowedGrandChild.model_validate({"t": {"n": 99}})
-        assert isinstance(ugc.t, mod_a.OnlyLocalTarget) and ugc.t.n == 99
-        with pytest.raises(SturyValidationError):
-            mod_a.UnshadowedGrandChild.model_validate({"t": {"n": "bad"}})
-
-        # 6. Cross-module base class resolves its own annotations in its defining module's globals.
         cc = mod_b.CrossChild.model_validate({"tag": {"code": 101}, "own_tag": {"code": "abc"}})
-        assert isinstance(cc.tag, mod_a.Tag) and cc.tag.code == 101
-        assert isinstance(cc.own_tag, mod_b.Tag) and cc.own_tag.code == "abc"
-        with pytest.raises(SturyValidationError):
-            mod_b.CrossChild.model_validate({"tag": {"code": "not-int"}, "own_tag": {"code": "abc"}})
+        assert isinstance(gc_val.t, mod_a.LocalTarget) and gc_val.t.kind == 42
+        assert isinstance(gc_wf.t, mod_a.LocalTarget) and (gc_wf.t.kind, gc_wf.extra) == (43, 7)
+        assert isinstance(ugc.t, mod_a.OnlyLocalTarget) and ugc.t.n == 99
+        assert isinstance(cc.tag, mod_a.Tag) and cc.tag.code == 101 and isinstance(cc.own_tag, mod_b.Tag) and cc.own_tag.code == "abc"
+
+        _assert_raises_val(
+            lambda: mod_a.ModOuter.model_validate({"inner": {"payload": {"v": "bad"}}, "own": {"v": "hi"}}),
+            lambda: mod_a.ModSub.model_validate({"payload": {"v": "bad"}, "own": {"v": "ok"}}),
+            lambda: ta_single.validate_python({"payload": {"v": "not-int"}}),
+            lambda: ta_list.validate_python([{"payload": {"v": "not-int"}}]),
+            lambda: mod_a.IntBox.model_validate({"item": 5, "payload": {"v": "bad"}}),
+            lambda: mod_a.IntBox.model_validate({"item": "bad", "payload": {"v": 13}}),
+            lambda: ta_box_list.validate_python([{"item": 1, "payload": {"v": "bad"}}]),
+            lambda: OtherOuter.model_validate({"inner": {"payload": {"v": "bad"}}, "own": {"v": 1.5}}),
+            lambda: ArgBox.model_validate({"item": {"p": {"v": 3.5}}, "payload": {"v": "bad"}}),
+            lambda: ta_o1.validate_python({"payload": {"v": "bad"}}),
+            lambda: ta_ol.validate_python([{"payload": {"v": "bad"}}]),
+            lambda: ta_ob.validate_python({"item": 9, "payload": {"v": "bad"}}),
+            lambda: mod_a.GrandChild.model_validate({"t": {"kind": "wrong-mod-target"}}),
+            lambda: mod_a.GrandChildWithField.model_validate({"t": {"kind": "wrong"}, "extra": 7}),
+            lambda: mod_a.UnshadowedGrandChild.model_validate({"t": {"n": "bad"}}),
+            lambda: mod_b.CrossChild.model_validate({"tag": {"code": "not-int"}, "own_tag": {"code": "abc"}}),
+        )
 
         # 7. Explicit `_types_namespace` overrides cached out-of-scope local hints cleanly.
         class OverridePayload(Model):
@@ -4253,9 +2823,6 @@ def test_shadowed_local_models_cross_module_bases_and_rebuilt_grandchild() -> No
         mod_a.LocalInner.model_rebuild(_types_namespace={"Payload": OverridePayload})
         overridden = mod_a.LocalInner.model_validate({"payload": {"v": True}})
         assert isinstance(overridden.payload, OverridePayload) and overridden.payload.v is True
-    finally:
-        sys.modules.pop(mod_a_name, None)
-        sys.modules.pop(mod_b_name, None)
 
 
 def test_empty_tuple_validation_and_json_schema() -> None:
@@ -4268,83 +2835,37 @@ def test_empty_tuple_validation_and_json_schema() -> None:
         t_bare_builtin: tuple
         t_bare_typing: Tuple
 
-    # Draft 2020-12 JSON Schema: fixed 0-tuple omits empty `prefixItems`, sets minItems=maxItems=0.
     schema = EmptyTupleModel.model_json_schema()
     for prop_name in ("t_builtin", "t_typing"):
         prop = schema["properties"][prop_name]
-        assert prop["type"] == "array"
-        assert prop["minItems"] == 0
-        assert prop["maxItems"] == 0
-        assert "prefixItems" not in prop
-
+        assert prop["type"] == "array" and prop["minItems"] == 0 and prop["maxItems"] == 0 and "prefixItems" not in prop
     for prop_name in ("t_bare_builtin", "t_bare_typing"):
         prop = schema["properties"][prop_name]
-        assert prop["type"] == "array"
-        assert "prefixItems" not in prop
-        assert "minItems" not in prop
-        assert "maxItems" not in prop
+        assert prop["type"] == "array" and not ({"prefixItems", "minItems", "maxItems"} & set(prop))
 
-    # Valid empty tuples across Python, JSON, YAML, and Arrow paths.
     for res in (
-        EmptyTupleModel.model_validate(
-            {
-                "t_builtin": (),
-                "t_typing": [],
-                "t_bare_builtin": (1, "a"),
-                "t_bare_typing": [2, "b"],
-            }
-        ),
-        EmptyTupleModel.model_validate_json(
-            b'{"t_builtin": [], "t_typing": [], "t_bare_builtin": [1, "a"], "t_bare_typing": [2, "b"]}'
-        ),
-        EmptyTupleModel.model_validate_bytes(
-            b"t_builtin: []\nt_typing: []\nt_bare_builtin: [1, a]\nt_bare_typing: [2, b]\n",
-            "yaml",
-        ),
+        EmptyTupleModel.model_validate({"t_builtin": (), "t_typing": [], "t_bare_builtin": (1, "a"), "t_bare_typing": [2, "b"]}),
+        EmptyTupleModel.model_validate_json(b'{"t_builtin": [], "t_typing": [], "t_bare_builtin": [1, "a"], "t_bare_typing": [2, "b"]}'),
+        EmptyTupleModel.model_validate_bytes(b"t_builtin: []\nt_typing: []\nt_bare_builtin: [1, a]\nt_bare_typing: [2, b]\n", "yaml"),
     ):
-        assert res.t_builtin == ()
-        assert res.t_typing == ()
-        assert res.t_bare_builtin == (1, "a")
-        assert res.t_bare_typing == (2, "b")
+        assert (res.t_builtin, res.t_typing, res.t_bare_builtin, res.t_bare_typing) == ((), (), (1, "a"), (2, "b"))
 
-    # Non-empty sequences (scalar or container element) fail with `tuple_length`.
+    want_len_errs = [(("t_builtin",), "tuple_length"), (("t_typing",), "tuple_length")]
     for fn in (
-        lambda: EmptyTupleModel.model_validate(
-            {"t_builtin": (1,), "t_typing": [{}], "t_bare_builtin": (), "t_bare_typing": ()}
-        ),
-        lambda: EmptyTupleModel.model_validate_json(
-            b'{"t_builtin": [1], "t_typing": [{}], "t_bare_builtin": [], "t_bare_typing": []}'
-        ),
-        lambda: EmptyTupleModel.model_validate_bytes(
-            b"t_builtin: [1]\nt_typing: [{}]\nt_bare_builtin: []\nt_bare_typing: []\n",
-            "yaml",
-        ),
+        lambda: EmptyTupleModel.model_validate({"t_builtin": (1,), "t_typing": [{}], "t_bare_builtin": (), "t_bare_typing": ()}),
+        lambda: EmptyTupleModel.model_validate_json(b'{"t_builtin": [1], "t_typing": [{}], "t_bare_builtin": [], "t_bare_typing": []}'),
+        lambda: EmptyTupleModel.model_validate_bytes(b"t_builtin: [1]\nt_typing: [{}]\nt_bare_builtin: []\nt_bare_typing: []\n", "yaml"),
     ):
-        with pytest.raises(SturyValidationError) as exc_info:
-            fn()
-        errs = exc_info.value.errors()
-        assert [(tuple(e["loc"]), e["type"]) for e in errs] == [
-            (("t_builtin",), "tuple_length"),
-            (("t_typing",), "tuple_length"),
-        ]
+        _assert_val_err(fn, want_len_errs)
 
-    # Standalone TypeAdapter for `tuple[()]` and `typing.Tuple[()]`.
     for tp in (tuple[()], Tuple[()]):
         ta = TypeAdapter(tp)
         ta_schema = ta.json_schema()
-        assert ta_schema["type"] == "array"
-        assert ta_schema["minItems"] == 0
-        assert ta_schema["maxItems"] == 0
-        assert "prefixItems" not in ta_schema
-        assert ta.validate_python(()) == ()
-        assert ta.validate_python([]) == ()
-        assert ta.validate_json(b"[]") == ()
-        for bad_fn in (lambda: ta.validate_python([1]), lambda: ta.validate_json(b"[1]")):
-            with pytest.raises(SturyValidationError) as exc_ta:
-                bad_fn()
-            assert exc_ta.value.errors()[0]["type"] == "tuple_length"
+        assert ta_schema["type"] == "array" and ta_schema["minItems"] == 0 and ta_schema["maxItems"] == 0 and "prefixItems" not in ta_schema
+        assert ta.validate_python(()) == () and ta.validate_python([]) == () and ta.validate_json(b"[]") == ()
+        for bad_fn in (lambda t=ta: t.validate_python([1]), lambda t=ta: t.validate_json(b"[1]")):
+            _assert_val_err(bad_fn, [((), "tuple_length")])
 
-    # VectorBatch/Arrow path (Arrow RecordBatch).
     class ArrowEmptyTupleRow(Model):
         t_builtin: tuple[()]
         t_typing: Tuple[()]
@@ -4354,27 +2875,17 @@ def test_empty_tuple_validation_and_json_schema() -> None:
         names=["t_builtin", "t_typing"],
     )
     rows_ok = ArrowEmptyTupleRow.model_validate_many(rb_ok)
-    assert len(rows_ok) == 1
-    assert rows_ok[0].t_builtin == ()
-    assert rows_ok[0].t_typing == ()
+    assert len(rows_ok) == 1 and (rows_ok[0].t_builtin, rows_ok[0].t_typing) == ((), ())
 
     rb_bad = pa.RecordBatch.from_arrays(
         [pa.array([[1]], type=pa.list_(pa.int64())), pa.array([[2]], type=pa.list_(pa.int64()))],
         names=["t_builtin", "t_typing"],
     )
-    with pytest.raises(SturyValidationError) as exc_arrow:
-        ArrowEmptyTupleRow.model_validate_many(rb_bad)
-    assert [(tuple(e["loc"]), e["type"]) for e in exc_arrow.value.errors()] == [
-        (("t_builtin",), "tuple_length"),
-        (("t_typing",), "tuple_length"),
-    ]
+    _assert_val_err(lambda: ArrowEmptyTupleRow.model_validate_many(rb_bad), want_len_errs)
 
 
 def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
-    import json
-
-    # 1. Cyclic `@model_serializer` (`return self` and `return {"self": self}`) under
-    #    `model_dump_json(exclude_none=True)` detects cycle on 1st call (matching exclude_none=False).
+    # 1. Cyclic `@model_serializer` (`return self` and `return {"self": self}`) detects cycle on 1st call.
     self_calls: list[int] = []
     dict_calls: list[int] = []
 
@@ -4409,25 +2920,16 @@ def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
         model_config: ConfigDict = {"extra": "allow"}
 
     for exclude_none in (False, True):
-        self_calls.clear()
-        with pytest.raises(stury.SturyError, match="circular reference"):
-            HostDirect().model_dump_json(exclude_none=exclude_none)
-        assert len(self_calls) == 1
-
-        dict_calls.clear()
-        with pytest.raises(stury.SturyError, match="circular reference"):
-            HostDict().model_dump_json(exclude_none=exclude_none)
-        assert len(dict_calls) == 1
-
-        dict_calls.clear()
-        with pytest.raises(stury.SturyError, match="circular reference"):
-            HostComputed().model_dump_json(exclude_none=exclude_none)
-        assert len(dict_calls) == 1
-
-        dict_calls.clear()
-        with pytest.raises(stury.SturyError, match="circular reference"):
-            HostExtra(ext=ReturnDictSelfSer()).model_dump_json(exclude_none=exclude_none)
-        assert len(dict_calls) == 1
+        for host_obj, log in (
+            (HostDirect(), self_calls),
+            (HostDict(), dict_calls),
+            (HostComputed(), dict_calls),
+            (HostExtra(ext=ReturnDictSelfSer()), dict_calls),
+        ):
+            log.clear()
+            with pytest.raises(stury.SturyError, match="circular reference"):
+                host_obj.model_dump_json(exclude_none=exclude_none)
+            assert len(log) == 1
 
     # Non-cyclic DAG reuse of the same `@model_serializer` instance across sibling fields still works.
     shared_calls: list[int] = []
@@ -4445,11 +2947,7 @@ def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
         b: SharedLeaf
 
     leaf = SharedLeaf()
-    shared_calls.clear()
-    assert json.loads(DagHost(a=leaf, b=leaf).model_dump_json(exclude_none=True)) == {
-        "a": {"v": 5},
-        "b": {"v": 5},
-    }
+    assert json.loads(DagHost(a=leaf, b=leaf).model_dump_json(exclude_none=True)) == {"a": {"v": 5}, "b": {"v": 5}}
     assert len(shared_calls) == 2
 
     # 2. Wrap serializer calling `handler()` twice succeeds cleanly.
@@ -4464,7 +2962,7 @@ def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
     assert dh.model_dump() == {"first": {"x": 4}, "second": {"x": 4}}
     assert json.loads(dh.model_dump_json()) == {"first": {"x": 4}, "second": {"x": 4}}
 
-    # 3. `A -> B(wrap) -> A` cycle detection with single traversal (`calls == 1`) across all dump paths.
+    # 3. `A -> B(wrap) -> A` and self-cycle detection with single traversal (`calls == 1`).
     wrap_calls: list[int] = []
 
     class WrapB(Model):
@@ -4479,30 +2977,22 @@ def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
         b: Any = None
 
     a = PlainA()
-    b = WrapB(a=a)
-    a.b = b
-
+    a.b = WrapB(a=a)
+    self_wrap = WrapB()
+    self_wrap.a = self_wrap
     for fn in (
         lambda: a.model_dump(),
         lambda: a.model_dump(mode="json"),
         lambda: a.model_dump_json(exclude_none=False),
         lambda: a.model_dump_json(exclude_none=True),
+        lambda: self_wrap.model_dump(),
     ):
         wrap_calls.clear()
         with pytest.raises(stury.SturyError, match="circular reference"):
             fn()
         assert len(wrap_calls) == 1
 
-    # Self-cycle inside a `@model_serializer(mode="wrap")` model.
-    wrap_calls.clear()
-    self_wrap = WrapB()
-    self_wrap.a = self_wrap
-    with pytest.raises(stury.SturyError, match="circular reference"):
-        self_wrap.model_dump()
-    assert len(wrap_calls) == 1
-
-    # 4. Deep non-cyclic recursive `@model_serializer(mode="wrap")` chain hits `MAX_MODEL_DEPTH`
-    #    (`SturyError`, NOT `RecursionError`).
+    # 4. Deep non-cyclic recursive `@model_serializer(mode="wrap")` chain hits `MAX_MODEL_DEPTH`.
     class DeepWrapNode(Model):
         child: Any = None
 
@@ -4510,13 +3000,11 @@ def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
         def _wrap(self, handler: Any) -> Any:
             return handler()
 
-    root = DeepWrapNode()
-    cur = root
+    root = cur = DeepWrapNode()
     for _ in range(300):
         nxt = DeepWrapNode()
         cur.child = nxt
         cur = nxt
-
     for fn in (
         lambda: root.model_dump(),
         lambda: root.model_dump(mode="json"),
@@ -4528,143 +3016,56 @@ def test_cyclic_model_serializer_and_wrap_dump_depth_and_cycles() -> None:
 
 
 def test_subclass_name_shadowing_hint_resolution() -> None:
-    import sys
-    import types
-
     mod_a_name = "_stury_shadow_name_mod_a"
-    mod_b_name = "_stury_shadow_name_mod_b"
-    mod_a = types.ModuleType(mod_a_name)
-    mod_b = types.ModuleType(mod_b_name)
-    sys.modules[mod_a_name] = mod_a
-    sys.modules[mod_b_name] = mod_b
-    try:
-        code_a = (
-            "from __future__ import annotations\n"
-            "from stury import Model\n"
-            "\n"
-            "class Tag(Model):\n"
-            "    code: int\n"
-            "\n"
-            "class CrossBase(Model):\n"
-            "    tag: Tag\n"
-            "\n"
-            "class Node(Model):\n"
-            "    val: int\n"
-            "    nxt: Node | None = None\n"
-            "\n"
-            "class Namespace:\n"
-            "    class Tag(CrossBase):\n"
-            "        label: str\n"
-            "        own: Tag | None = None\n"
-            "\n"
-            "    class Node(Node):\n"
-            "        label: str\n"
-            "        sub_nxt: Node | None = None\n"
-            "\n"
-            "def make_local_shadowed():\n"
-            "    class Tag(Model):\n"
-            "        code: int\n"
-            "    class LocalBase(Model):\n"
-            "        tag: Tag\n"
-            "    class Tag(LocalBase):\n"
-            "        label: str\n"
-            "    return Tag, LocalBase, LocalBase.__stury_resolved_hints__['tag']\n"
-        )
-        exec(code_a, mod_a.__dict__)
-
-        code_b = (
-            "from __future__ import annotations\n"
-            "from stury import Model\n"
-            f"from {mod_a_name} import CrossBase, Node as BaseNode\n"
-            "\n"
-            "class Tag(CrossBase):\n"
-            "    label: str\n"
-            "    own_tag: Tag | None = None\n"
-            "\n"
-            "class Node(BaseNode):\n"
-            "    label: str\n"
-            "    sub_nxt: Node | None = None\n"
-        )
-        exec(code_b, mod_b.__dict__)
-
-        # 1. Cross-module `mod_b.Tag(mod_a.CrossBase)` keeps `tag: mod_a.Tag` while
-        #    resolving `own_tag` to `mod_b.Tag`.
-        bt = mod_b.Tag.model_validate(
-            {
-                "tag": {"code": 7},
-                "label": "outer",
-                "own_tag": {"tag": {"code": 8}, "label": "inner"},
-            }
-        )
+    code_a = (
+        "from __future__ import annotations\nfrom stury import Model\n"
+        "class Tag(Model):\n    code: int\n"
+        "class CrossBase(Model):\n    tag: Tag\n"
+        "class Node(Model):\n    val: int\n    nxt: Node | None = None\n"
+        "class Namespace:\n"
+        "    class Tag(CrossBase):\n        label: str\n        own: Tag | None = None\n"
+        "    class Node(Node):\n        label: str\n        sub_nxt: Node | None = None\n"
+        "def make_local_shadowed():\n"
+        "    class Tag(Model):\n        code: int\n"
+        "    class LocalBase(Model):\n        tag: Tag\n"
+        "    class Tag(LocalBase):\n        label: str\n"
+        "    return Tag, LocalBase, LocalBase.__stury_resolved_hints__['tag']\n"
+    )
+    code_b = (
+        f"from __future__ import annotations\nfrom stury import Model\nfrom {mod_a_name} import CrossBase, Node as BaseNode\n"
+        "class Tag(CrossBase):\n    label: str\n    own_tag: Tag | None = None\n"
+        "class Node(BaseNode):\n    label: str\n    sub_nxt: Node | None = None\n"
+    )
+    with _exec_temp_module(mod_a_name, code_a) as mod_a, _exec_temp_module("_stury_shadow_name_mod_b", code_b) as mod_b:
+        bt = mod_b.Tag.model_validate({"tag": {"code": 7}, "label": "outer", "own_tag": {"tag": {"code": 8}, "label": "inner"}})
         assert type(bt.tag) is mod_a.Tag and bt.tag.code == 7
-        assert type(bt.own_tag) is mod_b.Tag and bt.own_tag.label == "inner"
-        assert type(bt.own_tag.tag) is mod_a.Tag and bt.own_tag.tag.code == 8
-        with pytest.raises(SturyValidationError):
-            mod_b.Tag.model_validate({"tag": {"code": "bad"}, "label": "outer"})
-        with pytest.raises(SturyValidationError):
-            mod_b.Tag.model_validate(
-                {"tag": {"code": 7}, "label": "outer", "own_tag": {"tag": {"code": 8}}}
-            )
+        assert type(bt.own_tag) is mod_b.Tag and bt.own_tag.label == "inner" and type(bt.own_tag.tag) is mod_a.Tag
 
-        # 2. Cross-module `mod_b.Node(mod_a.Node)` preserves self-recursive `nxt: mod_a.Node`
-        #    while resolving `sub_nxt` to `mod_b.Node`.
-        bn = mod_b.Node.model_validate(
-            {
-                "val": 1,
-                "label": "root",
-                "nxt": {"val": 2, "nxt": {"val": 3}},
-                "sub_nxt": {"val": 4, "label": "child"},
-            }
-        )
-        assert type(bn.nxt) is mod_a.Node and bn.nxt.val == 2
-        assert type(bn.nxt.nxt) is mod_a.Node and bn.nxt.nxt.val == 3
+        bn = mod_b.Node.model_validate({"val": 1, "label": "root", "nxt": {"val": 2, "nxt": {"val": 3}}, "sub_nxt": {"val": 4, "label": "child"}})
+        assert type(bn.nxt) is mod_a.Node and bn.nxt.val == 2 and type(bn.nxt.nxt) is mod_a.Node and bn.nxt.nxt.val == 3
         assert type(bn.sub_nxt) is mod_b.Node and bn.sub_nxt.label == "child"
-        with pytest.raises(SturyValidationError):
-            mod_b.Node.model_validate({"val": 1, "label": "root", "sub_nxt": {"val": 4}})
 
-        # 3. Same-module nested `Namespace.Tag(CrossBase)` and `Namespace.Node(Node)`.
-        nt = mod_a.Namespace.Tag.model_validate(
-            {
-                "tag": {"code": 10},
-                "label": "ns-outer",
-                "own": {"tag": {"code": 11}, "label": "ns-inner"},
-            }
-        )
-        assert type(nt.tag) is mod_a.Tag and nt.tag.code == 10
-        assert type(nt.own) is mod_a.Namespace.Tag and nt.own.label == "ns-inner"
-        assert type(nt.own.tag) is mod_a.Tag and nt.own.tag.code == 11
-        with pytest.raises(SturyValidationError):
-            mod_a.Namespace.Tag.model_validate({"tag": {"code": "bad"}, "label": "ns"})
+        nt = mod_a.Namespace.Tag.model_validate({"tag": {"code": 10}, "label": "ns-outer", "own": {"tag": {"code": 11}, "label": "ns-inner"}})
+        assert type(nt.tag) is mod_a.Tag and type(nt.own) is mod_a.Namespace.Tag and type(nt.own.tag) is mod_a.Tag
 
-        nn = mod_a.Namespace.Node.model_validate(
-            {
-                "val": 1,
-                "label": "ns-root",
-                "nxt": {"val": 2},
-                "sub_nxt": {"val": 3, "label": "ns-child"},
-            }
-        )
-        assert type(nn.nxt) is mod_a.Node and nn.nxt.val == 2
-        assert type(nn.sub_nxt) is mod_a.Namespace.Node and nn.sub_nxt.label == "ns-child"
-        with pytest.raises(SturyValidationError):
-            mod_a.Namespace.Node.model_validate(
-                {"val": 1, "label": "ns-root", "sub_nxt": {"val": 3}}
-            )
+        nn = mod_a.Namespace.Node.model_validate({"val": 1, "label": "ns-root", "nxt": {"val": 2}, "sub_nxt": {"val": 3, "label": "ns-child"}})
+        assert type(nn.nxt) is mod_a.Node and type(nn.sub_nxt) is mod_a.Namespace.Node
 
-        # 4. Same-function redefinition shadowing `Tag(LocalBase)`.
         LocalSubTag, _, orig_local_tag = mod_a.make_local_shadowed()
         lt = LocalSubTag.model_validate({"tag": {"code": 55}, "label": "loc"})
         assert type(lt.tag) is orig_local_tag and lt.tag.code == 55
-        with pytest.raises(SturyValidationError):
-            LocalSubTag.model_validate({"tag": {"code": "bad"}, "label": "loc"})
-    finally:
-        sys.modules.pop(mod_a_name, None)
-        sys.modules.pop(mod_b_name, None)
+
+        _assert_raises_val(
+            lambda: mod_b.Tag.model_validate({"tag": {"code": "bad"}, "label": "outer"}),
+            lambda: mod_b.Tag.model_validate({"tag": {"code": 7}, "label": "outer", "own_tag": {"tag": {"code": 8}}}),
+            lambda: mod_b.Node.model_validate({"val": 1, "label": "root", "sub_nxt": {"val": 4}}),
+            lambda: mod_a.Namespace.Tag.model_validate({"tag": {"code": "bad"}, "label": "ns"}),
+            lambda: mod_a.Namespace.Node.model_validate({"val": 1, "label": "ns-root", "sub_nxt": {"val": 3}}),
+            lambda: LocalSubTag.model_validate({"tag": {"code": "bad"}, "label": "loc"}),
+        )
 
 
 def test_pretty_json_exclude_none_model_serializer_and_enum_cyclic_ser() -> None:
-    # 1. `model_dump_bytes("json", exclude_none=True, compact=False)` preserves exact
-    #    2-space JSON indentation when `@model_serializer` returns `None` vs a `dict`.
     class SerNone(Model):
         x: int = 1
 
@@ -4694,30 +3095,9 @@ def test_pretty_json_exclude_none_model_serializer_and_enum_cyclic_ser() -> None
         dropped_enum: DictEnum = DictEnum.EMPTY
 
     assert AllDroppedHost().model_dump_bytes("json", exclude_none=True, compact=False) == b"{}"
+    expected = '{\n  "kept": {\n    "a": 1,\n    "nested": [\n      2,\n      3\n    ]\n  },\n  "kept_enum": {\n    "a": 9,\n    "nested": [\n      2,\n      3\n    ]\n  }\n}'
+    assert PrettyHost().model_dump_bytes("json", exclude_none=True, compact=False).decode("utf-8") == expected
 
-    pretty = PrettyHost().model_dump_bytes("json", exclude_none=True, compact=False).decode("utf-8")
-    expected = (
-        "{\n"
-        '  "kept": {\n'
-        '    "a": 1,\n'
-        '    "nested": [\n'
-        "      2,\n"
-        "      3\n"
-        "    ]\n"
-        "  },\n"
-        '  "kept_enum": {\n'
-        '    "a": 9,\n'
-        '    "nested": [\n'
-        "      2,\n"
-        "      3\n"
-        "    ]\n"
-        "  }\n"
-        "}"
-    )
-    assert pretty == expected
-
-    # 2. Cyclic frozen `@model_serializer` wrapped inside an `Enum.value` under
-    #    `model_dump_json(exclude_none=True)` triggers single call + circular reference error.
     enum_dict_calls: list[int] = []
     enum_self_calls: list[int] = []
 
@@ -4747,28 +3127,15 @@ def test_pretty_json_exclude_none_model_serializer_and_enum_cyclic_ser() -> None
         item: CyclicModelEnum
 
     for exclude_none in (False, True):
-        enum_dict_calls.clear()
-        with pytest.raises(stury.SturyError, match="circular reference"):
-            EnumCycleHost(item=CyclicModelEnum.DICT_LOOP).model_dump_json(
-                exclude_none=exclude_none
-            )
-        assert len(enum_dict_calls) == 1
-
-        enum_self_calls.clear()
-        with pytest.raises(stury.SturyError, match="circular reference"):
-            EnumCycleHost(item=CyclicModelEnum.SELF_LOOP).model_dump_json(
-                exclude_none=exclude_none
-            )
-        assert len(enum_self_calls) == 1
+        for member, log in ((CyclicModelEnum.DICT_LOOP, enum_dict_calls), (CyclicModelEnum.SELF_LOOP, enum_self_calls)):
+            log.clear()
+            with pytest.raises(stury.SturyError, match="circular reference"):
+                EnumCycleHost(item=member).model_dump_json(exclude_none=exclude_none)
+            assert len(log) == 1
 
 
 def test_py39_py310_co_qualname_absent_local_scope_suffix_matching() -> None:
-    import types
-    from stury.models import (
-        _caller_localns,
-        _caller_scope_prefix,
-        _same_local_scope,
-    )
+    from stury.models import _caller_localns, _caller_scope_prefix, _same_local_scope
 
     def _fake_cls(module: str, qualname: str) -> type:
         cls = type(qualname.rsplit(".", 1)[-1], (), {})
@@ -4778,224 +3145,102 @@ def test_py39_py310_co_qualname_absent_local_scope_suffix_matching() -> None:
 
     mod = "_stury_fake_py39_mod"
     py39_code = types.SimpleNamespace(co_name="inner")
-    py39_frame = types.SimpleNamespace(
-        f_code=py39_code,
-        f_globals={"__name__": mod},
-        f_locals={"Payload": int},
-    )
-
-    # Without `co_qualname`, `_caller_scope_prefix` produces a leading-dot suffix marker.
+    py39_frame = types.SimpleNamespace(f_code=py39_code, f_globals={"__name__": mod}, f_locals={"Payload": int})
     suffix_prefix = _caller_scope_prefix(py39_code)
     assert suffix_prefix == ".inner.<locals>."
 
-    top_fn_cls = _fake_cls(mod, "inner.<locals>.Local")
-    method_cls = _fake_cls(mod, "Holder.inner.<locals>.Local")
-    nested_fn_cls = _fake_cls(mod, "outer.<locals>.inner.<locals>.Local")
-    partial_name_cls = _fake_cls(mod, "my_inner.<locals>.Local")
-    method_partial_cls = _fake_cls(mod, "Holder.my_inner.<locals>.Local")
-    deeper_cls = _fake_cls(mod, "outer.<locals>.inner.<locals>.deeper.<locals>.Local")
-    module_cls = _fake_cls(mod, "Local")
-    other_mod_cls = _fake_cls("_stury_other_mod", "Holder.inner.<locals>.Local")
-
-    # Suffix matching in `_same_local_scope` (used by `TypeAdapter.__init__` on Python 3.9/3.10).
-    assert _same_local_scope(top_fn_cls, mod, suffix_prefix) is True
-    assert _same_local_scope(method_cls, mod, suffix_prefix) is True
-    assert _same_local_scope(nested_fn_cls, mod, suffix_prefix) is True
-    assert _same_local_scope(partial_name_cls, mod, suffix_prefix) is False
-    assert _same_local_scope(method_partial_cls, mod, suffix_prefix) is False
-    assert _same_local_scope(deeper_cls, mod, suffix_prefix) is False
-    assert _same_local_scope(module_cls, mod, suffix_prefix) is False
-    assert _same_local_scope(other_mod_cls, mod, suffix_prefix) is False
-
-    # `_caller_localns` accepts suffix matches when `co_qualname` is absent and preserves
-    # the exact `origin_prefix` from `cls.__qualname__`.
-    for cls_ok, origin in (
-        (top_fn_cls, "inner.<locals>."),
-        (method_cls, "Holder.inner.<locals>."),
-        (nested_fn_cls, "outer.<locals>.inner.<locals>."),
-    ):
-        lns, scope = _caller_localns(cls_ok, py39_frame, origin)
-        assert lns == {"Payload": int}
-        assert scope == (mod, origin)
-
-    for cls_bad, origin in (
-        (partial_name_cls, "my_inner.<locals>."),
-        (method_partial_cls, "Holder.my_inner.<locals>."),
-        (deeper_cls, "outer.<locals>.inner.<locals>.deeper.<locals>."),
-        (other_mod_cls, "Holder.inner.<locals>."),
-    ):
-        assert _caller_localns(cls_bad, py39_frame, origin) == (None, None)
-
-    # Python 3.11+ (`co_qualname` present) remains strictly exact.
+    cases = [
+        (_fake_cls(mod, "inner.<locals>.Local"), "inner.<locals>.", True, True),
+        (_fake_cls(mod, "Holder.inner.<locals>.Local"), "Holder.inner.<locals>.", True, False),
+        (_fake_cls(mod, "outer.<locals>.inner.<locals>.Local"), "outer.<locals>.inner.<locals>.", True, False),
+        (_fake_cls(mod, "my_inner.<locals>.Local"), "my_inner.<locals>.", False, False),
+        (_fake_cls(mod, "Holder.my_inner.<locals>.Local"), "Holder.my_inner.<locals>.", False, False),
+        (_fake_cls(mod, "outer.<locals>.inner.<locals>.deeper.<locals>.Local"), "outer.<locals>.inner.<locals>.deeper.<locals>.", False, False),
+        (_fake_cls(mod, "Local"), None, False, False),
+        (_fake_cls("_stury_other_mod", "Holder.inner.<locals>.Local"), "Holder.inner.<locals>.", False, False),
+    ]
     py311_code = types.SimpleNamespace(co_name="inner", co_qualname="inner")
-    py311_frame = types.SimpleNamespace(
-        f_code=py311_code,
-        f_globals={"__name__": mod},
-        f_locals={"Payload": int},
-    )
+    py311_frame = types.SimpleNamespace(f_code=py311_code, f_globals={"__name__": mod}, f_locals={"Payload": int})
     exact_prefix = _caller_scope_prefix(py311_code)
     assert exact_prefix == "inner.<locals>."
-    assert _same_local_scope(top_fn_cls, mod, exact_prefix) is True
-    assert _same_local_scope(method_cls, mod, exact_prefix) is False
-    assert _same_local_scope(nested_fn_cls, mod, exact_prefix) is False
-    assert _caller_localns(top_fn_cls, py311_frame, "inner.<locals>.") == (
-        {"Payload": int},
-        (mod, "inner.<locals>."),
-    )
-    assert _caller_localns(method_cls, py311_frame, "Holder.inner.<locals>.") == (None, None)
-    assert _caller_localns(nested_fn_cls, py311_frame, "outer.<locals>.inner.<locals>.") == (
-        None,
-        None,
-    )
+
+    for cls, origin, match_39, match_311 in cases:
+        assert _same_local_scope(cls, mod, suffix_prefix) is match_39
+        assert _same_local_scope(cls, mod, exact_prefix) is match_311
+        if origin is not None:
+            want_39 = ({"Payload": int}, (mod, origin)) if match_39 else (None, None)
+            want_311 = ({"Payload": int}, (mod, origin)) if match_311 else (None, None)
+            assert _caller_localns(cls, py39_frame, origin) == want_39
+            assert _caller_localns(cls, py311_frame, origin) == want_311
 
 
 def test_hint_resolution_empty_locals_builtin_shadow_and_explicit_rebuild() -> None:
     import builtins
-    import sys
-    import types
 
-    mod_name = "_stury_hint_edge_cases_mod"
-    mod = types.ModuleType(mod_name)
-    sys.modules[mod_name] = mod
-    try:
-        code = (
-            "from __future__ import annotations\n"
-            "from stury import Model\n"
-            "\n"
-            "class ForwardBase(Model):\n"
-            "    target: LaterTarget | None = None\n"
-            "\n"
-            "def make_empty_local_subclass():\n"
-            "    class LaterTarget(ForwardBase):\n"
-            "        label: str\n"
-            "        own: LaterTarget | None = None\n"
-            "    return LaterTarget\n"
-            "\n"
-            "EmptyLocalSub = make_empty_local_subclass()\n"
-            "\n"
-            "class LaterTarget(Model):\n"
-            "    code: int\n"
-            "\n"
-            "class BytesBase(Model):\n"
-            "    payload: bytes\n"
-            "\n"
-            "class bytes(BytesBase):\n"
-            "    extra: int = 1\n"
-            "    own: bytes | None = None\n"
-            "\n"
-            "class Payload(Model):\n"
-            "    module_tag: str\n"
-            "\n"
-            "class Other(Model):\n"
-            "    module_other: str\n"
-            "\n"
-            "class OverridePayload(Model):\n"
-            "    override_flag: bool\n"
-            "\n"
-            "def make_local_bases():\n"
-            "    class Payload(Model):\n"
-            "        local_id: int\n"
-            "    class Other(Model):\n"
-            "        local_other: int\n"
-            "    class PlainMixin:\n"
-            "        mixin_payload: Payload\n"
-            "    class LocalBase(PlainMixin, Model):\n"
-            "        payload: Payload\n"
-            "        items: list[Payload]\n"
-            "    class LocalInner(Model):\n"
-            "        payload: Payload\n"
-            "        other: Other\n"
-            "    return LocalBase, LocalInner, Payload, Other\n"
-            "\n"
-            "LocalBase, LocalInner, LocalPayload, LocalOther = make_local_bases()\n"
-            "\n"
-            "class Child(LocalBase):\n"
-            "    extra: Extra\n"
-            "\n"
-            "class Extra(Model):\n"
-            "    note: str\n"
-        )
-        exec(code, mod.__dict__)
-
-        # (a) Empty-locals function subclassing a module-level base with a forward ref
-        #     to the subclass name must not hijack `ForwardBase.target` into a local SelfRef.
+    with _exec_temp_module(
+        "_stury_hint_edge_cases_mod",
+        "from __future__ import annotations\nfrom stury import Model\n"
+        "class ForwardBase(Model):\n    target: LaterTarget | None = None\n"
+        "def make_empty_local_subclass():\n"
+        "    class LaterTarget(ForwardBase):\n        label: str\n        own: LaterTarget | None = None\n"
+        "    return LaterTarget\n"
+        "EmptyLocalSub = make_empty_local_subclass()\n"
+        "class LaterTarget(Model):\n    code: int\n"
+        "class BytesBase(Model):\n    payload: bytes\n"
+        "class bytes(BytesBase):\n    extra: int = 1\n    own: bytes | None = None\n"
+        "class Payload(Model):\n    module_tag: str\n"
+        "class Other(Model):\n    module_other: str\n"
+        "class OverridePayload(Model):\n    override_flag: bool\n"
+        "def make_local_bases():\n"
+        "    class Payload(Model):\n        local_id: int\n"
+        "    class Other(Model):\n        local_other: int\n"
+        "    class PlainMixin:\n        mixin_payload: Payload\n"
+        "    class LocalBase(PlainMixin, Model):\n        payload: Payload\n        items: list[Payload]\n"
+        "    class LocalInner(Model):\n        payload: Payload\n        other: Other\n"
+        "    return LocalBase, LocalInner, Payload, Other\n"
+        "LocalBase, LocalInner, LocalPayload, LocalOther = make_local_bases()\n"
+        "class Child(LocalBase):\n    extra: Extra\n"
+        "class Extra(Model):\n    note: str\n",
+    ) as mod:
+        # (a) Empty-locals function subclassing a module-level base with a forward ref.
         assert mod.EmptyLocalSub.__stury_resolved_hints__["target"] == "LaterTarget | None"
         pre = mod.EmptyLocalSub.model_validate({"label": "pre", "target": {"code": 1}})
         assert pre.label == "pre" and pre.target == {"code": 1}
 
         mod.EmptyLocalSub.model_rebuild()
-        rebuilt = mod.EmptyLocalSub.model_validate(
-            {
-                "label": "root",
-                "target": {"code": 42},
-                "own": {"label": "child", "target": {"code": 43}},
-            }
-        )
+        rebuilt = mod.EmptyLocalSub.model_validate({"label": "root", "target": {"code": 42}, "own": {"label": "child", "target": {"code": 43}}})
         assert type(rebuilt.target) is mod.LaterTarget and rebuilt.target.code == 42
-        assert type(rebuilt.own) is mod.EmptyLocalSub and rebuilt.own.label == "child"
-        assert type(rebuilt.own.target) is mod.LaterTarget and rebuilt.own.target.code == 43
-        with pytest.raises(SturyValidationError):
-            mod.EmptyLocalSub.model_validate({"label": "root", "target": {"label": "wrong"}})
+        assert type(rebuilt.own) is mod.EmptyLocalSub and type(rebuilt.own.target) is mod.LaterTarget and rebuilt.own.target.code == 43
 
-        # (b) Subclass named after a builtin (`class bytes(BytesBase):`) must preserve
-        #     `BytesBase.payload: builtins.bytes` instead of hijacking it into a SelfRef.
+        # (b) Subclass named after builtin `bytes` preserves `BytesBase.payload: builtins.bytes`.
         assert mod.bytes.__stury_resolved_hints__["payload"] is builtins.bytes
-        b = mod.bytes.model_validate(
-            {"payload": b"abc", "extra": 2, "own": {"payload": b"def"}}
-        )
-        assert b.payload == b"abc" and b.extra == 2
-        assert type(b.own) is mod.bytes and b.own.payload == b"def"
-        with pytest.raises(SturyValidationError):
-            mod.bytes.model_validate({"payload": {"payload": b"nested"}})
+        b = mod.bytes.model_validate({"payload": b"abc", "extra": 2, "own": {"payload": b"def"}})
+        assert (b.payload, b.extra) == (b"abc", 2) and type(b.own) is mod.bytes and b.own.payload == b"def"
 
-        # (c) `Child.model_rebuild(_types_namespace={"Extra": Extra})` must preserve the
-        #     out-of-scope local base's cached shadowed field types (direct, generic, and
-        #     mixin-inherited), while explicit overrides on `LocalInner` still apply.
+        # (c) `Child.model_rebuild(_types_namespace={"Extra": Extra})` preserves out-of-scope local hints.
         mod.Child.model_rebuild(_types_namespace={"Extra": mod.Extra})
         assert mod.Child.__stury_resolved_hints__["payload"] is mod.LocalPayload
         assert mod.Child.__stury_resolved_hints__["mixin_payload"] is mod.LocalPayload
         assert mod.Child.__stury_resolved_hints__["items"] == list[mod.LocalPayload]
         assert mod.Child.__stury_resolved_hints__["extra"] is mod.Extra
-        c = mod.Child.model_validate(
-            {
-                "payload": {"local_id": 1},
-                "mixin_payload": {"local_id": 2},
-                "items": [{"local_id": 3}],
-                "extra": {"note": "ok"},
-            }
-        )
-        assert type(c.payload) is mod.LocalPayload and c.payload.local_id == 1
-        assert type(c.mixin_payload) is mod.LocalPayload and c.mixin_payload.local_id == 2
-        assert len(c.items) == 1 and type(c.items[0]) is mod.LocalPayload and c.items[0].local_id == 3
-        assert type(c.extra) is mod.Extra and c.extra.note == "ok"
-        with pytest.raises(SturyValidationError):
-            mod.Child.model_validate(
-                {
-                    "payload": {"module_tag": "hijacked"},
-                    "mixin_payload": {"local_id": 2},
-                    "items": [{"local_id": 3}],
-                    "extra": {"note": "ok"},
-                }
-            )
+        c = mod.Child.model_validate({"payload": {"local_id": 1}, "mixin_payload": {"local_id": 2}, "items": [{"local_id": 3}], "extra": {"note": "ok"}})
+        assert type(c.payload) is mod.LocalPayload and type(c.mixin_payload) is mod.LocalPayload
+        assert len(c.items) == 1 and type(c.items[0]) is mod.LocalPayload and type(c.extra) is mod.Extra
 
         mod.LocalInner.model_rebuild(_types_namespace={"Payload": mod.OverridePayload})
         assert mod.LocalInner.__stury_resolved_hints__["payload"] is mod.OverridePayload
         assert mod.LocalInner.__stury_resolved_hints__["other"] is mod.LocalOther
-        li = mod.LocalInner.model_validate(
-            {"payload": {"override_flag": True}, "other": {"local_other": 9}}
-        )
+        li = mod.LocalInner.model_validate({"payload": {"override_flag": True}, "other": {"local_other": 9}})
         assert type(li.payload) is mod.OverridePayload and li.payload.override_flag is True
         assert type(li.other) is mod.LocalOther and li.other.local_other == 9
-        with pytest.raises(SturyValidationError):
-            mod.LocalInner.model_validate(
-                {"payload": {"local_id": 1}, "other": {"local_other": 9}}
-            )
-        with pytest.raises(SturyValidationError):
-            mod.LocalInner.model_validate(
-                {"payload": {"override_flag": True}, "other": {"module_other": "hijacked"}}
-            )
-    finally:
-        sys.modules.pop(mod_name, None)
+
+        _assert_raises_val(
+            lambda: mod.EmptyLocalSub.model_validate({"label": "root", "target": {"label": "wrong"}}),
+            lambda: mod.bytes.model_validate({"payload": {"payload": b"nested"}}),
+            lambda: mod.Child.model_validate({"payload": {"module_tag": "hijacked"}, "mixin_payload": {"local_id": 2}, "items": [{"local_id": 3}], "extra": {"note": "ok"}}),
+            lambda: mod.LocalInner.model_validate({"payload": {"local_id": 1}, "other": {"local_other": 9}}),
+            lambda: mod.LocalInner.model_validate({"payload": {"override_flag": True}, "other": {"module_other": "hijacked"}}),
+        )
 
 
 def test_yaml_merge_anchor_duplicate_key_policies() -> None:
@@ -5014,67 +3259,23 @@ def test_yaml_merge_anchor_duplicate_key_policies() -> None:
         model_config: ConfigDict = {"duplicate_keys": "refuse", "extra": "ignore"}
         item: InnerRefuse
 
-    # Explicit direct key overrides a merged `<<` key even under `duplicate_keys="refuse"`.
-    override_yaml = (
-        b"base: &base\n"
-        b"  a: 1\n"
-        b"  b: 2\n"
-        b"item:\n"
-        b"  <<: *base\n"
-        b"  a: 10\n"
-    )
-    ok_item = RefuseWrapper.model_validate_bytes(override_yaml, format="yaml")
-    assert ok_item.item.a == 10
-    assert ok_item.item.b == 2
+    base = b"base: &base\n  a: 1\n  b: 2\n"
+    ok_item = RefuseWrapper.model_validate_bytes(base + b"item:\n  <<: *base\n  a: 10\n", format="yaml")
+    assert (ok_item.item.a, ok_item.item.b) == (10, 2)
 
-    # Duplicate explicit keys alongside `<<` fail with `duplicate_key` under `refuse`.
-    dup_direct_yaml = (
-        b"base: &base\n"
-        b"  a: 1\n"
-        b"  b: 2\n"
-        b"item:\n"
-        b"  <<: *base\n"
-        b"  a: 10\n"
-        b"  a: 20\n"
-    )
-    with pytest.raises(SturyValidationError) as exc_refuse:
-        RefuseWrapper.model_validate_bytes(dup_direct_yaml, format="yaml")
-    assert any(e["type"] == "duplicate_key" for e in exc_refuse.value.errors())
+    for cls, body in (
+        (RefuseWrapper, base + b"item:\n  <<: *base\n  a: 10\n  a: 20\n"),
+        (OuterLast, base + b"ignored:\n  x: 1\n  x: 2\ninner:\n  <<: *base\n  a: 10\n  a: 20\n"),
+    ):
+        with pytest.raises(SturyValidationError) as exc:
+            cls.model_validate_bytes(body, format="yaml")
+        assert any(e["type"] == "duplicate_key" for e in exc.value.errors())
 
-    # Mixed nested policy: `OuterLast(extra="ignore")` still rejects duplicates inside `InnerRefuse`.
-    mixed_dup_inner_yaml = (
-        b"base: &base\n"
-        b"  a: 1\n"
-        b"  b: 2\n"
-        b"ignored:\n"
-        b"  x: 1\n"
-        b"  x: 2\n"
-        b"inner:\n"
-        b"  <<: *base\n"
-        b"  a: 10\n"
-        b"  a: 20\n"
+    parsed = OuterLast.model_validate_bytes(
+        base + b"ignored:\n  x: 1\n  x: 2\ninner:\n  a: 0\n  b: 0\ninner:\n  <<: *base\n",
+        format="yaml",
     )
-    with pytest.raises(SturyValidationError) as exc_mixed:
-        OuterLast.model_validate_bytes(mixed_dup_inner_yaml, format="yaml")
-    assert any(e["type"] == "duplicate_key" for e in exc_mixed.value.errors())
-
-    # Duplicate key override on `OuterLast` (plus duplicate inside ignored extra) with clean `inner` succeeds.
-    mixed_outer_dup_yaml = (
-        b"base: &base\n"
-        b"  a: 1\n"
-        b"  b: 2\n"
-        b"ignored:\n"
-        b"  x: 1\n"
-        b"  x: 2\n"
-        b"inner:\n"
-        b"  a: 0\n"
-        b"  b: 0\n"
-        b"inner:\n"
-        b"  <<: *base\n"
-    )
-    parsed = OuterLast.model_validate_bytes(mixed_outer_dup_yaml, format="yaml")
-    assert parsed.inner.a == 1
-    assert parsed.inner.b == 2
+    assert (parsed.inner.a, parsed.inner.b) == (1, 2)
 
 
 

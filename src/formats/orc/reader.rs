@@ -652,55 +652,16 @@ pub fn read_orc_source_batches(
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, OrcError> {
     let schema = src.logical_schema();
-    let num_stripes = src.num_stripes().max(1);
-    let workers = exec.parallelism().min(num_stripes).max(1);
-    let collected: crate::host::SyncLock<Vec<OwnedBatch>> = crate::host::SyncLock::new(Vec::new());
-    let first_err: crate::host::SyncLock<Option<OrcError>> = crate::host::SyncLock::new(None);
-    exec.run_parallel(workers, &|_, _| {
-        let mut st = src.new_worker_state();
-        let mut batch = VectorBatch::new_with_schema(&schema, ORC_BATCH_SIZE);
-        let mut local = Vec::new();
-        while let Some(mut morsel) = src.claim_morsel() {
-            if cancel.is_cancelled() {
-                first_err.with(|e| {
-                    if e.is_none() {
-                        *e = Some(OrcError::Cancelled);
-                    }
-                });
-                return;
-            }
-            loop {
-                match src.next_batch(&mut morsel, &mut st, &mut batch, cancel) {
-                    Ok(true) => {
-                        local.push(core::mem::replace(
-                            &mut batch,
-                            VectorBatch::new_with_schema(&schema, ORC_BATCH_SIZE),
-                        ));
-                    }
-                    Ok(false) => break,
-                    Err(err) => {
-                        first_err.with(|e| {
-                            if e.is_none() {
-                                *e = Some(err);
-                            }
-                        });
-                        return;
-                    }
-                }
-            }
-        }
-        if !local.is_empty() {
-            collected.with(|c| c.extend(local));
-        }
-    });
-    if let Some(err) = first_err.with(|e| e.take()) {
-        return Err(err);
-    }
-    let mut batches = collected.into_inner();
-    crate::model::sort_by_cold(&mut batches, &mut |a, b| {
-        (a.batch_seq, a.batch_sub_seq).cmp(&(b.batch_seq, b.batch_sub_seq))
-    });
-    Ok(batches)
+    <dyn crate::model::columnar::DynMorselSource<'static>>::drain_parallel(
+        &schema,
+        src.num_stripes(),
+        exec,
+        cancel,
+        || OrcError::Cancelled,
+        || src.new_worker_state(),
+        || src.claim_morsel().map(|m| (m.stripe_idx, m)),
+        |m, st, out| src.next_batch(m, st, out, cancel),
+    )
 }
 
 struct StripeDecodeCtx<'a> {

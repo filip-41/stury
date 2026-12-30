@@ -31,15 +31,15 @@ use super::ir::{
 };
 use super::validate::{
     ValidateOptions, ValidateScratch, normalize_whitespace_cow, regex_matches_str, validate_format,
-    validate_json_node,
+    validate_json_node_with_cancel,
 };
 
 #[cfg(feature = "fmt-xml")]
 use super::ir::{
-    CountingAutomaton, GlushkovMatch, XsdAttrUseKind, XsdContentModel, XsdSimpleVariety,
+    CountingAutomaton, GlushkovMatch, XsdAttrUse, XsdAttrUseKind, XsdContentModel, XsdSimpleVariety,
 };
 #[cfg(feature = "fmt-xml")]
-use super::validate::{validate_xml_node, xsd_auto_accepts, xsd_auto_step};
+use super::validate::{validate_xml_node_with_cancel, xsd_auto_accepts, xsd_auto_step};
 
 /// Default DNF branch cap before degrading to [`UnknownReason::BranchLimitExceeded`].
 const DEFAULT_MAX_DNF_BRANCHES: usize = 32;
@@ -213,9 +213,16 @@ fn verify_vm_gate(s1: &Doc, n1: Id, s2: &Doc, n2: Id, v: V) -> V {
     let run = |doc: &Doc, nid: Id, sc: &mut ValidateScratch| {
         #[cfg(feature = "fmt-xml")]
         if doc.dialect.is_xml() {
-            return validate_xml_node(doc, nid, c.witness_json.as_bytes(), &vo, sc);
+            return validate_xml_node_with_cancel(
+                doc,
+                nid,
+                c.witness_json.as_bytes(),
+                &vo,
+                sc,
+                None,
+            );
         }
-        validate_json_node(doc, nid, c.witness_json.as_bytes(), &vo, sc)
+        validate_json_node_with_cancel(doc, nid, c.witness_json.as_bytes(), &vo, sc, None)
     };
     let r1 = run(s1, n1, &mut sc);
     if !r1.valid || r1.truncated {
@@ -551,6 +558,13 @@ impl<'a> Engine<'a> {
         }
         .pos(id, 0)
     }
+    fn expand_conj(&self, doc: &Doc, ids: &[Id]) -> Result<Vec<DnfTerm>, U> {
+        let mut acc = vec![DnfTerm::top(SchemaType::ANY_JSON)];
+        for &id in ids {
+            acc = dnf_and(&acc, &self.expand(doc, id)?, self.opts.max_dnf_branches)?;
+        }
+        Ok(acc)
+    }
     fn check_nodes(&mut self, n1: Id, n2: Id, depth: usize) -> V {
         if self.fuel == 0 {
             return V::Unknown(U::FuelExhausted);
@@ -787,25 +801,21 @@ impl<'a> Engine<'a> {
         if rds.iter().any(|(rd, f)| f.is_none() && ld.is_subset_of(rd)) {
             return V::Yes;
         }
-        let has_non_trivial_mult = |rd: &NumDomain| {
-            rd.multiple_of
-                .is_some_and(|m| !(int_only && m == Decimal128::from_i64(1)))
-        };
-        let has_non_trivial_frac = |rd: &NumDomain| {
-            rd.max_fraction_digits
-                .is_some_and(|fd| !(int_only && fd == 0))
-        };
         let num_rule = |v: Decimal128| -> &'static str {
-            let fails_lo = |rd: &NumDomain| rd.lo.is_some_and(|lo| !cmp_ge(v, lo, rd.lo_excl));
-            let fails_hi = |rd: &NumDomain| rd.hi.is_some_and(|hi| !cmp_ge(hi, v, rd.hi_excl));
-            if rds.iter().all(|(rd, _)| fails_lo(rd)) {
+            if rds
+                .iter()
+                .all(|(rd, _)| rd.lo.is_some_and(|lo| !cmp_ge(v, lo, rd.lo_excl)))
+            {
                 return if rds.iter().all(|(rd, _)| rd.lo_excl) {
                     "exclusiveMinimum"
                 } else {
                     "minimum"
                 };
             }
-            if rds.iter().all(|(rd, _)| fails_hi(rd)) {
+            if rds
+                .iter()
+                .all(|(rd, _)| rd.hi.is_some_and(|hi| !cmp_ge(hi, v, rd.hi_excl)))
+            {
                 return if rds.iter().all(|(rd, _)| rd.hi_excl) {
                     "exclusiveMaximum"
                 } else {
@@ -815,28 +825,13 @@ impl<'a> Engine<'a> {
             if rds.iter().all(|(rd, _)| !rd.in_bounds(v)) {
                 return "minimum/maximum";
             }
-            if rds.iter().any(|(rd, _)| {
-                rd.in_bounds(v)
-                    && has_non_trivial_mult(rd)
-                    && rd
-                        .multiple_of
-                        .is_some_and(|m| v.is_multiple_of(m) == Some(false))
-            }) {
-                return "multipleOf";
-            }
-            if rds.iter().any(|(rd, _)| {
-                rd.in_bounds(v) && rd.max_total_digits.is_some_and(|td| v.total_digits() > td)
-            }) {
-                return "totalDigits";
-            }
-            if rds.iter().any(|(rd, _)| {
-                rd.in_bounds(v)
-                    && has_non_trivial_frac(rd)
-                    && rd
-                        .max_fraction_digits
-                        .is_some_and(|fd| v.fraction_digits() > fd)
-            }) {
-                return "fractionDigits";
+            for want in ["multipleOf", "totalDigits", "fractionDigits"] {
+                if rds
+                    .iter()
+                    .any(|(rd, _)| rd.in_bounds(v) && rd.first_violation(v) == Some(want))
+                {
+                    return want;
+                }
             }
             if rds.iter().any(|(_, f)| f.is_some()) {
                 return "enum";
@@ -845,9 +840,9 @@ impl<'a> Engine<'a> {
         };
         if rds.iter().all(|(rd, f)| {
             f.is_none()
-                && !has_non_trivial_mult(rd)
+                && !rd.has_non_trivial_mult()
                 && rd.max_total_digits.is_none()
-                && !has_non_trivial_frac(rd)
+                && !rd.has_non_trivial_frac()
         }) {
             let mut uncov = vec![(ld.lo, ld.lo_excl, ld.hi, ld.hi_excl)];
             for (rd, _) in &rds {
@@ -906,7 +901,12 @@ impl<'a> Engine<'a> {
                 let ss: Vec<String> = lits
                     .into_iter()
                     .filter_map(|l| match l {
-                        SchemaLiteral::String(s) => Some(escape_regex_lit(&s)),
+                        SchemaLiteral::String(s) => {
+                            let mut e = String::with_capacity(s.len() + 8);
+                            s.chars()
+                                .for_each(|c| push_escaped_regex_literal(&mut e, c));
+                            Some(e)
+                        }
                         _ => None,
                     })
                     .collect();
@@ -1212,17 +1212,10 @@ impl<'a> Engine<'a> {
         if l_ids.len() == 1 && r_ids.len() == 1 {
             return self.check_nodes(l_ids[0], r_ids[0], depth);
         }
-        let mut ld = vec![DnfTerm::top(SchemaType::ANY_JSON)];
-        for &l in l_ids {
-            let d = match self.expand(self.s1, l) {
-                Ok(d) => d,
-                Err(r) => return V::Unknown(r),
-            };
-            ld = match dnf_and(&ld, &d, self.opts.max_dnf_branches) {
-                Ok(x) => x,
-                Err(r) => return V::Unknown(r),
-            };
-        }
+        let ld = match self.expand_conj(self.s1, l_ids) {
+            Ok(x) => x,
+            Err(r) => return V::Unknown(r),
+        };
         let mut worst = V::Yes;
         for &r in r_ids {
             let rd = match self.expand(self.s2, r) {
@@ -1295,13 +1288,13 @@ impl<'a> Engine<'a> {
                 if c1.attr_wildcard.is_some() || c2.attr_wildcard.is_some() {
                     return unsup();
                 }
-                let find1 = |q| {
-                    c1.attrs.iter().find(|a1| {
-                        a1.use_kind != XsdAttrUseKind::Prohibited && self.s1.qname(a1.qname) == q
+                let find_attr = |doc: &SchemaDoc, attrs: &'a [XsdAttrUse], q| {
+                    attrs.iter().find(|au| {
+                        au.use_kind != XsdAttrUseKind::Prohibited && doc.qname(au.qname) == q
                     })
                 };
                 for a2 in &c2.attrs {
-                    let m1 = find1(self.s2.qname(a2.qname));
+                    let m1 = find_attr(self.s1, &c1.attrs, self.s2.qname(a2.qname));
                     let bad = match a2.use_kind {
                         XsdAttrUseKind::Required => {
                             m1.is_none_or(|a1| a1.use_kind != XsdAttrUseKind::Required)
@@ -1319,10 +1312,7 @@ impl<'a> Engine<'a> {
                     .iter()
                     .filter(|a1| a1.use_kind != XsdAttrUseKind::Prohibited)
                 {
-                    let q1 = self.s1.qname(a1.qname);
-                    let Some(a2) = c2.attrs.iter().find(|a2| {
-                        a2.use_kind != XsdAttrUseKind::Prohibited && self.s2.qname(a2.qname) == q1
-                    }) else {
+                    let Some(a2) = find_attr(self.s2, &c2.attrs, self.s1.qname(a1.qname)) else {
                         return unsup();
                     };
                     if !fixed_ok(a1.fixed_val, a2.fixed_val) {
@@ -1549,16 +1539,10 @@ impl<'a> Engine<'a> {
         if ids.is_empty() {
             return Some(String::from("null"));
         }
-        let mut acc = vec![DnfTerm::top(SchemaType::ANY_JSON)];
-        for &id in ids {
-            acc = dnf_and(
-                &acc,
-                &self.expand(doc, id).ok()?,
-                self.opts.max_dnf_branches,
-            )
-            .ok()?;
-        }
-        acc.iter().find_map(|t| self.synth_term(t, depth + 1))
+        self.expand_conj(doc, ids)
+            .ok()?
+            .iter()
+            .find_map(|t| self.synth_term(t, depth + 1))
     }
     fn synth_obj(
         &self,
@@ -1740,6 +1724,36 @@ impl NumDomain {
     fn in_bounds(&self, v: Decimal128) -> bool {
         self.lo.is_none_or(|lo| cmp_ge(v, lo, self.lo_excl))
             && self.hi.is_none_or(|hi| cmp_ge(hi, v, self.hi_excl))
+    }
+    fn has_non_trivial_mult(&self) -> bool {
+        self.multiple_of
+            .is_some_and(|m| !(self.int_only && m == Decimal128::from_i64(1)))
+    }
+    fn has_non_trivial_frac(&self) -> bool {
+        self.max_fraction_digits
+            .is_some_and(|fd| !(self.int_only && fd == 0))
+    }
+    fn first_violation(&self, v: Decimal128) -> Option<&'static str> {
+        if self.has_non_trivial_mult()
+            && self
+                .multiple_of
+                .is_some_and(|m| v.is_multiple_of(m) == Some(false))
+        {
+            Some("multipleOf")
+        } else if self
+            .max_total_digits
+            .is_some_and(|td| v.total_digits() > td)
+        {
+            Some("totalDigits")
+        } else if self.has_non_trivial_frac()
+            && self
+                .max_fraction_digits
+                .is_some_and(|fd| v.fraction_digits() > fd)
+        {
+            Some("fractionDigits")
+        } else {
+            None
+        }
     }
     fn contains_checked(&self, v: Decimal128) -> Option<bool> {
         if (self.int_only && !v.is_integer())
@@ -2477,13 +2491,6 @@ fn lit_bit(lit: &SchemaLiteral) -> SchemaType {
         SchemaLiteral::Object(_) => SchemaType::OBJECT,
     }
 }
-fn escape_regex_lit(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        push_escaped_regex_literal(&mut out, c);
-    }
-    out
-}
 fn sample_for_format(fmt: StringFormat) -> Option<&'static str> {
     Some(match fmt {
         StringFormat::DateTime => "2025-01-01T00:00:00Z",
@@ -2504,255 +2511,170 @@ fn sample_for_format(fmt: StringFormat) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{
-        EmptyResolver, SchemaLoadOptions, load_ddl_schema, load_json_schema, validate_json_bytes,
-    };
 
-    fn load(s: &str) -> SchemaDoc {
-        load_json_schema(s.as_bytes(), &SchemaLoadOptions::default(), &EmptyResolver).unwrap()
+    fn sub(a: &SchemaDoc, b: &SchemaDoc) -> SubsumptionVerdict {
+        is_subschema(a, b, &SubsumptionOptions::default())
+    }
+    fn sub_j(a: &str, b: &str) -> SubsumptionVerdict {
+        sub(&tu::json_doc(a.as_bytes()), &tu::json_doc(b.as_bytes()))
     }
 
     #[test]
     fn numeric_intervals_and_multiple_of_subsumption_with_vm_verified_witnesses() {
-        let s1 = load(r#"{"type":"integer","minimum":10,"maximum":20,"multipleOf":6}"#);
-        let s2 = load(r#"{"type":"integer","minimum":0,"maximum":100,"multipleOf":3}"#);
-        assert_eq!(
-            is_subschema(&s1, &s2, &SubsumptionOptions::default()),
-            SubsumptionVerdict::Yes
-        );
-
-        let v = is_subschema(&s2, &s1, &SubsumptionOptions::default());
-        let SubsumptionVerdict::No(c) = v else {
-            panic!("expected No, got {v:?}");
+        let s1 = tu::json_doc(br#"{"type":"integer","minimum":10,"maximum":20,"multipleOf":6}"#);
+        let s2 = tu::json_doc(br#"{"type":"integer","minimum":0,"maximum":100,"multipleOf":3}"#);
+        assert_eq!(sub(&s1, &s2), SubsumptionVerdict::Yes);
+        let SubsumptionVerdict::No(c) = sub(&s2, &s1) else {
+            panic!("expected No");
         };
-        let mut sc = ValidateScratch::new();
-        assert!(
-            validate_json_bytes(
-                &s2,
-                c.witness_json.as_bytes(),
-                &ValidateOptions::default(),
-                &mut sc
-            )
-            .valid
-        );
-        assert!(
-            !validate_json_bytes(
-                &s1,
-                c.witness_json.as_bytes(),
-                &ValidateOptions::default(),
-                &mut sc
-            )
-            .valid
-        );
+        assert!(tu::check_json(&s2, c.witness_json.as_bytes()).valid);
+        assert!(!tu::check_json(&s1, c.witness_json.as_bytes()).valid);
 
-        let u1 = load(r#"{"type":"number","minimum":0,"maximum":10}"#);
-        let u2 = load(
-            r#"{"anyOf":[{"type":"number","minimum":0,"maximum":5},{"type":"number","minimum":5,"maximum":10}]}"#,
-        );
+        let u1 = r#"{"type":"number","minimum":0,"maximum":10}"#;
         assert_eq!(
-            is_subschema(&u1, &u2, &SubsumptionOptions::default()),
+            sub_j(
+                u1,
+                r#"{"anyOf":[{"type":"number","minimum":0,"maximum":5},{"type":"number","minimum":5,"maximum":10}]}"#
+            ),
             SubsumptionVerdict::Yes
         );
-
-        let u3 = load(
-            r#"{"anyOf":[{"type":"number","minimum":0,"maximum":4},{"type":"number","minimum":6,"maximum":10}]}"#,
-        );
-        assert!(is_subschema(&u1, &u3, &SubsumptionOptions::default()).is_no());
+        assert!(sub_j(u1, r#"{"anyOf":[{"type":"number","minimum":0,"maximum":4},{"type":"number","minimum":6,"maximum":10}]}"#).is_no());
     }
 
     #[test]
     fn dfa_product_bfs_decides_regex_containment_and_synthesizes_shortest_witness() {
-        let narrow = load(r#"{"type":"string","pattern":"^[a-z]{3}$"}"#);
-        let wide = load(r#"{"type":"string","pattern":"^[a-z]+$"}"#);
-        assert_eq!(
-            is_subschema(&narrow, &wide, &SubsumptionOptions::default()),
-            SubsumptionVerdict::Yes
+        let (narrow, wide) = (
+            r#"{"type":"string","pattern":"^[a-z]{3}$"}"#,
+            r#"{"type":"string","pattern":"^[a-z]+$"}"#,
         );
-
-        let rev = is_subschema(&wide, &narrow, &SubsumptionOptions::default());
-        let SubsumptionVerdict::No(c) = rev else {
-            panic!("expected No, got {rev:?}");
+        assert_eq!(sub_j(narrow, wide), SubsumptionVerdict::Yes);
+        let SubsumptionVerdict::No(c) = sub_j(wide, narrow) else {
+            panic!("expected No");
         };
         assert_eq!(c.witness_json.len(), 3, "witness={}", c.witness_json);
     }
 
     #[test]
     fn object_and_array_subsumption_and_coinductive_recursive_refs() {
-        let o1 = load(
-            r#"{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string"}},"additionalProperties":false}"#,
-        );
-        let o2 = load(
-            r#"{"type":"object","required":["id"],"properties":{"id":{"type":"number","minimum":0}}}"#,
-        );
-        assert_eq!(
-            is_subschema(&o1, &o2, &SubsumptionOptions::default()),
-            SubsumptionVerdict::Yes
-        );
-        assert!(is_subschema(&o2, &o1, &SubsumptionOptions::default()).is_no());
+        let o1 = r#"{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer","minimum":1},"name":{"type":"string"}},"additionalProperties":false}"#;
+        let o2 = r#"{"type":"object","required":["id"],"properties":{"id":{"type":"number","minimum":0}}}"#;
+        assert!(sub_j(o1, o2).is_yes() && sub_j(o2, o1).is_no());
 
-        let a1 = load(
-            r#"{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2}"#,
-        );
-        let a2 = load(r#"{"type":"array","prefixItems":[{"type":"number"}],"minItems":1}"#);
-        assert_eq!(
-            is_subschema(&a1, &a2, &SubsumptionOptions::default()),
-            SubsumptionVerdict::Yes
-        );
-        assert!(is_subschema(&a2, &a1, &SubsumptionOptions::default()).is_no());
+        let a1 = r#"{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}],"items":false,"minItems":2,"maxItems":2}"#;
+        let a2 = r#"{"type":"array","prefixItems":[{"type":"number"}],"minItems":1}"#;
+        assert!(sub_j(a1, a2).is_yes() && sub_j(a2, a1).is_no());
 
-        let rec1 = load(
-            r##"{"$defs":{"n":{"type":"object","properties":{"v":{"type":"integer"},"next":{"$ref":"#/$defs/n"}},"additionalProperties":false}},"$ref":"#/$defs/n"}"##,
-        );
-        let rec2 = load(
-            r##"{"$defs":{"n":{"type":"object","properties":{"v":{"type":"number"},"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"}"##,
-        );
-        assert_eq!(
-            is_subschema(&rec1, &rec2, &SubsumptionOptions::default()),
-            SubsumptionVerdict::Yes
-        );
+        let rec1 = r##"{"$defs":{"n":{"type":"object","properties":{"v":{"type":"integer"},"next":{"$ref":"#/$defs/n"}},"additionalProperties":false}},"$ref":"#/$defs/n"}"##;
+        let rec2 = r##"{"$defs":{"n":{"type":"object","properties":{"v":{"type":"number"},"next":{"$ref":"#/$defs/n"}}}},"$ref":"#/$defs/n"}"##;
+        assert_eq!(sub_j(rec1, rec2), SubsumptionVerdict::Yes);
     }
 
     #[test]
     fn unknown_verdicts_on_dnf_cap_opaque_sql_and_non_regular_regex() {
-        let parts: Vec<String> = (0..6)
+        let parts = (0..6)
             .map(|i| format!(r#"{{"anyOf":[{{"required":["a{i}"]}},{{"required":["b{i}"]}}]}}"#))
-            .collect();
-        let big = load(&format!(r#"{{"allOf":[{}]}}"#, parts.join(",")));
-        let target = load(r#"{"type":"object","required":["z"]}"#);
+            .collect::<Vec<_>>()
+            .join(",");
         assert_eq!(
-            is_subschema(&big, &target, &SubsumptionOptions::default()),
+            sub_j(
+                &format!(r#"{{"allOf":[{parts}]}}"#),
+                r#"{"type":"object","required":["z"]}"#
+            ),
             SubsumptionVerdict::Unknown(UnknownReason::BranchLimitExceeded)
         );
-
-        let nr = load(r#"{"type":"string","pattern":"(?=foo)foobar"}"#);
-        let s = load(r#"{"type":"string","minLength":3}"#);
         assert_eq!(
-            is_subschema(&nr, &s, &SubsumptionOptions::default()),
+            sub_j(
+                r#"{"type":"string","pattern":"(?=foo)foobar"}"#,
+                r#"{"type":"string","minLength":3}"#
+            ),
             SubsumptionVerdict::Unknown(UnknownReason::NonRegularRegex)
         );
-
-        let ddl1 = load_ddl_schema("CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)").unwrap();
-        let ddl2 =
-            load_ddl_schema("CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, CHECK (b >= a))")
-                .unwrap();
         assert_eq!(
-            is_subschema(&ddl1, &ddl2, &SubsumptionOptions::default()),
+            sub(
+                &tu::ddl_doc("CREATE TABLE t (a INT NOT NULL, b INT NOT NULL)"),
+                &tu::ddl_doc("CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, CHECK (b >= a))"),
+            ),
             SubsumptionVerdict::Unknown(UnknownReason::OpaqueSqlCheck)
         );
     }
 
     #[test]
     fn uninhabited_lhs_draft04_vs_draft07_int_and_xsd_automata() {
-        let empty = load(r#"{"type":"integer","minimum":10,"maximum":5}"#);
-        let bottom = load(r#"false"#);
         assert_eq!(
-            is_subschema(&empty, &bottom, &SubsumptionOptions::default()),
+            sub_j(r#"{"type":"integer","minimum":10,"maximum":5}"#, "false"),
             SubsumptionVerdict::Yes
         );
-
-        let d04 = load(r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"integer"}"#);
-        let d07 = load(r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"integer"}"#);
-        assert_eq!(
-            is_subschema(&d04, &d07, &SubsumptionOptions::default()),
-            SubsumptionVerdict::Yes
-        );
-        let SubsumptionVerdict::No(c) = is_subschema(&d07, &d04, &SubsumptionOptions::default())
-        else {
+        let d04 = r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"integer"}"#;
+        let d07 = r#"{"$schema":"http://json-schema.org/draft-07/schema#","type":"integer"}"#;
+        assert_eq!(sub_j(d04, d07), SubsumptionVerdict::Yes);
+        let SubsumptionVerdict::No(c) = sub_j(d07, d04) else {
             panic!("expected No");
         };
         assert!(c.witness_json.contains('.'), "witness={}", c.witness_json);
-
-        let a_nonuniq = load(r#"{"type":"array","items":{"type":"integer"}}"#);
-        let a_uniq = load(r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"#);
-        assert!(is_subschema(&a_nonuniq, &a_uniq, &SubsumptionOptions::default()).is_no());
-
-        let o_nodep = load(
-            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#,
+        assert!(
+            sub_j(
+                r#"{"type":"array","items":{"type":"integer"}}"#,
+                r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"#
+            )
+            .is_no()
         );
-        let o_dep = load(
-            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"dependentRequired":{"a":["b"]}}"#,
-        );
-        assert!(is_subschema(&o_nodep, &o_dep, &SubsumptionOptions::default()).is_no());
+        assert!(sub_j(r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#, r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"dependentRequired":{"a":["b"]}}"#).is_no());
 
         #[cfg(feature = "fmt-xml")]
         {
-            use crate::ops::schema::load_xsd_schema;
-            let x1 = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int" minOccurs="2" maxOccurs="3"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#;
-            let x2 = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int" minOccurs="1" maxOccurs="5"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#;
-            let xd1 = load_xsd_schema(x1, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-            let xd2 = load_xsd_schema(x2, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-            assert_eq!(
-                is_subschema(&xd1, &xd2, &SubsumptionOptions::default()),
-                SubsumptionVerdict::Yes
-            );
+            let xd1 = tu::xsd_doc(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int" minOccurs="2" maxOccurs="3"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#);
+            let xd2 = tu::xsd_doc(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:int" minOccurs="1" maxOccurs="5"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#);
+            assert_eq!(sub(&xd1, &xd2), SubsumptionVerdict::Yes);
         }
     }
 
     #[test]
     fn composite_lits_unsup_ref_cycles_and_memo_poisoning() {
-        let opts = SubsumptionOptions::default();
-        // Composite const/enum & unsup LHS must never return false Yes
-        assert!(!is_subschema(&load(r#"{"const":[1,2]}"#), &load("false"), &opts).is_yes());
-        assert!(
-            !is_subschema(
-                &load(r#"{"enum":[{"a":1}]}"#),
-                &load(r#"{"type":"integer"}"#),
-                &opts
-            )
-            .is_yes()
-        );
+        assert!(!sub_j(r#"{"const":[1,2]}"#, "false").is_yes());
+        assert!(!sub_j(r#"{"enum":[{"a":1}]}"#, r#"{"type":"integer"}"#).is_yes());
         assert_eq!(
-            is_subschema(
-                &load(r#"{"const":"abc","pattern":"(?=a)abc"}"#),
-                &load("false"),
-                &opts
-            ),
+            sub_j(r#"{"const":"abc","pattern":"(?=a)abc"}"#, "false"),
             SubsumptionVerdict::Unknown(UnknownReason::NonRegularRegex)
         );
-
-        // Unguarded RHS $ref cycle must not over-approximate to ANY_JSON
-        let cyc = load(
-            r##"{"$defs":{"a":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##,
-        );
         assert_eq!(
-            is_subschema(&load(r#"{"type":"integer"}"#), &cyc, &opts),
+            sub_j(
+                r#"{"type":"integer"}"#,
+                r##"{"$defs":{"a":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}"##
+            ),
             SubsumptionVerdict::Unknown(UnknownReason::UnsupportedConstraint)
         );
-
-        // Co-inductive assumption must not poison memo for subsequent RHS branches
-        let lhs = load(
-            r##"{"$defs":{"a":{"type":"object","properties":{"c":{"$ref":"#/$defs/c"},"x":{"type":"integer"}},"additionalProperties":false},"c":{"type":"object","properties":{"a":{"$ref":"#/$defs/a"}},"additionalProperties":false}},"$ref":"#/$defs/a"}"##,
-        );
-        let rhs = load(
-            r##"{"$defs":{"a2":{"type":"object","properties":{"c":{"$ref":"#/$defs/c2"},"x":{"type":"string"}},"additionalProperties":false},"c2":{"type":"object","properties":{"a":{"$ref":"#/$defs/a2"}},"additionalProperties":false},"wrap":{"type":"object","properties":{"c":{"$ref":"#/$defs/c2"},"x":{"type":"integer"}},"additionalProperties":false}},"anyOf":[{"$ref":"#/$defs/a2"},{"$ref":"#/$defs/wrap"}]}"##,
-        );
-        assert!(!is_subschema(&lhs, &rhs, &opts).is_yes());
+        let lhs = r##"{"$defs":{"a":{"type":"object","properties":{"c":{"$ref":"#/$defs/c"},"x":{"type":"integer"}},"additionalProperties":false},"c":{"type":"object","properties":{"a":{"$ref":"#/$defs/a"}},"additionalProperties":false}},"$ref":"#/$defs/a"}"##;
+        let rhs = r##"{"$defs":{"a2":{"type":"object","properties":{"c":{"$ref":"#/$defs/c2"},"x":{"type":"string"}},"additionalProperties":false},"c2":{"type":"object","properties":{"a":{"$ref":"#/$defs/a2"}},"additionalProperties":false},"wrap":{"type":"object","properties":{"c":{"$ref":"#/$defs/c2"},"x":{"type":"integer"}},"additionalProperties":false}},"anyOf":[{"$ref":"#/$defs/a2"},{"$ref":"#/$defs/wrap"}]}"##;
+        assert!(!sub_j(lhs, rhs).is_yes());
     }
 
     #[test]
     fn numeric_lattice_soundness_prefix_items_allof_and_utf8_witness() {
-        let opts = SubsumptionOptions::default();
-        // Upper-bounded domain steps downward (finds witness 9)
-        let ub = load(r#"{"type":"integer","maximum":10}"#);
-        let lb_even = load(r#"{"type":"integer","minimum":10,"multipleOf":2}"#);
-        assert!(is_subschema(&ub, &lb_even, &opts).is_no());
-
-        // scale_pair overflow must return Unknown (or valid No), never false Yes
-        let ovf = load(
-            r#"{"type":"number","exclusiveMinimum":10000000000000000000000000,"exclusiveMaximum":10000000000000000000000001,"multipleOf":1e-20}"#,
-        );
-        assert!(is_subschema(&ovf, &load("false"), &opts).is_unknown());
-        let ovf_int = load(r#"{"type":"number","minimum":1e30,"maximum":2e30,"multipleOf":1e-20}"#);
-        assert!(!is_subschema(&ovf_int, &load("false"), &opts).is_yes());
-
-        // Uncovered open interval where witness synthesis fails returns Unknown, not Yes
-        let tiny = load(r#"{"type":"number","exclusiveMinimum":1e-38,"exclusiveMaximum":2e-38}"#);
         assert!(
-            is_subschema(&tiny, &load(r#"{"type":"number","maximum":1e-38}"#), &opts).is_unknown()
+            sub_j(
+                r#"{"type":"integer","maximum":10}"#,
+                r#"{"type":"integer","minimum":10,"multipleOf":2}"#
+            )
+            .is_no()
+        );
+        assert!(sub_j(r#"{"type":"number","exclusiveMinimum":10000000000000000000000000,"exclusiveMaximum":10000000000000000000000001,"multipleOf":1e-20}"#, "false").is_unknown());
+        assert!(
+            !sub_j(
+                r#"{"type":"number","minimum":1e30,"maximum":2e30,"multipleOf":1e-20}"#,
+                "false"
+            )
+            .is_yes()
+        );
+        assert!(
+            sub_j(
+                r#"{"type":"number","exclusiveMinimum":1e-38,"exclusiveMaximum":2e-38}"#,
+                r#"{"type":"number","maximum":1e-38}"#
+            )
+            .is_unknown()
         );
 
-        // Periodic scan must not ignore max_total_digits
         let mut s2_td = SchemaDoc::new(crate::ops::schema::SchemaDialect::JsonDraft202012);
         s2_td.root = s2_td
             .push_num(
@@ -2764,29 +2686,25 @@ mod tests {
             )
             .unwrap();
         s2_td.compile().unwrap();
-        assert!(is_subschema(&load(r#"{"type":"integer"}"#), &s2_td, &opts).is_no());
+        assert!(sub(&tu::json_doc(br#"{"type":"integer"}"#), &s2_td).is_no());
 
-        // uniqueItems on distinct prefixItems nodes never falls through to Yes
-        let pfx = load(r#"{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}]}"#);
-        let uniq = load(r#"{"type":"array","uniqueItems":true}"#);
-        assert!(is_subschema(&pfx, &uniq, &opts).is_no());
-
-        // allOf + additionalProperties: false merges additionalProperties onto every declared key
-        let o1 = load(r#"{"properties":{"a":{"type":"integer"}},"additionalProperties":false}"#);
-        let o2 = load(
-            r#"{"allOf":[{"properties":{"a":{"type":"integer"}}},{"additionalProperties":false}]}"#,
+        assert!(
+            sub_j(
+                r#"{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}]}"#,
+                r#"{"type":"array","uniqueItems":true}"#
+            )
+            .is_no()
         );
-        assert!(is_subschema(&o1, &o2, &opts).is_no());
+        assert!(sub_j(r#"{"properties":{"a":{"type":"integer"}},"additionalProperties":false}"#, r#"{"allOf":[{"properties":{"a":{"type":"integer"}}},{"additionalProperties":false}]}"#).is_no());
 
-        // Draft-07 const:1 accepts 1.0 (MATH_INT) which Draft-04 type:integer rejects
-        let c1 = load(r#"{"$schema":"http://json-schema.org/draft-07/schema#","const":1}"#);
-        let d04 = load(r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"integer"}"#);
-        let SubsumptionVerdict::No(ce) = is_subschema(&c1, &d04, &opts) else {
-            panic!("expected No for Draft-07 const:1 vs Draft-04 integer");
+        let SubsumptionVerdict::No(ce) = sub_j(
+            r#"{"$schema":"http://json-schema.org/draft-07/schema#","const":1}"#,
+            r#"{"$schema":"http://json-schema.org/draft-04/schema#","type":"integer"}"#,
+        ) else {
+            panic!("expected No");
         };
         assert_eq!(ce.witness_json, "1.0");
 
-        // product_bfs_witness fails closed when only non-UTF-8 byte witness exists
         use regex_automata::{MatchKind, nfa::thompson, util::syntax};
         let non_utf8_dfa = dense::Builder::new()
             .configure(
@@ -2807,36 +2725,41 @@ mod tests {
     #[cfg(feature = "fmt-xml")]
     #[test]
     fn xsd_subsumption_checks_child_types_attrs_fixed_abstract_and_simple() {
-        use crate::ops::schema::load_xsd_schema;
-        let opts = SubsumptionOptions::default();
-        let lx =
-            |s: &[u8]| load_xsd_schema(s, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
-
-        // Child element type mismatch: string ⊄ integer
-        let xs_str = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#);
-        let xs_int = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:integer"/></xs:sequence></xs:complexType></xs:element></xs:schema>"#);
-        assert!(!is_subschema(&xs_str, &xs_int, &opts).is_yes());
-
-        // Builtin mismatch: xs:double ⊄ xs:decimal
-        let xs_dbl = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:double"/></xs:schema>"#);
-        let xs_dec = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:decimal"/></xs:schema>"#);
-        assert!(!is_subschema(&xs_dbl, &xs_dec, &opts).is_yes());
-
-        // Variety mismatch: xs:string ⊄ xs:NMTOKENS (list)
-        let xs_s = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"/></xs:schema>"#);
-        let xs_list = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:NMTOKENS"/></xs:schema>"#);
-        assert!(!is_subschema(&xs_s, &xs_list, &opts).is_yes());
-
-        // Fixed value & abstract element on RHS
-        let xs_free = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string"/></xs:schema>"#);
-        let xs_fix = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string" fixed="ok"/></xs:schema>"#);
-        let xs_abs = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="xs:string" abstract="true"/></xs:schema>"#);
-        assert!(!is_subschema(&xs_free, &xs_fix, &opts).is_yes());
-        assert!(!is_subschema(&xs_free, &xs_abs, &opts).is_yes());
-
-        // Undeclared optional attribute on RHS
-        let xs_a1 = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType><xs:attribute name="k" type="xs:string"/></xs:complexType></xs:element></xs:schema>"#);
-        let xs_a2 = lx(br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r"><xs:complexType/></xs:element></xs:schema>"#);
-        assert!(!is_subschema(&xs_a1, &xs_a2, &opts).is_yes());
+        let wrap = |b: &str| {
+            tu::xsd_doc(
+                format!(
+                    r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">{b}</xs:schema>"#
+                )
+                .as_bytes(),
+            )
+        };
+        for (a, b) in [
+            (
+                r#"<xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType></xs:element>"#,
+                r#"<xs:element name="r"><xs:complexType><xs:sequence><xs:element name="a" type="xs:integer"/></xs:sequence></xs:complexType></xs:element>"#,
+            ),
+            (
+                r#"<xs:element name="r" type="xs:double"/>"#,
+                r#"<xs:element name="r" type="xs:decimal"/>"#,
+            ),
+            (
+                r#"<xs:element name="r" type="xs:string"/>"#,
+                r#"<xs:element name="r" type="xs:NMTOKENS"/>"#,
+            ),
+            (
+                r#"<xs:element name="r" type="xs:string"/>"#,
+                r#"<xs:element name="r" type="xs:string" fixed="ok"/>"#,
+            ),
+            (
+                r#"<xs:element name="r" type="xs:string"/>"#,
+                r#"<xs:element name="r" type="xs:string" abstract="true"/>"#,
+            ),
+            (
+                r#"<xs:element name="r"><xs:complexType><xs:attribute name="k" type="xs:string"/></xs:complexType></xs:element>"#,
+                r#"<xs:element name="r"><xs:complexType/></xs:element>"#,
+            ),
+        ] {
+            assert!(!sub(&wrap(a), &wrap(b)).is_yes());
+        }
     }
 }

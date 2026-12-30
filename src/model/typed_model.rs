@@ -16,12 +16,12 @@ use core::marker::PhantomData;
 use crate::host::ByteWrite;
 use crate::model::tape_sink::{TapeRegs, TapeSink};
 use crate::model::write::{
-    FormatWriter, WriteError, WriteReport, format_tape_date_ts_dec, write_i128_bytes,
-    write_json_escaped_str, write_tape_json_compact_at, write_u64_bytes,
+    FormatWriter, WriteError, WriteReport, write_i128_bytes, write_json_escaped_str,
+    write_tape_json_compact_at, write_u64_bytes,
 };
 use crate::model::{
-    DemandSink, DocElemRoots, Node, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction,
-    TreeTape, node_flags,
+    DemandSink, DocElemRoots, MarkupObject, Node, NodeKind, NodeRole, ParseError, ParseErrorKind,
+    SinkAction, TreeTape, node_flags,
 };
 
 const MAX_TAPE_DEPTH: usize = 256;
@@ -407,39 +407,7 @@ fn node_end(tp: &TreeTape<'_>, idx: usize, n: Node) -> usize {
 
 fn decode_str_node<'de>(tp: &'de TreeTape<'de>, idx: usize) -> Option<Cow<'de, str>> {
     let (_, n) = resolve_node(tp, idx)?;
-    match n.kind() {
-        Some(NodeKind::String | NodeKind::Text | NodeKind::Attr)
-            if (n.flags() & node_flags::NEEDS_DECODE) == 0 =>
-        {
-            core::str::from_utf8(tp.raw_bytes(n)?)
-                .ok()
-                .map(Cow::Borrowed)
-        }
-        Some(NodeKind::String | NodeKind::Text | NodeKind::Attr) => {
-            let mut b = Vec::new();
-            tp.decode_string(n, &mut b)?.ok()?;
-            String::from_utf8(b).ok().map(Cow::Owned)
-        }
-        Some(NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64) => {
-            Some(Cow::Owned(format_tape_date_ts_dec(n)))
-        }
-        _ => None,
-    }
-}
-
-fn decode_key_str<'de>(tp: &'de TreeTape<'de>, idx: usize) -> Option<Cow<'de, str>> {
-    let n = *tp.nodes().get(idx)?;
-    match n.kind() {
-        Some(NodeKind::Null) => Some(Cow::Borrowed("null")),
-        Some(NodeKind::True) => Some(Cow::Borrowed("true")),
-        Some(NodeKind::False) => Some(Cow::Borrowed("false")),
-        Some(NodeKind::Int) => Some(Cow::Owned((n.lo() as i64).to_string())),
-        Some(NodeKind::Uint) => Some(Cow::Owned(n.lo().to_string())),
-        Some(NodeKind::Number) => core::str::from_utf8(tp.raw_bytes(n)?)
-            .ok()
-            .map(Cow::Borrowed),
-        _ => decode_str_node(tp, idx),
-    }
+    tp.decode_str_cow(n).ok()
 }
 
 /// Format-agnostic decoding from any [`TreeTape`] (JSON, YAML, TOML, XML, CBOR, MsgPack, etc.).
@@ -525,12 +493,14 @@ macro_rules! impl_tape_codecs {
         impl<V: TapeDecode> TapeDecode for BTreeMap<String, V> {
             fn decode_tape(tp: &TreeTape<'_>, i: usize) -> Result<Self, ParseError> {
                 let (idx, n) = resolve_node(tp, i).filter(|(_, n)| n.kind() == Some(NodeKind::Object)).ok_or_else(|| ParseError::new(0, ParseErrorKind::UnexpectedByte))?;
-                let (end, mut ki, mut out) = (node_end(tp, idx, n), idx + 1, Self::new());
+                let (end, mut ki, mut out, mut kbuf) = (node_end(tp, idx, n), idx + 1, Self::new(), Vec::new());
                 while ki < end {
                     let vi = tp.next_sibling(ki);
                     if vi >= end { break; }
-                    let k = decode_key_str(tp, ki).ok_or_else(|| ParseError::new(0, ParseErrorKind::UnexpectedByte))?;
-                    out.insert(k.into_owned(), V::decode_tape(tp, vi)?);
+                    let kn = tp.nodes()[ki];
+                    if kn.is_container() { return Err(ParseError::new(0, ParseErrorKind::UnexpectedByte)); }
+                    let k = core::str::from_utf8(tp.decode_key_bytes(kn, &mut kbuf)).map_err(|_| ParseError::new(0, ParseErrorKind::UnexpectedByte))?.to_string();
+                    out.insert(k, V::decode_tape(tp, vi)?);
                     ki = tp.next_sibling(vi);
                 }
                 Ok(out)
@@ -674,46 +644,39 @@ fn walk_tape(
                     dst.null();
                     return;
                 }
-                let nodes = tp.nodes();
-                let m = tp.collect_markup_entries(idx, is_doc, Some(&[]));
-                let mut all_text = String::new();
-                let mut non_ws_text = String::new();
-                for ti in m.text_nodes {
-                    if let Some(s) = decode_str_node(tp, ti) {
-                        if !is_doc {
-                            all_text.push_str(&s);
+                match tp.resolve_markup_object(idx, is_doc, Some(&[]), false).0 {
+                    MarkupObject::Text(t) => {
+                        dst.str(&String::from_utf8_lossy(&t));
+                    }
+                    MarkupObject::Object {
+                        attrs,
+                        text,
+                        children,
+                    } => {
+                        let mut entries = Vec::with_capacity(
+                            attrs.len() + children.len() + usize::from(text.is_some()),
+                        );
+                        for (ki, vi) in attrs {
+                            if let Some(k) = decode_str_node(tp, ki) {
+                                entries.push(XmlEntry::Single(format!("@{k}"), vi));
+                            }
                         }
-                        if !nodes[ti].is_ws_only() {
-                            non_ws_text.push_str(&s);
+                        if let Some(t) = text {
+                            entries.push(XmlEntry::Text(String::from_utf8_lossy(&t).into_owned()));
                         }
+                        for (tag_bytes, list) in children {
+                            let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
+                            entries.push(if list.len() == 1 {
+                                XmlEntry::Single(tag, list[0])
+                            } else {
+                                XmlEntry::Multi(tag, list)
+                            });
+                        }
+                        entries.reverse();
+                        dst.begin_object();
+                        stack.push(WalkFrame::Entries { entries, ptr });
                     }
                 }
-                if m.attrs.is_empty() && m.children.is_empty() {
-                    dst.str(if is_doc { &non_ws_text } else { &all_text });
-                    return;
-                }
-                let mut entries = Vec::with_capacity(
-                    m.attrs.len() + m.children.len() + usize::from(!non_ws_text.is_empty()),
-                );
-                for (ki, vi) in m.attrs {
-                    if let Some(k) = decode_str_node(tp, ki) {
-                        entries.push(XmlEntry::Single(format!("@{k}"), vi));
-                    }
-                }
-                if !non_ws_text.is_empty() {
-                    entries.push(XmlEntry::Text(non_ws_text));
-                }
-                for (tag_bytes, list) in m.children {
-                    let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
-                    if list.len() == 1 {
-                        entries.push(XmlEntry::Single(tag, list[0]));
-                    } else {
-                        entries.push(XmlEntry::Multi(tag, list));
-                    }
-                }
-                entries.reverse();
-                dst.begin_object();
-                stack.push(WalkFrame::Entries { entries, ptr });
             }
             _ => match decode_str_node(tp, idx) {
                 Some(s) => dst.str(&s),
@@ -741,6 +704,7 @@ fn walk_tape(
             }
             WalkFrame::Object { ki, end, ptr } => {
                 let mut emitted = None;
+                let mut kbuf = Vec::new();
                 while *ki < *end {
                     let k_idx = *ki;
                     let vi = tp.next_sibling(k_idx);
@@ -749,8 +713,11 @@ fn walk_tape(
                         break;
                     }
                     *ki = tp.next_sibling(vi);
-                    if let Some(k) = decode_key_str(tp, k_idx) {
-                        let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
+                    let kn = tp.nodes()[k_idx];
+                    if !kn.is_container()
+                        && let Ok(k) = core::str::from_utf8(tp.decode_key_bytes(kn, &mut kbuf))
+                    {
+                        let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, k));
                         let skip = cfg.is_some_and(|(o, xr, xe)| {
                             !(o.redact_paths.contains(&cp.as_str()) || xr.contains(&cp.as_str()))
                                 && ((o.exclude_none && is_null_node(tp, vi))
@@ -759,7 +726,7 @@ fn walk_tape(
                                             || xe.contains(&cp.as_str()))))
                         });
                         if !skip {
-                            dst.key(&k);
+                            dst.key(k);
                             emitted = Some((vi, cp));
                             break;
                         }

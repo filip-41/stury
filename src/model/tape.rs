@@ -106,7 +106,6 @@ impl Node {
 
     /// Returns `true` if this node is a non-span inline scalar key (`null`, `bool`, `int`,
     /// `uint`, `float`, `date`, `timestamp`, `decimal`) formatted by [`Self::format_typed_key`].
-    #[cfg(feature = "__columnar")]
     #[inline]
     pub(crate) fn is_typed_key(self) -> bool {
         matches!(
@@ -125,109 +124,61 @@ impl Node {
         )
     }
 
-    /// Formats a non-span inline scalar key (`null`, `bool`, `int`, `uint`, `float`, `date`,
-    /// `timestamp`, `decimal`) into canonical key bytes matching `write::tape_key_bytes`.
-    #[cfg(feature = "__columnar")]
     #[inline]
-    pub(crate) fn format_typed_key(self, buf: &mut Vec<u8>) -> &[u8] {
-        match self.kind() {
-            Some(NodeKind::Null) => b"null",
-            Some(NodeKind::True) => b"true",
-            Some(NodeKind::False) => b"false",
-            Some(NodeKind::Int) => {
-                buf.clear();
-                super::write::write_i64_bytes(self.lo() as i64, buf);
-                buf.as_slice()
-            }
-            Some(NodeKind::Uint) => {
-                buf.clear();
-                super::write::write_u64_bytes(self.lo(), buf);
-                buf.as_slice()
-            }
-            Some(NodeKind::Float) => {
+    fn static_typed_key_bytes(self) -> Option<&'static [u8]> {
+        match self.kind()? {
+            NodeKind::Null => Some(b"null"),
+            NodeKind::True => Some(b"true"),
+            NodeKind::False => Some(b"false"),
+            NodeKind::Float => {
                 let f = f64::from_bits(self.lo());
                 if f.is_nan() {
-                    b"NaN"
+                    Some(b"NaN")
                 } else if f.is_infinite() {
-                    if f.is_sign_negative() {
+                    Some(if f.is_sign_negative() {
                         b"-Infinity"
                     } else {
                         b"Infinity"
-                    }
+                    })
                 } else {
-                    buf.clear();
-                    super::write::write_f64_json_bytes(f, buf);
-                    buf.as_slice()
+                    None
                 }
             }
-            Some(NodeKind::Date32) => {
-                buf.clear();
-                super::write::write_date32_bytes(self.lo() as i32, buf);
-                buf.as_slice()
-            }
-            Some(NodeKind::Timestamp64) => {
-                buf.clear();
-                let unit = match (self.n() >> 16) & 3 {
-                    0 => super::columnar::TimeUnit::Second,
-                    1 => super::columnar::TimeUnit::Millisecond,
-                    2 => super::columnar::TimeUnit::Microsecond,
-                    _ => super::columnar::TimeUnit::Nanosecond,
-                };
-                super::write::write_timestamp64_bytes(
-                    self.lo() as i64,
-                    unit,
-                    (self.n() & 0xFFFF) as u16,
-                    buf,
-                );
-                buf.as_slice()
-            }
-            Some(NodeKind::Decimal64) => {
-                buf.clear();
-                super::write::write_decimal128_bytes(
-                    i128::from(self.lo() as i64),
-                    ((self.n() >> 8) & 0xFF) as i8,
-                    buf,
-                );
-                buf.as_slice()
-            }
-            _ => &[],
+            _ => None,
         }
+    }
+
+    /// Formats a non-span inline scalar key (`null`, `bool`, `int`, `uint`, `float`, `date`,
+    /// `timestamp`, `decimal`) into canonical key bytes matching [`TreeTape::decode_key_bytes`].
+    #[inline]
+    pub(crate) fn format_typed_key(self, buf: &mut Vec<u8>) -> &[u8] {
+        if let Some(lit) = self.static_typed_key_bytes() {
+            return lit;
+        }
+        buf.clear();
+        if self.kind() == Some(NodeKind::Float) {
+            super::write::write_f64_json_bytes(f64::from_bits(self.lo()), buf);
+        } else if !super::write::write_tape_num_bool(self, true, buf) {
+            super::write::write_tape_temporal(self, true, buf);
+        }
+        buf.as_slice()
     }
 
     /// Formats a non-span inline scalar key into a `Cow<'static, [u8]>`, avoiding heap allocation
     /// for static literals (`null`, `true`, `false`, `NaN`, `Infinity`, `-Infinity`).
-    #[cfg(feature = "__columnar")]
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn format_typed_key_cow(self) -> Option<alloc::borrow::Cow<'static, [u8]>> {
         use alloc::borrow::Cow;
-        match self.kind()? {
-            NodeKind::Null => Some(Cow::Borrowed(b"null")),
-            NodeKind::True => Some(Cow::Borrowed(b"true")),
-            NodeKind::False => Some(Cow::Borrowed(b"false")),
-            NodeKind::Float => {
-                let f = f64::from_bits(self.lo());
-                if f.is_nan() {
-                    Some(Cow::Borrowed(b"NaN"))
-                } else if f.is_infinite() {
-                    Some(Cow::Borrowed(if f.is_sign_negative() {
-                        b"-Infinity"
-                    } else {
-                        b"Infinity"
-                    }))
-                } else {
-                    let mut tmp = Vec::new();
-                    super::write::write_f64_json_bytes(f, &mut tmp);
-                    Some(Cow::Owned(tmp))
-                }
-            }
-            _ if self.is_typed_key() => {
-                let mut tmp = Vec::new();
-                let _ = self.format_typed_key(&mut tmp);
-                Some(Cow::Owned(tmp))
-            }
-            _ => None,
+        if let Some(lit) = self.static_typed_key_bytes() {
+            return Some(Cow::Borrowed(lit));
         }
+        if !self.is_typed_key() {
+            return None;
+        }
+        let mut tmp = Vec::new();
+        let _ = self.format_typed_key(&mut tmp);
+        Some(Cow::Owned(tmp))
     }
     /// Scalar bitflags (see [`node_flags`]) or packed inline child count for containers.
     #[inline]
@@ -552,6 +503,43 @@ impl<'src> TreeTape<'src> {
         }
     }
 
+    /// Resolves a markup `Document` (`is_doc = true`) or `Element` (`is_doc = false`) into either
+    /// leaf text bytes (when it has no attributes and no child elements) or structured object
+    /// components (`attrs`, optional non-whitespace `#text`, and grouped `children`), plus
+    /// whether any `Comment` child was seen.
+    pub(crate) fn resolve_markup_object<'a>(
+        &'a self,
+        idx: usize,
+        is_doc: bool,
+        fallback_tag: Option<&'a [u8]>,
+        strip_ws_leaf: bool,
+    ) -> (MarkupObject<'a>, bool) {
+        let m = self.collect_markup_entries(idx, is_doc, fallback_tag);
+        let (mut all_text, mut non_ws_text) = (Vec::new(), Vec::new());
+        let need_all = !is_doc && !strip_ws_leaf && m.attrs.is_empty() && m.children.is_empty();
+        for ti in m.text_nodes {
+            let n = self.nodes[ti];
+            if let Some(raw) = self.raw_bytes(n) {
+                if need_all {
+                    all_text.extend_from_slice(raw);
+                }
+                if !n.is_ws_only() {
+                    non_ws_text.extend_from_slice(raw);
+                }
+            }
+        }
+        let obj = if m.attrs.is_empty() && m.children.is_empty() {
+            MarkupObject::Text(if need_all { all_text } else { non_ws_text })
+        } else {
+            MarkupObject::Object {
+                attrs: m.attrs,
+                text: (!non_ws_text.is_empty()).then_some(non_ws_text),
+                children: m.children,
+            }
+        };
+        (obj, m.has_comment)
+    }
+
     /// Collects direct `Element` children of a multi-root `Document` (grouped in first-seen tag
     /// order using [`TagGroups`]) and direct non-whitespace `Text` node indices, skipping
     /// processing-instruction `(Key, Pi)` pairs safely within `doc_idx`'s bounds.
@@ -757,10 +745,41 @@ impl<'src> TreeTape<'src> {
         }
     }
 
+    /// Decodes a string-like or inline temporal/decimal node (`String`, `Text`, `Attr`, `Date32`,
+    /// `Timestamp64`, `Decimal64`) into a zero-copy or owned UTF-8 [`alloc::borrow::Cow`].
+    #[allow(dead_code)]
+    pub(crate) fn decode_str_cow(
+        &self,
+        node: Node,
+    ) -> Result<alloc::borrow::Cow<'_, str>, &'static str> {
+        use alloc::borrow::Cow;
+        match node.kind() {
+            Some(NodeKind::String | NodeKind::Text | NodeKind::Attr)
+                if (node.flags & node_flags::NEEDS_DECODE) == 0 =>
+            {
+                core::str::from_utf8(self.raw_bytes(node).ok_or("bad string span")?)
+                    .map(Cow::Borrowed)
+                    .map_err(|_| "invalid UTF-8")
+            }
+            Some(NodeKind::String | NodeKind::Text | NodeKind::Attr) => {
+                let mut out = Vec::new();
+                self.decode_string(node, &mut out)
+                    .ok_or("bad string span")?
+                    .map_err(ParseErrorKind::as_str)?;
+                alloc::string::String::from_utf8(out)
+                    .map(Cow::Owned)
+                    .map_err(|_| "invalid UTF-8")
+            }
+            Some(NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64) => {
+                Ok(Cow::Owned(super::write::format_tape_date_ts_dec(node)))
+            }
+            _ => Err("expected string node in tape"),
+        }
+    }
+
     /// Decodes any mapping key node (string, number, or inline typed scalar such as `null`,
     /// `bool`, `int`, `float` including `NaN`/`Infinity`/`-Infinity`) into canonical UTF-8 key
     /// bytes matching [`super::write`].
-    #[cfg(feature = "__columnar")]
     #[inline]
     pub fn decode_key_bytes<'a>(&'a self, kn: Node, buf: &'a mut Vec<u8>) -> &'a [u8] {
         if kn.kind() == Some(NodeKind::String) {
@@ -776,13 +795,7 @@ impl<'src> TreeTape<'src> {
         if kn.is_typed_key() {
             return kn.format_typed_key(buf);
         }
-        if (kn.flags & node_flags::NEEDS_DECODE) == 0 {
-            self.raw_bytes(kn).unwrap_or(&[])
-        } else if matches!(self.decode_string(kn, buf), Some(Ok(()))) {
-            buf.as_slice()
-        } else {
-            &[]
-        }
+        self.raw_bytes(kn).unwrap_or(&[])
     }
 
     /// Materializes the subtree rooted at `idx` as an owned [`super::columnar::ScalarValue`].
@@ -894,29 +907,22 @@ impl<'src> TreeTape<'src> {
         use alloc::boxed::Box;
         use alloc::string::String;
 
-        let m = self.collect_markup_entries(idx, is_doc, Some(&[]));
-        let mut all_text = String::new();
-        let mut non_ws_text = String::new();
-        for ti in m.text_nodes {
-            let cn = self.nodes[ti];
-            if let Some(b) = self.raw_bytes(cn) {
-                let s = String::from_utf8_lossy(b);
-                if !is_doc {
-                    all_text.push_str(&s);
-                }
-                if !cn.is_ws_only() {
-                    non_ws_text.push_str(&s);
-                }
-            }
-        }
-        if m.attrs.is_empty() && m.children.is_empty() {
-            return ScalarValue::Utf8(if is_doc { non_ws_text } else { all_text });
-        }
-        let mut fields = Vec::with_capacity(
-            m.attrs.len() + m.children.len() + usize::from(!non_ws_text.is_empty()),
-        );
+        let (obj, _) = self.resolve_markup_object(idx, is_doc, Some(&[]), false);
+        let MarkupObject::Object {
+            attrs,
+            text,
+            children,
+        } = obj
+        else {
+            let MarkupObject::Text(t) = obj else {
+                unreachable!()
+            };
+            return ScalarValue::Utf8(String::from_utf8_lossy(&t).into_owned());
+        };
+        let mut fields =
+            Vec::with_capacity(attrs.len() + children.len() + usize::from(text.is_some()));
         let mut buf = Vec::new();
-        for (ki, vi) in m.attrs {
+        for (ki, vi) in attrs {
             let mut k = String::from("@");
             k.push_str(&self.decode_string_lossy(self.nodes[ki], &mut buf));
             let v = self
@@ -925,10 +931,13 @@ impl<'src> TreeTape<'src> {
                 .unwrap_or_default();
             fields.push((k.into_boxed_str(), ScalarValue::Utf8(v)));
         }
-        if !non_ws_text.is_empty() {
-            fields.push((Box::from("#text"), ScalarValue::Utf8(non_ws_text)));
+        if let Some(t) = text {
+            fields.push((
+                Box::from("#text"),
+                ScalarValue::Utf8(String::from_utf8_lossy(&t).into_owned()),
+            ));
         }
-        for (tag, indices) in m.children {
+        for (tag, indices) in children {
             let val = if indices.len() == 1 {
                 self.to_scalar_depth(indices[0], depth + 1)
             } else {
@@ -946,6 +955,19 @@ impl<'src> TreeTape<'src> {
         }
         ScalarValue::Struct(fields)
     }
+}
+
+/// Resolved object-or-text projection of a markup `Document` or `Element` node produced by
+/// [`TreeTape::resolve_markup_object`].
+pub(crate) enum MarkupObject<'a> {
+    /// Leaf text bytes when the node has neither attributes nor child elements.
+    Text(Vec<u8>),
+    /// Structured object entries (`@attr` pairs, optional non-whitespace `#text`, grouped children).
+    Object {
+        attrs: Vec<(usize, usize)>,
+        text: Option<Vec<u8>>,
+        children: TagGroupList<'a>,
+    },
 }
 
 /// Direct children collected from a markup `Document` or `Element` node by

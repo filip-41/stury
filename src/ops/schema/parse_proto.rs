@@ -21,8 +21,8 @@ use crate::formats::protobuf::proto::{
 };
 
 use super::ir::{
-    ArraySpec, BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, ObjectSpec, PropEntry,
-    RegexDialect, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StrSpec, normalize_pattern,
+    ArraySpec, BinSpec, BinaryEncoding, Decimal128, NodeKind, ObjectSpec, PropEntry, RegexDialect,
+    SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StrSpec, normalize_pattern,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
@@ -237,16 +237,8 @@ impl<'a> ProtoLowerer<'a> {
             .map(|(n, _)| SchemaLiteral::String(n.clone()))
             .collect();
         let id = self.doc.push_enum(SchemaType::STRING, lits)?;
-        let name_sym = self.doc.intern(&pe.name);
-        let title_sym = self.doc.intern(&pe.full_name);
-        self.doc.meta.insert(
-            id,
-            NodeMeta {
-                title: Some(title_sym),
-                name_hint: Some(name_sym),
-                ..NodeMeta::default()
-            },
-        );
+        self.doc
+            .set_named_meta(id, &pe.name, Some(&pe.full_name), None, None);
         self.enum_nodes.insert(enum_idx, id);
         Ok(id)
     }
@@ -360,9 +352,6 @@ impl<'a> ProtoLowerer<'a> {
         self.msg_nodes.insert(msg_idx, slot);
         self.visiting_msgs.insert(msg_idx);
 
-        let name_sym = self.doc.intern(&msg.name);
-        let title_sym = self.doc.intern(&msg.full_name);
-
         let mut props = Vec::with_capacity(msg.fields.len());
         let mut required = Vec::new();
         for f in &msg.fields {
@@ -463,14 +452,8 @@ impl<'a> ProtoLowerer<'a> {
                 .overwrite_list_node(slot, NodeKind::AllOf, SchemaType::OBJECT, &all)?;
         }
 
-        self.doc.meta.insert(
-            slot,
-            NodeMeta {
-                title: Some(title_sym),
-                name_hint: Some(name_sym),
-                ..NodeMeta::default()
-            },
-        );
+        self.doc
+            .set_named_meta(slot, &msg.name, Some(&msg.full_name), None, None);
         self.visiting_msgs.remove(&msg_idx);
         Ok(slot)
     }
@@ -521,52 +504,23 @@ pub fn parse_proto_schema(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{
-        EmptyResolver, MapResolver, ValidateOptions, ValidateScratch, validate_json_bytes,
-    };
-
-    fn load(src: &str) -> SchemaDoc {
-        parse_proto_schema(
-            src.as_bytes(),
-            &SchemaLoadOptions::default(),
-            &EmptyResolver,
-        )
-        .expect("parse_proto_schema")
-    }
+    use crate::ops::schema::{EmptyResolver, MapResolver};
 
     fn valid(doc: &SchemaDoc, json: &[u8]) -> bool {
-        let mut sc = ValidateScratch::new();
-        validate_json_bytes(doc, json, &ValidateOptions::default(), &mut sc).valid
+        tu::check_json(doc, json).valid
     }
 
     #[test]
     fn proto3_scalars_enum_repeated_map_and_nested() {
         let proto = r#"
-            syntax = "proto3";
-            package acme.v1;
-
-            enum Role {
-                ROLE_UNSPECIFIED = 0;
-                ADMIN = 1;
-                MEMBER = 2;
-            }
-
-            message Address {
-                string city = 1;
-                uint32 zip = 2;
-            }
-
+            syntax = "proto3"; package acme.v1;
+            enum Role { ROLE_UNSPECIFIED = 0; ADMIN = 1; MEMBER = 2; }
+            message Address { string city = 1; uint32 zip = 2; }
             message User {
-                int32 id = 1;
-                string name = 2;
-                bool active = 3;
-                double score = 4;
-                bytes avatar = 5;
-                Role role = 6;
-                repeated string tags = 7;
-                map<string, int64> counters = 8;
-                Address address = 9;
+                int32 id = 1; string name = 2; bool active = 3; double score = 4; bytes avatar = 5;
+                Role role = 6; repeated string tags = 7; map<string, int64> counters = 8; Address address = 9;
             }
         "#;
         let opts = SchemaLoadOptions {
@@ -580,51 +534,38 @@ mod tests {
             br#"{"id":42,"name":"Ada","active":true,"score":9.5,"avatar":"YWJj","role":"ADMIN","tags":["a","b"],"counters":{"k":100},"address":{"city":"London","zip":12345}}"#
         ));
         assert!(valid(&doc, br#"{}"#));
-        // int32 overflow rejected
-        assert!(!valid(&doc, br#"{"id":3000000000}"#));
-        // uint32 negative rejected
-        assert!(!valid(&doc, br#"{"address":{"zip":-1}}"#));
-        // invalid enum rejected
-        assert!(!valid(&doc, br#"{"role":"UNKNOWN"}"#));
-        // invalid base64 bytes rejected
-        assert!(!valid(&doc, br#"{"avatar":"not!base64!!!"}"#));
-        // wrong map value type rejected
-        assert!(!valid(&doc, br#"{"counters":{"k":"oops"}}"#));
+        for bad in [
+            br#"{"id":3000000000}"#.as_slice(),
+            br#"{"address":{"zip":-1}}"#,
+            br#"{"role":"UNKNOWN"}"#,
+            br#"{"avatar":"not!base64!!!"}"#,
+            br#"{"counters":{"k":"oops"}}"#,
+        ] {
+            assert!(!valid(&doc, bad));
+        }
     }
 
     #[test]
     fn proto2_required_optional_and_defaults() {
-        let proto = r#"
-            syntax = "proto2";
-            message Order {
-                required int64 id = 1;
-                optional string note = 2 [default = "none"];
-                optional uint32 qty = 3 [default = 1];
-            }
-        "#;
-        let doc = load(proto);
-        assert!(valid(&doc, br#"{"id":1}"#));
-        assert!(valid(&doc, br#"{"id":1,"note":"hi","qty":5}"#));
-        assert!(!valid(&doc, br#"{"note":"missing id"}"#));
-        assert!(!valid(&doc, br#"{"id":1,"qty":-2}"#));
+        let doc = tu::proto_doc(
+            r#"syntax = "proto2"; message Order { required int64 id = 1; optional string note = 2 [default = "none"]; optional uint32 qty = 3 [default = 1]; }"#,
+        );
+        assert!(valid(&doc, br#"{"id":1}"#) && valid(&doc, br#"{"id":1,"note":"hi","qty":5}"#));
+        assert!(!valid(&doc, br#"{"note":"missing id"}"#) && !valid(&doc, br#"{"id":1,"qty":-2}"#));
     }
 
     #[test]
     fn proto3_oneof_enforces_mutual_exclusion() {
-        let proto = r#"
-            syntax = "proto3";
-            message Payment {
-                string id = 1;
-                oneof method {
-                    string card_last4 = 2;
-                    string bank_iban = 3;
-                }
-            }
-        "#;
-        let doc = load(proto);
-        assert!(valid(&doc, br#"{"id":"p1"}"#));
-        assert!(valid(&doc, br#"{"id":"p1","card_last4":"4242"}"#));
-        assert!(valid(&doc, br#"{"id":"p1","bank_iban":"DE89"}"#));
+        let doc = tu::proto_doc(
+            r#"syntax = "proto3"; message Payment { string id = 1; oneof method { string card_last4 = 2; string bank_iban = 3; } }"#,
+        );
+        for ok in [
+            br#"{"id":"p1"}"#.as_slice(),
+            br#"{"id":"p1","card_last4":"4242"}"#,
+            br#"{"id":"p1","bank_iban":"DE89"}"#,
+        ] {
+            assert!(valid(&doc, ok));
+        }
         assert!(!valid(
             &doc,
             br#"{"id":"p1","card_last4":"4242","bank_iban":"DE89"}"#
@@ -633,30 +574,13 @@ mod tests {
 
     #[test]
     fn proto_recursive_message_and_imports() {
-        let common = r#"
-            syntax = "proto3";
-            package common;
-            message Meta { string trace_id = 1; }
-        "#;
-        let main_proto = r#"
-            syntax = "proto3";
-            package tree;
-            import "common.proto";
-            message Node {
-                int32 value = 1;
-                Node left = 2;
-                Node right = 3;
-                common.Meta meta = 4;
-            }
-        "#;
         let mut resolver = MapResolver::new();
-        resolver.insert("common.proto", common.as_bytes());
-        let doc = parse_proto_schema(
-            main_proto.as_bytes(),
-            &SchemaLoadOptions::default(),
-            &resolver,
-        )
-        .unwrap();
+        resolver.insert(
+            "common.proto",
+            b"syntax = \"proto3\"; package common; message Meta { string trace_id = 1; }",
+        );
+        let main_proto = b"syntax = \"proto3\"; package tree; import \"common.proto\"; message Node { int32 value = 1; Node left = 2; Node right = 3; common.Meta meta = 4; }";
+        let doc = parse_proto_schema(main_proto, &SchemaLoadOptions::default(), &resolver).unwrap();
         assert!(valid(
             &doc,
             br#"{"value":1,"left":{"value":2,"right":{"value":3}},"meta":{"trace_id":"abc"}}"#
@@ -669,10 +593,7 @@ mod tests {
 
     #[test]
     fn proto_oneof_exceeding_limit_returns_limit_exceeded() {
-        let mut fields = String::new();
-        for i in 1..=33 {
-            fields.push_str(&format!("string f{i} = {i};\n"));
-        }
+        let fields: String = (1..=33).map(|i| format!("string f{i} = {i};\n")).collect();
         let proto = format!("syntax = \"proto3\"; message Big {{ oneof choice {{ {fields} }} }}");
         let err = parse_proto_schema(
             proto.as_bytes(),
@@ -685,25 +606,22 @@ mod tests {
 
     #[test]
     fn proto_map_non_string_keys_enforce_property_names() {
-        let proto = r#"
-            syntax = "proto3";
-            message Maps {
-                map<bool, string> flags = 1;
-                map<int32, string> signed_m = 2;
-                map<uint64, string> unsigned_m = 3;
-                map<string, int32> free_m = 4;
-            }
-        "#;
-        let doc = load(proto);
+        let doc = tu::proto_doc(
+            r#"syntax = "proto3"; message Maps { map<bool, string> flags = 1; map<int32, string> signed_m = 2; map<uint64, string> unsigned_m = 3; map<string, int32> free_m = 4; }"#,
+        );
         assert!(valid(
             &doc,
             br#"{"flags":{"true":"yes","false":"no"},"signed_m":{"-5":"a","0":"b","42":"c"},"unsigned_m":{"0":"a","99":"b"},"free_m":{"any-key!":1}}"#
         ));
-        assert!(!valid(&doc, br#"{"flags":{"maybe":"x"}}"#));
-        assert!(!valid(&doc, br#"{"flags":{"TRUE":"x"}}"#));
-        assert!(!valid(&doc, br#"{"signed_m":{"abc":"a"}}"#));
-        assert!(!valid(&doc, br#"{"signed_m":{"1.5":"a"}}"#));
-        assert!(!valid(&doc, br#"{"unsigned_m":{"-1":"a"}}"#));
-        assert!(!valid(&doc, br#"{"unsigned_m":{"abc":"a"}}"#));
+        for bad in [
+            br#"{"flags":{"maybe":"x"}}"#.as_slice(),
+            br#"{"flags":{"TRUE":"x"}}"#,
+            br#"{"signed_m":{"abc":"a"}}"#,
+            br#"{"signed_m":{"1.5":"a"}}"#,
+            br#"{"unsigned_m":{"-1":"a"}}"#,
+            br#"{"unsigned_m":{"abc":"a"}}"#,
+        ] {
+            assert!(!valid(&doc, bad));
+        }
     }
 }

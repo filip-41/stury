@@ -721,92 +721,66 @@ pub(crate) fn load_proto_bundle(
     proto_file: &str,
     max_memory: Option<usize>,
 ) -> Result<(String, Vec<(String, String)>), E> {
-    use super::io::{RegularReadErr, has_uri_scheme, read_regular_file_capped};
+    use super::io::{canonicalize_no_verbatim, has_uri_scheme};
+    use super::jail::{JailError, JailPolicy, JailedWorkspace};
     use std::collections::BTreeSet;
     use std::path::{Component, Path};
 
     const MAX_PROTO_IMPORTS: usize = 64;
     const MAX_PROTO_QUEUE: usize = 256;
     const MAX_PROTO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+    const PROTO_POLICY: JailPolicy = JailPolicy {
+        allow_intra_symlinks: false,
+        block_sensitive: false,
+        require_relative: true,
+    };
 
     let root_path = Path::new(proto_file);
     let cap = max_memory
         .unwrap_or(MAX_PROTO_TOTAL_BYTES)
         .min(MAX_PROTO_TOTAL_BYTES);
-    let read_capped = |p: &Path, limit: usize| -> Result<String, E> {
-        let meta = std::fs::symlink_metadata(p)
-            .map_err(|err| E::usage(format!("stury: --proto '{}': stat: {err}", p.display())))?;
-        if meta.file_type().is_symlink() {
-            return Err(E::usage(format!(
-                "stury: --proto '{}': refusing symlink inside jailed load",
-                p.display()
-            )));
-        }
-        if !meta.file_type().is_file() {
-            return Err(E::usage(format!(
+    let root_name = root_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            E::usage(format!(
                 "stury: --proto '{}': not a regular file",
-                p.display()
-            )));
-        }
-        let bytes = read_regular_file_capped(p, limit as u64).map_err(|e| match e {
-            RegularReadErr::Io(op, err) => {
-                E::usage(format!("stury: --proto '{}': {op}: {err}", p.display()))
-            }
-            RegularReadErr::NotRegular => E::usage(format!(
-                "stury: --proto '{}': not a regular file",
-                p.display()
-            )),
-            RegularReadErr::TooLarge => E::runtime(format!(
-                "stury: --proto '{}': exceeds size limit",
-                p.display()
-            )),
+                root_path.display()
+            ))
         })?;
-        String::from_utf8(bytes)
-            .map_err(|_| E::usage(format!("stury: --proto '{}': invalid UTF-8", p.display())))
-    };
-
-    let root_meta = std::fs::symlink_metadata(root_path).map_err(|err| {
-        E::usage(format!(
-            "stury: --proto '{}': stat: {err}",
-            root_path.display()
-        ))
-    })?;
-    if root_meta.file_type().is_symlink() {
-        return Err(E::usage(format!(
-            "stury: --proto '{}': refusing symlink inside jailed load",
-            root_path.display()
-        )));
-    }
-    if !root_meta.file_type().is_file() {
-        return Err(E::usage(format!(
-            "stury: --proto '{}': not a regular file",
-            root_path.display()
-        )));
-    }
-    let root_canon = std::fs::canonicalize(root_path)
-        .map_err(|err| E::usage(format!("stury: --proto '{}': {err}", root_path.display())))?;
-    let root_src = read_capped(&root_canon, cap)?;
     let base_dir = root_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base_canon = std::fs::canonicalize(base_dir).map_err(|err| {
+    let base_canon = canonicalize_no_verbatim(base_dir).map_err(|err| {
         E::usage(format!(
             "stury: --proto '{}': failed to canonicalize base directory '{}': {err}",
             root_path.display(),
             base_dir.display()
         ))
     })?;
-    if !root_canon.starts_with(&base_canon) {
-        return Err(E::usage(format!(
-            "stury: --proto '{}': escapes parent directory",
-            root_path.display()
-        )));
-    }
+    let jail = JailedWorkspace::from_canon_and_raw(base_canon.clone(), None);
+    let map_jerr = |e: JailError| match e {
+        JailError::TooLarge(m) => {
+            E::runtime(format!("stury: --proto '{}': {m}", root_path.display()))
+        }
+        other => E::usage(format!("stury: --proto '{}': {other}", root_path.display())),
+    };
+    let read_utf8 = |canon: &Path, label: &str, limit: usize| -> Result<String, E> {
+        let bytes = jail
+            .read_resolved_capped(canon, label, limit as u64)
+            .map_err(map_jerr)?;
+        String::from_utf8(bytes)
+            .map_err(|_| E::usage(format!("stury: --proto '{label}': invalid UTF-8")))
+    };
+
+    let root_canon = jail
+        .resolve_existing(root_name, PROTO_POLICY)
+        .map_err(map_jerr)?;
+    let root_src = read_utf8(&root_canon, proto_file, cap)?;
 
     let mut total = root_src.len();
-    let mut visited_canon = BTreeSet::new();
-    visited_canon.insert(root_canon);
+    let mut visited_canon = BTreeSet::from([root_canon]);
     let mut seen_raw = BTreeSet::new();
     let mut imports = Vec::new();
     let mut queue = Vec::new();
@@ -816,88 +790,35 @@ pub(crate) fn load_proto_bundle(
         if !seen_raw.insert(imp.clone()) {
             continue;
         }
-        if imp.is_empty()
-            || imp.contains('\0')
-            || has_uri_scheme(&imp)
-            || imp.starts_with('/')
-            || imp.starts_with('\\')
-        {
+        if has_uri_scheme(&imp) {
             return Err(E::usage(format!(
                 "stury: --proto '{}': disallowed import path '{imp}'",
                 root_path.display()
             )));
         }
-        let imp_path = Path::new(&imp);
-        if imp_path.is_absolute()
-            || imp_path.components().any(|c| {
-                matches!(
-                    c,
-                    Component::ParentDir | Component::Prefix(_) | Component::RootDir
-                )
-            })
-        {
-            return Err(E::usage(format!(
-                "stury: --proto '{}': import path '{imp}' escapes base directory",
-                root_path.display()
-            )));
-        }
-        // Reject symlinks on every uncanonicalized component relative to `base_canon`
-        // before calling `canonicalize`, so intra-jail symlinks are also refused.
-        let mut walk = base_canon.clone();
-        for comp in imp_path.components() {
-            if let Component::Normal(seg) = comp {
-                walk.push(seg);
-                let meta = std::fs::symlink_metadata(&walk).map_err(|_| {
-                    E::usage(format!(
-                        "stury: --proto '{}': cannot resolve import '{imp}'",
-                        root_path.display()
-                    ))
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(E::usage(format!(
-                        "stury: --proto '{}': refusing symlink import '{imp}'",
-                        root_path.display()
-                    )));
-                }
-            }
-        }
-        let candidate = base_canon.join(imp_path);
-        let Ok(canon) = std::fs::canonicalize(&candidate) else {
-            return Err(E::usage(format!(
-                "stury: --proto '{}': cannot resolve import '{imp}'",
-                root_path.display()
-            )));
-        };
-        if !canon.starts_with(&base_canon) {
-            return Err(E::usage(format!(
-                "stury: --proto '{}': import '{imp}' escapes base directory via symlink",
-                root_path.display()
-            )));
-        }
-        // Store each unique canonical file exactly once under its normalized relative key so
-        // repeated alias spellings (`./a.proto`, `././a.proto`) cannot multiply memory usage;
-        // `MapProtoResolver` normalizes keys on insert and resolve.
+        let canon = jail
+            .resolve_existing(&imp, PROTO_POLICY)
+            .map_err(map_jerr)?;
         if !visited_canon.insert(canon.clone()) {
             continue;
         }
         if imports.len() >= MAX_PROTO_IMPORTS {
             return Err(E::runtime("stury: --proto: too many imported files"));
         }
-        let rem = cap.saturating_sub(total);
-        let src = read_capped(&canon, rem)?;
+        let src = read_utf8(&canon, &imp, cap.saturating_sub(total))?;
         total = total.saturating_add(src.len());
         extract_proto_imports(&src, &mut queue, MAX_PROTO_QUEUE)?;
         let norm_key = canon
             .strip_prefix(&base_canon)
             .ok()
             .and_then(|rel| {
-                let mut parts = Vec::new();
-                for c in rel.components() {
-                    if let Component::Normal(seg) = c {
-                        parts.push(seg.to_str()?);
-                    }
-                }
-                Some(parts.join("/"))
+                rel.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(seg) => Some(seg.to_str()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|parts| parts.join("/"))
             })
             .unwrap_or(imp);
         imports.push((norm_key, src));

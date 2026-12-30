@@ -23,6 +23,8 @@ use crate::model::format::{CapFlags, FormatId};
 pub use markdown::{
     MarkdownOutline, MarkdownOutlineLine, outline_markdown_bytes, outline_markdown_index,
 };
+#[cfg(feature = "query-core")]
+pub(crate) use table::format_logical_type_sql;
 #[cfg(feature = "__columnar")]
 pub use table::outline_batches;
 #[cfg(feature = "query-core")]
@@ -289,9 +291,7 @@ impl From<SourceError> for OutlineError {
     }
 }
 
-pub(super) fn push_json_str(out: &mut String, s: &str) {
-    crate::model::write::write_json_escaped_str_sink(s.as_bytes(), false, out);
-}
+use super::push_json_str;
 
 /// Truncates `s` to at most `budget` bytes on a valid UTF-8 char boundary.
 #[doc(hidden)]
@@ -350,25 +350,43 @@ impl From<SourceError> for WalkStop {
     }
 }
 
-#[cfg(all(
-    feature = "query-core",
-    any(
-        feature = "fmt-csv",
-        feature = "fmt-parquet",
-        feature = "fmt-orc",
-        feature = "fmt-arrow",
-        feature = "fmt-avro",
-        feature = "fmt-sty",
-        feature = "fmt-sqlite"
-    )
-))]
+#[cfg(feature = "query-core")]
+fn is_outline_table_format_enabled(format: FormatId, allow_sheet: bool) -> bool {
+    match format {
+        #[cfg(feature = "fmt-csv")]
+        FormatId::Csv | FormatId::Tsv => true,
+        #[cfg(feature = "fmt-parquet")]
+        FormatId::Parquet => true,
+        #[cfg(feature = "fmt-orc")]
+        FormatId::Orc => true,
+        #[cfg(feature = "fmt-arrow")]
+        FormatId::ArrowIpc => true,
+        #[cfg(feature = "fmt-avro")]
+        FormatId::Avro => true,
+        #[cfg(feature = "fmt-sty")]
+        FormatId::Sty => true,
+        #[cfg(feature = "fmt-sqlite")]
+        FormatId::Sqlite => true,
+        #[cfg(feature = "fmt-sheet")]
+        FormatId::Xlsx | FormatId::Ods => allow_sheet,
+        _ => {
+            let _ = allow_sheet;
+            false
+        }
+    }
+}
+
+#[cfg(feature = "query-core")]
 fn outline_table_read_at_inner(
     ra: alloc::sync::Arc<dyn crate::host::ReadAt>,
     format: FormatId,
     read_opts: &ReadOptions,
     opts: &OutlineOptions,
+    allow_sheet: bool,
 ) -> Option<Result<OutlineReport, OutlineError>> {
-    use crate::ops::query::TableSource;
+    if !is_outline_table_format_enabled(format, allow_sheet) {
+        return None;
+    }
     let map_err = |e: crate::engine::EngineError| {
         OutlineError::Source(SourceError::new(
             format.name(),
@@ -377,93 +395,14 @@ fn outline_table_read_at_inner(
         ))
     };
     let byte_len = ra.len();
-    fn box_src<S: TableSource + 'static>(
-        r: Result<S, crate::engine::EngineError>,
-        map_err: &impl Fn(crate::engine::EngineError) -> OutlineError,
-    ) -> Result<alloc::boxed::Box<dyn TableSource>, OutlineError> {
-        r.map(|s| alloc::boxed::Box::new(s) as alloc::boxed::Box<dyn TableSource>)
-            .map_err(map_err)
-    }
-    let src_res: Result<alloc::boxed::Box<dyn TableSource>, OutlineError> = match format {
-        #[cfg(feature = "fmt-csv")]
-        FormatId::Csv | FormatId::Tsv => {
-            let co = crate::formats::csv::CsvOptions {
-                delimiter: read_opts
-                    .delimiter
-                    .or((format == FormatId::Tsv).then_some(b'\t')),
-                quote: read_opts.csv_quote.unwrap_or(b'"'),
-                has_header: read_opts.csv_header,
-                all_strings: read_opts.csv_all_strings,
-                comment: read_opts.csv_comment,
-                ..Default::default()
-            };
-            box_src(
-                crate::ops::query::CsvTableSource::from_read_at_with_options(ra, co),
-                &map_err,
-            )
-        }
-        #[cfg(feature = "fmt-parquet")]
-        FormatId::Parquet => box_src(
-            crate::ops::query::ParquetTableSource::from_read_at(ra),
-            &map_err,
-        ),
-        #[cfg(feature = "fmt-orc")]
-        FormatId::Orc => box_src(
-            crate::ops::query::OrcTableSource::from_read_at(ra),
-            &map_err,
-        ),
-        #[cfg(feature = "fmt-arrow")]
-        FormatId::ArrowIpc => box_src(
-            crate::ops::query::ArrowTableSource::from_read_at(ra),
-            &map_err,
-        ),
-        #[cfg(feature = "fmt-avro")]
-        FormatId::Avro => box_src(
-            crate::ops::query::AvroTableSource::from_read_at(ra),
-            &map_err,
-        ),
-        #[cfg(feature = "fmt-sty")]
-        FormatId::Sty => box_src(
-            crate::ops::query::StyTableSource::from_read_at(ra),
-            &map_err,
-        ),
-        #[cfg(feature = "fmt-sqlite")]
-        FormatId::Sqlite => box_src(
-            crate::ops::query::SqliteTableSource::from_read_at_with_table(
-                ra,
-                read_opts.sheet.as_deref(),
-            ),
-            &map_err,
-        ),
-        _ => return None,
-    };
-    let res = src_res
-        .and_then(|src| outline_table_source(format.name(), src.as_ref(), opts).map_err(map_err));
-    Some(res.map(|mut rep| {
-        rep.byte_len = Some(byte_len);
-        rep
-    }))
-}
-
-#[cfg(all(
-    feature = "query-core",
-    not(any(
-        feature = "fmt-csv",
-        feature = "fmt-parquet",
-        feature = "fmt-orc",
-        feature = "fmt-arrow",
-        feature = "fmt-avro",
-        feature = "fmt-sty",
-        feature = "fmt-sqlite"
-    ))
-))]
-fn outline_table_read_at_inner(
-    _ra: alloc::sync::Arc<dyn crate::host::ReadAt>,
-    _format: FormatId,
-    _read_opts: &ReadOptions,
-    _opts: &OutlineOptions,
-) -> Option<Result<OutlineReport, OutlineError>> {
-    None
+    let res = crate::ops::query::table_source_from_read_at(ra, format, read_opts)
+        .and_then(|src| outline_table_source(format.name(), src.as_ref(), opts))
+        .map_err(map_err)
+        .map(|mut rep| {
+            rep.byte_len = Some(byte_len);
+            rep
+        });
+    Some(res)
 }
 
 /// Outlines a random-access columnar source (`Csv`, `Tsv`, `Parquet`, `Orc`, `ArrowIpc`, `Avro`,
@@ -476,7 +415,7 @@ pub fn outline_read_at(
     read_opts: &ReadOptions,
     opts: &OutlineOptions,
 ) -> Result<OutlineReport, OutlineError> {
-    outline_table_read_at_inner(ra, format, read_opts, opts)
+    outline_table_read_at_inner(ra, format, read_opts, opts, false)
         .unwrap_or(Err(OutlineError::UnsupportedFormat(format)))
 }
 
@@ -563,40 +502,11 @@ fn try_outline_table_fast(
     read_opts: &ReadOptions,
     opts: &OutlineOptions,
 ) -> Option<Result<OutlineReport, OutlineError>> {
-    #[cfg(feature = "fmt-sheet")]
-    if matches!(format, FormatId::Xlsx | FormatId::Ods) {
-        let map_err = |e: crate::engine::EngineError| {
-            OutlineError::Source(SourceError::new(
-                format.name(),
-                crate::model::SourceErrorKind::Corrupt,
-                alloc::format!("{e}"),
-            ))
-        };
-        let mut sro = crate::formats::sheet::SheetReadOptions {
-            evaluate_formulas: read_opts.eval_formulas,
-            ..Default::default()
-        };
-        if let Some(ref name) = read_opts.sheet {
-            sro.sheet = if let Ok(idx) = name.parse::<usize>() {
-                crate::formats::sheet::SheetSelector::Index(idx)
-            } else {
-                crate::formats::sheet::SheetSelector::Name(name.clone())
-            };
-        }
-        let res = crate::ops::query::SheetTableSource::from_bytes_with_options(bytes, sro)
-            .and_then(|src| outline_table_source(format.name(), &src, opts))
-            .map_err(map_err)
-            .map(|mut rep| {
-                rep.byte_len = Some(bytes.len() as u64);
-                rep
-            });
-        return Some(res);
-    }
     #[cfg(feature = "fmt-csv")]
     if matches!(format, FormatId::Csv | FormatId::Tsv) {
         let (slice, partial) = csv_prefix_slice(bytes, format, read_opts, opts);
         let ra = alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(slice.to_vec()));
-        return outline_table_read_at_inner(ra, format, read_opts, opts).map(|r| {
+        return outline_table_read_at_inner(ra, format, read_opts, opts, false).map(|r| {
             r.map(|mut rep| {
                 rep.byte_len = Some(bytes.len() as u64);
                 if partial {
@@ -609,7 +519,7 @@ fn try_outline_table_fast(
         });
     }
     let ra = alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(bytes.to_vec()));
-    outline_table_read_at_inner(ra, format, read_opts, opts)
+    outline_table_read_at_inner(ra, format, read_opts, opts, true)
 }
 
 /// Computes an outline directly from raw bytes in the given `format`.

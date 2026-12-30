@@ -34,8 +34,8 @@ use super::asof_keys::{
     for_each_matched_hash_group, gallop_advance_ge, gather_packed_pairs, gather_packed_single,
     hash_eq_keys, mask_is_all_zero, push_disqualified_left_rows, resolve_asof_key_domain,
     resolve_hash_collisions, validate_asof_tolerance, validate_asof_tolerance_category,
-    validate_generic_order_scalar, validate_order_key_types, within_scalar_tolerance,
-    within_tol_u64, within_tol_u128,
+    validate_generic_order_cols, validate_generic_order_scalar, validate_order_key_types,
+    within_scalar_tolerance, within_tol_u64, within_tol_u128,
 };
 use super::asof_sort::{
     ScatterBufs, choose_partition_count, lsd_radix_sort_16, lsd_radix_sort_24, lsd_radix_sort_32,
@@ -1955,29 +1955,16 @@ fn validate_generic_asof_side(
     gate: Option<&[[u64; 32]]>,
     cancel: &dyn CancelToken,
 ) -> Result<(), EngineError> {
-    for (bi, b) in arena.batches().iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let mut mask = build_qualified_mask(b, eq_cols, null_eq, &[ord_col]);
-        if let Some(g) = gate {
-            for w in 0..32 {
-                mask[w] &= g[bi][w];
-            }
-        }
-        let n_words = b.raw_len.div_ceil(64);
-        let col = &b.columns[ord_col];
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-                let sv = col.slice_row_typed_scalar(p);
-                let _ =
-                    validate_generic_order_scalar(&sv, &mut runtime_cat, &mut runtime_tz, None)?;
-                w &= w - 1;
-            }
-        }
-    }
+    validate_generic_order_cols(
+        arena,
+        eq_cols,
+        null_eq,
+        &[ord_col],
+        &mut runtime_cat,
+        &mut runtime_tz,
+        gate,
+        cancel,
+    )?;
     validate_asof_tolerance_category(tolerance, runtime_cat)
 }
 

@@ -11,10 +11,10 @@ use alloc::vec::Vec;
 use crate::host::ByteWrite;
 use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
-    ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue, TimeUnit, TimezoneTable,
-    VectorBatch,
+    ColumnData, ColumnVector, LogicalType, TimeUnit, TimezoneTable, VectorBatch,
 };
 use crate::model::format::FormatId;
+use crate::model::value_view::ValueView;
 use crate::model::write::{
     FormatBatchWriter, WriteError, WriteOptions, WriteReport, format_decimal128,
 };
@@ -346,7 +346,7 @@ impl StripeCol {
     }
 
     /// Appends rows `start..end` (logical indices into `sel` if present, else physical)
-    /// directly from `col` without constructing `ScalarValue` on primitive/string/dict columns.
+    /// directly from `col` via zero-allocation [`ValueView`] borrowing.
     fn append_column_slice(
         &mut self,
         col: &ColumnVector<'_>,
@@ -358,221 +358,42 @@ impl StripeCol {
         if len == 0 {
             return Ok(());
         }
-        let bm = col.validity();
-        let row_at = |i: usize| sel.map_or(i, |s| s[i] as usize);
-        let dense = bm.is_none() && sel.is_none();
-
-        macro_rules! for_valid_rows {
-            ($present:expr, $has_null:expr, $on_row:expr) => {{
-                $present.reserve(len);
-                if dense {
-                    $present.resize($present.len() + len, 1);
-                    for r in start..end {
-                        $on_row(r);
-                    }
-                } else {
-                    for i in start..end {
-                        let r = row_at(i);
-                        if bm.is_none_or(|m| m.is_valid(r)) {
-                            $present.push(1);
-                            $on_row(r);
-                        } else {
-                            $present.push(0);
-                            *$has_null = true;
-                        }
-                    }
-                }
-            }};
-        }
-
-        match (&mut self.kind, &col.data) {
-            (StripeColKind::Bool { non_null, trues }, ColumnData::FlatBool(vals)) => {
-                non_null.reserve(len);
-                for_valid_rows!(self.present, &mut self.has_null, |r: usize| {
-                    let bit = u8::from(vals[r] != 0);
-                    non_null.push(bit);
-                    *trues += u64::from(bit);
-                });
-                Ok(())
-            }
-            (
-                StripeColKind::Int {
-                    non_null,
-                    is_i32: true,
-                    ..
-                },
-                ColumnData::FlatI32(vals),
-            ) => {
-                non_null.reserve(len);
-                for_valid_rows!(self.present, &mut self.has_null, |r: usize| non_null
-                    .push(i64::from(vals[r])));
-                Ok(())
-            }
-            (
-                StripeColKind::Int {
-                    non_null,
-                    is_i32: false,
-                    is_date: false,
-                },
-                ColumnData::FlatI64(vals),
-            ) => {
-                non_null.reserve(len);
-                if dense {
-                    self.present.resize(self.present.len() + len, 1);
-                    non_null.extend_from_slice(&vals[start..end]);
-                } else {
-                    for_valid_rows!(self.present, &mut self.has_null, |r: usize| non_null
-                        .push(vals[r]));
-                }
-                Ok(())
-            }
-            (
-                StripeColKind::Int {
-                    non_null,
-                    is_i32: false,
-                    is_date: false,
-                },
-                ColumnData::FlatU64(vals),
-            ) => {
-                self.present.reserve(len);
-                non_null.reserve(len);
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        let x = i64::try_from(vals[r]).map_err(|_| {
-                            WriteError::UnsupportedValue(
-                                "ORC LONG cannot represent UInt64 > i64::MAX",
-                            )
-                        })?;
-                        self.present.push(1);
-                        non_null.push(x);
-                    } else {
-                        self.present.push(0);
-                        self.has_null = true;
-                    }
-                }
-                Ok(())
-            }
-            (StripeColKind::Float64 { raw, .. }, ColumnData::FlatF64(vals)) => {
-                self.present.reserve(len);
-                raw.reserve(len * 8);
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        self.push_f64(vals[r]);
-                    } else {
-                        self.push_null();
-                    }
-                }
-                Ok(())
-            }
-            (StripeColKind::Timestamp { .. }, ColumnData::FlatI64(vals)) => {
-                let unit = match col.logical_type.unwrap_dict() {
-                    LogicalType::Timestamp64 { unit, .. } => *unit,
-                    _ => TimeUnit::Nanosecond,
-                };
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        self.push_ts_ns(ts_ticks_to_ns(vals[r], unit)?)
-                    } else {
-                        self.push_null();
-                    }
-                }
-                Ok(())
-            }
-            (
-                StripeColKind::Decimal { .. },
-                ColumnData::FlatI32(_) | ColumnData::FlatI64(_) | ColumnData::FlatI128(_),
-            ) => {
-                let vs = match col.logical_type.unwrap_dict() {
-                    LogicalType::Decimal { scale, .. } => *scale,
-                    _ => 0,
-                };
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        let v = match &col.data {
-                            ColumnData::FlatI32(vals) => i128::from(vals[r]),
-                            ColumnData::FlatI64(vals) => i128::from(vals[r]),
-                            ColumnData::FlatI128(vals) => vals[r],
-                            _ => unreachable!(),
-                        };
-                        self.push_dec(v, vs)?;
-                    } else {
-                        self.push_null();
-                    }
-                }
-                Ok(())
-            }
-            (
-                StripeColKind::Bytes { data, lengths, .. },
-                ColumnData::StringView { views, buffers },
-            ) => {
-                lengths.reserve(len);
-                let bufs = buffers.as_slice();
-                for_valid_rows!(self.present, &mut self.has_null, |r: usize| {
-                    let b = views[r].as_bytes(bufs);
-                    data.extend_from_slice(b);
-                    lengths.push(b.len() as i64);
-                });
-                Ok(())
-            }
-            (
-                StripeColKind::Bytes { data, lengths, .. },
-                ColumnData::Dictionary { keys, values },
-            ) => {
-                let ColumnData::StringView { views, buffers } = &values.data else {
-                    return Err(WriteError::UnsupportedValue(
-                        "expected string/binary dictionary for ORC STRING/BINARY",
-                    ));
-                };
-                self.present.reserve(len);
-                lengths.reserve(len);
-                let (bufs, dv) = (buffers.as_slice(), values.validity());
-                for i in start..end {
-                    let r = row_at(i);
-                    let k = match keys {
-                        DictKeys::U16(v) => v[r] as usize,
-                        DictKeys::U32(v) => v[r] as usize,
-                    };
-                    if bm.is_none_or(|m| m.is_valid(r)) && dv.is_none_or(|m| m.is_valid(k)) {
-                        let b = views[k].as_bytes(bufs);
-                        self.present.push(1);
-                        data.extend_from_slice(b);
-                        lengths.push(b.len() as i64);
-                    } else {
-                        self.present.push(0);
-                        self.has_null = true;
-                    }
-                }
-                Ok(())
-            }
-            _ => {
-                for i in start..end {
-                    let sv = col.slice_row_typed_scalar(row_at(i));
-                    self.push_scalar(&sv)?;
-                }
-                Ok(())
+        self.present.reserve(len);
+        let dec = col.decode();
+        let dict_val_bm = match &col.data {
+            ColumnData::Dictionary { values, .. } => values.validity(),
+            _ => None,
+        };
+        for i in start..end {
+            let r = sel.map_or(i, |s| s[i] as usize);
+            if dict_val_bm.is_some_and(|m| dec.is_valid(r) && !m.is_valid(dec.encoding.map_row(r)))
+            {
+                self.push_null();
+            } else if let Some(view) = dec.row_view(r) {
+                self.push_value_view(view)?;
+            } else {
+                let sv = col.slice_row_typed_scalar(r);
+                self.push_value_view(sv.as_view())?;
             }
         }
+        Ok(())
     }
 
-    fn push_scalar(&mut self, val: &ScalarValue) -> Result<(), WriteError> {
+    fn push_value_view(&mut self, val: ValueView<'_>) -> Result<(), WriteError> {
         if val.is_null_or_absent() {
             self.push_null();
             return Ok(());
         }
         match &mut self.kind {
             StripeColKind::Bool { non_null, trues } => {
-                let ScalarValue::Bool(b) = val else {
+                let ValueView::Bool(b) = val else {
                     return Err(WriteError::UnsupportedValue(
                         "expected boolean for ORC BOOL",
                     ));
                 };
                 self.present.push(1);
-                non_null.push(u8::from(*b));
-                *trues += u64::from(*b);
+                non_null.push(u8::from(b));
+                *trues += u64::from(b);
             }
             StripeColKind::Int {
                 non_null,
@@ -580,15 +401,15 @@ impl StripeCol {
                 is_date,
             } => {
                 let v = if *is_date {
-                    let ScalarValue::Date32(d) = val else {
+                    let ValueView::Date32(d) = val else {
                         return Err(WriteError::UnsupportedValue("expected date32 for ORC DATE"));
                     };
-                    i64::from(*d)
+                    i64::from(d)
                 } else if *is_i32 {
                     match val {
-                        ScalarValue::Int32(x) => i64::from(*x),
-                        ScalarValue::Int64(x) => i64::from(
-                            i32::try_from(*x)
+                        ValueView::Int32(x) => i64::from(x),
+                        ValueView::Int64(x) => i64::from(
+                            i32::try_from(x)
                                 .map_err(|_| WriteError::UnsupportedValue("ORC INT32 overflow"))?,
                         ),
                         _ => {
@@ -597,9 +418,9 @@ impl StripeCol {
                     }
                 } else {
                     match val {
-                        ScalarValue::Int64(x) => *x,
-                        ScalarValue::Int32(x) => i64::from(*x),
-                        ScalarValue::UInt64(x) => i64::try_from(*x).map_err(|_| {
+                        ValueView::Int64(x) => x,
+                        ValueView::Int32(x) => i64::from(x),
+                        ValueView::UInt64(x) => i64::try_from(x).map_err(|_| {
                             WriteError::UnsupportedValue(
                                 "ORC LONG cannot represent UInt64 > i64::MAX",
                             )
@@ -616,9 +437,9 @@ impl StripeCol {
             }
             StripeColKind::Float64 { .. } => {
                 let x = match val {
-                    ScalarValue::Float64(x) => *x,
-                    ScalarValue::Int64(x) => *x as f64,
-                    ScalarValue::Int32(x) => f64::from(*x),
+                    ValueView::Float64(x) => x,
+                    ValueView::Int64(x) => x as f64,
+                    ValueView::Int32(x) => f64::from(x),
                     _ => {
                         return Err(WriteError::UnsupportedValue(
                             "expected float64 for ORC DOUBLE",
@@ -628,15 +449,15 @@ impl StripeCol {
                 self.push_f64(x);
             }
             StripeColKind::Timestamp { .. } => {
-                let ScalarValue::Timestamp64 { ticks, unit, .. } = val else {
+                let ValueView::Timestamp64 { ticks, unit, .. } = val else {
                     return Err(WriteError::UnsupportedValue(
                         "expected timestamp for ORC TIMESTAMP",
                     ));
                 };
-                self.push_ts_ns(ts_ticks_to_ns(*ticks, *unit)?);
+                self.push_ts_ns(ts_ticks_to_ns(ticks, unit)?);
             }
             StripeColKind::Decimal { .. } => {
-                let ScalarValue::Decimal128 {
+                let ValueView::Decimal128 {
                     value, scale: vs, ..
                 } = val
                 else {
@@ -644,7 +465,7 @@ impl StripeCol {
                         "expected decimal for ORC DECIMAL",
                     ));
                 };
-                self.push_dec(*value, *vs)?;
+                self.push_dec(value.get(), vs)?;
             }
             StripeColKind::Bytes {
                 is_string,
@@ -652,8 +473,7 @@ impl StripeCol {
                 lengths,
             } => {
                 let bytes = match (*is_string, val) {
-                    (true, ScalarValue::Utf8(s)) => s.as_bytes(),
-                    (false, ScalarValue::Binary(b)) => b.as_slice(),
+                    (true, ValueView::Utf8(b)) | (false, ValueView::Binary(b)) => b,
                     (true, _) => {
                         return Err(WriteError::UnsupportedValue(
                             "expected utf8 string for ORC STRING",
@@ -670,7 +490,7 @@ impl StripeCol {
                 lengths.push(bytes.len() as i64);
             }
             StripeColKind::List { lengths, child } => {
-                let ScalarValue::List(items) = val else {
+                let ValueView::List(items) = val else {
                     return Err(WriteError::UnsupportedValue("expected list for ORC LIST"));
                 };
                 let n = i64::from(
@@ -680,11 +500,11 @@ impl StripeCol {
                 self.present.push(1);
                 lengths.push(n);
                 for item in items {
-                    child.push_scalar(item)?;
+                    child.push_value_view(item.as_view())?;
                 }
             }
             StripeColKind::Struct { fields } => {
-                let ScalarValue::Struct(pairs) = val else {
+                let ValueView::Struct(pairs) = val else {
                     return Err(WriteError::UnsupportedValue(
                         "expected struct for ORC STRUCT",
                     ));
@@ -692,7 +512,7 @@ impl StripeCol {
                 self.present.push(1);
                 for (fi, fbuf) in fields.iter_mut().enumerate() {
                     if let Some((_, fv)) = pairs.get(fi) {
-                        fbuf.push_scalar(fv)?;
+                        fbuf.push_value_view(fv.as_view())?;
                     } else {
                         fbuf.push_null();
                     }
@@ -776,18 +596,21 @@ impl OrcBatchWriter {
         let mut data_bytes = Vec::new();
         let mut scratch = Vec::new();
         let mut next_type_id = 1usize;
+        let mut sink = ColStreamSink {
+            opts: &self.opts,
+            streams: &mut streams,
+            data_bytes: &mut data_bytes,
+            enc_tmp: &mut self.enc_tmp,
+            comp_tmp: &mut self.comp_tmp,
+            scratch: &mut scratch,
+        };
         for buf in &self.col_bufs {
             encode_col_buf(
                 buf,
                 &mut next_type_id,
-                &self.opts,
-                &mut streams,
+                &mut sink,
                 &mut encodings,
                 &mut stats,
-                &mut data_bytes,
-                &mut self.enc_tmp,
-                &mut self.comp_tmp,
-                &mut scratch,
             )?;
         }
 
@@ -1063,61 +886,97 @@ const fn prim_type(kind: OrcTypeKind) -> OrcType {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_stream(
-    col_id: u32,
-    kind: StreamKind,
-    raw: &[u8],
-    opts: &OrcWriteOptions,
-    streams: &mut Vec<OrcStream>,
-    data_bytes: &mut Vec<u8>,
-    enc_tmp: &mut Vec<u8>,
-    comp_tmp: &mut Vec<u8>,
-) -> Result<(), WriteError> {
-    compress_orc_stream_with_tmp(
-        raw,
-        opts.codec,
-        opts.compression_block_size,
-        enc_tmp,
-        comp_tmp,
-    )
-    .map_err(map_orc_write_err)?;
-    data_bytes.extend_from_slice(enc_tmp);
-    streams.push(OrcStream {
-        kind,
-        column: col_id,
-        length: enc_tmp.len() as u64,
-    });
-    Ok(())
+struct ColStreamSink<'a> {
+    opts: &'a OrcWriteOptions,
+    streams: &'a mut Vec<OrcStream>,
+    data_bytes: &'a mut Vec<u8>,
+    enc_tmp: &'a mut Vec<u8>,
+    comp_tmp: &'a mut Vec<u8>,
+    scratch: &'a mut Vec<u8>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_present_if_needed(
-    col_id: u32,
-    present: &[u8],
-    has_null: bool,
-    opts: &OrcWriteOptions,
-    streams: &mut Vec<OrcStream>,
-    data_bytes: &mut Vec<u8>,
-    enc_tmp: &mut Vec<u8>,
-    comp_tmp: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
-) -> Result<(), WriteError> {
-    if !has_null {
-        return Ok(());
+impl ColStreamSink<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        opts: &OrcWriteOptions,
+        streams: &mut Vec<OrcStream>,
+        data_bytes: &mut Vec<u8>,
+        enc_tmp: &mut Vec<u8>,
+        comp_tmp: &mut Vec<u8>,
+        col_id: u32,
+        kind: StreamKind,
+        raw: &[u8],
+    ) -> Result<(), WriteError> {
+        compress_orc_stream_with_tmp(
+            raw,
+            opts.codec,
+            opts.compression_block_size,
+            enc_tmp,
+            comp_tmp,
+        )
+        .map_err(map_orc_write_err)?;
+        data_bytes.extend_from_slice(enc_tmp);
+        streams.push(OrcStream {
+            kind,
+            column: col_id,
+            length: enc_tmp.len() as u64,
+        });
+        Ok(())
     }
-    scratch.clear();
-    encode_bool_rle(present, scratch);
-    push_stream(
-        col_id,
-        StreamKind::Present,
-        scratch,
-        opts,
-        streams,
-        data_bytes,
-        enc_tmp,
-        comp_tmp,
-    )
+
+    fn push_raw(&mut self, col_id: u32, kind: StreamKind, raw: &[u8]) -> Result<(), WriteError> {
+        Self::emit(
+            self.opts,
+            self.streams,
+            self.data_bytes,
+            self.enc_tmp,
+            self.comp_tmp,
+            col_id,
+            kind,
+            raw,
+        )
+    }
+
+    fn push_rle_v2(
+        &mut self,
+        col_id: u32,
+        kind: StreamKind,
+        vals: &[i64],
+        signed: bool,
+    ) -> Result<(), WriteError> {
+        self.scratch.clear();
+        encode_rle_v2(vals, signed, self.scratch);
+        Self::emit(
+            self.opts,
+            self.streams,
+            self.data_bytes,
+            self.enc_tmp,
+            self.comp_tmp,
+            col_id,
+            kind,
+            self.scratch,
+        )
+    }
+
+    fn push_bool_rle(
+        &mut self,
+        col_id: u32,
+        kind: StreamKind,
+        bits: &[u8],
+    ) -> Result<(), WriteError> {
+        self.scratch.clear();
+        encode_bool_rle(bits, self.scratch);
+        Self::emit(
+            self.opts,
+            self.streams,
+            self.data_bytes,
+            self.enc_tmp,
+            self.comp_tmp,
+            col_id,
+            kind,
+            self.scratch,
+        )
+    }
 }
 
 /// Single-probe open-addressing dictionary encoder backed by flat byte storage (zero `BTreeMap`,
@@ -1175,49 +1034,24 @@ fn try_build_string_dict(data: &[u8], lengths: &[i64]) -> Option<(Vec<u8>, Vec<i
     (!dict_lens.is_empty()).then_some((dict_data, dict_lens, idxs))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_col_buf(
     col: &StripeCol,
     next_type_id: &mut usize,
-    opts: &OrcWriteOptions,
-    streams: &mut Vec<OrcStream>,
+    sink: &mut ColStreamSink<'_>,
     encodings: &mut [OrcColumnEncoding],
     stats: &mut [OrcColumnStats],
-    data_bytes: &mut Vec<u8>,
-    enc_tmp: &mut Vec<u8>,
-    comp_tmp: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
 ) -> Result<(), WriteError> {
     let tid = *next_type_id;
     *next_type_id += 1;
     let cid = tid as u32;
     let has_null = col.has_null;
-    write_present_if_needed(
-        cid,
-        &col.present,
-        has_null,
-        opts,
-        streams,
-        data_bytes,
-        enc_tmp,
-        comp_tmp,
-        scratch,
-    )?;
+    if has_null {
+        sink.push_bool_rle(cid, StreamKind::Present, &col.present)?;
+    }
 
     match &col.kind {
         StripeColKind::Bool { non_null, trues } => {
-            scratch.clear();
-            encode_bool_rle(non_null, scratch);
-            push_stream(
-                cid,
-                StreamKind::Data,
-                scratch,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
+            sink.push_bool_rle(cid, StreamKind::Data, non_null)?;
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(non_null.len() as u64),
                 bucket_stats: Some(OrcBucketStats {
@@ -1230,18 +1064,7 @@ fn encode_col_buf(
         StripeColKind::Int {
             non_null, is_date, ..
         } => {
-            scratch.clear();
-            encode_rle_v2(non_null, true, scratch);
-            push_stream(
-                cid,
-                StreamKind::Data,
-                scratch,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
+            sink.push_rle_v2(cid, StreamKind::Data, non_null, true)?;
             encodings[tid] = OrcColumnEncoding {
                 kind: ColumnEncodingKind::DirectV2,
                 dictionary_size: 0,
@@ -1295,16 +1118,7 @@ fn encode_col_buf(
             has_nan,
             count,
         } => {
-            push_stream(
-                cid,
-                StreamKind::Data,
-                raw,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
+            sink.push_raw(cid, StreamKind::Data, raw)?;
             let double_stats = (*count > 0 && (min_v.is_finite() || max_v.is_finite())).then_some(
                 OrcDoubleStats {
                     minimum: (*min_v <= *max_v).then_some(*min_v),
@@ -1326,30 +1140,8 @@ fn encode_col_buf(
             min_unix_ms,
             max_unix_ms,
         } => {
-            scratch.clear();
-            encode_rle_v2(secs, true, scratch);
-            push_stream(
-                cid,
-                StreamKind::Data,
-                scratch,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
-            scratch.clear();
-            encode_rle_v2(nanos, false, scratch);
-            push_stream(
-                cid,
-                StreamKind::Secondary,
-                scratch,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
+            sink.push_rle_v2(cid, StreamKind::Data, secs, true)?;
+            sink.push_rle_v2(cid, StreamKind::Secondary, nanos, false)?;
             // Per Apache ORC v0.12: fields 1-2 (`minimum`/`maximum`) are ORC-epoch ms;
             // fields 3-4 (`minimumUtc`/`maximumUtc`) are Unix-epoch ms for TIMESTAMP_INSTANT only.
             let timestamp_stats = (!secs.is_empty()).then_some(OrcTimestampStats {
@@ -1373,28 +1165,8 @@ fn encode_col_buf(
             max_v,
             count,
         } => {
-            push_stream(
-                cid,
-                StreamKind::Data,
-                data_raw,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
-            scratch.clear();
-            encode_rle_v2(scales, true, scratch);
-            push_stream(
-                cid,
-                StreamKind::Secondary,
-                scratch,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
+            sink.push_raw(cid, StreamKind::Data, data_raw)?;
+            sink.push_rle_v2(cid, StreamKind::Secondary, scales, true)?;
             let decimal_stats = (*count > 0).then(|| {
                 let mut min_s = String::new();
                 let mut max_s = String::new();
@@ -1429,67 +1201,16 @@ fn encode_col_buf(
                     max_s = Some(max_s.map_or(s, |m| m.max(s)));
                 }
                 if let Some((dict_data, dict_lens, idxs)) = try_build_string_dict(data, lengths) {
-                    scratch.clear();
-                    encode_rle_v2(&idxs, false, scratch);
-                    push_stream(
-                        cid,
-                        StreamKind::Data,
-                        scratch,
-                        opts,
-                        streams,
-                        data_bytes,
-                        enc_tmp,
-                        comp_tmp,
-                    )?;
-                    scratch.clear();
-                    encode_rle_v2(&dict_lens, false, scratch);
-                    push_stream(
-                        cid,
-                        StreamKind::Length,
-                        scratch,
-                        opts,
-                        streams,
-                        data_bytes,
-                        enc_tmp,
-                        comp_tmp,
-                    )?;
-                    push_stream(
-                        cid,
-                        StreamKind::DictionaryData,
-                        &dict_data,
-                        opts,
-                        streams,
-                        data_bytes,
-                        enc_tmp,
-                        comp_tmp,
-                    )?;
+                    sink.push_rle_v2(cid, StreamKind::Data, &idxs, false)?;
+                    sink.push_rle_v2(cid, StreamKind::Length, &dict_lens, false)?;
+                    sink.push_raw(cid, StreamKind::DictionaryData, &dict_data)?;
                     encodings[tid] = OrcColumnEncoding {
                         kind: ColumnEncodingKind::DictionaryV2,
                         dictionary_size: dict_lens.len() as u32,
                     };
                 } else {
-                    push_stream(
-                        cid,
-                        StreamKind::Data,
-                        data,
-                        opts,
-                        streams,
-                        data_bytes,
-                        enc_tmp,
-                        comp_tmp,
-                    )?;
-                    scratch.clear();
-                    encode_rle_v2(lengths, false, scratch);
-                    push_stream(
-                        cid,
-                        StreamKind::Length,
-                        scratch,
-                        opts,
-                        streams,
-                        data_bytes,
-                        enc_tmp,
-                        comp_tmp,
-                    )?;
+                    sink.push_raw(cid, StreamKind::Data, data)?;
+                    sink.push_rle_v2(cid, StreamKind::Length, lengths, false)?;
                     encodings[tid] = OrcColumnEncoding {
                         kind: ColumnEncodingKind::DirectV2,
                         dictionary_size: 0,
@@ -1508,28 +1229,8 @@ fn encode_col_buf(
                     ..Default::default()
                 };
             } else {
-                push_stream(
-                    cid,
-                    StreamKind::Data,
-                    data,
-                    opts,
-                    streams,
-                    data_bytes,
-                    enc_tmp,
-                    comp_tmp,
-                )?;
-                scratch.clear();
-                encode_rle_v2(lengths, false, scratch);
-                push_stream(
-                    cid,
-                    StreamKind::Length,
-                    scratch,
-                    opts,
-                    streams,
-                    data_bytes,
-                    enc_tmp,
-                    comp_tmp,
-                )?;
+                sink.push_raw(cid, StreamKind::Data, data)?;
+                sink.push_rle_v2(cid, StreamKind::Length, lengths, false)?;
                 stats[tid] = OrcColumnStats {
                     number_of_values: Some(lengths.len() as u64),
                     binary_sum: Some(data.len() as i64),
@@ -1539,35 +1240,13 @@ fn encode_col_buf(
             }
         }
         StripeColKind::List { lengths, child } => {
-            scratch.clear();
-            encode_rle_v2(lengths, false, scratch);
-            push_stream(
-                cid,
-                StreamKind::Length,
-                scratch,
-                opts,
-                streams,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-            )?;
+            sink.push_rle_v2(cid, StreamKind::Length, lengths, false)?;
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(lengths.len() as u64),
                 has_null: Some(has_null),
                 ..Default::default()
             };
-            encode_col_buf(
-                child,
-                next_type_id,
-                opts,
-                streams,
-                encodings,
-                stats,
-                data_bytes,
-                enc_tmp,
-                comp_tmp,
-                scratch,
-            )?;
+            encode_col_buf(child, next_type_id, sink, encodings, stats)?;
         }
         StripeColKind::Struct { fields } => {
             let non_null = if has_null {
@@ -1581,18 +1260,7 @@ fn encode_col_buf(
                 ..Default::default()
             };
             for f in fields {
-                encode_col_buf(
-                    f,
-                    next_type_id,
-                    opts,
-                    streams,
-                    encodings,
-                    stats,
-                    data_bytes,
-                    enc_tmp,
-                    comp_tmp,
-                    scratch,
-                )?;
+                encode_col_buf(f, next_type_id, sink, encodings, stats)?;
             }
         }
     }

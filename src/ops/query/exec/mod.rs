@@ -35,7 +35,8 @@ use crate::model::columnar::{
 use crate::model::{SourceError, SourceErrorKind};
 
 use super::sources::{
-    OwnedBatchMorselSource, RangeBoundHint, ScanHint, TextSearchHint, wrap_extra_dynamic_filters,
+    OwnedBatchMorselSource, RangeBoundHint, ScanHint, TextSearchHint, check_cancel,
+    wrap_extra_dynamic_filters,
 };
 use super::{
     QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult, col_name, make_batch,
@@ -55,14 +56,6 @@ type ExecArtifactOpFactory = Arc<
 #[inline]
 fn invalid_plan(msg: &'static str) -> QueryError {
     QueryError::Engine(EngineError::InvalidPlan(msg))
-}
-#[inline]
-fn check_cancel(cancel: &dyn CancelToken) -> Result<(), QueryError> {
-    if cancel.is_cancelled() {
-        Err(QueryError::Engine(EngineError::Cancelled))
-    } else {
-        Ok(())
-    }
 }
 #[inline]
 fn check_cancel_every(
@@ -2995,7 +2988,7 @@ impl ExecState<'_> {
                     .map(|(i, ty)| {
                         vec![
                             ScalarValue::Utf8(col_name(&in_node.output_names, i)),
-                            ScalarValue::Utf8(format_logical_type(ty)),
+                            ScalarValue::Utf8(crate::ops::outline::format_logical_type_sql(ty)),
                             ScalarValue::Utf8(String::from("YES")),
                         ]
                     })
@@ -3929,7 +3922,7 @@ impl ExecState<'_> {
                 };
                 vec![
                     ScalarValue::Utf8(col_name(in_names, ci)),
-                    ScalarValue::Utf8(format_logical_type(ty)),
+                    ScalarValue::Utf8(crate::ops::outline::format_logical_type_sql(ty)),
                     fmt_opt(row.get(base + 2)),
                     fmt_opt(row.get(base + 3)),
                     distinct,
@@ -4743,26 +4736,6 @@ fn apply_null_defaults(
         }
     }
     Ok(())
-}
-
-fn format_logical_type(ty: &LogicalType) -> String {
-    match ty.unwrap_dict() {
-        LogicalType::Null => String::from("NULL"),
-        LogicalType::Bool => String::from("BOOLEAN"),
-        LogicalType::Int32 => String::from("INTEGER"),
-        LogicalType::Int64 => String::from("BIGINT"),
-        LogicalType::UInt64 => String::from("UBIGINT"),
-        LogicalType::Float64 => String::from("DOUBLE"),
-        LogicalType::Decimal { precision, scale } => alloc::format!("DECIMAL({precision},{scale})"),
-        LogicalType::Date32 => String::from("DATE"),
-        LogicalType::Timestamp64 { .. } => String::from("TIMESTAMP"),
-        LogicalType::Utf8 => String::from("VARCHAR"),
-        LogicalType::Binary => String::from("BLOB"),
-        LogicalType::Variant => String::from("VARIANT"),
-        LogicalType::List(inner) => alloc::format!("{}[]", format_logical_type(inner)),
-        LogicalType::Struct(_) => String::from("STRUCT"),
-        LogicalType::Dict { .. } => unreachable!(),
-    }
 }
 
 #[cfg(test)]

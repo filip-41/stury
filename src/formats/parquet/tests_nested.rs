@@ -71,88 +71,43 @@ fn make_utf8_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
     col
 }
 
-fn make_i64_col(vals: &[Option<i64>]) -> ColumnVector<'static> {
+fn make_flat_col<T: Copy, U: Copy>(
+    lt: LogicalType,
+    vals: &[Option<T>],
+    default: U,
+    map: impl Fn(T) -> U,
+    wrap: impl Fn(Vec<U>) -> ColumnData<'static>,
+) -> ColumnVector<'static> {
     let mut data = Vec::with_capacity(vals.len());
     let mut bm = ValidityBitmap::all_valid(vals.len());
     let mut has_null = false;
     for (i, opt) in vals.iter().enumerate() {
         match opt {
-            Some(v) => data.push(*v),
+            Some(v) => data.push(map(*v)),
             None => {
-                data.push(0);
+                data.push(default);
                 bm.set_null(i);
                 has_null = true;
             }
         }
     }
-    let mut col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(data));
-    if has_null {
-        col.set_arrow_validity(Some(bm));
-    }
-    col
+    ColumnVector::with_validity(lt, wrap(data), has_null.then_some(bm))
+}
+
+fn make_i64_col(vals: &[Option<i64>]) -> ColumnVector<'static> {
+    make_flat_col(LogicalType::Int64, vals, 0, |v| v, ColumnData::FlatI64)
 }
 
 fn make_i32_col(vals: &[Option<i32>]) -> ColumnVector<'static> {
-    let mut data = Vec::with_capacity(vals.len());
-    let mut bm = ValidityBitmap::all_valid(vals.len());
-    let mut has_null = false;
-    for (i, opt) in vals.iter().enumerate() {
-        match opt {
-            Some(v) => data.push(*v),
-            None => {
-                data.push(0);
-                bm.set_null(i);
-                has_null = true;
-            }
-        }
-    }
-    let mut col = ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(data));
-    if has_null {
-        col.set_arrow_validity(Some(bm));
-    }
-    col
+    make_flat_col(LogicalType::Int32, vals, 0, |v| v, ColumnData::FlatI32)
 }
 
 fn make_f64_col(vals: &[Option<f64>]) -> ColumnVector<'static> {
-    let mut data = Vec::with_capacity(vals.len());
-    let mut bm = ValidityBitmap::all_valid(vals.len());
-    let mut has_null = false;
-    for (i, opt) in vals.iter().enumerate() {
-        match opt {
-            Some(v) => data.push(*v),
-            None => {
-                data.push(0.0);
-                bm.set_null(i);
-                has_null = true;
-            }
-        }
-    }
-    let mut col = ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(data));
-    if has_null {
-        col.set_arrow_validity(Some(bm));
-    }
-    col
+    make_flat_col(LogicalType::Float64, vals, 0.0, |v| v, ColumnData::FlatF64)
 }
 
 fn make_bool_col(vals: &[Option<bool>]) -> ColumnVector<'static> {
-    let mut data = Vec::with_capacity(vals.len());
-    let mut bm = ValidityBitmap::all_valid(vals.len());
-    let mut has_null = false;
-    for (i, opt) in vals.iter().enumerate() {
-        match opt {
-            Some(v) => data.push(u8::from(*v)),
-            None => {
-                data.push(0);
-                bm.set_null(i);
-                has_null = true;
-            }
-        }
-    }
-    let mut col = ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(data));
-    if has_null {
-        col.set_arrow_validity(Some(bm));
-    }
-    col
+    make_flat_col(LogicalType::Bool, vals, 0, u8::from, ColumnData::FlatBool)
 }
 
 fn make_struct_col(
@@ -812,8 +767,8 @@ fn pure_rust_zstd_compresses_and_roundtrips() {
 
 #[test]
 fn legacy_two_level_parquet_list_reads_correctly() {
-    use super::thrift::PhysicalType;
-    use crate::model::columnar::encoding::{encode_rle_hybrid, write_uleb128, write_zigzag_i64};
+    use super::thrift::{PhysicalType, TestColChunk, build_test_parquet};
+    use crate::model::columnar::encoding::encode_rle_hybrid;
 
     // Hand-build a minimal valid 2-level Parquet LIST file:
     //   schema { optional group nums (LIST) { repeated int64 element; } }
@@ -839,142 +794,33 @@ fn legacy_two_level_parquet_list_reads_correctly() {
         page_body.extend_from_slice(&v.to_le_bytes());
     }
 
-    let fhdr = |buf: &mut Vec<u8>, last: &mut i16, id: i16, ct: u8| {
-        let d = id - *last;
-        if (1..=15).contains(&d) {
-            buf.push(((d as u8) << 4) | ct);
-        } else {
-            buf.push(ct);
-            write_zigzag_i64(i64::from(id), buf);
-        }
-        *last = id;
-    };
-
-    let mut page = Vec::new();
-    {
-        let mut l = 0;
-        fhdr(&mut page, &mut l, 1, 5);
-        write_zigzag_i64(0, &mut page); // DATA_PAGE
-        fhdr(&mut page, &mut l, 2, 5);
-        write_zigzag_i64(page_body.len() as i64, &mut page);
-        fhdr(&mut page, &mut l, 3, 5);
-        write_zigzag_i64(page_body.len() as i64, &mut page);
-        fhdr(&mut page, &mut l, 5, 12);
-        {
-            let mut dl = 0;
-            fhdr(&mut page, &mut dl, 1, 5);
-            write_zigzag_i64(defs.len() as i64, &mut page);
-            fhdr(&mut page, &mut dl, 2, 5);
-            write_zigzag_i64(0, &mut page); // PLAIN
-            fhdr(&mut page, &mut dl, 3, 5);
-            write_zigzag_i64(3, &mut page); // RLE
-            fhdr(&mut page, &mut dl, 4, 5);
-            write_zigzag_i64(3, &mut page); // RLE
-            page.push(0);
-        }
-        page.push(0);
-    }
-    page.extend_from_slice(&page_body);
-
-    let mut file = Vec::from(&b"PAR1"[..]);
-    let data_off = file.len() as i64;
-    file.extend_from_slice(&page);
-
-    let mut footer = Vec::new();
-    {
-        let mut l = 0;
-        fhdr(&mut footer, &mut l, 1, 5);
-        write_zigzag_i64(1, &mut footer);
-        fhdr(&mut footer, &mut l, 2, 9);
-        footer.push((3u8 << 4) | 12);
-        // 0: root
-        {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 4, 8);
-            write_uleb128(6, &mut footer);
-            footer.extend_from_slice(b"schema");
-            fhdr(&mut footer, &mut sl, 5, 5);
-            write_zigzag_i64(1, &mut footer);
-            footer.push(0);
-        }
-        // 1: optional group nums (LIST)
-        {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 3, 5);
-            write_zigzag_i64(RepetitionType::Optional as i64, &mut footer);
-            fhdr(&mut footer, &mut sl, 4, 8);
-            write_uleb128(4, &mut footer);
-            footer.extend_from_slice(b"nums");
-            fhdr(&mut footer, &mut sl, 5, 5);
-            write_zigzag_i64(1, &mut footer);
-            fhdr(&mut footer, &mut sl, 6, 5);
-            write_zigzag_i64(3, &mut footer); // ConvertedType::LIST
-            footer.push(0);
-        }
-        // 2: repeated int64 element (2-level leaf directly under LIST)
-        {
-            let mut sl = 0;
-            fhdr(&mut footer, &mut sl, 1, 5);
-            write_zigzag_i64(PhysicalType::Int64 as i64, &mut footer);
-            fhdr(&mut footer, &mut sl, 3, 5);
-            write_zigzag_i64(RepetitionType::Repeated as i64, &mut footer);
-            fhdr(&mut footer, &mut sl, 4, 8);
-            write_uleb128(7, &mut footer);
-            footer.extend_from_slice(b"element");
-            footer.push(0);
-        }
-        fhdr(&mut footer, &mut l, 3, 6);
-        write_zigzag_i64(4, &mut footer); // num_rows = 4
-        fhdr(&mut footer, &mut l, 4, 9);
-        footer.push((1u8 << 4) | 12);
-        {
-            let mut rl = 0;
-            fhdr(&mut footer, &mut rl, 1, 9);
-            footer.push((1u8 << 4) | 12);
-            {
-                let mut cl = 0;
-                fhdr(&mut footer, &mut cl, 2, 6);
-                write_zigzag_i64(data_off, &mut footer);
-                fhdr(&mut footer, &mut cl, 3, 12);
-                {
-                    let mut ml = 0;
-                    fhdr(&mut footer, &mut ml, 1, 5);
-                    write_zigzag_i64(PhysicalType::Int64 as i64, &mut footer);
-                    fhdr(&mut footer, &mut ml, 2, 9);
-                    footer.push((1u8 << 4) | 5);
-                    write_zigzag_i64(0, &mut footer);
-                    fhdr(&mut footer, &mut ml, 3, 9);
-                    footer.push((2u8 << 4) | 8);
-                    write_uleb128(4, &mut footer);
-                    footer.extend_from_slice(b"nums");
-                    write_uleb128(7, &mut footer);
-                    footer.extend_from_slice(b"element");
-                    fhdr(&mut footer, &mut ml, 4, 5);
-                    write_zigzag_i64(0, &mut footer);
-                    fhdr(&mut footer, &mut ml, 5, 6);
-                    write_zigzag_i64(defs.len() as i64, &mut footer);
-                    fhdr(&mut footer, &mut ml, 6, 6);
-                    write_zigzag_i64(page.len() as i64, &mut footer);
-                    fhdr(&mut footer, &mut ml, 7, 6);
-                    write_zigzag_i64(page.len() as i64, &mut footer);
-                    fhdr(&mut footer, &mut ml, 9, 6);
-                    write_zigzag_i64(data_off, &mut footer);
-                    footer.push(0);
-                }
-                footer.push(0);
-            }
-            fhdr(&mut footer, &mut rl, 2, 6);
-            write_zigzag_i64(page.len() as i64, &mut footer);
-            fhdr(&mut footer, &mut rl, 3, 6);
-            write_zigzag_i64(4, &mut footer);
-            footer.push(0);
-        }
-        footer.push(0);
-    }
-    let flen = footer.len() as u32;
-    file.extend_from_slice(&footer);
-    file.extend_from_slice(&flen.to_le_bytes());
-    file.extend_from_slice(b"PAR1");
+    let file = build_test_parquet(
+        4,
+        3,
+        |w| {
+            w.elem(|s| {
+                s.fbin(4, b"schema");
+                s.f32(5, 1);
+            });
+            w.elem(|s| {
+                s.f32(3, RepetitionType::Optional as i32);
+                s.fbin(4, b"nums");
+                s.f32(5, 1);
+                s.f32(6, 3); // ConvertedType::LIST
+            });
+            w.elem(|s| {
+                s.f32(1, PhysicalType::Int64 as i32);
+                s.f32(3, RepetitionType::Repeated as i32);
+                s.fbin(4, b"element");
+            });
+        },
+        &[TestColChunk {
+            physical: PhysicalType::Int64,
+            path: &["nums", "element"],
+            num_values: defs.len() as i64,
+            payload: &page_body,
+        }],
+    );
 
     let (schema, rows) = read_all_rows(file, false);
     assert_eq!(

@@ -17,6 +17,7 @@ use core::fmt;
 
 use crate::host::SplitMix64;
 use crate::model::sketches::DdSketch;
+use crate::ops::push_json_str;
 use crate::ops::schema::{
     Constraint, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StringFormat,
 };
@@ -1171,11 +1172,6 @@ fn gen_format_string(fmt: StringFormat, rng: &mut SplitMix64) -> Option<String> 
         }
         _ => None,
     }
-}
-
-#[inline]
-fn push_json_str(out: &mut Vec<u8>, s: &str) {
-    crate::model::write::write_json_escaped_str(s.as_bytes(), false, out);
 }
 
 #[cfg(test)]

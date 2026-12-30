@@ -1,4 +1,4 @@
-//! Unified preorder-tape navigation evaluator dispatching fast paths to the 4 linear-guaranteed
+//! Unified preorder-tape navigation evaluator dispatching fast paths to the 3 linear-guaranteed
 //! automata, `DedupDocOrder` vs `PreserveList`, and RFC 9535 §2.7 normalized path tracking.
 
 #![forbid(unsafe_code)]
@@ -17,9 +17,8 @@ use crate::ir::nav::{
 use crate::model::{NodeKind, NodeRole, hash_name16};
 
 use super::automata::{
-    BLOOM_CLASS, BLOOM_ID, BLOOM_TAG, MAX_BITPAR_STEPS, MAX_INTERVAL_STEPS, bloom_bit,
-    eval_ancestor_bloom_dfs, eval_bit_parallel_chain, eval_interval_descendant_chain,
-    eval_relative_has_fold, eval_staircase_axis,
+    BLOOM_CLASS, BLOOM_ID, BLOOM_TAG, MAX_BITPAR_STEPS, bloom_bit, eval_ancestor_bloom_dfs,
+    eval_bit_parallel_chain, eval_relative_has_fold, eval_staircase_axis,
 };
 use super::index::{TapeBitSet, TapeIndex, decode_node_str, is_vns, push_normalized_key};
 use super::iregexp::{IRegexp, IRegexpScratch};
@@ -109,7 +108,6 @@ struct AutomataChain<'a> {
     needs_attr_mask: u64,
     preds_flat: Vec<&'a NavPred>,
     pred_ranges: Vec<(usize, usize)>,
-    all_desc: bool,
     all_elem: bool,
     has_preds: bool,
 }
@@ -125,7 +123,6 @@ fn analyze_automata_chain<'a>(ops: &'a [NavOp], dialect: NavDialect) -> Option<A
         needs_attr_mask: 0,
         preds_flat: Vec::new(),
         pred_ranges: Vec::with_capacity(ops.len()),
-        all_desc: true,
         all_elem: true,
         has_preds: false,
     };
@@ -159,7 +156,6 @@ fn analyze_automata_chain<'a>(ops: &'a [NavOp], dialect: NavDialect) -> Option<A
                 c.needs_attr_mask |= 1u64 << s;
             }
         }
-        c.all_desc &= axis == NavAxis::Descendant;
         c.all_elem &= matches!(test, NodeTest::Element(_));
         c.has_preds |= !preds.is_empty();
         c.axes.push(axis);
@@ -184,13 +180,10 @@ pub(crate) fn classify_strategy(plan: &NavPlan) -> &'static str {
         return "Eval";
     }
     let ops = plan.ops.strip_prefix(&[O::Root]).unwrap_or(&plan.ops);
-    if let Some(c) = analyze_automata_chain(ops, plan.dialect) {
-        if c.all_desc && !c.has_preds && !c.all_elem && c.axes.len() <= MAX_INTERVAL_STEPS {
-            return "IntervalAsta";
-        }
-        if c.axes.len() <= MAX_BITPAR_STEPS {
-            return "BitParallelAsta";
-        }
+    if let Some(c) = analyze_automata_chain(ops, plan.dialect)
+        && c.axes.len() <= MAX_BITPAR_STEPS
+    {
+        return "BitParallelAsta";
     }
     let fold = plan.ops.iter().any(|o| match o {
         O::RelativeHas { .. } | O::Filter(P::RelativeHas { .. }) => true,
@@ -471,19 +464,6 @@ fn try_automata_fast_path(
         return Ok(None);
     };
     let (mut out, idx, k) = (Vec::new(), ctx.idx, c.axes.len());
-    if c.all_desc && !c.has_preds && !c.all_elem && k <= MAX_INTERVAL_STEPS {
-        eval_interval_descendant_chain(
-            idx,
-            idx.first_content(root),
-            idx.node_end(root),
-            k,
-            &mut ctx.steps,
-            ctx.max_steps,
-            |s, u| matches_node_test(idx, u, NavAxis::Descendant, c.tests[s]),
-            &mut out,
-        )?;
-        return Ok(Some(out));
-    }
     if k <= MAX_BITPAR_STEPS {
         let (dialect, html_mode, quirks_mode) = (plan.dialect, ctx.html_mode, ctx.quirks_mode);
         eval_bit_parallel_chain(

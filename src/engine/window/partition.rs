@@ -927,9 +927,72 @@ mod tests {
         out
     }
 
+    fn rn_spec() -> WindowSpec {
+        WindowSpec::new(
+            vec![0],
+            vec![SortKey::asc(1)],
+            WindowFrame {
+                kind: FrameKind::Rows,
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::CurrentRow,
+                exclude: crate::ir::FrameExclude::NoOthers,
+            },
+            vec![WindowOp::RowNumber],
+        )
+    }
+
+    fn i64_pair_batch(pkeys: Vec<i64>, ords: Vec<i64>) -> OwnedBatch {
+        let len = pkeys.len();
+        VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
+            ],
+            len,
+            0,
+        )
+    }
+
+    fn extract_k_o_rn(batches: &[OwnedBatch]) -> Vec<(i64, i64, i64)> {
+        let mut out: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    let (ScalarValue::Int64(k), ScalarValue::Int64(o), ScalarValue::Int64(rn)) = (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[3].slice_row_scalar(r),
+                    ) else {
+                        panic!("expected (i64, i64, i64)");
+                    };
+                    (k, o, rn)
+                })
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn flush_even_buckets(col: &mut WindowPartitionCollector, spilled: &AtomicU64) {
+        let mask: [bool; PARTITION_BUCKETS] = core::array::from_fn(|i| i % 2 == 0);
+        col.store
+            .flush_selected_to_spill(Some(&mask), Some(spilled))
+            .unwrap();
+        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
+    }
+
     struct SeqSink {
         next: u64,
         batches: Vec<OwnedBatch>,
+    }
+
+    impl SeqSink {
+        const fn new() -> Self {
+            Self {
+                next: 0,
+                batches: Vec::new(),
+            }
+        }
     }
 
     impl BatchSink for SeqSink {
@@ -949,19 +1012,9 @@ mod tests {
         let seed = 0x517c_c1b7_2722_0a95u64;
         let n = if cfg!(miri) { 64usize } else { 512usize };
         let schema = [LogicalType::Int64, LogicalType::Int64];
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64((0..n as i64).map(|i| i % 24).collect()),
-                ),
-                ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64((0..n as i64).rev().collect()),
-                ),
-            ],
-            n,
-            0,
+        let batch = i64_pair_batch(
+            (0..n as i64).map(|i| i % 24).collect(),
+            (0..n as i64).rev().collect(),
         );
         let spec = WindowSpec::new(
             vec![0],
@@ -993,19 +1046,9 @@ mod tests {
             budget.register_default_reservation(),
         );
         col.push_batch(&batch, Some(&spilled)).unwrap();
-        let mut mask = [false; PARTITION_BUCKETS];
-        for (i, slot) in mask.iter_mut().enumerate() {
-            *slot = i % 2 == 0;
-        }
-        col.store
-            .flush_selected_to_spill(Some(&mask), Some(&spilled))
-            .unwrap();
-        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
+        flush_even_buckets(&mut col, &spilled);
 
-        let mut sink = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut sink = SeqSink::new();
         eval_window_partitioned_into_sink(
             vec![col],
             &spec,
@@ -1018,17 +1061,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(extract_win_rows(&sink.batches), extract_win_rows(&ref_out));
-        assert_eq!(spill.spill_bytes(), 0);
-        assert_eq!(budget.used(), 0);
+        assert_eq!((spill.spill_bytes(), budget.used()), (0, 0));
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn skewed_heavy_hitter_bucket_streaming_and_bounded_parallel_spill_parity() {
         let seed = 0x517c_c1b7_2722_0a95u64;
-        // Find a sibling key that hashes into the EXACT same radix bucket as key 0 so both the
-        // heavy-hitter partition (`>= SINGLE_PART_PAR_MIN_ROWS`) and a hash-colliding sibling
-        // partition coexist in the same bucket.
         let b0 = (hash_i64(0, seed) >> 56) as usize;
         let colliding_key = (1i64..100_000)
             .find(|&k| (hash_i64(k, seed) >> 56) as usize == b0)
@@ -1039,34 +1078,18 @@ mod tests {
         } else {
             SINGLE_PART_PAR_MIN_ROWS + 256
         };
-        let other_n = if cfg!(miri) { 32usize } else { 1024usize };
-        let collide_n = 16usize;
-        let total = heavy_n + other_n + collide_n;
-
-        let mut pkeys = Vec::with_capacity(total);
-        let mut ords = Vec::with_capacity(total);
-        for i in 0..heavy_n {
-            pkeys.push(0i64);
-            ords.push((heavy_n - i) as i64);
-        }
-        for i in 0..collide_n {
-            pkeys.push(colliding_key);
-            ords.push((i * 3) as i64);
-        }
-        for i in 0..other_n {
-            pkeys.push(1 + (i % 32) as i64);
-            ords.push(i as i64);
-        }
-
+        let (other_n, collide_n) = (if cfg!(miri) { 32usize } else { 1024usize }, 16usize);
+        let pkeys: Vec<i64> = core::iter::repeat_n(0i64, heavy_n)
+            .chain(core::iter::repeat_n(colliding_key, collide_n))
+            .chain((0..other_n).map(|i| 1 + (i % 32) as i64))
+            .collect();
+        let ords: Vec<i64> = (0..heavy_n)
+            .map(|i| (heavy_n - i) as i64)
+            .chain((0..collide_n).map(|i| (i * 3) as i64))
+            .chain((0..other_n).map(|i| i as i64))
+            .collect();
         let schema = [LogicalType::Int64, LogicalType::Int64];
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ],
-            total,
-            0,
-        );
+        let batch = i64_pair_batch(pkeys, ords);
         let spec = WindowSpec::new(
             vec![0],
             vec![SortKey::asc(1)],
@@ -1078,7 +1101,6 @@ mod tests {
             },
             vec![WindowOp::RowNumber, WindowOp::Sum(1)],
         );
-
         let ref_out = super::super::eval_window(
             core::slice::from_ref(&batch),
             &spec,
@@ -1087,7 +1109,6 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-
         let exec = crate::host::ThreadPoolExecutor::new(4);
 
         // 1. In-memory skewed heavy-hitter with hash-colliding sibling + other buckets.
@@ -1099,10 +1120,7 @@ mod tests {
             unlim.register_default_reservation(),
         );
         col.push_batch(&batch, None).unwrap();
-        let mut sink = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut sink = SeqSink::new();
         eval_window_partitioned_into_sink(
             vec![col],
             &spec,
@@ -1128,20 +1146,9 @@ mod tests {
             budget.register_default_reservation(),
         );
         col_sp.push_batch(&batch, Some(&spilled)).unwrap();
-        let mut mask = [false; PARTITION_BUCKETS];
-        for (i, slot) in mask.iter_mut().enumerate() {
-            *slot = i % 2 == 0;
-        }
-        col_sp
-            .store
-            .flush_selected_to_spill(Some(&mask), Some(&spilled))
-            .unwrap();
-        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
+        flush_even_buckets(&mut col_sp, &spilled);
 
-        let mut sink_sp = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut sink_sp = SeqSink::new();
         eval_window_partitioned_into_sink(
             vec![col_sp],
             &spec,
@@ -1157,44 +1164,27 @@ mod tests {
             extract_win_rows(&sink_sp.batches),
             extract_win_rows(&ref_out)
         );
-        assert_eq!(spill.spill_bytes(), 0);
-        assert_eq!(budget.used(), 0);
+        assert_eq!((spill.spill_bytes(), budget.used()), (0, 0));
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn heavy_hitter_wide_strings_respect_budget_and_spill() {
-        use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-
         let n = if cfg!(miri) {
             64usize
         } else {
             SINGLE_PART_PAR_MIN_ROWS + 128
         };
-        let payload = alloc::string::String::from_utf8(vec![b'x'; 2048]).unwrap();
-        let mut arena = Vec::with_capacity(n * payload.len());
-        let mut views = Vec::with_capacity(n);
-        let mut keys = Vec::with_capacity(n);
-        let mut ords = Vec::with_capacity(n);
-        for i in 0..n {
-            let off = arena.len() as u32;
-            arena.extend_from_slice(payload.as_bytes());
-            views.push(StringView::new_outline(payload.as_bytes(), 0, off));
-            keys.push(0i64);
-            ords.push(i as i64);
-        }
+        let payload = vec![b'x'; 2048];
         let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
         let batch = VectorBatch::dense(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0; n])),
                 ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((0..n as i64).collect()),
                 ),
+                crate::engine::test_util::make_outline_utf8_col(core::iter::repeat_n(&payload, n)),
             ],
             n,
             0,
@@ -1217,10 +1207,7 @@ mod tests {
         );
         col.push_batch(&batch, Some(&spilled)).unwrap();
         let exec = crate::host::ThreadPoolExecutor::new(4);
-        let mut sink = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut sink = SeqSink::new();
         let res = eval_window_partitioned_into_sink(
             vec![col],
             &spec,
@@ -1244,14 +1231,11 @@ mod tests {
             "peak {} exceeded budget {limit}",
             budget.peak()
         );
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
+        assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
 
     #[test]
     fn multigroup_eval_preserves_future_group_headroom_under_contention() {
-        use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-
         let seed = 0x517c_c1b7_2722_0a95u64;
         let b0 = (hash_i64(0, seed) >> 56) as usize;
         let k_small = 0i64;
@@ -1259,51 +1243,25 @@ mod tests {
             .find(|&k| (hash_i64(k, seed) >> 56) as usize == b0)
             .expect("colliding bucket key");
 
-        let small_n = 16usize;
-        let large_n = if cfg!(miri) { 64usize } else { 1_024usize };
+        let (small_n, large_n, str_len) = (16usize, if cfg!(miri) { 64 } else { 1_024 }, 256usize);
         let total = small_n + large_n;
-        let str_len = 256usize;
-        let mut pkeys = Vec::with_capacity(total);
-        let mut ords = Vec::with_capacity(total);
-        let mut arena = Vec::with_capacity(total * str_len);
-        let mut views = Vec::with_capacity(total);
-        for i in 0..small_n {
-            pkeys.push(k_small);
-            ords.push((small_n - i) as i64);
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(b's', str_len));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-        }
-        for i in 0..large_n {
-            pkeys.push(k_large);
-            ords.push((large_n - i) as i64);
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(b'l', str_len));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-        }
-
+        let pkeys: Vec<i64> = core::iter::repeat_n(k_small, small_n)
+            .chain(core::iter::repeat_n(k_large, large_n))
+            .collect();
+        let ords: Vec<i64> = (0..small_n)
+            .map(|i| (small_n - i) as i64)
+            .chain((0..large_n).map(|i| (large_n - i) as i64))
+            .collect();
+        let (s_pay, l_pay) = (vec![b's'; str_len], vec![b'l'; str_len]);
         let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
+        let spec = rn_spec();
         let batch = VectorBatch::dense(
             vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
+                crate::engine::test_util::make_outline_utf8_col(
+                    core::iter::repeat_n(s_pay.as_slice(), small_n)
+                        .chain(core::iter::repeat_n(l_pay.as_slice(), large_n)),
                 ),
             ],
             total,
@@ -1323,7 +1281,6 @@ mod tests {
             stolen: Vec<MemoryReservation>,
             batches: Vec<OwnedBatch>,
         }
-
         impl BatchSink for StealingSink<'_> {
             fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
                 if self.stolen.is_empty() {
@@ -1370,35 +1327,12 @@ mod tests {
         assert!(!sink.stolen.is_empty());
         assert!(budget.peak() <= limit);
 
-        let mut got: Vec<(i64, i64, i64)> = sink
-            .batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        panic!("k");
-                    };
-                    let ScalarValue::Int64(o) = b.columns[1].slice_row_scalar(r) else {
-                        panic!("o");
-                    };
-                    let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                        panic!("rn");
-                    };
-                    (k, o, rn)
-                })
-            })
+        let mut want: Vec<_> = (1..=small_n as i64)
+            .map(|i| (k_small, i, i))
+            .chain((1..=large_n as i64).map(|i| (k_large, i, i)))
             .collect();
-        got.sort_unstable();
-        let mut want = Vec::with_capacity(total);
-        for i in 1..=small_n as i64 {
-            want.push((k_small, i, i));
-        }
-        for i in 1..=large_n as i64 {
-            want.push((k_large, i, i));
-        }
         want.sort_unstable();
-        assert_eq!(got, want);
-
+        assert_eq!(extract_k_o_rn(&sink.batches), want);
         drop(sink);
         assert_eq!(budget.used(), 0);
     }
@@ -1410,80 +1344,51 @@ mod tests {
             return;
         }
         use crate::engine::pipeline::{BatchSpool, SpoolBatchSink};
-        use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
 
         let seed = 0x517c_c1b7_2722_0a95u64;
-        // 8 distinct radix buckets, each holding a small group 0 + large group 1.
         let mut bucket_pairs: Vec<(i64, i64)> = Vec::with_capacity(8);
-        let mut chosen_buckets: Vec<usize> = Vec::with_capacity(8);
         for b in 0..PARTITION_BUCKETS {
-            if chosen_buckets.len() == 8 {
+            if bucket_pairs.len() == 8 {
                 break;
             }
-            let mut found = Vec::with_capacity(2);
-            for k in 0i64..100_000 {
-                if (hash_i64(k, seed) >> 56) as usize == b {
-                    found.push(k);
-                    if found.len() == 2 {
-                        break;
-                    }
-                }
-            }
+            let found: Vec<i64> = (0i64..100_000)
+                .filter(|&k| (hash_i64(k, seed) >> 56) as usize == b)
+                .take(2)
+                .collect();
             if found.len() == 2 {
-                chosen_buckets.push(b);
                 bucket_pairs.push((found[0], found[1]));
             }
         }
         assert_eq!(bucket_pairs.len(), 8);
 
-        let small_n = 16usize;
-        let large_n = 512usize;
-        let str_len = 256usize;
+        let (small_n, large_n, str_len) = (16usize, 512usize, 256usize);
         let total = bucket_pairs.len() * (small_n + large_n);
-        let mut pkeys = Vec::with_capacity(total);
-        let mut ords = Vec::with_capacity(total);
-        let mut arena = Vec::with_capacity(total * str_len);
-        let mut views = Vec::with_capacity(total);
+        let (a_pay, b_pay) = (vec![b'a'; str_len], vec![b'b'; str_len]);
+        let (mut pkeys, mut ords, mut strs) = (
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+        );
         for &(k_small, k_large) in &bucket_pairs {
             for i in 0..small_n {
                 pkeys.push(k_small);
                 ords.push((small_n - i) as i64);
-                let off = arena.len() as u32;
-                arena.extend(core::iter::repeat_n(b'a', str_len));
-                views.push(StringView::new_outline(&arena[off as usize..], 0, off));
+                strs.push(a_pay.as_slice());
             }
             for i in 0..large_n {
                 pkeys.push(k_large);
                 ords.push((large_n - i) as i64);
-                let off = arena.len() as u32;
-                arena.extend(core::iter::repeat_n(b'b', str_len));
-                views.push(StringView::new_outline(&arena[off as usize..], 0, off));
+                strs.push(b_pay.as_slice());
             }
         }
 
         let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
+        let spec = rn_spec();
         let batch = VectorBatch::dense(
             vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
+                crate::engine::test_util::make_outline_utf8_col(strs),
             ],
             total,
             0,
@@ -1521,75 +1426,34 @@ mod tests {
 
         assert!(budget.peak() <= limit);
         let out = sink.0.materialize_batches().unwrap();
-        let mut got: Vec<(i64, i64, i64)> = out
+        let mut want: Vec<_> = bucket_pairs
             .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        panic!("k");
-                    };
-                    let ScalarValue::Int64(o) = b.columns[1].slice_row_scalar(r) else {
-                        panic!("o");
-                    };
-                    let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                        panic!("rn");
-                    };
-                    (k, o, rn)
-                })
+            .flat_map(|&(ks, kl)| {
+                (1..=small_n as i64)
+                    .map(move |i| (ks, i, i))
+                    .chain((1..=large_n as i64).map(move |i| (kl, i, i)))
             })
             .collect();
-        got.sort_unstable();
-        let mut want = Vec::with_capacity(total);
-        for &(k_small, k_large) in &bucket_pairs {
-            for i in 1..=small_n as i64 {
-                want.push((k_small, i, i));
-            }
-            for i in 1..=large_n as i64 {
-                want.push((k_large, i, i));
-            }
-        }
         want.sort_unstable();
-        assert_eq!(got, want);
+        assert_eq!(extract_k_o_rn(&out), want);
 
         drop(out);
         drop(sink);
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
+        assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
 
     #[test]
     fn distinct_pool_transfer_fallback_and_empty_group_guard() {
         let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
-
-        let empty = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(Vec::new())),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(Vec::new())),
-            ],
-            0,
-            0,
-        );
+        let spec = rn_spec();
+        let empty = i64_pair_batch(Vec::new(), Vec::new());
         let mut sc = BucketScratch::default();
         assert!(group_bucket_rows(&empty, &spec, 0x1234, &mut sc));
 
         let pool_a = BudgetPool::new(1 << 20, None);
         let mut empty_res = pool_a.register_default_reservation();
         empty_res.set_usage(256).unwrap();
-        let mut empty_sink = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut empty_sink = SeqSink::new();
         let locked_empty = SyncLock::new(LockedSeqSink::new(&mut empty_sink));
         eval_materialized_bucket_into_sink(
             empty,
@@ -1605,19 +1469,13 @@ mod tests {
             &locked_empty,
         )
         .unwrap();
-        assert_eq!(empty_res.used(), 0);
-        assert_eq!(empty_res.reserved(), 0);
-        assert_eq!(pool_a.used(), 0);
+        assert_eq!(
+            (empty_res.used(), empty_res.reserved(), pool_a.used()),
+            (0, 0, 0)
+        );
 
         let pool_b = BudgetPool::new(1 << 20, None);
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 1, 2])),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![20, 10, 5, 30])),
-            ],
-            4,
-            0,
-        );
+        let batch = i64_pair_batch(vec![1, 2, 1, 2], vec![20, 10, 5, 30]);
         let mut col = WindowPartitionCollector::new(
             &schema,
             &[0],
@@ -1625,10 +1483,7 @@ mod tests {
             pool_a.register_default_reservation(),
         );
         col.push_batch(&batch, None).unwrap();
-        let mut sink = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut sink = SeqSink::new();
         eval_window_partitioned_into_sink(
             vec![col],
             &spec,
@@ -1640,10 +1495,8 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        let rows: usize = sink.batches.iter().map(VectorBatch::len).sum();
-        assert_eq!(rows, 4);
-        assert_eq!(pool_a.used(), 0);
-        assert_eq!(pool_b.used(), 0);
+        assert_eq!(sink.batches.iter().map(VectorBatch::len).sum::<usize>(), 4);
+        assert_eq!((pool_a.used(), pool_b.used()), (0, 0));
     }
 
     #[cfg(feature = "std")]
@@ -1660,25 +1513,8 @@ mod tests {
         }
 
         let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = WindowSpec::new(
-            vec![0],
-            vec![SortKey::asc(1)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::UnboundedPreceding,
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
-            vec![WindowOp::RowNumber],
-        );
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((0..16).collect())),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((0..16).collect())),
-            ],
-            16,
-            0,
-        );
+        let spec = rn_spec();
+        let batch = i64_pair_batch((0..16).collect(), (0..16).collect());
         let budget = BudgetPool::new(1 << 20, None);
         let mut col = WindowPartitionCollector::new(
             &schema,
@@ -1693,10 +1529,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             trigger_at: 1,
         };
-        let mut sink = SeqSink {
-            next: 0,
-            batches: Vec::new(),
-        };
+        let mut sink = SeqSink::new();
         let err = eval_window_partitioned_into_sink(
             vec![col],
             &spec,

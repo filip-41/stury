@@ -192,78 +192,6 @@ pub enum HtmlChildSpec {
     RawHtml(String),
 }
 
-/// Declarative edit operation executable via [`HtmlEditor::apply`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HtmlEditOp {
-    /// Updates an existing attribute (preserving quote style & whitespace) or inserts a new one.
-    SetAttribute {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Attribute name.
-        name: String,
-        /// Logical UTF-8 attribute value.
-        value: String,
-    },
-    /// Removes an attribute and its leading separator cleanly.
-    RemoveAttribute {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Attribute name.
-        name: String,
-    },
-    /// Renames an attribute in place, preserving its quote style and value.
-    RenameAttribute {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Existing attribute name.
-        old_name: String,
-        /// Replacement attribute name.
-        new_name: String,
-    },
-    /// Replaces an element's inner content with safely escaped (or rawtext-validated) text.
-    SetText {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Logical UTF-8 text.
-        text: String,
-    },
-    /// Alias for [`Self::SetText`].
-    SetValue {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Logical UTF-8 text value.
-        value: String,
-    },
-    /// Removes an element's exact outer byte span.
-    RemoveElement {
-        /// Target element.
-        node: HtmlNodeId,
-    },
-    /// Inserts a child node inside `parent` at `pos`.
-    InsertChild {
-        /// Target container element or [`HtmlNodeId::DOCUMENT`].
-        parent: HtmlNodeId,
-        /// Insertion position.
-        pos: HtmlInsertPos,
-        /// Child specification.
-        child: HtmlChildSpec,
-    },
-    /// Replaces an element's exact outer byte span with `replacement`.
-    ReplaceElement {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Replacement specification.
-        replacement: HtmlChildSpec,
-    },
-    /// Renames an element's start tag (and explicit end tag, if present).
-    RenameElement {
-        /// Target element.
-        node: HtmlNodeId,
-        /// Replacement tag name.
-        new_tag: String,
-    },
-}
-
 /// Error returned by [`HtmlEditor`] parsing, mutations, or commit verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1471,32 +1399,6 @@ impl HtmlEditor {
         self.matching_children(parent, want).collect()
     }
 
-    /// Applies a single [`HtmlEditOp`].
-    pub fn apply(&mut self, op: HtmlEditOp) -> Result<(), HtmlEditError> {
-        match op {
-            HtmlEditOp::SetAttribute { node, name, value } => {
-                self.set_attribute(node, &name, &value)
-            }
-            HtmlEditOp::RemoveAttribute { node, name } => self.remove_attribute(node, &name),
-            HtmlEditOp::RenameAttribute {
-                node,
-                old_name,
-                new_name,
-            } => self.rename_attribute(node, &old_name, &new_name),
-            HtmlEditOp::SetText { node, text } | HtmlEditOp::SetValue { node, value: text } => {
-                self.set_text(node, &text)
-            }
-            HtmlEditOp::RemoveElement { node } => self.remove_element(node),
-            HtmlEditOp::InsertChild { parent, pos, child } => {
-                self.insert_child(parent, pos, child).map(|_| ())
-            }
-            HtmlEditOp::ReplaceElement { node, replacement } => {
-                self.replace_element(node, replacement)
-            }
-            HtmlEditOp::RenameElement { node, new_tag } => self.rename_element(node, &new_tag),
-        }
-    }
-
     #[inline]
     fn live_elem_mut(
         &mut self,
@@ -1992,6 +1894,22 @@ impl HtmlEditor {
         Ok(())
     }
 
+    fn render_span_splices(
+        &self,
+        node: HtmlNodeId,
+        span: ByteSpan,
+    ) -> Result<Vec<u8>, HtmlEditError> {
+        let (lo, hi) = (span.start, span.end);
+        let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        self.collect_splices(node, &mut raw)?;
+        let local = raw
+            .into_iter()
+            .filter_map(|(a, b, r)| (a >= lo && b <= hi).then(|| (a - lo, b - lo, r)))
+            .collect();
+        let (bytes, _) = normalize_and_apply_splices(&self.src[lo..hi], local)?;
+        Ok(bytes)
+    }
+
     fn render_subtree_bytes(&self, node: HtmlNodeId) -> Result<Vec<u8>, HtmlEditError> {
         match &self.nodes[node.0 as usize].kind {
             EditNodeKind::Source(s) => {
@@ -2001,17 +1919,7 @@ impl HtmlEditor {
                 if let Some(ref repl) = s.replaced_outer {
                     return Ok(repl.clone());
                 }
-                let (lo, hi) = (s.outer.start, s.outer.end);
-                let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-                self.collect_splices(node, &mut raw)?;
-                let mut local = Vec::with_capacity(raw.len());
-                for (a, b, r) in raw {
-                    if a >= lo && b <= hi {
-                        local.push((a - lo, b - lo, r));
-                    }
-                }
-                let (bytes, _) = normalize_and_apply_splices(&self.src[lo..hi], local)?;
-                Ok(bytes)
+                self.render_span_splices(node, s.outer)
             }
             _ => {
                 let mut buf = Vec::new();
@@ -2036,17 +1944,7 @@ impl HtmlEditor {
                     self.render_nodes(&en.children, &mut buf);
                     return Ok(buf);
                 }
-                let (lo, hi) = (s.inner.start, s.inner.end);
-                let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-                self.collect_splices(node, &mut raw)?;
-                let mut local = Vec::new();
-                for (a, b, r) in raw {
-                    if a >= lo && b <= hi {
-                        local.push((a - lo, b - lo, r));
-                    }
-                }
-                let (bytes, _) = normalize_and_apply_splices(&self.src[lo..hi], local)?;
-                Ok(bytes)
+                self.render_span_splices(node, s.inner)
             }
             EditNodeKind::SynthElem { is_void, .. } => {
                 if *is_void {

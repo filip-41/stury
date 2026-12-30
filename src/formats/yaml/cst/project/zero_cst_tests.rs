@@ -1,10 +1,197 @@
 use super::*;
 #[cfg(feature = "cst")]
 use crate::formats::yaml::cst::parse_yaml_cst;
-use crate::formats::yaml::cst::{validate_yaml, validate_yaml_with_depth};
+use crate::formats::yaml::cst::{validate_yaml, validate_yaml_with_opts};
 #[cfg(feature = "cst")]
 use crate::model::cst::source::SourceBuf;
+use alloc::format;
 use alloc::string::String;
+use core::fmt::Write as _;
+
+fn opts_for(dup_policy: DuplicateKeyPolicy, limits: YamlProjectionLimits) -> YamlReadOptions {
+    YamlReadOptions {
+        dup_policy,
+        limits,
+        schema: YamlSchema::Core,
+        seed: DEFAULT_YAML_SEED,
+    }
+}
+
+fn opts_with_depth(
+    src: &[u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+) -> YamlReadOptions {
+    let mut o = YamlReadOptions::with_depth(src.len(), max_depth);
+    o.dup_policy = dup_policy;
+    o
+}
+
+fn opts_with_seed(
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+    seed: u64,
+) -> YamlReadOptions {
+    YamlReadOptions {
+        dup_policy,
+        limits,
+        schema: YamlSchema::Core,
+        seed,
+    }
+}
+
+fn parse_lim(
+    src: &[u8],
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+) -> Result<TreeTape<'_>, EE> {
+    parse_yaml_to_tape_with_opts(src, opts_for(dup_policy, limits))
+}
+
+fn validate_lim(src: &[u8], limits: YamlProjectionLimits) -> Result<(), EE> {
+    validate_yaml_with_opts(src, opts_for(DuplicateKeyPolicy::Last, limits))
+}
+
+fn for_each_lim<'a>(
+    src: &'a [u8],
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), EE>,
+) -> Result<(), EE> {
+    for_each_yaml_doc_tape_with_opts(src, opts_for(dup_policy, limits), on_doc)
+}
+
+#[cfg(feature = "cst")]
+fn parse_cst(src: &[u8]) -> CstTree {
+    parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).expect("CST parse")
+}
+
+#[cfg(feature = "cst")]
+fn assert_cst_roundtrip(src: &[u8]) {
+    assert_eq!(parse_cst(src).render().as_slice(), src);
+}
+
+#[cfg(not(feature = "cst"))]
+fn assert_cst_roundtrip(_src: &[u8]) {}
+
+fn assert_all_paths_ok(
+    src: &[u8],
+    limits: YamlProjectionLimits,
+    include_cst: bool,
+    include_refuse: bool,
+) {
+    let label = core::str::from_utf8(src);
+    assert!(
+        parse_lim(src, DuplicateKeyPolicy::Last, limits).is_ok(),
+        "parse must pass for {label:?}"
+    );
+    assert!(
+        validate_lim(src, limits).is_ok(),
+        "validate must pass for {label:?}"
+    );
+    assert!(
+        for_each_lim(src, DuplicateKeyPolicy::Last, limits, |_| Ok(())).is_ok(),
+        "for_each must pass for {label:?}"
+    );
+    if include_refuse {
+        assert!(
+            validate_yaml_refuse_dups_with_limits_offset(src, limits, YamlSchema::Core).is_ok(),
+            "refuse_dups validate must pass for {label:?}"
+        );
+    }
+    #[cfg(feature = "cst")]
+    if include_cst {
+        let tree = parse_cst(src);
+        assert!(
+            project_yaml_document_tape_with_opts(
+                &tree,
+                0,
+                opts_for(DuplicateKeyPolicy::Last, limits)
+            )
+            .is_ok(),
+            "CST projection must pass for {label:?}"
+        );
+    }
+    #[cfg(not(feature = "cst"))]
+    let _ = include_cst;
+}
+
+fn assert_all_paths_err(
+    src: &[u8],
+    limits: YamlProjectionLimits,
+    expected: Option<EE>,
+    include_cst: bool,
+    include_refuse: bool,
+) {
+    let label = core::str::from_utf8(src);
+    let check = |res: Result<(), EE>, path: &str| match expected {
+        Some(exp) => assert_eq!(
+            res.unwrap_err(),
+            exp,
+            "{path} expected {exp:?} for {label:?}"
+        ),
+        None => assert!(res.is_err(), "{path} expected Err for {label:?}"),
+    };
+    check(
+        parse_lim(src, DuplicateKeyPolicy::Last, limits).map(|_| ()),
+        "parse",
+    );
+    check(validate_lim(src, limits), "validate");
+    check(
+        for_each_lim(src, DuplicateKeyPolicy::Last, limits, |_| Ok(())),
+        "for_each",
+    );
+    if include_refuse {
+        check(
+            validate_yaml_refuse_dups_with_limits_offset(src, limits, YamlSchema::Core)
+                .map_err(|e| e.err),
+            "refuse_dups",
+        );
+    }
+    #[cfg(feature = "cst")]
+    if include_cst {
+        let tree = parse_cst(src);
+        check(
+            project_yaml_document_tape_with_opts(
+                &tree,
+                0,
+                opts_for(DuplicateKeyPolicy::Last, limits),
+            )
+            .map(|_| ()),
+            "cst_project",
+        );
+    }
+    #[cfg(not(feature = "cst"))]
+    let _ = include_cst;
+}
+
+fn assert_limit_boundary(
+    src: &[u8],
+    exact: YamlProjectionLimits,
+    under_list: &[YamlProjectionLimits],
+) {
+    assert_all_paths_ok(src, exact, true, false);
+    for &under in under_list {
+        assert_all_paths_err(
+            src,
+            under,
+            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+            true,
+            false,
+        );
+    }
+}
+
+fn assert_syntax_err_all(src: &[u8]) {
+    assert_all_paths_err(
+        src,
+        YamlProjectionLimits::for_source_len(src.len()),
+        Some(EE::SyntaxError),
+        true,
+        false,
+    );
+    assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
+}
 
 fn assert_yaml_zero_cst_matches_cst(src: &[u8], policy: DuplicateKeyPolicy) {
     let mut fast_docs = Vec::new();
@@ -153,49 +340,40 @@ fn zero_cst_yaml_matches_cst_across_yaml12_corpus() {
             assert_yaml_zero_cst_matches_cst(src, policy);
         }
     }
-    let deep = b"a:\n  b:\n    c: 1\n";
-    assert!(validate_yaml_with_depth(deep, 3).is_ok());
-    assert_eq!(
-        validate_yaml_with_depth(deep, 2).unwrap_err(),
-        EE::Limit(CstLimitError::DepthExceeded)
-    );
-    assert!(parse_yaml_to_tape_with_depth(deep, 3, DuplicateKeyPolicy::Last).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_depth(deep, 2, DuplicateKeyPolicy::Last).unwrap_err(),
-        EE::Limit(CstLimitError::DepthExceeded)
-    );
-    assert_eq!(
-        for_each_yaml_doc_tape::<EE>(deep, 2, DuplicateKeyPolicy::Last, |_| Ok(())).unwrap_err(),
-        EE::Limit(CstLimitError::DepthExceeded)
-    );
-    // Alias expansion that exceeds max_depth in FastBackend also reports DepthExceeded.
-    let alias_deep = b"x: &x\n  b: 1\nc:\n  d: *x\n";
-    assert!(parse_yaml_to_tape_with_depth(alias_deep, 3, DuplicateKeyPolicy::Last).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_depth(alias_deep, 2, DuplicateKeyPolicy::Last).unwrap_err(),
-        EE::Limit(CstLimitError::DepthExceeded)
-    );
-    assert_eq!(
-        for_each_yaml_doc_tape::<EE>(alias_deep, 2, DuplicateKeyPolicy::Last, |_| Ok(()))
-            .unwrap_err(),
-        EE::Limit(CstLimitError::DepthExceeded)
-    );
+    for (src, check_validate) in [
+        (b"a:\n  b:\n    c: 1\n".as_slice(), true),
+        (b"x: &x\n  b: 1\nc:\n  d: *x\n".as_slice(), false),
+    ] {
+        let ok_opts = opts_with_depth(src, 3, DuplicateKeyPolicy::Last);
+        let err_opts = opts_with_depth(src, 2, DuplicateKeyPolicy::Last);
+        if check_validate {
+            assert!(validate_yaml_with_opts(src, ok_opts).is_ok());
+            assert_eq!(
+                validate_yaml_with_opts(src, err_opts).unwrap_err(),
+                EE::Limit(CstLimitError::DepthExceeded)
+            );
+        }
+        assert!(parse_yaml_to_tape_with_opts(src, ok_opts).is_ok());
+        assert_eq!(
+            parse_yaml_to_tape_with_opts(src, err_opts).unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
+        assert_eq!(
+            for_each_yaml_doc_tape::<EE>(src, 2, DuplicateKeyPolicy::Last, |_| Ok(())).unwrap_err(),
+            EE::Limit(CstLimitError::DepthExceeded)
+        );
+    }
 }
 
 #[test]
 fn yaml_security_scoping_and_complex_key_regressions() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
     // 1. Pre-charge scalar cap before decode on alias expansion.
-    let big = alloc::format!("a: &s \"{}\"\nb: *s\n", "x".repeat(2048));
+    let big = format!("a: &s \"{}\"\nb: *s\n", "x".repeat(2048));
     let tight_bytes = YamlProjectionLimits {
         max_alias_bytes: 512,
         ..YamlProjectionLimits::for_source_len(big.len())
     };
-    assert!(
-        parse_yaml_to_tape_with_limits(big.as_bytes(), DuplicateKeyPolicy::Last, tight_bytes)
-            .is_err()
-    );
+    assert!(parse_lim(big.as_bytes(), DuplicateKeyPolicy::Last, tight_bytes).is_err());
 
     // 2. Multi-doc stream shares StreamBudget across all `---` documents.
     let mut multi = Vec::new();
@@ -206,9 +384,9 @@ fn yaml_security_scoping_and_complex_key_regressions() {
         max_alias_nodes: 50,
         ..YamlProjectionLimits::for_source_len(multi.len())
     };
-    assert!(parse_yaml_to_tape_with_limits(&multi, DuplicateKeyPolicy::Last, tight_nodes).is_err());
+    assert!(parse_lim(&multi, DuplicateKeyPolicy::Last, tight_nodes).is_err());
 
-    // 3. allow_aliases: false rejects direct aliases, key aliases, merge aliases, and validate.
+    // 3 & 9. allow_aliases: false rejects direct, key, merge, dropped-dup, complex-key, and shadowed-merge aliases.
     let no_alias = YamlProjectionLimits {
         allow_aliases: false,
         ..YamlProjectionLimits::default()
@@ -218,15 +396,21 @@ fn yaml_security_scoping_and_complex_key_regressions() {
         b"a: &k key\n*k: 1\n".as_slice(),
         b"a: &m {x: 1}\nb:\n  <<: *m\n".as_slice(),
     ] {
+        assert_all_paths_err(src, no_alias, None, false, false);
+    }
+    for alias_bypass in [
+        b"x: &x 1\nk: *x\nk: 2\n".as_slice(),
+        b"x: &x 1\n? [*x]\n: 2\n".as_slice(),
+        b"x: &x 1\nt:\n  k: 2\n  <<: {k: *x}\n".as_slice(),
+    ] {
+        assert_all_paths_err(alias_bypass, no_alias, None, true, false);
+        let ref_err =
+            validate_yaml_refuse_dups_with_limits_offset(alias_bypass, no_alias, YamlSchema::Core)
+                .expect_err("refuse_dups must reject alias");
         assert!(
-            parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, no_alias).is_err(),
-            "must reject alias in {:?}",
-            core::str::from_utf8(src)
-        );
-        assert!(
-            validate_yaml_with_limits(src, no_alias).is_err(),
-            "validate must reject alias in {:?}",
-            core::str::from_utf8(src)
+            !ref_err.duplicate_key,
+            "expected alias error rather than dup key for {:?}",
+            core::str::from_utf8(alias_bypass)
         );
     }
 
@@ -242,8 +426,8 @@ fn yaml_security_scoping_and_complex_key_regressions() {
     assert_eq!(tape.raw_bytes(*last), Some(b"1".as_slice()));
     #[cfg(feature = "cst")]
     {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(redef.to_vec()).unwrap()).unwrap();
-        let (ctape, _, _) = project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap();
+        let cst = parse_cst(redef);
+        let (ctape, _, _) = project_yaml_document_tape(&cst, 0, DuplicateKeyPolicy::Last).unwrap();
         let clast = ctape
             .nodes()
             .iter()
@@ -260,11 +444,17 @@ fn yaml_security_scoping_and_complex_key_regressions() {
 
     // 6. canonical_complex_key matches across backends with comment + anchor on complex key.
     let ckey_dup = b"? &a # note\n  [1, 2]\n: 10\n? [1, 2]\n: 20\n";
-    assert!(parse_yaml_to_tape_with_depth(ckey_dup, 128, DuplicateKeyPolicy::Refuse).is_err());
+    assert!(
+        parse_yaml_to_tape_with_opts(
+            ckey_dup,
+            opts_with_depth(ckey_dup, 128, DuplicateKeyPolicy::Refuse)
+        )
+        .is_err()
+    );
     assert_yaml_zero_cst_matches_cst(ckey_dup, DuplicateKeyPolicy::Refuse);
     assert_yaml_zero_cst_matches_cst(ckey_dup, DuplicateKeyPolicy::Last);
 
-    // 7. Mid-stream UTF-8 BOM after `...` (including blank/comment/consecutive BOM lines and BOM before `---`).
+    // 7. Mid-stream UTF-8 BOM after `...` and before `---`.
     for bom_stream in [
         b"a: 1\n...\n\xEF\xBB\xBFb: 2\n".as_slice(),
         b"a: 1\n...\n\n# between\n\xEF\xBB\xBFb: 2\n".as_slice(),
@@ -281,65 +471,11 @@ fn yaml_security_scoping_and_complex_key_regressions() {
         })
         .unwrap();
         assert_eq!(count, 2);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bom_stream.to_vec()).unwrap())
-                .expect("BOM stream CST parse");
-            assert_eq!(tree.render(), bom_stream);
-        }
+        assert_cst_roundtrip(bom_stream);
     }
 
     // 8. Mismatched flow bracket rejected.
     assert!(validate_yaml(b"[1, 2}\n").is_err());
-
-    // 9. allow_aliases: false rejects dropped dup keys, complex keys, and shadowed merge maps.
-    for alias_bypass in [
-        b"x: &x 1\nk: *x\nk: 2\n".as_slice(),
-        b"x: &x 1\n? [*x]\n: 2\n".as_slice(),
-        b"x: &x 1\nt:\n  k: 2\n  <<: {k: *x}\n".as_slice(),
-    ] {
-        assert!(
-            parse_yaml_to_tape_with_limits(alias_bypass, DuplicateKeyPolicy::Last, no_alias)
-                .is_err(),
-            "parse_yaml_to_tape_with_limits bypassed allow_aliases for {:?}",
-            core::str::from_utf8(alias_bypass)
-        );
-        assert!(
-            for_each_yaml_doc_tape_with_limits::<EE>(
-                alias_bypass,
-                DuplicateKeyPolicy::Last,
-                no_alias,
-                |_| Ok(()),
-            )
-            .is_err(),
-            "for_each_yaml_doc_tape_with_limits bypassed allow_aliases for {:?}",
-            core::str::from_utf8(alias_bypass)
-        );
-        let ref_err =
-            validate_yaml_refuse_dups_with_limits_offset(alias_bypass, no_alias, YamlSchema::Core)
-                .expect_err("validate_yaml_refuse_dups_with_limits_offset must reject alias");
-        assert!(
-            !ref_err.duplicate_key,
-            "expected alias error rather than dup key for {:?}",
-            core::str::from_utf8(alias_bypass)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(alias_bypass.to_vec()).unwrap())
-                .expect("valid YAML CST with anchor");
-            assert!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    no_alias,
-                )
-                .is_err(),
-                "project_yaml_document_tape_with_limits bypassed allow_aliases for {:?}",
-                core::str::from_utf8(alias_bypass)
-            );
-        }
-    }
 
     // 10. Multi-doc %TAG expansion budget is shared across `---` documents.
     let mut tag_stream = Vec::new();
@@ -350,344 +486,169 @@ fn yaml_security_scoping_and_complex_key_regressions() {
         max_expanded_tag_bytes: 64,
         ..YamlProjectionLimits::for_source_len(tag_stream.len())
     };
-    assert!(
-        validate_yaml_with_limits(&tag_stream, tight_tags).is_err(),
-        "validate_yaml_with_limits must enforce shared max_expanded_tag_bytes"
-    );
-    assert!(
-        parse_yaml_to_tape_with_limits(&tag_stream, DuplicateKeyPolicy::Last, tight_tags).is_err(),
-        "parse_yaml_to_tape_with_limits must enforce shared max_expanded_tag_bytes"
-    );
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            &tag_stream,
-            DuplicateKeyPolicy::Last,
-            tight_tags,
-            |_| Ok(()),
-        )
-        .is_err(),
-        "for_each_yaml_doc_tape_with_limits must enforce shared max_expanded_tag_bytes"
-    );
+    assert_all_paths_err(&tag_stream, tight_tags, None, false, false);
 
-    // 11. Custom max_tag_handles and max_tag_prefix_bytes are enforced across all entry points.
+    // 11. Custom max_tag_handles and max_tag_prefix_bytes enforced across all entry points.
     let tag_dir_src = b"%TAG !e! tag:example.com,2000:app/\n---\nfoo: bar\n";
-    let no_tag_handles = YamlProjectionLimits {
-        max_tag_handles: 0,
-        ..YamlProjectionLimits::for_source_len(tag_dir_src.len())
-    };
-    let short_tag_prefix = YamlProjectionLimits {
-        max_tag_prefix_bytes: 8,
-        ..YamlProjectionLimits::for_source_len(tag_dir_src.len())
-    };
-    for lim in [no_tag_handles, short_tag_prefix] {
-        assert!(validate_yaml_with_limits(tag_dir_src, lim).is_err());
-        assert!(
-            validate_yaml_refuse_dups_with_limits_offset(tag_dir_src, lim, YamlSchema::Core)
-                .is_err()
-        );
-        assert!(
-            parse_yaml_to_tape_with_limits(tag_dir_src, DuplicateKeyPolicy::Last, lim).is_err()
-        );
-        assert!(
-            for_each_yaml_doc_tape_with_limits::<EE>(
-                tag_dir_src,
-                DuplicateKeyPolicy::Last,
-                lim,
-                |_| Ok(()),
-            )
-            .is_err()
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(tag_dir_src.to_vec()).unwrap())
-                .expect("CST parse for %TAG directive");
-            assert!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, lim,)
-                    .is_err()
-            );
-        }
+    for lim in [
+        YamlProjectionLimits {
+            max_tag_handles: 0,
+            ..YamlProjectionLimits::for_source_len(tag_dir_src.len())
+        },
+        YamlProjectionLimits {
+            max_tag_prefix_bytes: 8,
+            ..YamlProjectionLimits::for_source_len(tag_dir_src.len())
+        },
+    ] {
+        assert_all_paths_err(tag_dir_src, lim, None, true, true);
     }
-    // Raising max_tag_handles above default 64 and max_tag_prefix_bytes above default 4096
-    // must work identically across all non-CST limit-accepting entry points.
+
     let mut many_handles = String::new();
     for i in 0..65 {
-        use core::fmt::Write;
         writeln!(many_handles, "%TAG !t{i}! tag:example.com,2000:app{i}/").unwrap();
     }
     many_handles.push_str("---\nfoo: bar\n");
-    let many_handles_bytes = many_handles.as_bytes();
-    let default_many = YamlProjectionLimits::for_source_len(many_handles_bytes.len());
-    let raised_handles = YamlProjectionLimits {
-        max_tag_handles: 65,
-        ..default_many
-    };
-    assert!(validate_yaml_with_limits(many_handles_bytes, default_many).is_err());
-    assert!(validate_yaml_with_limits(many_handles_bytes, raised_handles).is_ok());
-    assert!(
-        validate_yaml_refuse_dups_with_limits_offset(
-            many_handles_bytes,
-            raised_handles,
-            YamlSchema::Core,
-        )
-        .is_ok()
-    );
-    assert!(
-        parse_yaml_to_tape_with_limits(
-            many_handles_bytes,
-            DuplicateKeyPolicy::Last,
-            raised_handles,
-        )
-        .is_ok()
-    );
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            many_handles_bytes,
-            DuplicateKeyPolicy::Last,
-            raised_handles,
-            |_| Ok(()),
-        )
-        .is_ok()
-    );
-
-    let long_prefix = alloc::format!(
+    let long_prefix = format!(
         "%TAG !e! tag:example.com,2000:{}/\n---\nfoo: bar\n",
         "a".repeat(4075)
     );
-    let long_prefix_bytes = long_prefix.as_bytes();
-    let default_long = YamlProjectionLimits::for_source_len(long_prefix_bytes.len());
-    let raised_prefix = YamlProjectionLimits {
-        max_tag_prefix_bytes: 4097,
-        ..default_long
-    };
-    assert!(validate_yaml_with_limits(long_prefix_bytes, default_long).is_err());
-    assert!(validate_yaml_with_limits(long_prefix_bytes, raised_prefix).is_ok());
-    assert!(
-        validate_yaml_refuse_dups_with_limits_offset(
-            long_prefix_bytes,
-            raised_prefix,
-            YamlSchema::Core,
-        )
-        .is_ok()
-    );
-    assert!(
-        parse_yaml_to_tape_with_limits(long_prefix_bytes, DuplicateKeyPolicy::Last, raised_prefix,)
-            .is_ok()
-    );
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            long_prefix_bytes,
-            DuplicateKeyPolicy::Last,
-            raised_prefix,
-            |_| Ok(()),
-        )
-        .is_ok()
-    );
+    for (src, raise) in [
+        (
+            many_handles.as_bytes(),
+            (|l: &mut YamlProjectionLimits| l.max_tag_handles = 65)
+                as fn(&mut YamlProjectionLimits),
+        ),
+        (
+            long_prefix.as_bytes(),
+            (|l: &mut YamlProjectionLimits| l.max_tag_prefix_bytes = 4097)
+                as fn(&mut YamlProjectionLimits),
+        ),
+    ] {
+        let def = YamlProjectionLimits::for_source_len(src.len());
+        let mut raised = def;
+        raise(&mut raised);
+        assert!(validate_lim(src, def).is_err());
+        assert_all_paths_ok(src, raised, false, true);
+    }
 
-    // Explicit seed entry point agrees with default seed on >16-key mappings (crossing
-    // `SMALL_MAP_DEDUP_THRESHOLD`) across both `DirectTapeSink` and `FastBackend::hash_seed`.
+    // Explicit seed agrees with default seed on >16-key mappings across DirectTapeSink and FastBackend.
     let mut seeded_plain = String::new();
     for i in 0..24 {
-        use core::fmt::Write;
         writeln!(seeded_plain, "k{i:02}: {i}").unwrap();
     }
-    let seeded_src = seeded_plain.as_bytes();
-    let seeded_lim = YamlProjectionLimits::for_source_len(seeded_src.len());
-    let seeded_tape_a = parse_yaml_to_tape_with_limits_and_seed(
-        seeded_src,
-        DuplicateKeyPolicy::Refuse,
-        seeded_lim,
-        YamlSchema::Core,
-        0xDEAD_BEEF_CAFE_BABE,
-    )
-    .expect("seeded YAML plain parse A should succeed");
-    let seeded_tape_b = parse_yaml_to_tape_with_limits_and_seed(
-        seeded_src,
-        DuplicateKeyPolicy::Refuse,
-        seeded_lim,
-        YamlSchema::Core,
-        0x0FED_CBA9_8765_4321,
-    )
-    .expect("seeded YAML plain parse B should succeed");
-    let default_tape =
-        parse_yaml_to_tape_with_limits(seeded_src, DuplicateKeyPolicy::Refuse, seeded_lim)
-            .expect("default-seeded YAML plain parse should succeed");
-    assert_eq!(seeded_tape_a.container_len(0), Some(24));
-    assert_eq!(seeded_tape_a.nodes().len(), default_tape.nodes().len());
-    assert_eq!(seeded_tape_b.nodes().len(), default_tape.nodes().len());
-
-    let mut seeded_plain_dup = seeded_plain;
-    seeded_plain_dup.push_str("k05: 999\n");
-    let dup_bytes = seeded_plain_dup.as_bytes();
-    assert!(
-        parse_yaml_to_tape_with_limits_and_seed(
-            dup_bytes,
-            DuplicateKeyPolicy::Refuse,
-            YamlProjectionLimits::for_source_len(dup_bytes.len()),
-            YamlSchema::Core,
-            42,
-        )
-        .is_err()
-    );
-
     let mut seeded_alias = String::from("base: &b 1\nk01: *b\nk02: !!str 2\n");
     for i in 3..24 {
-        use core::fmt::Write;
         writeln!(seeded_alias, "k{i:02}: {i}").unwrap();
     }
-    let alias_src = seeded_alias.as_bytes();
-    let alias_lim = YamlProjectionLimits::for_source_len(alias_src.len());
-    let alias_tape_a = parse_yaml_to_tape_with_limits_and_seed(
-        alias_src,
-        DuplicateKeyPolicy::Refuse,
-        alias_lim,
-        YamlSchema::Core,
-        0xDEAD_BEEF_CAFE_BABE,
-    )
-    .expect("seeded YAML alias/tag parse A should succeed");
-    let alias_tape_b = parse_yaml_to_tape_with_limits_and_seed(
-        alias_src,
-        DuplicateKeyPolicy::Refuse,
-        alias_lim,
-        YamlSchema::Core,
-        0x0FED_CBA9_8765_4321,
-    )
-    .expect("seeded YAML alias/tag parse B should succeed");
-    let alias_default =
-        parse_yaml_to_tape_with_limits(alias_src, DuplicateKeyPolicy::Refuse, alias_lim)
-            .expect("default-seeded YAML alias/tag parse should succeed");
-    assert_eq!(alias_tape_a.container_len(0), Some(24));
-    assert_eq!(alias_tape_a.nodes().len(), alias_default.nodes().len());
-    assert_eq!(alias_tape_b.nodes().len(), alias_default.nodes().len());
-
-    let mut alias_dup = seeded_alias;
-    alias_dup.push_str("k05: *b\n");
-    let alias_dup_bytes = alias_dup.as_bytes();
-    let alias_dup_lim = YamlProjectionLimits::for_source_len(alias_dup_bytes.len());
-    assert!(
-        parse_yaml_to_tape_with_limits_and_seed(
-            alias_dup_bytes,
-            DuplicateKeyPolicy::Refuse,
-            alias_dup_lim,
-            YamlSchema::Core,
-            42,
+    for (base_doc, dup_line, check_last) in [
+        (seeded_plain, "k05: 999\n", false),
+        (seeded_alias, "k05: *b\n", true),
+    ] {
+        let src = base_doc.as_bytes();
+        let lim = YamlProjectionLimits::for_source_len(src.len());
+        let ta = parse_yaml_to_tape_with_opts(
+            src,
+            opts_with_seed(DuplicateKeyPolicy::Refuse, lim, 0xDEAD_BEEF_CAFE_BABE),
         )
-        .is_err()
-    );
-    let alias_dup_last_a = parse_yaml_to_tape_with_limits_and_seed(
-        alias_dup_bytes,
-        DuplicateKeyPolicy::Last,
-        alias_dup_lim,
-        YamlSchema::Core,
-        0xDEAD_BEEF_CAFE_BABE,
-    )
-    .expect("seeded YAML alias/tag Last-policy dedup A should succeed");
-    let alias_dup_last_b = parse_yaml_to_tape_with_limits_and_seed(
-        alias_dup_bytes,
-        DuplicateKeyPolicy::Last,
-        alias_dup_lim,
-        YamlSchema::Core,
-        0x0FED_CBA9_8765_4321,
-    )
-    .expect("seeded YAML alias/tag Last-policy dedup B should succeed");
-    assert_eq!(alias_dup_last_a.container_len(0), Some(24));
-    assert_eq!(
-        alias_dup_last_a.nodes().len(),
-        alias_dup_last_b.nodes().len()
-    );
+        .expect("seeded parse A");
+        let tb = parse_yaml_to_tape_with_opts(
+            src,
+            opts_with_seed(DuplicateKeyPolicy::Refuse, lim, 0x0FED_CBA9_8765_4321),
+        )
+        .expect("seeded parse B");
+        let td = parse_lim(src, DuplicateKeyPolicy::Refuse, lim).expect("default parse");
+        assert_eq!(ta.container_len(0), Some(24));
+        assert_eq!(ta.nodes().len(), td.nodes().len());
+        assert_eq!(tb.nodes().len(), td.nodes().len());
 
-    // Raising max_tag_handles / max_tag_prefix_bytes on a second document after Doc 0 has
-    // already been emitted through DirectTapeSink.
+        let mut dup = base_doc;
+        dup.push_str(dup_line);
+        let dlim = YamlProjectionLimits::for_source_len(dup.len());
+        assert!(
+            parse_yaml_to_tape_with_opts(
+                dup.as_bytes(),
+                opts_with_seed(DuplicateKeyPolicy::Refuse, dlim, 42)
+            )
+            .is_err()
+        );
+        if check_last {
+            let la = parse_yaml_to_tape_with_opts(
+                dup.as_bytes(),
+                opts_with_seed(DuplicateKeyPolicy::Last, dlim, 0xDEAD_BEEF_CAFE_BABE),
+            )
+            .expect("Last dedup A");
+            let lb = parse_yaml_to_tape_with_opts(
+                dup.as_bytes(),
+                opts_with_seed(DuplicateKeyPolicy::Last, dlim, 0x0FED_CBA9_8765_4321),
+            )
+            .expect("Last dedup B");
+            assert_eq!(la.container_len(0), Some(24));
+            assert_eq!(la.nodes().len(), lb.nodes().len());
+        }
+    }
+
+    // Raising max_tag_handles / max_tag_prefix_bytes on Doc 1 after Doc 0 emitted via DirectTapeSink.
     let mut doc2_handles = String::from("first: 1\n...\n");
     for i in 0..65 {
-        use core::fmt::Write;
         writeln!(doc2_handles, "%TAG !t{i}! tag:example.com,2000:app{i}/").unwrap();
     }
     doc2_handles.push_str("---\nfoo: bar\n");
-    let doc2_handles_bytes = doc2_handles.as_bytes();
-    let doc2_default_handles = YamlProjectionLimits::for_source_len(doc2_handles_bytes.len());
-    let doc2_raised_handles = YamlProjectionLimits {
-        max_tag_handles: 65,
-        ..doc2_default_handles
-    };
-    let mut emitted = 0usize;
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            doc2_handles_bytes,
-            DuplicateKeyPolicy::Last,
-            doc2_default_handles,
-            |_| {
-                emitted += 1;
-                Ok(())
-            },
-        )
-        .is_err()
-    );
-    assert_eq!(emitted, 1, "Doc 0 should be emitted before Doc 1 fails");
-    emitted = 0;
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            doc2_handles_bytes,
-            DuplicateKeyPolicy::Last,
-            doc2_raised_handles,
-            |_| {
-                emitted += 1;
-                Ok(())
-            },
-        )
-        .is_ok()
-    );
-    assert_eq!(emitted, 2);
-
-    let doc2_prefix = alloc::format!(
+    let doc2_prefix = format!(
         "first: 1\n...\n%TAG !e! tag:example.com,2000:{}/\n---\nfoo: bar\n",
         "a".repeat(4075)
     );
-    let doc2_prefix_bytes = doc2_prefix.as_bytes();
-    let doc2_default_prefix = YamlProjectionLimits::for_source_len(doc2_prefix_bytes.len());
-    let doc2_raised_prefix = YamlProjectionLimits {
-        max_tag_prefix_bytes: 4097,
-        ..doc2_default_prefix
-    };
-    emitted = 0;
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            doc2_prefix_bytes,
-            DuplicateKeyPolicy::Last,
-            doc2_default_prefix,
-            |_| {
+    for (src, raise) in [
+        (
+            doc2_handles.as_bytes(),
+            (|l: &mut YamlProjectionLimits| l.max_tag_handles = 65)
+                as fn(&mut YamlProjectionLimits),
+        ),
+        (
+            doc2_prefix.as_bytes(),
+            (|l: &mut YamlProjectionLimits| l.max_tag_prefix_bytes = 4097)
+                as fn(&mut YamlProjectionLimits),
+        ),
+    ] {
+        let def = YamlProjectionLimits::for_source_len(src.len());
+        let mut raised = def;
+        raise(&mut raised);
+        let mut emitted = 0usize;
+        assert!(
+            for_each_lim(src, DuplicateKeyPolicy::Last, def, |_| {
                 emitted += 1;
                 Ok(())
-            },
-        )
-        .is_err()
-    );
-    assert_eq!(emitted, 1, "Doc 0 should be emitted before Doc 1 fails");
-    emitted = 0;
-    assert!(
-        for_each_yaml_doc_tape_with_limits::<EE>(
-            doc2_prefix_bytes,
-            DuplicateKeyPolicy::Last,
-            doc2_raised_prefix,
-            |_| {
+            })
+            .is_err()
+        );
+        assert_eq!(emitted, 1, "Doc 0 should be emitted before Doc 1 fails");
+        emitted = 0;
+        assert!(
+            for_each_lim(src, DuplicateKeyPolicy::Last, raised, |_| {
                 emitted += 1;
                 Ok(())
-            },
-        )
-        .is_ok()
-    );
-    assert_eq!(emitted, 2);
+            })
+            .is_ok()
+        );
+        assert_eq!(emitted, 2);
+    }
 
     // 12. Inner tags on complex mapping keys must not be stripped during canonicalization.
     let tagged_ckey = b"? !!str 1: a\n: 10\n? 1: a\n: 20\n";
     assert_yaml_zero_cst_matches_cst(tagged_ckey, DuplicateKeyPolicy::Refuse);
     assert_yaml_zero_cst_matches_cst(tagged_ckey, DuplicateKeyPolicy::Last);
-    let tape = parse_yaml_to_tape_with_depth(tagged_ckey, 128, DuplicateKeyPolicy::Refuse)
-        .expect("tagged and untagged complex keys must stay distinct");
+    let tape = parse_yaml_to_tape_with_opts(
+        tagged_ckey,
+        opts_with_depth(tagged_ckey, 128, DuplicateKeyPolicy::Refuse),
+    )
+    .expect("tagged and untagged complex keys must stay distinct");
     assert_eq!(tape.container_len(0), Some(2));
     let outer_and_inner_ckey = b"? &outer\n  !!str 1: a\n: 10\n? !!str 1: a\n: 20\n";
     assert!(
-        parse_yaml_to_tape_with_depth(outer_and_inner_ckey, 128, DuplicateKeyPolicy::Refuse)
-            .is_err()
+        parse_yaml_to_tape_with_opts(
+            outer_and_inner_ckey,
+            opts_with_depth(outer_and_inner_ckey, 128, DuplicateKeyPolicy::Refuse),
+        )
+        .is_err()
     );
     assert_yaml_zero_cst_matches_cst(outer_and_inner_ckey, DuplicateKeyPolicy::Refuse);
     assert_yaml_zero_cst_matches_cst(outer_and_inner_ckey, DuplicateKeyPolicy::Last);
@@ -695,15 +656,13 @@ fn yaml_security_scoping_and_complex_key_regressions() {
 
 #[test]
 fn skip_balanced_flow_mismatch_memoization_and_valid_multiline() {
-    let deep_same_line = alloc::format!("{}{}", "[".repeat(128), "}");
-    let deep_multiline = alloc::format!("{}\n{}", "[".repeat(128), "}");
-    let nested_mismatch_seq = b"[ [1, 2}, [3, 4] ]";
-    let nested_mismatch_map = b"{ a: [1, 2} ]";
+    let deep_same_line = format!("{}{}", "[".repeat(128), "}");
+    let deep_multiline = format!("{}\n{}", "[".repeat(128), "}");
     for bad in [
         deep_same_line.as_bytes(),
         deep_multiline.as_bytes(),
-        nested_mismatch_seq.as_slice(),
-        nested_mismatch_map.as_slice(),
+        b"[ [1, 2}, [3, 4] ]".as_slice(),
+        b"{ a: [1, 2} ]".as_slice(),
     ] {
         assert!(validate_yaml(bad).is_err());
         assert!(parse_yaml_to_tape(bad).is_err());
@@ -721,171 +680,111 @@ fn skip_balanced_flow_mismatch_memoization_and_valid_multiline() {
 
 #[test]
 fn unified_doc0_bom_boundary_cases() {
-    let after_nl = b"\n\xEF\xBB\xBFfoo\n";
-    let tape_nl = parse_yaml_to_tape(after_nl).expect("BOM after leading newline");
-    assert_eq!(
-        tape_nl.raw_bytes(tape_nl.nodes()[0]),
-        Some("\u{FEFF}foo".as_bytes()),
-        "BOM after leading newline must not be stripped as stream BOM"
-    );
-    assert_yaml_zero_cst_matches_cst(after_nl, DuplicateKeyPolicy::Last);
-
-    let double_bom = b"\xEF\xBB\xBF\xEF\xBB\xBFfoo\n";
-    let tape_double = parse_yaml_to_tape(double_bom).expect("double leading BOM");
-    assert_eq!(
-        tape_double.raw_bytes(tape_double.nodes()[0]),
-        Some("\u{FEFF}foo".as_bytes()),
-        "second consecutive BOM must stay literal"
-    );
-    assert_yaml_zero_cst_matches_cst(double_bom, DuplicateKeyPolicy::Last);
-
-    let bom_only = b"\xEF\xBB\xBF";
-    let tape_only = parse_yaml_to_tape(bom_only).expect("BOM-only YAML stream");
-    assert_eq!(tape_only.nodes()[0].kind(), Some(NK::Null));
-    assert_yaml_zero_cst_matches_cst(bom_only, DuplicateKeyPolicy::Last);
-
-    let trailing_bom = b"a: 1\n...\n\xEF\xBB\xBF";
-    let mut docs = 0usize;
-    for_each_yaml_doc_tape::<EE>(
-        trailing_bom,
-        DEFAULT_YAML_MAX_DEPTH,
-        DuplicateKeyPolicy::Last,
-        |_| {
-            docs += 1;
-            Ok(())
-        },
-    )
-    .expect("trailing BOM after ...");
-    assert_eq!(docs, 1);
-    assert_yaml_zero_cst_matches_cst(trailing_bom, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(trailing_bom.to_vec()).unwrap())
-            .expect("CST parse for trailing BOM after ...");
-        assert_eq!(tree.render().as_slice(), trailing_bom);
-    }
-
-    let after_end_double_bom = b"a: 1\n...\n\xEF\xBB\xBF\xEF\xBB\xBFfoo\n";
-    let mut second_doc_bytes: Vec<Option<Vec<u8>>> = Vec::new();
-    for_each_yaml_doc_tape::<EE>(
-        after_end_double_bom,
-        DEFAULT_YAML_MAX_DEPTH,
-        DuplicateKeyPolicy::Last,
-        |tape| {
-            second_doc_bytes.push(tape.raw_bytes(tape.nodes()[0]).map(<[u8]>::to_vec));
-            Ok(())
-        },
-    )
-    .expect("consecutive same-line BOMs after ...");
-    assert_eq!(second_doc_bytes.len(), 2);
-    assert_eq!(
-        second_doc_bytes[1].as_deref(),
-        Some("\u{FEFF}foo".as_bytes()),
-        "second consecutive same-line BOM after ... must stay literal"
-    );
-    assert_yaml_zero_cst_matches_cst(after_end_double_bom, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(after_end_double_bom.to_vec()).unwrap())
-            .expect("CST parse for consecutive same-line BOMs after ...");
-        assert_eq!(tree.render().as_slice(), after_end_double_bom);
-    }
-
-    let after_end_nl_boms = b"a: 1\n...\n\xEF\xBB\xBF\n\xEF\xBB\xBFb: 2\n";
-    let mut nl_doc_keys: Vec<Option<Vec<u8>>> = Vec::new();
-    for_each_yaml_doc_tape::<EE>(
-        after_end_nl_boms,
-        DEFAULT_YAML_MAX_DEPTH,
-        DuplicateKeyPolicy::Last,
-        |tape| {
-            assert_eq!(tape.nodes()[0].kind(), Some(NK::Object));
-            nl_doc_keys.push(tape.raw_bytes(tape.nodes()[1]).map(<[u8]>::to_vec));
-            Ok(())
-        },
-    )
-    .expect("newline-separated BOMs after ...");
-    assert_eq!(nl_doc_keys.len(), 2);
-    assert_eq!(
-        nl_doc_keys[1].as_deref(),
-        Some(b"b".as_slice()),
-        "newline-separated BOMs after ... must both be stripped"
-    );
-    assert_yaml_zero_cst_matches_cst(after_end_nl_boms, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(after_end_nl_boms.to_vec()).unwrap())
-            .expect("CST parse for newline-separated BOMs after ...");
-        assert_eq!(tree.render().as_slice(), after_end_nl_boms);
-    }
-
-    // Consecutive BOM before `---` must keep the second BOM literal instead of
-    // misclassifying it as a `BOM + ---` document start marker.
-    let double_bom_dashes = b"\xEF\xBB\xBF\xEF\xBB\xBF---\n";
-    let mut dash_docs = Vec::new();
-    for_each_yaml_doc_tape::<EE>(
-        double_bom_dashes,
-        DEFAULT_YAML_MAX_DEPTH,
-        DuplicateKeyPolicy::Last,
-        |tape| {
-            dash_docs.push((
-                tape.nodes()[0].kind(),
-                tape.raw_bytes(tape.nodes()[0]).map(<[u8]>::to_vec),
+    for &(src, expected_kind, expected_raw, node_idx, expected_docs, check_cst) in &[
+        (
+            b"\n\xEF\xBB\xBFfoo\n".as_slice(),
+            Some(NK::String),
+            Some("\u{FEFF}foo".as_bytes()),
+            0usize,
+            1usize,
+            false,
+        ),
+        (
+            b"\xEF\xBB\xBF\xEF\xBB\xBFfoo\n".as_slice(),
+            Some(NK::String),
+            Some("\u{FEFF}foo".as_bytes()),
+            0,
+            1,
+            false,
+        ),
+        (
+            b"\xEF\xBB\xBF".as_slice(),
+            Some(NK::Null),
+            None,
+            0,
+            1,
+            false,
+        ),
+        (
+            b"a: 1\n...\n\xEF\xBB\xBF".as_slice(),
+            Some(NK::Object),
+            None,
+            0,
+            1,
+            true,
+        ),
+        (
+            b"a: 1\n...\n\xEF\xBB\xBF\xEF\xBB\xBFfoo\n".as_slice(),
+            Some(NK::String),
+            Some("\u{FEFF}foo".as_bytes()),
+            0,
+            2,
+            true,
+        ),
+        (
+            b"a: 1\n...\n\xEF\xBB\xBF\n\xEF\xBB\xBFb: 2\n".as_slice(),
+            Some(NK::Object),
+            Some(b"b".as_slice()),
+            1,
+            2,
+            true,
+        ),
+        (
+            b"\xEF\xBB\xBF\xEF\xBB\xBF---\n".as_slice(),
+            Some(NK::String),
+            Some("\u{FEFF}---".as_bytes()),
+            0,
+            1,
+            true,
+        ),
+        (
+            b"\xEF\xBB\xBF\xEF\xBB\xBF--- : 1\n".as_slice(),
+            Some(NK::Object),
+            Some("\u{FEFF}---".as_bytes()),
+            1,
+            1,
+            false,
+        ),
+        (
+            b"\xEF\xBB\xBF...\n".as_slice(),
+            Some(NK::Null),
+            None,
+            0,
+            1,
+            true,
+        ),
+    ] {
+        let mut docs = Vec::new();
+        for_each_yaml_doc_tape::<EE>(src, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::Last, |t| {
+            docs.push((
+                t.nodes()[0].kind(),
+                t.nodes()
+                    .get(node_idx)
+                    .and_then(|&n| t.raw_bytes(n))
+                    .map(<[u8]>::to_vec),
             ));
             Ok(())
-        },
-    )
-    .expect("double BOM followed by ---");
-    assert_eq!(dash_docs.len(), 1);
-    assert_eq!(dash_docs[0].0, Some(NK::String));
-    assert_eq!(dash_docs[0].1.as_deref(), Some("\u{FEFF}---".as_bytes()));
-    assert_yaml_zero_cst_matches_cst(double_bom_dashes, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(double_bom_dashes.to_vec()).unwrap())
-            .expect("CST parse for double BOM followed by ---");
-        assert_eq!(tree.render().as_slice(), double_bom_dashes);
+        })
+        .expect("BOM case must parse");
+        assert_eq!(docs.len(), expected_docs);
+        let last = docs.last().unwrap();
+        assert_eq!(last.0, expected_kind);
+        if let Some(exp) = expected_raw {
+            assert_eq!(last.1.as_deref(), Some(exp));
+        }
+        assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
+        if check_cst {
+            assert_cst_roundtrip(src);
+        }
     }
 
-    let double_bom_dashes_map = b"\xEF\xBB\xBF\xEF\xBB\xBF---\na: 1\n";
-    assert!(parse_yaml_to_tape(double_bom_dashes_map).is_err());
-    assert!(validate_yaml(double_bom_dashes_map).is_err());
-    assert_yaml_zero_cst_matches_cst(double_bom_dashes_map, DuplicateKeyPolicy::Last);
-
-    let after_end_double_bom_dashes_map = b"a: 1\n...\n\xEF\xBB\xBF\xEF\xBB\xBF---\nb: 2\n";
-    assert!(parse_yaml_to_tape(after_end_double_bom_dashes_map).is_err());
-    assert!(validate_yaml(after_end_double_bom_dashes_map).is_err());
-    assert_yaml_zero_cst_matches_cst(after_end_double_bom_dashes_map, DuplicateKeyPolicy::Last);
-
-    let double_bom_dashes_key = b"\xEF\xBB\xBF\xEF\xBB\xBF--- : 1\n";
-    let tape_bom_key =
-        parse_yaml_to_tape(double_bom_dashes_key).expect("double BOM before --- mapping key");
-    assert_eq!(tape_bom_key.nodes()[0].kind(), Some(NK::Object));
-    assert_eq!(
-        tape_bom_key.raw_bytes(tape_bom_key.nodes()[1]),
-        Some("\u{FEFF}---".as_bytes())
-    );
-    assert_yaml_zero_cst_matches_cst(double_bom_dashes_key, DuplicateKeyPolicy::Last);
-
-    let bom_then_end = b"\xEF\xBB\xBF...\n";
-    let mut end_docs = 0usize;
-    for_each_yaml_doc_tape::<EE>(
-        bom_then_end,
-        DEFAULT_YAML_MAX_DEPTH,
-        DuplicateKeyPolicy::Last,
-        |tape| {
-            assert_eq!(tape.nodes()[0].kind(), Some(NK::Null));
-            end_docs += 1;
-            Ok(())
-        },
-    )
-    .expect("BOM directly before ...");
-    assert_eq!(end_docs, 1);
-    assert_yaml_zero_cst_matches_cst(bom_then_end, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(bom_then_end.to_vec()).unwrap())
-            .expect("CST parse for BOM directly before ...");
-        assert_eq!(tree.render().as_slice(), bom_then_end);
+    for bad in [
+        b"\xEF\xBB\xBF\xEF\xBB\xBF---\na: 1\n".as_slice(),
+        b"a: 1\n...\n\xEF\xBB\xBF\xEF\xBB\xBF---\nb: 2\n".as_slice(),
+    ] {
+        assert!(parse_yaml_to_tape(bad).is_err());
+        assert!(validate_yaml(bad).is_err());
+        assert_yaml_zero_cst_matches_cst(bad, DuplicateKeyPolicy::Last);
     }
 }
 
@@ -895,8 +794,7 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         let nodes = tape.nodes();
         assert_eq!(nodes[obj_idx].kind(), Some(NK::Object));
         let end = obj_idx + nodes[obj_idx].n() as usize;
-        let mut out = Vec::new();
-        let mut ki = obj_idx + 1;
+        let (mut out, mut ki) = (Vec::new(), obj_idx + 1);
         while ki < end {
             let vi = tape.next_sibling(ki);
             assert!(vi < end);
@@ -918,8 +816,7 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
 
     fn find_child_obj(tape: &TreeTape<'_>, key: &[u8]) -> usize {
         let nodes = tape.nodes();
-        let end = nodes[0].n() as usize;
-        let mut ki = 1;
+        let (end, mut ki) = (nodes[0].n() as usize, 1);
         while ki < end {
             let vi = tape.next_sibling(ki);
             if tape.raw_bytes(nodes[ki]) == Some(key) {
@@ -938,260 +835,224 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
     ) {
         assert_yaml_zero_cst_matches_cst(src, policy);
         let lim = YamlProjectionLimits::for_source_len(src.len());
-        let fast = parse_yaml_to_tape_with_limits(src, policy, lim);
-        match expected {
-            None => {
-                assert!(
-                    fast.is_err(),
-                    "expected fast Err under {policy:?} for {:?}",
-                    core::str::from_utf8(src)
-                );
-            }
+        let verify_tape = |res: Result<TreeTape<'_>, EE>, backend: &str| match expected {
+            None => assert!(
+                res.is_err(),
+                "{backend} expected Err under {policy:?} for {:?}",
+                core::str::from_utf8(src)
+            ),
             Some(exp) => {
                 let exp_vec: Vec<(String, String)> = exp
                     .iter()
                     .map(|&(k, v)| (String::from(k), String::from(v)))
                     .collect();
-                let tape = fast.unwrap_or_else(|e| {
+                let tape = res.unwrap_or_else(|e| {
                     panic!(
-                        "fast Ok expected under {policy:?} for {:?}: {e:?}",
+                        "{backend} expected Ok under {policy:?} for {:?}: {e:?}",
                         core::str::from_utf8(src)
                     )
                 });
                 let obj_idx = target_key.map_or(0, |k| find_child_obj(&tape, k));
-                assert_eq!(
-                    obj_entries(&tape, obj_idx),
-                    exp_vec,
-                    "fast entries mismatch under {policy:?} for {:?}",
-                    core::str::from_utf8(src)
-                );
+                assert_eq!(obj_entries(&tape, obj_idx), exp_vec);
             }
-        }
-
+        };
+        verify_tape(parse_lim(src, policy, lim), "fast");
         #[cfg(feature = "cst")]
         {
-            let tree =
-                parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).expect("CST parse");
-            let cst = project_yaml_document_tape_with_limits_and_schema(
-                &tree,
-                0,
-                policy,
-                lim,
-                YamlSchema::Core,
-            );
-            match expected {
-                None => assert!(
-                    cst.is_err(),
-                    "expected CST Err under {policy:?} for {:?}",
-                    core::str::from_utf8(src)
-                ),
-                Some(exp) => {
-                    let exp_vec: Vec<(String, String)> = exp
-                        .iter()
-                        .map(|&(k, v)| (String::from(k), String::from(v)))
-                        .collect();
-                    let (tape, _, _) = cst.unwrap_or_else(|e| {
-                        panic!(
-                            "CST Ok expected under {policy:?} for {:?}: {e:?}",
-                            core::str::from_utf8(src)
-                        )
-                    });
-                    let obj_idx = target_key.map_or(0, |k| find_child_obj(&tape, k));
-                    assert_eq!(
-                        obj_entries(&tape, obj_idx),
-                        exp_vec,
-                        "CST entries mismatch under {policy:?} for {:?}",
-                        core::str::from_utf8(src)
-                    );
-                }
-            }
+            let tree = parse_cst(src);
+            let cst = project_yaml_document_tape_with_opts(&tree, 0, opts_for(policy, lim))
+                .map(|(t, _, _)| t);
+            verify_tape(cst, "CST");
         }
     }
 
-    // 1. Single anchor with duplicate keys merged into root.
-    let single = b"base: &b\n  x: 1\n  x: 2\n<<: *b\n";
-    check_case(
-        single,
-        DuplicateKeyPolicy::All,
-        None,
-        Some(&[("base", "<container>"), ("x", "1"), ("x", "2")]),
+    type PolicyRow<'a> = (
+        &'a [u8],
+        Option<&'a [u8]>,
+        &'a [(DuplicateKeyPolicy, Option<&'a [(&'a str, &'a str)]>)],
     );
-    check_case(
-        single,
-        DuplicateKeyPolicy::Last,
-        None,
-        Some(&[("base", "<container>"), ("x", "2")]),
-    );
-    check_case(
-        single,
-        DuplicateKeyPolicy::First,
-        None,
-        Some(&[("base", "<container>"), ("x", "1")]),
-    );
-    check_case(single, DuplicateKeyPolicy::Refuse, None, None);
-
-    // 2. Merge sequence `<<: [*a, *b]` where `*a` has duplicate `x` and `*b` has `x` and `y`.
-    let seq = b"a: &a\n  x: 1\n  x: 2\nb: &b\n  x: 3\n  y: 4\n<<: [*a, *b]\n";
-    check_case(
-        seq,
-        DuplicateKeyPolicy::All,
-        None,
-        Some(&[
-            ("a", "<container>"),
-            ("b", "<container>"),
-            ("x", "1"),
-            ("x", "2"),
-            ("y", "4"),
-        ]),
-    );
-    check_case(
-        seq,
-        DuplicateKeyPolicy::Last,
-        None,
-        Some(&[
-            ("a", "<container>"),
-            ("b", "<container>"),
-            ("x", "2"),
-            ("y", "4"),
-        ]),
-    );
-    check_case(
-        seq,
-        DuplicateKeyPolicy::First,
-        None,
-        Some(&[
-            ("a", "<container>"),
-            ("b", "<container>"),
-            ("x", "1"),
-            ("y", "4"),
-        ]),
-    );
-    check_case(seq, DuplicateKeyPolicy::Refuse, None, None);
-
-    // Same anchor listed twice in sequence: second occurrence is shadowed by the first.
-    let repeat_anchor = b"a: &a\n  x: 1\n  x: 2\nc:\n  <<: [*a, *a]\n";
-    check_case(
-        repeat_anchor,
-        DuplicateKeyPolicy::All,
-        Some(b"c"),
-        Some(&[("x", "1"), ("x", "2")]),
-    );
-
-    // 3. Explicit outer key shadows anchor with duplicate `x` (both before and after `<<`).
-    let shadow_before = b"a: &a\n  x: 1\n  x: 2\n  y: 3\nc:\n  x: 0\n  <<: *a\n";
-    let shadow_after = b"a: &a\n  x: 1\n  x: 2\n  y: 3\nc:\n  <<: *a\n  x: 0\n";
-    for policy in [
-        DuplicateKeyPolicy::All,
-        DuplicateKeyPolicy::Last,
-        DuplicateKeyPolicy::First,
-    ] {
-        check_case(
-            shadow_before,
-            policy,
+    let table: &[PolicyRow<'_>] = &[
+        (
+            b"base: &b\n  x: 1\n  x: 2\n<<: *b\n",
+            None,
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[("base", "<container>"), ("x", "1"), ("x", "2")]),
+                ),
+                (
+                    DuplicateKeyPolicy::Last,
+                    Some(&[("base", "<container>"), ("x", "2")]),
+                ),
+                (
+                    DuplicateKeyPolicy::First,
+                    Some(&[("base", "<container>"), ("x", "1")]),
+                ),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"a: &a\n  x: 1\n  x: 2\nb: &b\n  x: 3\n  y: 4\n<<: [*a, *b]\n",
+            None,
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[
+                        ("a", "<container>"),
+                        ("b", "<container>"),
+                        ("x", "1"),
+                        ("x", "2"),
+                        ("y", "4"),
+                    ]),
+                ),
+                (
+                    DuplicateKeyPolicy::Last,
+                    Some(&[
+                        ("a", "<container>"),
+                        ("b", "<container>"),
+                        ("x", "2"),
+                        ("y", "4"),
+                    ]),
+                ),
+                (
+                    DuplicateKeyPolicy::First,
+                    Some(&[
+                        ("a", "<container>"),
+                        ("b", "<container>"),
+                        ("x", "1"),
+                        ("y", "4"),
+                    ]),
+                ),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"a: &a\n  x: 1\n  x: 2\nc:\n  <<: [*a, *a]\n",
             Some(b"c"),
-            Some(&[("x", "0"), ("y", "3")]),
-        );
-        check_case(
-            shadow_after,
-            policy,
+            &[(DuplicateKeyPolicy::All, Some(&[("x", "1"), ("x", "2")]))],
+        ),
+        (
+            b"a: &a\n  x: 1\n  x: 2\n  y: 3\nc:\n  x: 0\n  <<: *a\n",
             Some(b"c"),
-            Some(&[("y", "3"), ("x", "0")]),
-        );
+            &[
+                (DuplicateKeyPolicy::All, Some(&[("x", "0"), ("y", "3")])),
+                (DuplicateKeyPolicy::Last, Some(&[("x", "0"), ("y", "3")])),
+                (DuplicateKeyPolicy::First, Some(&[("x", "0"), ("y", "3")])),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"a: &a\n  x: 1\n  x: 2\n  y: 3\nc:\n  <<: *a\n  x: 0\n",
+            Some(b"c"),
+            &[
+                (DuplicateKeyPolicy::All, Some(&[("y", "3"), ("x", "0")])),
+                (DuplicateKeyPolicy::Last, Some(&[("y", "3"), ("x", "0")])),
+                (DuplicateKeyPolicy::First, Some(&[("y", "3"), ("x", "0")])),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"c: &c\n  x: 1\n  x: 2\nb: &b\n  <<: *c\n  y: 3\nd:\n  <<: *b\n",
+            Some(b"d"),
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[("y", "3"), ("x", "1"), ("x", "2")]),
+                ),
+                (DuplicateKeyPolicy::Last, Some(&[("y", "3"), ("x", "2")])),
+                (DuplicateKeyPolicy::First, Some(&[("y", "3"), ("x", "1")])),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"c: &c\n  x: 1\n  x: 2\n  y: 99\nb: &b\n  <<: *c\n  y: 3\ne: &e\n  x: 88\n  z: 4\nd:\n  <<: [*b, *e]\n",
+            Some(b"d"),
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[("y", "3"), ("x", "1"), ("x", "2"), ("z", "4")]),
+                ),
+                (
+                    DuplicateKeyPolicy::Last,
+                    Some(&[("y", "3"), ("x", "2"), ("z", "4")]),
+                ),
+                (
+                    DuplicateKeyPolicy::First,
+                    Some(&[("y", "3"), ("x", "1"), ("z", "4")]),
+                ),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"a: &a\n  x: 1\nb: &b\n  x: 3\n  y: 4\nc:\n  <<: [*a, *b]\n",
+            Some(b"c"),
+            &[
+                (DuplicateKeyPolicy::All, Some(&[("x", "1"), ("y", "4")])),
+                (DuplicateKeyPolicy::Last, Some(&[("x", "1"), ("y", "4")])),
+                (DuplicateKeyPolicy::First, Some(&[("x", "1"), ("y", "4")])),
+                (DuplicateKeyPolicy::Refuse, Some(&[("x", "1"), ("y", "4")])),
+            ],
+        ),
+        (
+            b"<<: [{x: 1, x: 2}, {x: 3, y: 4}]\n",
+            None,
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
+                ),
+                (DuplicateKeyPolicy::Last, Some(&[("x", "2"), ("y", "4")])),
+                (DuplicateKeyPolicy::First, Some(&[("x", "1"), ("y", "4")])),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"a: &a\n  ? [1, 2]\n  : 1\n  ? [1, 2]\n  : 2\nb: &b\n  ? [1, 2]\n  : 3\n  y: 4\nc:\n  <<: [*a, *b]\n",
+            Some(b"c"),
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[("[1, 2]", "1"), ("[1, 2]", "2"), ("y", "4")]),
+                ),
+                (
+                    DuplicateKeyPolicy::Last,
+                    Some(&[("[1, 2]", "2"), ("y", "4")]),
+                ),
+                (
+                    DuplicateKeyPolicy::First,
+                    Some(&[("[1, 2]", "1"), ("y", "4")]),
+                ),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+        (
+            b"a: &a\n  x: 1\n  x: 2\nb: &b\n  x: 3\n  y: 4\nc:\n  <<: *a\n  <<: *b\n",
+            Some(b"c"),
+            &[
+                (
+                    DuplicateKeyPolicy::All,
+                    Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
+                ),
+                (DuplicateKeyPolicy::Last, Some(&[("x", "2"), ("y", "4")])),
+                (DuplicateKeyPolicy::First, Some(&[("x", "1"), ("y", "4")])),
+                (DuplicateKeyPolicy::Refuse, None),
+            ],
+        ),
+    ];
+    for &(src, target_key, rows) in table {
+        for &(policy, expected) in rows {
+            check_case(src, policy, target_key, expected);
+        }
     }
-    check_case(shadow_before, DuplicateKeyPolicy::Refuse, Some(b"c"), None);
-    check_case(shadow_after, DuplicateKeyPolicy::Refuse, Some(b"c"), None);
 
-    // 4. Nested merge `<<: *b` where `*b` merges `*c` with duplicate `x`.
-    let nested = b"c: &c\n  x: 1\n  x: 2\nb: &b\n  <<: *c\n  y: 3\nd:\n  <<: *b\n";
-    check_case(
-        nested,
-        DuplicateKeyPolicy::All,
-        Some(b"d"),
-        Some(&[("y", "3"), ("x", "1"), ("x", "2")]),
-    );
-    check_case(
-        nested,
-        DuplicateKeyPolicy::Last,
-        Some(b"d"),
-        Some(&[("y", "3"), ("x", "2")]),
-    );
-    check_case(
-        nested,
-        DuplicateKeyPolicy::First,
-        Some(b"d"),
-        Some(&[("y", "3"), ("x", "1")]),
-    );
-    check_case(nested, DuplicateKeyPolicy::Refuse, Some(b"d"), None);
-
-    // Nested merge followed by another merge mapping in a sequence: `*c`'s `x` shadows `*e`'s
-    // `x`, while `*b`'s direct `y` shadows `*c`'s `y`.
-    let nested_seq = b"c: &c\n  x: 1\n  x: 2\n  y: 99\nb: &b\n  <<: *c\n  y: 3\ne: &e\n  x: 88\n  z: 4\nd:\n  <<: [*b, *e]\n";
-    check_case(
-        nested_seq,
-        DuplicateKeyPolicy::All,
-        Some(b"d"),
-        Some(&[("y", "3"), ("x", "1"), ("x", "2"), ("z", "4")]),
-    );
-    check_case(
-        nested_seq,
-        DuplicateKeyPolicy::Last,
-        Some(b"d"),
-        Some(&[("y", "3"), ("x", "2"), ("z", "4")]),
-    );
-    check_case(
-        nested_seq,
-        DuplicateKeyPolicy::First,
-        Some(b"d"),
-        Some(&[("y", "3"), ("x", "1"), ("z", "4")]),
-    );
-    check_case(nested_seq, DuplicateKeyPolicy::Refuse, Some(b"d"), None);
-
-    // 5. Cross-anchor merge precedence without intra-mapping duplicates remains allowed under
-    // `Refuse` across all policies.
-    let clean_seq = b"a: &a\n  x: 1\nb: &b\n  x: 3\n  y: 4\nc:\n  <<: [*a, *b]\n";
-    for policy in [
-        DuplicateKeyPolicy::All,
-        DuplicateKeyPolicy::Last,
-        DuplicateKeyPolicy::First,
-        DuplicateKeyPolicy::Refuse,
-    ] {
-        check_case(
-            clean_seq,
-            policy,
-            Some(b"c"),
-            Some(&[("x", "1"), ("y", "4")]),
-        );
-    }
-
-    // 6. Inline merge mapping with duplicates (no aliases) works with `allow_aliases: false`
-    // and still enforces `Refuse`.
+    // Inline merge without aliases works under `allow_aliases: false`.
     let inline_merge = b"<<: [{x: 1, x: 2}, {x: 3, y: 4}]\n";
-    check_case(
-        inline_merge,
-        DuplicateKeyPolicy::All,
-        None,
-        Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
-    );
-    check_case(
-        inline_merge,
-        DuplicateKeyPolicy::Last,
-        None,
-        Some(&[("x", "2"), ("y", "4")]),
-    );
-    check_case(
-        inline_merge,
-        DuplicateKeyPolicy::First,
-        None,
-        Some(&[("x", "1"), ("y", "4")]),
-    );
-    check_case(inline_merge, DuplicateKeyPolicy::Refuse, None, None);
     let no_alias = YamlProjectionLimits {
         allow_aliases: false,
         ..YamlProjectionLimits::for_source_len(inline_merge.len())
     };
-    let no_alias_tape =
-        parse_yaml_to_tape_with_limits(inline_merge, DuplicateKeyPolicy::All, no_alias)
-            .expect("inline merge without aliases must succeed under allow_aliases: false");
+    let no_alias_tape = parse_lim(inline_merge, DuplicateKeyPolicy::All, no_alias)
+        .expect("inline merge without aliases must succeed under allow_aliases: false");
     assert_eq!(
         obj_entries(&no_alias_tape, 0),
         alloc::vec![
@@ -1201,10 +1062,9 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         ]
     );
 
-    // 7. Expansion budget still bounds duplicate keys expanded from merged anchors under `All`.
+    // Expansion budget bounds duplicate keys expanded from merged anchors under `All`.
     let mut many_dups = String::from("base: &b\n");
     for i in 0..32 {
-        use core::fmt::Write;
         writeln!(many_dups, "  x: {i}").unwrap();
     }
     many_dups.push_str("<<: *b\n");
@@ -1212,235 +1072,79 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         max_alias_nodes: 20,
         ..YamlProjectionLimits::for_source_len(many_dups.len())
     };
-    assert!(
-        parse_yaml_to_tape_with_limits(many_dups.as_bytes(), DuplicateKeyPolicy::All, tight)
-            .is_err()
-    );
+    assert!(parse_lim(many_dups.as_bytes(), DuplicateKeyPolicy::All, tight).is_err());
     #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(many_dups.into_bytes()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits_and_schema(
-                &tree,
-                0,
-                DuplicateKeyPolicy::All,
-                tight,
-                YamlSchema::Core,
-            )
-            .is_err()
-        );
-    }
-
-    // 8. Complex keys with intra-anchor duplicates in merge sequence across all 4 policies.
-    let complex_merge = b"a: &a\n  ? [1, 2]\n  : 1\n  ? [1, 2]\n  : 2\nb: &b\n  ? [1, 2]\n  : 3\n  y: 4\nc:\n  <<: [*a, *b]\n";
-    check_case(
-        complex_merge,
-        DuplicateKeyPolicy::All,
-        Some(b"c"),
-        Some(&[("[1, 2]", "1"), ("[1, 2]", "2"), ("y", "4")]),
+    assert!(
+        project_yaml_document_tape_with_opts(
+            &parse_cst(many_dups.as_bytes()),
+            0,
+            opts_for(DuplicateKeyPolicy::All, tight),
+        )
+        .is_err()
     );
-    check_case(
-        complex_merge,
-        DuplicateKeyPolicy::Last,
-        Some(b"c"),
-        Some(&[("[1, 2]", "2"), ("y", "4")]),
-    );
-    check_case(
-        complex_merge,
-        DuplicateKeyPolicy::First,
-        Some(b"c"),
-        Some(&[("[1, 2]", "1"), ("y", "4")]),
-    );
-    check_case(complex_merge, DuplicateKeyPolicy::Refuse, Some(b"c"), None);
-
-    // 9. Multiple `<<:` keys in one mapping where `*a` has duplicate `x` and `*b` has `x`/`y`.
-    let multi_merge = b"a: &a\n  x: 1\n  x: 2\nb: &b\n  x: 3\n  y: 4\nc:\n  <<: *a\n  <<: *b\n";
-    check_case(
-        multi_merge,
-        DuplicateKeyPolicy::All,
-        Some(b"c"),
-        Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
-    );
-    check_case(
-        multi_merge,
-        DuplicateKeyPolicy::Last,
-        Some(b"c"),
-        Some(&[("x", "2"), ("y", "4")]),
-    );
-    check_case(
-        multi_merge,
-        DuplicateKeyPolicy::First,
-        Some(b"c"),
-        Some(&[("x", "1"), ("y", "4")]),
-    );
-    check_case(multi_merge, DuplicateKeyPolicy::Refuse, Some(b"c"), None);
 }
 
 #[test]
 fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
-    // 1. Merge target containers validate tags and account for `max_expanded_tag_bytes`.
-    for bad_merge_tag in [
+    // 1 & 2. Invalid merge tags and nested merge sequences via aliases reject across all paths.
+    for bad in [
         b"<<: !undef!tag {x: 1}\n".as_slice(),
         b"<<: !undef!tag [{x: 1}]\n".as_slice(),
         b"<<: [!undef!tag {x: 1}]\n".as_slice(),
-    ] {
-        assert_eq!(
-            parse_yaml_to_tape(bad_merge_tag).unwrap_err(),
-            EE::SyntaxError
-        );
-        assert_eq!(validate_yaml(bad_merge_tag).unwrap_err(), EE::SyntaxError);
-        assert_yaml_zero_cst_matches_cst(bad_merge_tag, DuplicateKeyPolicy::Last);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bad_merge_tag.to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap_err(),
-                EE::SyntaxError
-            );
-        }
-    }
-
-    // Expanded tag `"tag:example.com,2000:app/foo"` is 28 bytes.
-    for inline_tagged_merge in [
-        b"%TAG !e! tag:example.com,2000:app/\n---\n<<: !e!foo {x: 1}\n".as_slice(),
-        b"%TAG !e! tag:example.com,2000:app/\n---\n<<: !e!foo [{x: 1}]\n".as_slice(),
-    ] {
-        let exact = YamlProjectionLimits {
-            max_expanded_tag_bytes: 28,
-            ..YamlProjectionLimits::for_source_len(inline_tagged_merge.len())
-        };
-        let under = YamlProjectionLimits {
-            max_expanded_tag_bytes: 27,
-            ..exact
-        };
-        assert!(
-            parse_yaml_to_tape_with_limits(inline_tagged_merge, DuplicateKeyPolicy::Last, exact)
-                .is_ok()
-        );
-        assert!(validate_yaml_with_limits(inline_tagged_merge, exact).is_ok());
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(inline_tagged_merge, DuplicateKeyPolicy::Last, under)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        assert_eq!(
-            validate_yaml_with_limits(inline_tagged_merge, under).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(inline_tagged_merge.to_vec()).unwrap())
-                .expect("CST parse");
-            assert!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact,)
-                    .is_ok()
-            );
-            assert_eq!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, under,)
-                    .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
-    }
-
-    // Tagged anchor expanded through `<<: *b` accounts for both anchor and merge expansion.
-    let alias_tagged_merge =
-        b"%TAG !e! tag:example.com,2000:app/\n---\nbase: &b !e!foo {x: 1}\nchild:\n  <<: *b\n";
-    let exact_alias_tag = YamlProjectionLimits {
-        max_expanded_tag_bytes: 56,
-        ..YamlProjectionLimits::for_source_len(alias_tagged_merge.len())
-    };
-    let under_alias_tag = YamlProjectionLimits {
-        max_expanded_tag_bytes: 55,
-        ..exact_alias_tag
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(
-            alias_tagged_merge,
-            DuplicateKeyPolicy::Last,
-            exact_alias_tag,
-        )
-        .is_ok()
-    );
-    assert!(validate_yaml_with_limits(alias_tagged_merge, exact_alias_tag).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(
-            alias_tagged_merge,
-            DuplicateKeyPolicy::Last,
-            under_alias_tag,
-        )
-        .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(alias_tagged_merge, under_alias_tag).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(alias_tagged_merge.to_vec()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                exact_alias_tag,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                under_alias_tag,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
-
-    // 2. Nested merge sequences via aliases are rejected while direct `<<: *s` stays valid.
-    for bad_nested_seq in [
         b"s: &s [{x: 1}]\na:\n  <<: [*s]\n".as_slice(),
         b"s0: &s0 [{x: 1}]\ns1: &s1 [*s0]\na:\n  <<: [*s1]\n".as_slice(),
         b"s0: &s0 [{x: 1}]\ns1: &s1 [*s0]\na:\n  <<: *s1\n".as_slice(),
     ] {
-        assert_eq!(
-            parse_yaml_to_tape(bad_nested_seq).unwrap_err(),
-            EE::SyntaxError
-        );
-        assert_eq!(validate_yaml(bad_nested_seq).unwrap_err(), EE::SyntaxError);
-        assert_yaml_zero_cst_matches_cst(bad_nested_seq, DuplicateKeyPolicy::Last);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bad_nested_seq.to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap_err(),
-                EE::SyntaxError
-            );
-        }
+        assert_syntax_err_all(bad);
     }
 
-    let valid_seq_alias = b"s: &s [{x: 1}]\na:\n  <<: *s\n";
-    assert!(parse_yaml_to_tape(valid_seq_alias).is_ok());
-    assert!(validate_yaml(valid_seq_alias).is_ok());
-    assert_yaml_zero_cst_matches_cst(valid_seq_alias, DuplicateKeyPolicy::Last);
+    // Valid direct sequence alias and nested map with sequence merge.
+    for ok_src in [
+        b"s: &s [{x: 1}]\na:\n  <<: *s\n".as_slice(),
+        b"c: &c {x: 1}\nd: &d {y: 2}\nb: &b\n  <<: [*c, *d]\na:\n  <<: [*b]\n".as_slice(),
+    ] {
+        assert!(parse_yaml_to_tape(ok_src).is_ok());
+        assert!(validate_yaml(ok_src).is_ok());
+        assert_yaml_zero_cst_matches_cst(ok_src, DuplicateKeyPolicy::Last);
+    }
 
-    // Nested merge inside a merged map can itself merge a sequence.
-    let valid_map_with_seq_merge =
-        b"c: &c {x: 1}\nd: &d {y: 2}\nb: &b\n  <<: [*c, *d]\na:\n  <<: [*b]\n";
-    assert!(parse_yaml_to_tape(valid_map_with_seq_merge).is_ok());
-    assert!(validate_yaml(valid_map_with_seq_merge).is_ok());
-    assert_yaml_zero_cst_matches_cst(valid_map_with_seq_merge, DuplicateKeyPolicy::Last);
+    // Exact tag-expansion boundaries (`tag:example.com,2000:app/foo` = 28 bytes).
+    for &(src, exact_bytes) in &[
+        (
+            b"%TAG !e! tag:example.com,2000:app/\n---\n<<: !e!foo {x: 1}\n".as_slice(),
+            28usize,
+        ),
+        (
+            b"%TAG !e! tag:example.com,2000:app/\n---\n<<: !e!foo [{x: 1}]\n".as_slice(),
+            28,
+        ),
+        (
+            b"%TAG !e! tag:example.com,2000:app/\n---\nbase: &b !e!foo {x: 1}\nchild:\n  <<: *b\n"
+                .as_slice(),
+            56,
+        ),
+        (
+            b"%TAG !e! tag:example.com,2000:app/\n---\n? !e!foo [1, 2]\n: 10\n".as_slice(),
+            28,
+        ),
+        (
+            b"%TAG !e! tag:example.com,2000:app/\n---\n? !e!foo [1, 2]\n: 10\n? [1, 2]\n: 20\n"
+                .as_slice(),
+            28,
+        ),
+    ] {
+        let exact = YamlProjectionLimits {
+            max_expanded_tag_bytes: exact_bytes,
+            ..YamlProjectionLimits::for_source_len(src.len())
+        };
+        let under = YamlProjectionLimits {
+            max_expanded_tag_bytes: exact_bytes - 1,
+            ..exact
+        };
+        assert_limit_boundary(src, exact, &[under]);
+    }
 
-    // 3. Shadowed tagged complex keys validate tags without double-charging valid keys.
+    // 3. Shadowed tagged complex keys reject invalid tags under all 4 policies.
     for bad_ckey in [
         b"? !undef!tag [1, 2]\n: 10\n? [1, 2]\n: 20\n".as_slice(),
         b"? [1, 2]\n: 10\n? !undef!tag [1, 2]\n: 20\n".as_slice(),
@@ -1452,110 +1156,24 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
             DuplicateKeyPolicy::All,
         ] {
             assert_eq!(
-                parse_yaml_to_tape_with_depth(bad_ckey, DEFAULT_YAML_MAX_DEPTH, policy)
-                    .unwrap_err(),
+                parse_yaml_to_tape_with_opts(
+                    bad_ckey,
+                    opts_with_depth(bad_ckey, DEFAULT_YAML_MAX_DEPTH, policy)
+                )
+                .unwrap_err(),
                 EE::SyntaxError
             );
             assert_yaml_zero_cst_matches_cst(bad_ckey, policy);
             #[cfg(feature = "cst")]
-            {
-                let tree = parse_yaml_cst(SourceBuf::from_utf8(bad_ckey.to_vec()).unwrap())
-                    .expect("CST parse");
-                assert_eq!(
-                    project_yaml_document_tape(&tree, 0, policy).unwrap_err(),
-                    EE::SyntaxError
-                );
-            }
+            assert_eq!(
+                project_yaml_document_tape(&parse_cst(bad_ckey), 0, policy).unwrap_err(),
+                EE::SyntaxError
+            );
         }
         assert_eq!(validate_yaml(bad_ckey).unwrap_err(), EE::SyntaxError);
     }
 
-    // Single valid tagged complex key at exact `max_expanded_tag_bytes` (28 bytes) must not
-    // double-charge across `resolve_key_prepared` + `emit_complex_key`.
-    let valid_tagged_ckey = b"%TAG !e! tag:example.com,2000:app/\n---\n? !e!foo [1, 2]\n: 10\n";
-    let exact_ckey = YamlProjectionLimits {
-        max_expanded_tag_bytes: 28,
-        ..YamlProjectionLimits::for_source_len(valid_tagged_ckey.len())
-    };
-    let under_ckey = YamlProjectionLimits {
-        max_expanded_tag_bytes: 27,
-        ..exact_ckey
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(valid_tagged_ckey, DuplicateKeyPolicy::Last, exact_ckey)
-            .is_ok()
-    );
-    assert!(validate_yaml_with_limits(valid_tagged_ckey, exact_ckey).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(valid_tagged_ckey, DuplicateKeyPolicy::Last, under_ckey)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(valid_tagged_ckey, under_ckey).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(valid_tagged_ckey.to_vec()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact_ckey,)
-                .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, under_ckey,)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
-
-    // Shadowed valid tagged complex key still accounts toward `max_expanded_tag_bytes`.
-    let shadowed_valid_ckey =
-        b"%TAG !e! tag:example.com,2000:app/\n---\n? !e!foo [1, 2]\n: 10\n? [1, 2]\n: 20\n";
-    let exact_shadow = YamlProjectionLimits {
-        max_expanded_tag_bytes: 28,
-        ..YamlProjectionLimits::for_source_len(shadowed_valid_ckey.len())
-    };
-    let under_shadow = YamlProjectionLimits {
-        max_expanded_tag_bytes: 27,
-        ..exact_shadow
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(
-            shadowed_valid_ckey,
-            DuplicateKeyPolicy::Last,
-            exact_shadow,
-        )
-        .is_ok()
-    );
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(
-            shadowed_valid_ckey,
-            DuplicateKeyPolicy::Last,
-            under_shadow,
-        )
-        .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(shadowed_valid_ckey.to_vec()).unwrap())
-            .expect("CST parse");
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                under_shadow,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
-
-    // 4. Tight `max_alias_nodes` pre-check on large merge sequence `<<: [*a, *a, ...]`, plus
-    // exact item-count boundary parity between `FastBackend` and `CstBackend`.
+    // 4 & 5. Large merge sequence node & byte budget pre-checks and exact boundaries.
     let mut big_merge_seq = String::from("a: &a {x: 1}\nb:\n  <<: [");
     for i in 0..2048 {
         if i > 0 {
@@ -1564,31 +1182,23 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
         big_merge_seq.push_str("*a");
     }
     big_merge_seq.push_str("]\n");
-    let tight_seq = YamlProjectionLimits {
-        max_alias_nodes: 8,
-        ..YamlProjectionLimits::for_source_len(big_merge_seq.len())
-    };
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(
+    for tight in [
+        YamlProjectionLimits {
+            max_alias_nodes: 8,
+            ..YamlProjectionLimits::for_source_len(big_merge_seq.len())
+        },
+        YamlProjectionLimits {
+            max_alias_nodes: 100_000,
+            max_alias_bytes: 8 * NODE_COST_BYTES,
+            ..YamlProjectionLimits::for_source_len(big_merge_seq.len())
+        },
+    ] {
+        assert_all_paths_err(
             big_merge_seq.as_bytes(),
-            DuplicateKeyPolicy::Last,
-            tight_seq,
-        )
-        .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(big_merge_seq.as_bytes(), tight_seq).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(big_merge_seq.into_bytes()).unwrap())
-            .expect("CST parse");
-        assert_eq!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, tight_seq,)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
+            tight,
+            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+            true,
+            false,
         );
     }
 
@@ -1601,40 +1211,8 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
         max_alias_nodes: 3,
         ..exact_nodes
     };
-    assert!(
-        parse_yaml_to_tape_with_limits(boundary_seq, DuplicateKeyPolicy::Last, exact_nodes).is_ok()
-    );
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(boundary_seq, DuplicateKeyPolicy::Last, under_nodes)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(boundary_seq.to_vec()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                exact_nodes,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                under_nodes,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
+    assert_limit_boundary(boundary_seq, exact_nodes, &[under_nodes]);
 
-    // 5. `seq_items_exceed` pre-check hitting `rem_by_bytes` (`max_alias_bytes < max_alias_nodes * NODE_COST_BYTES`).
     let exact_bytes = YamlProjectionLimits {
         max_alias_nodes: 100,
         max_alias_bytes: 4 * NODE_COST_BYTES,
@@ -1644,172 +1222,18 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
         max_alias_bytes: 4 * NODE_COST_BYTES - 1,
         ..exact_bytes
     };
-    assert!(
-        parse_yaml_to_tape_with_limits(boundary_seq, DuplicateKeyPolicy::Last, exact_bytes).is_ok()
-    );
-    assert!(validate_yaml_with_limits(boundary_seq, exact_bytes).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(boundary_seq, DuplicateKeyPolicy::Last, under_bytes)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(boundary_seq, under_bytes).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(boundary_seq.to_vec()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                exact_bytes,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                under_bytes,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
-    let mut big_bytes_seq = String::from("a: &a {x: 1}\nb:\n  <<: [");
-    for i in 0..2048 {
-        if i > 0 {
-            big_bytes_seq.push_str(", ");
-        }
-        big_bytes_seq.push_str("*a");
-    }
-    big_bytes_seq.push_str("]\n");
-    let tight_bytes_seq = YamlProjectionLimits {
-        max_alias_nodes: 100_000,
-        max_alias_bytes: 8 * NODE_COST_BYTES,
-        ..YamlProjectionLimits::for_source_len(big_bytes_seq.len())
-    };
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(
-            big_bytes_seq.as_bytes(),
-            DuplicateKeyPolicy::Last,
-            tight_bytes_seq,
-        )
-        .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(big_bytes_seq.as_bytes(), tight_bytes_seq).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(big_bytes_seq.into_bytes()).unwrap())
-            .expect("CST parse");
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                tight_bytes_seq,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
+    assert_limit_boundary(boundary_seq, exact_bytes, &[under_bytes]);
 }
 
 #[test]
 fn yaml_complex_key_nested_tags_aliases_and_shadowed_values_validated() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
-    // 1. Nested tags and aliases inside complex keys must be validated across all entry points.
-    for bad_nested_ckey in [
+    // 1 & 2. Nested complex keys and shadowed mapping values reject bad tags/aliases.
+    for bad in [
         b"? [!undef!tag 1]\n: 10\n".as_slice(),
         b"? {a: !undef!tag 1}\n: 10\n".as_slice(),
         b"? [*missing]\n: 10\n".as_slice(),
         b"? [!!int 'bad']\n: 10\n".as_slice(),
         b"? {<<: *missing}\n: 10\n".as_slice(),
-    ] {
-        assert_eq!(
-            parse_yaml_to_tape(bad_nested_ckey).unwrap_err(),
-            EE::SyntaxError,
-            "parse_yaml_to_tape must reject {:?}",
-            core::str::from_utf8(bad_nested_ckey)
-        );
-        assert_eq!(
-            validate_yaml(bad_nested_ckey).unwrap_err(),
-            EE::SyntaxError,
-            "validate_yaml must reject {:?}",
-            core::str::from_utf8(bad_nested_ckey)
-        );
-        assert_yaml_zero_cst_matches_cst(bad_nested_ckey, DuplicateKeyPolicy::Last);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bad_nested_ckey.to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap_err(),
-                EE::SyntaxError
-            );
-        }
-    }
-
-    // Nested complex-key tags charge `max_expanded_tag_bytes` once (28 + 28 == 56).
-    let nested_ckey_tags =
-        b"%TAG !e! tag:example.com,2000:app/\n---\n? [!e!foo 1, !e!bar 2]\n: 10\n";
-    let exact_56 = YamlProjectionLimits {
-        max_expanded_tag_bytes: 56,
-        ..YamlProjectionLimits::for_source_len(nested_ckey_tags.len())
-    };
-    let under_28 = YamlProjectionLimits {
-        max_expanded_tag_bytes: 28,
-        ..exact_56
-    };
-    let under_55 = YamlProjectionLimits {
-        max_expanded_tag_bytes: 55,
-        ..exact_56
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(nested_ckey_tags, DuplicateKeyPolicy::Last, exact_56)
-            .is_ok()
-    );
-    assert!(validate_yaml_with_limits(nested_ckey_tags, exact_56).is_ok());
-    for under in [under_28, under_55] {
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(nested_ckey_tags, DuplicateKeyPolicy::Last, under)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        assert_eq!(
-            validate_yaml_with_limits(nested_ckey_tags, under).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(nested_ckey_tags.to_vec()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact_56,)
-                .is_ok()
-        );
-        for under in [under_28, under_55] {
-            assert_eq!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, under,)
-                    .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
-    }
-
-    // 2. Shadowed mapping values (direct and inline merge) must still validate tags & aliases.
-    for bad_shadow in [
         b"a: !undef!tag 1\na: 2\n".as_slice(),
         b"a: *missing\na: 2\n".as_slice(),
         b"a: &x !undef!tag 1\na: 2\n".as_slice(),
@@ -1819,29 +1243,30 @@ fn yaml_complex_key_nested_tags_aliases_and_shadowed_values_validated() {
         b"<<: {a: !undef!tag 1, a: 2}\n".as_slice(),
         b"<<: [{a: 1}, {a: *missing}]\n".as_slice(),
     ] {
-        assert_eq!(
-            parse_yaml_to_tape(bad_shadow).unwrap_err(),
-            EE::SyntaxError,
-            "parse_yaml_to_tape must reject shadowed {:?}",
-            core::str::from_utf8(bad_shadow)
-        );
-        assert_eq!(
-            validate_yaml(bad_shadow).unwrap_err(),
-            EE::SyntaxError,
-            "validate_yaml must reject shadowed {:?}",
-            core::str::from_utf8(bad_shadow)
-        );
-        assert_yaml_zero_cst_matches_cst(bad_shadow, DuplicateKeyPolicy::Last);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bad_shadow.to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap_err(),
-                EE::SyntaxError
-            );
-        }
+        assert_syntax_err_all(bad);
     }
+
+    // Nested complex-key tags charge `max_expanded_tag_bytes` once (28 + 28 == 56).
+    let nested_ckey_tags =
+        b"%TAG !e! tag:example.com,2000:app/\n---\n? [!e!foo 1, !e!bar 2]\n: 10\n";
+    let exact_56 = YamlProjectionLimits {
+        max_expanded_tag_bytes: 56,
+        ..YamlProjectionLimits::for_source_len(nested_ckey_tags.len())
+    };
+    assert_limit_boundary(
+        nested_ckey_tags,
+        exact_56,
+        &[
+            YamlProjectionLimits {
+                max_expanded_tag_bytes: 28,
+                ..exact_56
+            },
+            YamlProjectionLimits {
+                max_expanded_tag_bytes: 55,
+                ..exact_56
+            },
+        ],
+    );
 
     // Under `First`, later shadowed entries must also be validated.
     for bad_first in [
@@ -1849,10 +1274,9 @@ fn yaml_complex_key_nested_tags_aliases_and_shadowed_values_validated() {
         b"a: 1\na: *missing\n".as_slice(),
     ] {
         assert_eq!(
-            parse_yaml_to_tape_with_depth(
+            parse_yaml_to_tape_with_opts(
                 bad_first,
-                DEFAULT_YAML_MAX_DEPTH,
-                DuplicateKeyPolicy::First,
+                opts_with_depth(bad_first, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::First)
             )
             .unwrap_err(),
             EE::SyntaxError
@@ -1872,8 +1296,6 @@ fn yaml_complex_key_nested_tags_aliases_and_shadowed_values_validated() {
 
 #[test]
 fn yaml_alias_key_and_complex_key_single_charging() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
     // 1. Alias-to-scalar key charges expanded tag bytes ONCE on alias use (28 + 28 == 56).
     let alias_scalar_key =
         b"%TAG !e! tag:example.com,2000:app/\n---\na: &k !e!foo x\nb: { *k : 1 }\n";
@@ -1881,215 +1303,71 @@ fn yaml_alias_key_and_complex_key_single_charging() {
         max_expanded_tag_bytes: 56,
         ..YamlProjectionLimits::for_source_len(alias_scalar_key.len())
     };
-    let under_55 = YamlProjectionLimits {
-        max_expanded_tag_bytes: 55,
-        ..exact_56
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(alias_scalar_key, DuplicateKeyPolicy::Last, exact_56)
-            .is_ok()
-    );
-    assert!(validate_yaml_with_limits(alias_scalar_key, exact_56).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(alias_scalar_key, DuplicateKeyPolicy::Last, under_55)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(alias_scalar_key, under_55).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
+    assert_limit_boundary(
+        alias_scalar_key,
+        exact_56,
+        &[YamlProjectionLimits {
+            max_expanded_tag_bytes: 55,
+            ..exact_56
+        }],
     );
     assert_yaml_zero_cst_matches_cst(alias_scalar_key, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(alias_scalar_key.to_vec()).unwrap())
-            .expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact_56,)
-                .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, under_55,)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-    }
 
-    // 1b. Expanded alias-to-scalar key matches expanded alias-to-scalar value node & byte cost:
-    //     direct `m` resolves `*k`/`*v` (1 node + 3B `foo`), then `b: *m` expands `&m` (1)
-    //     + alias hop (1) + target `foo` (1 + 3B) + sibling `1`/`x` (1 + 1B) = 5 nodes + 7B.
+    // 1b. Expanded alias-to-scalar key matches expanded alias-to-scalar value cost (5 nodes + 7B).
     for parity_src in [
         b"a: &k foo\nm: &m { *k : 1 }\nb: *m\n".as_slice(),
         b"a: &v foo\nm: &m { x : *v }\nb: *m\n".as_slice(),
     ] {
-        let exact_nodes = YamlProjectionLimits {
+        let exact = YamlProjectionLimits {
             max_alias_nodes: 5,
             max_alias_bytes: 5 * NODE_COST_BYTES + 7,
             ..YamlProjectionLimits::for_source_len(parity_src.len())
         };
-        let under_nodes = YamlProjectionLimits {
-            max_alias_nodes: 4,
-            ..exact_nodes
-        };
-        let under_bytes = YamlProjectionLimits {
-            max_alias_bytes: exact_nodes.max_alias_bytes - 1,
-            ..exact_nodes
-        };
-        assert!(
-            parse_yaml_to_tape_with_limits(parity_src, DuplicateKeyPolicy::Last, exact_nodes)
-                .is_ok()
-        );
-        assert!(validate_yaml_with_limits(parity_src, exact_nodes).is_ok());
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(parity_src, DuplicateKeyPolicy::Last, under_nodes)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(parity_src, DuplicateKeyPolicy::Last, under_bytes)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(parity_src.to_vec()).unwrap())
-                .expect("CST parse");
-            assert!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    exact_nodes,
-                )
-                .is_ok()
-            );
-            assert_eq!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    under_nodes,
-                )
-                .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-            assert_eq!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    under_bytes,
-                )
-                .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
-    }
-
-    // 2. Alias-to-complex key charges `repr.len()` ONCE:
-    //    *k hop (1) + [1, 2, 3, 4] subtree (1 seq + 4 scalars = 5) = 6 nodes * 256B + 12B = 1548B.
-    let alias_ckey = b"a: &k [1, 2, 3, 4]\nb: { *k : 1 }\n";
-    let exact_ckey_bytes = 6 * NODE_COST_BYTES + b"[1, 2, 3, 4]".len();
-    let exact_alias_ckey = YamlProjectionLimits {
-        max_alias_bytes: exact_ckey_bytes,
-        ..YamlProjectionLimits::for_source_len(alias_ckey.len())
-    };
-    let under_alias_ckey = YamlProjectionLimits {
-        max_alias_bytes: exact_ckey_bytes - 1,
-        ..exact_alias_ckey
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(alias_ckey, DuplicateKeyPolicy::Last, exact_alias_ckey)
-            .is_ok()
-    );
-    assert!(validate_yaml_with_limits(alias_ckey, exact_alias_ckey).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(alias_ckey, DuplicateKeyPolicy::Last, under_alias_ckey)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(alias_ckey, under_alias_ckey).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_yaml_zero_cst_matches_cst(alias_ckey, DuplicateKeyPolicy::Last);
-    #[cfg(feature = "cst")]
-    {
-        let tree =
-            parse_yaml_cst(SourceBuf::from_utf8(alias_ckey.to_vec()).unwrap()).expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                exact_alias_ckey,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                under_alias_ckey,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
+        assert_limit_boundary(
+            parity_src,
+            exact,
+            &[
+                YamlProjectionLimits {
+                    max_alias_nodes: 4,
+                    ..exact
+                },
+                YamlProjectionLimits {
+                    max_alias_bytes: exact.max_alias_bytes - 1,
+                    ..exact
+                },
+            ],
         );
     }
 
-    // 3. Merged complex key also charges `repr.len()` ONCE:
-    //    *m (1) + &m (1) + entry (1) + [1, 2, 3, 4] subtree (5) + value `1` (1) = 9 nodes * 256B
-    //    + repr `[1, 2, 3, 4]` (12B) + value `1` (1B) = 2317B.
-    let merged_ckey = b"a: &m\n  ? [1, 2, 3, 4]\n  : 1\nb:\n  <<: *m\n";
-    let exact_merged_bytes = 9 * NODE_COST_BYTES + b"[1, 2, 3, 4]".len() + 1;
-    let exact_merged = YamlProjectionLimits {
-        max_alias_bytes: exact_merged_bytes,
-        ..YamlProjectionLimits::for_source_len(merged_ckey.len())
-    };
-    let under_merged = YamlProjectionLimits {
-        max_alias_bytes: exact_merged_bytes - 1,
-        ..exact_merged
-    };
-    assert!(
-        parse_yaml_to_tape_with_limits(merged_ckey, DuplicateKeyPolicy::Last, exact_merged).is_ok()
-    );
-    assert!(validate_yaml_with_limits(merged_ckey, exact_merged).is_ok());
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(merged_ckey, DuplicateKeyPolicy::Last, under_merged)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_eq!(
-        validate_yaml_with_limits(merged_ckey, under_merged).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded)
-    );
-    assert_yaml_zero_cst_matches_cst(merged_ckey, DuplicateKeyPolicy::Last);
+    // 2 & 3. Alias-to-complex key and merged complex key charge `repr.len()` ONCE.
+    for &(src, exact_bytes) in &[
+        (
+            b"a: &k [1, 2, 3, 4]\nb: { *k : 1 }\n".as_slice(),
+            6 * NODE_COST_BYTES + b"[1, 2, 3, 4]".len(),
+        ),
+        (
+            b"a: &m\n  ? [1, 2, 3, 4]\n  : 1\nb:\n  <<: *m\n".as_slice(),
+            9 * NODE_COST_BYTES + b"[1, 2, 3, 4]".len() + 1,
+        ),
+    ] {
+        let exact = YamlProjectionLimits {
+            max_alias_bytes: exact_bytes,
+            ..YamlProjectionLimits::for_source_len(src.len())
+        };
+        assert_limit_boundary(
+            src,
+            exact,
+            &[YamlProjectionLimits {
+                max_alias_bytes: exact_bytes - 1,
+                ..exact
+            }],
+        );
+        assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
+    }
+
     #[cfg(feature = "cst")]
     {
         use crate::model::cst::editor::BatchEditor;
-        let tree =
-            parse_yaml_cst(SourceBuf::from_utf8(merged_ckey.to_vec()).unwrap()).expect("CST parse");
-        assert!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                exact_merged,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            project_yaml_document_tape_with_limits(
-                &tree,
-                0,
-                DuplicateKeyPolicy::Last,
-                under_merged,
-            )
-            .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-
         let alias_facts_at = |facts: &TreeFacts, src: &[u8], idx: u32| -> Vec<Vec<u8>> {
             facts
                 .facts_for(idx)
@@ -2102,12 +1380,10 @@ fn yaml_alias_key_and_complex_key_single_charging() {
         };
 
         // 4. Single-hop direct alias key records `FK::YamlAlias` and `TapeProvenance::YamlAlias`.
-        let single_tree = parse_yaml_cst(SourceBuf::from_utf8(alias_scalar_key.to_vec()).unwrap())
-            .expect("CST parse");
+        let single_tree = parse_cst(alias_scalar_key);
         let (stape, sfacts, sprov) =
             project_yaml_document_tape(&single_tree, 0, DuplicateKeyPolicy::Last).unwrap();
         let sfacts = sfacts.expect("facts present");
-        // 0: root, 1: "a", 2: "x", 3: "b", 4: { *k: 1 }, 5: key "x" (*k), 6: 1
         assert_eq!(stape.raw_bytes(stape.nodes()[5]), Some(b"x".as_slice()));
         assert_eq!(alias_facts_at(&sfacts, stape.src(), 5), vec![b"k".to_vec()]);
         assert!(matches!(
@@ -2119,23 +1395,15 @@ fn yaml_alias_key_and_complex_key_single_charging() {
                 && anchor_bytes(&single_tree, anchor_node) == Some(b"k")
         ));
 
-        // 5. Chained alias keys `&x -> &y -> *y` record `FK::YamlAlias` in hop order
-        //    (`["y", "x"]`) and `TapeProvenance::YamlAlias` pointing to the first hop.
-        let chain_src = b"a: &x foo\nb: *x\nc: { *y : 1 }\n";
-        let mut chain_tree =
-            parse_yaml_cst(SourceBuf::from_utf8(chain_src.to_vec()).unwrap()).expect("CST parse");
-        let alias_x = (0..chain_tree.nodes().len() as u32)
-            .map(NodeId)
-            .find(|&n| {
-                chain_tree.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&chain_tree, n) == Some(b"x")
-            })
-            .expect("*x alias present");
-        let alias_y = (0..chain_tree.nodes().len() as u32)
-            .map(NodeId)
-            .find(|&n| {
-                chain_tree.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&chain_tree, n) == Some(b"y")
-            })
-            .expect("*y alias present");
+        // 5. Chained alias keys `&x -> &y -> *y` record `FK::YamlAlias` in hop order.
+        let mut chain_tree = parse_cst(b"a: &x foo\nb: *x\nc: { *y : 1 }\n");
+        let find_alias = |t: &CstTree, name: &[u8]| {
+            (0..t.nodes().len() as u32)
+                .map(NodeId)
+                .find(|&n| t.is_kind(n, SK::YAML_ALIAS) && alias_bytes(t, n) == Some(name))
+                .expect("alias present")
+        };
+        let (alias_x, alias_y) = (find_alias(&chain_tree, b"x"), find_alias(&chain_tree, b"y"));
         BatchEditor::run(&mut chain_tree, |ed| {
             let anc_y = ed.alloc_synth_token(TK::ANCHOR, 0, b"&y", &[], &[])?;
             ed.push_child(alias_x, ChildId::token(anc_y)?);
@@ -2145,7 +1413,6 @@ fn yaml_alias_key_and_complex_key_single_charging() {
         let (ctape, cfacts, cprov) =
             project_yaml_document_tape(&chain_tree, 0, DuplicateKeyPolicy::Last).unwrap();
         let cfacts = cfacts.expect("facts present");
-        // 0: root, 1: "a", 2: "foo", 3: "b", 4: "foo" (*x), 5: "c", 6: { *y: 1 }, 7: key "foo", 8: 1
         assert_eq!(ctape.raw_bytes(ctape.nodes()[7]), Some(b"foo".as_slice()));
         assert_eq!(
             alias_facts_at(&cfacts, ctape.src(), 7),
@@ -2170,55 +1437,50 @@ fn yaml_alias_key_and_complex_key_single_charging() {
                 DuplicateKeyPolicy::First,
             ),
         ] {
-            let tree =
-                parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).expect("CST parse");
-            let (tape, facts, _) = project_yaml_document_tape(&tree, 0, policy).unwrap();
+            let cst = parse_cst(src);
+            let (tape, facts, _) = project_yaml_document_tape(&cst, 0, policy).unwrap();
             if let Some(facts) = facts {
                 for idx in 0..tape.nodes().len() as u32 {
-                    assert!(
-                        alias_facts_at(&facts, tape.src(), idx).is_empty(),
-                        "shadowed alias key leaked FK::YamlAlias at tape node {idx}"
-                    );
+                    assert!(alias_facts_at(&facts, tape.src(), idx).is_empty());
                 }
             }
         }
 
-        // 7. Direct alias key gets `TapeProvenance::YamlAlias` while merged alias key gets
-        //    `TapeProvenance::YamlInherited` (both alias merge and inline merge).
-        let merged_alias_key = b"a: &k foo\nm: &m { *k : 1 }\nb:\n  <<: *m\n";
-        let mtree = parse_yaml_cst(SourceBuf::from_utf8(merged_alias_key.to_vec()).unwrap())
-            .expect("CST parse");
+        // 7. Direct alias key gets `YamlAlias`; merged alias key gets `YamlInherited`.
+        let mcst = parse_cst(b"a: &k foo\nm: &m { *k : 1 }\nb:\n  <<: *m\n");
         let (mtape, mfacts, mprov) =
-            project_yaml_document_tape(&mtree, 0, DuplicateKeyPolicy::Last).unwrap();
+            project_yaml_document_tape(&mcst, 0, DuplicateKeyPolicy::Last).unwrap();
         let mfacts = mfacts.expect("facts present");
-        // 0: root, 1: "a", 2: "foo", 3: "m", 4: { *k: 1 }, 5: key "foo" (direct *k), 6: 1,
-        // 7: "b", 8: { <<: *m }, 9: key "foo" (merged *k), 10: 1
-        assert_eq!(mtape.raw_bytes(mtape.nodes()[5]), Some(b"foo".as_slice()));
-        assert_eq!(alias_facts_at(&mfacts, mtape.src(), 5), vec![b"k".to_vec()]);
-        assert!(matches!(mprov[5], TapeProvenance::YamlAlias { .. }));
-        assert_eq!(mtape.raw_bytes(mtape.nodes()[9]), Some(b"foo".as_slice()));
-        assert_eq!(alias_facts_at(&mfacts, mtape.src(), 9), vec![b"k".to_vec()]);
-        assert!(matches!(mprov[9], TapeProvenance::YamlInherited { .. }));
+        for &(idx, is_alias) in &[(5usize, true), (9, false)] {
+            assert_eq!(mtape.raw_bytes(mtape.nodes()[idx]), Some(b"foo".as_slice()));
+            assert_eq!(
+                alias_facts_at(&mfacts, mtape.src(), idx as u32),
+                vec![b"k".to_vec()]
+            );
+            assert_eq!(
+                matches!(mprov[idx], TapeProvenance::YamlAlias { .. }),
+                is_alias
+            );
+            assert_eq!(
+                matches!(mprov[idx], TapeProvenance::YamlInherited { .. }),
+                !is_alias
+            );
+        }
 
-        let inline_merged_alias_key = b"a: &k foo\nb:\n  <<: { *k : 1 }\n";
-        let itree = parse_yaml_cst(SourceBuf::from_utf8(inline_merged_alias_key.to_vec()).unwrap())
-            .expect("CST parse");
+        let icst = parse_cst(b"a: &k foo\nb:\n  <<: { *k : 1 }\n");
         let (itape, ifacts, iprov) =
-            project_yaml_document_tape(&itree, 0, DuplicateKeyPolicy::Last).unwrap();
-        let ifacts = ifacts.expect("facts present");
-        // 0: root, 1: "a", 2: "foo", 3: "b", 4: { <<: { *k: 1 } }, 5: key "foo", 6: 1
+            project_yaml_document_tape(&icst, 0, DuplicateKeyPolicy::Last).unwrap();
         assert_eq!(itape.raw_bytes(itape.nodes()[5]), Some(b"foo".as_slice()));
-        assert_eq!(alias_facts_at(&ifacts, itape.src(), 5), vec![b"k".to_vec()]);
+        assert_eq!(
+            alias_facts_at(&ifacts.expect("facts"), itape.src(), 5),
+            vec![b"k".to_vec()]
+        );
         assert!(matches!(iprov[5], TapeProvenance::YamlInherited { .. }));
     }
 }
 
 #[test]
 fn yaml_inline_merge_nested_shadowed_values_validated() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
-    // Nested shadowed values, nested inline merges, and sequences inside inline direct merges
-    // must validate tags, scalar schema, and aliases across all entry points.
     for bad_inline in [
         b"<<:\n  x:\n    y: *missing\n    y: 2\n".as_slice(),
         b"<<:\n  x:\n    y: !undef!tag 1\n    y: 2\n".as_slice(),
@@ -2228,41 +1490,18 @@ fn yaml_inline_merge_nested_shadowed_values_validated() {
         b"<<:\n  x:\n    - y: *missing\n      y: 2\n".as_slice(),
         b"<<:\n  x:\n    - y: !undef!tag 1\n      y: 2\n".as_slice(),
     ] {
-        assert_eq!(
-            parse_yaml_to_tape(bad_inline).unwrap_err(),
-            EE::SyntaxError,
-            "parse_yaml_to_tape must reject {:?}",
-            core::str::from_utf8(bad_inline)
-        );
-        assert_eq!(
-            validate_yaml(bad_inline).unwrap_err(),
-            EE::SyntaxError,
-            "validate_yaml must reject {:?}",
-            core::str::from_utf8(bad_inline)
-        );
-        assert_yaml_zero_cst_matches_cst(bad_inline, DuplicateKeyPolicy::Last);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(bad_inline.to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap_err(),
-                EE::SyntaxError
-            );
-        }
+        assert_syntax_err_all(bad_inline);
     }
 
-    // Under `First`, later shadowed entries nested inside inline merges are also validated.
     for bad_first in [
         b"<<:\n  x:\n    y: 1\n    y: *missing\n".as_slice(),
         b"<<:\n  x:\n    y: 1\n    y: !undef!tag 2\n".as_slice(),
         b"<<:\n  x:\n    - y: 1\n      y: *missing\n".as_slice(),
     ] {
         assert_eq!(
-            parse_yaml_to_tape_with_depth(
+            parse_yaml_to_tape_with_opts(
                 bad_first,
-                DEFAULT_YAML_MAX_DEPTH,
-                DuplicateKeyPolicy::First,
+                opts_with_depth(bad_first, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::First)
             )
             .unwrap_err(),
             EE::SyntaxError
@@ -2270,8 +1509,6 @@ fn yaml_inline_merge_nested_shadowed_values_validated() {
         assert_yaml_zero_cst_matches_cst(bad_first, DuplicateKeyPolicy::First);
     }
 
-    // `max_expanded_tag_bytes` exact 28 vs under 27 on shadowed tags inside inline merges,
-    // and no double-charging when crossing an alias boundary (`InlineInherited -> Inherited`).
     for tag_case in [
         b"%TAG !e! tag:example.com,2000:app/\n---\n<<:\n  x:\n    y: !e!foo 1\n    y: 2\n"
             .as_slice(),
@@ -2282,85 +1519,40 @@ fn yaml_inline_merge_nested_shadowed_values_validated() {
         b"%TAG !e! tag:example.com,2000:app/\n---\na: &a\n  y: !e!foo 1\n  y: 2\nb:\n  <<:\n    x:\n      <<: *a\n"
             .as_slice(),
     ] {
-        let exact_28 = YamlProjectionLimits {
+        let exact = YamlProjectionLimits {
             max_expanded_tag_bytes: 28,
             ..YamlProjectionLimits::for_source_len(tag_case.len())
         };
-        let under_27 = YamlProjectionLimits {
-            max_expanded_tag_bytes: 27,
-            ..exact_28
-        };
-        assert!(
-            parse_yaml_to_tape_with_limits(tag_case, DuplicateKeyPolicy::Last, exact_28)
-                .is_ok(),
-            "exact 28 must pass for {:?}",
-            core::str::from_utf8(tag_case)
+        assert_limit_boundary(
+            tag_case,
+            exact,
+            &[YamlProjectionLimits {
+                max_expanded_tag_bytes: 27,
+                ..exact
+            }],
         );
-        assert!(validate_yaml_with_limits(tag_case, exact_28).is_ok());
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(tag_case, DuplicateKeyPolicy::Last, under_27)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        assert_eq!(
-            validate_yaml_with_limits(tag_case, under_27).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(tag_case.to_vec()).unwrap())
-                .expect("CST parse");
-            assert!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    exact_28,
-                )
-                .is_ok()
-            );
-            assert_eq!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    under_27,
-                )
-                .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
     }
 
-    // Nested inline-merged entries inherit `TapeProvenance::YamlInherited` (not `Direct`)
-    // and suppress `FK::YamlAnchor` on inherited descendants.
     #[cfg(feature = "cst")]
     {
-        let nested_inline_anchor = b"<<:\n  x: &a\n    y: 1\n";
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(nested_inline_anchor.to_vec()).unwrap())
-            .expect("CST parse");
+        let cst = parse_cst(b"<<:\n  x: &a\n    y: 1\n");
         let (tape, facts, prov) =
-            project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap();
+            project_yaml_document_tape(&cst, 0, DuplicateKeyPolicy::Last).unwrap();
         let facts = facts.expect("facts present");
-        // 0: root, 1: key "x", 2: val &a { y: 1 }, 3: key "y", 4: val 1
         assert_eq!(tape.nodes().len(), 5);
         assert!(matches!(prov[0], TapeProvenance::Direct(_)));
         assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"x".as_slice()));
         assert_eq!(tape.raw_bytes(tape.nodes()[3]), Some(b"y".as_slice()));
         assert_eq!(tape.raw_bytes(tape.nodes()[4]), Some(b"1".as_slice()));
-        for (idx, p) in prov.iter().enumerate().take(5).skip(1) {
-            assert!(
-                matches!(p, TapeProvenance::YamlInherited { .. }),
-                "expected YamlInherited provenance at tape node {idx}, got {p:?}",
-            );
+        for p in &prov[1..5] {
+            assert!(matches!(p, TapeProvenance::YamlInherited { .. }));
         }
         for idx in 0..tape.nodes().len() as u32 {
             assert!(
                 !facts
                     .facts_for(idx)
                     .iter()
-                    .any(|e| matches!(e.kind, FK::YamlAnchor(_))),
-                "unexpected FK::YamlAnchor emitted at tape node {idx}"
+                    .any(|e| matches!(e.kind, FK::YamlAnchor(_)))
             );
         }
     }
@@ -2368,9 +1560,6 @@ fn yaml_inline_merge_nested_shadowed_values_validated() {
 
 #[test]
 fn yaml_validate_subtree_depth_and_map_budget_precheck() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
-    // (a) Tighter projection `max_depth` than CST parse depth on shadowed values & complex keys.
     #[cfg(feature = "cst")]
     for (src, exact_depth) in [
         (b"a: [[[[1]]]]\na: 2\n".as_slice(), 5usize),
@@ -2378,7 +1567,7 @@ fn yaml_validate_subtree_depth_and_map_budget_precheck() {
         (b"? [[[1]]]\n: 2\n".as_slice(), 4usize),
         (b"? {x: {y: 1}}\n: 2\n".as_slice(), 3usize),
     ] {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).expect("CST parse");
+        let tree = parse_cst(src);
         let exact = YamlProjectionLimits {
             max_depth: exact_depth,
             ..YamlProjectionLimits::for_source_len(src.len())
@@ -2388,28 +1577,29 @@ fn yaml_validate_subtree_depth_and_map_budget_precheck() {
             ..exact
         };
         assert!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact)
-                .is_ok(),
-            "exact depth {exact_depth} must pass for {:?}",
-            core::str::from_utf8(src)
+            project_yaml_document_tape_with_opts(
+                &tree,
+                0,
+                opts_for(DuplicateKeyPolicy::Last, exact)
+            )
+            .is_ok()
         );
         assert_eq!(
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, under)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded),
-            "depth {} must fail for {:?}",
-            exact_depth - 1,
-            core::str::from_utf8(src)
+            project_yaml_document_tape_with_opts(
+                &tree,
+                0,
+                opts_for(DuplicateKeyPolicy::Last, under)
+            )
+            .unwrap_err(),
+            EE::Limit(CstLimitError::NodeLimitExceeded)
         );
     }
 
-    // (b) `ProjKind::Map` `stack.len() + 2 > rem` pre-check on alias-to-large-map complex key.
     let mut big_map = String::from("a: &big {");
     for i in 0..200 {
         if i > 0 {
             big_map.push_str(", ");
         }
-        use core::fmt::Write;
         let _ = write!(big_map, "k{i}: {i}");
     }
     big_map.push_str("}\nb: { *big : 1 }\n");
@@ -2424,70 +1614,34 @@ fn yaml_validate_subtree_depth_and_map_budget_precheck() {
             ..YamlProjectionLimits::for_source_len(big_map.len())
         },
     ] {
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(big_map.as_bytes(), DuplicateKeyPolicy::Last, tight,)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
+        assert_all_paths_err(
+            big_map.as_bytes(),
+            tight,
+            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+            true,
+            false,
         );
-        assert_eq!(
-            validate_yaml_with_limits(big_map.as_bytes(), tight).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(big_map.as_bytes().to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, tight,)
-                    .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
     }
 
-    // Exact node boundaries on `RawMapEntry::Entry` (`stack.len() + 2 > rem`) and
-    // `RawMapEntry::Merge` (`stack.len() + 1 > rem`) inside alias-to-map complex keys.
     for (src, exact_nodes) in [
-        // *m (1) + map (1) + 3 entries * 2 (6) = 8
         (
             b"a: &m {k0: 0, k1: 1, k2: 2}\nb: { *m : 1 }\n".as_slice(),
             8,
         ),
-        // a's merge {} (1) + *m (1) + map (1) + k0: 0 (2) + merge val {} (1) = 6
         (b"a: &m {<<: {}, k0: 0}\nb: { *m : 1 }\n".as_slice(), 6),
     ] {
         let exact = YamlProjectionLimits {
             max_alias_nodes: exact_nodes,
             ..YamlProjectionLimits::for_source_len(src.len())
         };
-        let under = YamlProjectionLimits {
-            max_alias_nodes: exact_nodes - 1,
-            ..exact
-        };
-        assert!(parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, exact).is_ok());
-        assert!(validate_yaml_with_limits(src, exact).is_ok());
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, under).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
+        assert_limit_boundary(
+            src,
+            exact,
+            &[YamlProjectionLimits {
+                max_alias_nodes: exact_nodes - 1,
+                ..exact
+            }],
         );
-        assert_eq!(
-            validate_yaml_with_limits(src, under).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree =
-                parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).expect("CST parse");
-            assert!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact,)
-                    .is_ok()
-            );
-            assert_eq!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, under,)
-                    .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
     }
 }
 
@@ -2497,9 +1651,7 @@ fn yaml_self_referential_merge_materialize_rejected() {
     use crate::formats::yaml::cst::YamlCstAdapter;
     use crate::model::cst::driver::{CstEditDriver, EditStep};
 
-    let mut tree =
-        parse_yaml_cst(SourceBuf::from_utf8(b"a: &m\n  b:\n    <<: *m\n".to_vec()).unwrap())
-            .unwrap();
+    let mut tree = parse_cst(b"a: &m\n  b:\n    <<: *m\n");
     let target_map = (0..tree.nodes().len() as u32)
         .map(NodeId)
         .find(|&n| tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP))
@@ -2516,12 +1668,11 @@ fn yaml_self_referential_merge_materialize_rejected() {
             target_map,
             EditStep::Key("b"),
             true,
-            &mut unshared,
+            &mut unshared
         ),
         Err(EE::SyntaxError)
     );
     assert!(unshared.is_empty());
-
     assert_eq!(
         adapter.resolve_provenance_mut(
             &mut tree,
@@ -2543,18 +1694,17 @@ fn yaml_self_referential_alias_unshare_rejected() {
     use crate::formats::yaml::cst::YamlCstAdapter;
     use crate::model::cst::driver::{CstEditDriver, EditStep, MutationKind};
 
-    let mut tree = parse_yaml_cst(SourceBuf::from_utf8(b"a: &a [*a]\n".to_vec()).unwrap()).unwrap();
-    let seq = (0..tree.nodes().len() as u32)
-        .map(NodeId)
-        .find(|&n| tree.is_kind(n, SK::SEQUENCE))
-        .expect("anchored sequence present");
-    let alias = (0..tree.nodes().len() as u32)
-        .map(NodeId)
-        .find(|&n| tree.is_kind(n, SK::YAML_ALIAS))
-        .expect("alias node present");
-
-    // 1. `prepare_mutation` rejects self-referential alias with `EE::SyntaxError`.
+    let mut tree = parse_cst(b"a: &a [*a]\n");
+    let find = |k: SK| {
+        (0..tree.nodes().len() as u32)
+            .map(NodeId)
+            .find(|&n| tree.is_kind(n, k))
+            .unwrap()
+    };
+    let (seq, alias) = (find(SK::SEQUENCE), find(SK::YAML_ALIAS));
+    let adapter = YamlCstAdapter::default();
     let mut unshared = Vec::new();
+
     assert_eq!(
         super::super::anchors::prepare_mutation(
             &mut tree,
@@ -2566,16 +1716,11 @@ fn yaml_self_referential_alias_unshare_rejected() {
         Err(EE::SyntaxError)
     );
     assert!(unshared.is_empty());
-
-    // 2. `resolve_step_mut` (backing `resolve_step_for_edit`) rejects with `EE::SyntaxError`.
-    let adapter = YamlCstAdapter::default();
     assert_eq!(
         adapter.resolve_step_mut(&mut tree, alias, EditStep::Index(0), true, &mut unshared),
         Err(EE::SyntaxError)
     );
     assert!(unshared.is_empty());
-
-    // 3. `resolve_provenance_mut` (backing `resolve_provenance_for_edit`) rejects with `EE::SyntaxError`.
     assert_eq!(
         adapter.resolve_provenance_mut(
             &mut tree,
@@ -2593,21 +1738,11 @@ fn yaml_self_referential_alias_unshare_rejected() {
 
 #[test]
 fn yaml_chained_merge_sequence_queued_target_budget() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
-    // 1. Exact-budget acceptance with both `MergeTask::PopAlias` and `MergeTask::PopContainer`
-    //    live on the merge stack while checking the inner merge sequence.
-    //    - `m1` direct merge: seq (1) + `{}` (1) + `{}` (1) = 3 nodes
-    //    - `r` merge: outer seq (1) + `*m1` (1) + `m1` (1) + merge entry (1)
-    //      + inner seq (1) + `{}` (1) + `{}` (1) + outer `{}` (1) = 8 nodes
-    //    Total exact budget = 11 nodes.
     for (src, exact_nodes) in [
         (
             b"m1: &m1\n  <<: [{}, {}]\nr:\n  <<: [*m1, {}]\n".as_slice(),
             11usize,
         ),
-        // Inline chained merge sequence without aliases:
-        // outer seq (1) + map (1) + merge entry (1) + inner seq (1) + 3 empty maps (3) = 7.
         (b"<<: [{<<: [{}, {}]}, {}]\n".as_slice(), 7usize),
     ] {
         let exact = YamlProjectionLimits {
@@ -2615,58 +1750,24 @@ fn yaml_chained_merge_sequence_queued_target_budget() {
             max_alias_bytes: exact_nodes * NODE_COST_BYTES,
             ..YamlProjectionLimits::for_source_len(src.len())
         };
-        let under_nodes = YamlProjectionLimits {
-            max_alias_nodes: exact_nodes - 1,
-            ..exact
-        };
-        let under_bytes = YamlProjectionLimits {
-            max_alias_bytes: exact_nodes * NODE_COST_BYTES - 1,
-            ..exact
-        };
-        assert!(
-            parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, exact).is_ok(),
-            "exact budget {exact_nodes} must pass for {:?}",
-            core::str::from_utf8(src)
+        assert_limit_boundary(
+            src,
+            exact,
+            &[
+                YamlProjectionLimits {
+                    max_alias_nodes: exact_nodes - 1,
+                    ..exact
+                },
+                YamlProjectionLimits {
+                    max_alias_bytes: exact_nodes * NODE_COST_BYTES - 1,
+                    ..exact
+                },
+            ],
         );
-        assert!(validate_yaml_with_limits(src, exact).is_ok());
-        for under in [under_nodes, under_bytes] {
-            assert_eq!(
-                parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, under).unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-            assert_eq!(
-                validate_yaml_with_limits(src, under).unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
-        #[cfg(feature = "cst")]
-        {
-            let tree =
-                parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).expect("CST parse");
-            assert!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, exact,)
-                    .is_ok()
-            );
-            for under in [under_nodes, under_bytes] {
-                assert_eq!(
-                    project_yaml_document_tape_with_limits(
-                        &tree,
-                        0,
-                        DuplicateKeyPolicy::Last,
-                        under,
-                    )
-                    .unwrap_err(),
-                    EE::Limit(CstLimitError::NodeLimitExceeded)
-                );
-            }
-        }
     }
 
-    // 2. Chained merge sequences under a small `max_alias_nodes` cap must reject early as
-    //    soon as `pending_targets + seq_items > remaining_expansion_nodes()`.
     let mut chained = String::from("<<: ");
-    let depth = 8usize;
-    let width = 20usize;
+    let (depth, width) = (8usize, 20usize);
     for _ in 0..depth {
         chained.push_str("[{<<: ");
     }
@@ -2684,35 +1785,24 @@ fn yaml_chained_merge_sequence_queued_target_budget() {
     }
     chained.push('\n');
 
-    let tight = YamlProjectionLimits {
-        max_alias_nodes: 30,
-        ..YamlProjectionLimits::for_source_len(chained.len())
-    };
-    let tight_bytes = YamlProjectionLimits {
-        max_alias_nodes: 100_000,
-        max_alias_bytes: 30 * NODE_COST_BYTES,
-        ..YamlProjectionLimits::for_source_len(chained.len())
-    };
-    for lim in [tight, tight_bytes] {
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(chained.as_bytes(), DuplicateKeyPolicy::Last, lim)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
+    for lim in [
+        YamlProjectionLimits {
+            max_alias_nodes: 30,
+            ..YamlProjectionLimits::for_source_len(chained.len())
+        },
+        YamlProjectionLimits {
+            max_alias_nodes: 100_000,
+            max_alias_bytes: 30 * NODE_COST_BYTES,
+            ..YamlProjectionLimits::for_source_len(chained.len())
+        },
+    ] {
+        assert_all_paths_err(
+            chained.as_bytes(),
+            lim,
+            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+            true,
+            false,
         );
-        assert_eq!(
-            validate_yaml_with_limits(chained.as_bytes(), lim).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(chained.as_bytes().to_vec()).unwrap())
-                .expect("CST parse");
-            assert_eq!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, lim,)
-                    .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
     }
 }
 
@@ -2728,10 +1818,8 @@ fn yaml_self_referential_merge_delete_no_partial_mutation() {
         b"d: &d 1\na: &a\n  y: 2\n  b:\n    x: *d\n    <<: *a\n  x: 99\nc: *a\n",
     ];
     for &src in cases {
-        let mut tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).unwrap();
-        let orig_bytes = tree.render();
-        let orig_nodes = tree.nodes().len();
-
+        let mut tree = parse_cst(src);
+        let (orig_bytes, orig_nodes) = (tree.render(), tree.nodes().len());
         let b_map = (0..tree.nodes().len() as u32)
             .map(NodeId)
             .find(|&n| tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP))
@@ -2743,168 +1831,75 @@ fn yaml_self_referential_merge_delete_no_partial_mutation() {
             .find(|&n| tree.is_kind(n, SK::ENTRY))
             .expect("direct `x` entry present in `b`");
 
-        let adapter = YamlCstAdapter::default();
         let mut unshared = Vec::new();
         assert_eq!(
-            adapter.prepare_mutation(
+            YamlCstAdapter::default().prepare_mutation(
                 &mut tree,
                 ChildId::node(bx_entry).unwrap(),
                 MutationKind::DeleteEntry,
                 true,
                 &mut unshared,
             ),
-            Err(EE::SyntaxError),
-            "expected SyntaxError for {:?}",
-            core::str::from_utf8(src),
+            Err(EE::SyntaxError)
         );
-        assert!(
-            unshared.is_empty(),
-            "expected no unshare events for {:?}, got {unshared:?}",
-            core::str::from_utf8(src),
-        );
-        assert_eq!(
-            tree.render(),
-            orig_bytes,
-            "CST output must remain completely unmodified on failed self-referential merge delete"
-        );
-        assert_eq!(
-            tree.nodes().len(),
-            orig_nodes,
-            "CST node table must remain completely unmodified"
-        );
+        assert!(unshared.is_empty());
+        assert_eq!(tree.render(), orig_bytes);
+        assert_eq!(tree.nodes().len(), orig_nodes);
     }
 }
 
 #[test]
 fn yaml_ancestor_cycle_precedes_alias_limits() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
-    let check_syntax_err = |src: &[u8], limits: YamlProjectionLimits| {
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, limits).unwrap_err(),
-            EE::SyntaxError,
-            "parse_yaml_to_tape_with_limits must return SyntaxError for {:?}",
-            core::str::from_utf8(src),
-        );
-        assert_eq!(
-            validate_yaml_with_limits(src, limits).unwrap_err(),
-            EE::SyntaxError,
-            "validate_yaml_with_limits must return SyntaxError for {:?}",
-            core::str::from_utf8(src),
-        );
-        assert_eq!(
-            for_each_yaml_doc_tape_with_limits::<EE>(
-                src,
-                DuplicateKeyPolicy::Last,
-                limits,
-                |_| Ok(()),
-            )
-            .unwrap_err(),
-            EE::SyntaxError,
-            "for_each_yaml_doc_tape_with_limits must return SyntaxError for {:?}",
-            core::str::from_utf8(src),
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
-                .expect("cyclic YAML syntax must parse into CST");
-            assert_eq!(
-                project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, limits,)
-                    .unwrap_err(),
-                EE::SyntaxError,
-                "project_yaml_document_tape_with_limits must return SyntaxError for {:?}",
-                core::str::from_utf8(src),
-            );
-        }
-    };
-
-    // Nested self-merge cycles must report SyntaxError rather than exhausting alias budgets.
     for &src in &[
         b"a: &r\n  b:\n    <<: *r\n".as_slice(),
         b"a: &r\n  b:\n    <<: [*r]\n".as_slice(),
         b"a: &r\n  b:\n    - <<: *r\n".as_slice(),
     ] {
-        let default_limits = YamlProjectionLimits::for_source_len(src.len());
-        let tight_limits = YamlProjectionLimits {
+        let def = YamlProjectionLimits::for_source_len(src.len());
+        let tight = YamlProjectionLimits {
             max_alias_nodes: 3,
             max_alias_depth: 1,
-            ..default_limits
+            ..def
         };
-        check_syntax_err(src, default_limits);
-        check_syntax_err(src, tight_limits);
+        assert_all_paths_err(src, def, Some(EE::SyntaxError), true, false);
+        assert_all_paths_err(src, tight, Some(EE::SyntaxError), true, false);
     }
 
-    // Valid single-hop alias merges (direct and sequence form) succeed under max_alias_depth=1.
     for &src in &[
         b"a: &a {x: 1}\nb:\n  <<: *a\n".as_slice(),
         b"a: &a {x: 1}\nb:\n  <<: [*a]\n".as_slice(),
     ] {
-        let single_hop_limits = YamlProjectionLimits {
+        let single_hop = YamlProjectionLimits {
             max_alias_depth: 1,
             ..YamlProjectionLimits::for_source_len(src.len())
         };
-        assert!(
-            parse_yaml_to_tape_with_limits(src, DuplicateKeyPolicy::Last, single_hop_limits)
-                .is_ok(),
-            "single-hop merge must pass under max_alias_depth=1 for {:?}",
-            core::str::from_utf8(src),
-        );
-        assert!(validate_yaml_with_limits(src, single_hop_limits).is_ok());
-        assert!(
-            for_each_yaml_doc_tape_with_limits::<EE>(
-                src,
-                DuplicateKeyPolicy::Last,
-                single_hop_limits,
-                |_| Ok(()),
-            )
-            .is_ok()
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
-                .expect("valid single-hop YAML must parse into CST");
-            assert!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    single_hop_limits,
-                )
-                .is_ok()
-            );
-        }
+        assert_all_paths_ok(src, single_hop, true, false);
     }
 
-    // Non-alias merge nesting depth remains strictly bounded under max_alias_depth=1.
     let deep_inline_merge = b"<<: {<<: {<<: {x: 1}}}\n";
     let depth_one = YamlProjectionLimits {
         max_alias_depth: 1,
         ..YamlProjectionLimits::for_source_len(deep_inline_merge.len())
     };
-    assert_eq!(
-        parse_yaml_to_tape_with_limits(deep_inline_merge, DuplicateKeyPolicy::Last, depth_one,)
-            .unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded),
-    );
-    assert_eq!(
-        validate_yaml_with_limits(deep_inline_merge, depth_one).unwrap_err(),
-        EE::Limit(CstLimitError::NodeLimitExceeded),
+    assert_all_paths_err(
+        deep_inline_merge,
+        depth_one,
+        Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+        true,
+        false,
     );
 
-    // Tight-budget value-alias cycle must report SyntaxError before hitting node/depth limits.
     let value_cycle = b"a: &r\n  k1: 1\n  k2: 2\n  k3: 3\n  b: *r\n";
     let tight = YamlProjectionLimits {
         max_alias_nodes: 3,
         max_alias_depth: 1,
         ..YamlProjectionLimits::for_source_len(value_cycle.len())
     };
-    check_syntax_err(value_cycle, tight);
+    assert_all_paths_err(value_cycle, tight, Some(EE::SyntaxError), true, false);
 }
 
 #[test]
 fn yaml_tag_directive_whitespace_guard() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
     let reserved = b"%TAGFOO bar\n---\na: 1\n";
     let real_space = b"%TAG !e! tag:example.com,2000:\n---\na: 1\n";
     let real_tab = b"%TAG\t!e!\ttag:example.com,2000:\n---\na: 1\n";
@@ -2913,66 +1908,26 @@ fn yaml_tag_directive_whitespace_guard() {
         ..YamlProjectionLimits::for_source_len(real_space.len())
     };
 
-    let tape =
-        parse_yaml_to_tape_with_limits(reserved, DuplicateKeyPolicy::Last, zero_tags).unwrap();
+    let tape = parse_lim(reserved, DuplicateKeyPolicy::Last, zero_tags).unwrap();
     assert_eq!(tape.container_len(0), Some(1));
     assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"a".as_slice()));
     assert_eq!(tape.raw_bytes(tape.nodes()[2]), Some(b"1".as_slice()));
-    assert!(
-        parse_yaml_to_tape_with_limits(reserved, DuplicateKeyPolicy::Refuse, zero_tags).is_ok()
-    );
-    assert!(validate_yaml_with_limits(reserved, zero_tags).is_ok());
-    assert!(
-        validate_yaml_refuse_dups_with_limits_offset(reserved, zero_tags, YamlSchema::Core).is_ok()
-    );
-    #[cfg(feature = "cst")]
-    {
-        let tree = parse_yaml_cst(SourceBuf::from_utf8(reserved.to_vec()).unwrap()).expect("CST");
-        let (ctape, _, _) =
-            project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, zero_tags)
-                .unwrap();
-        assert_eq!(ctape.container_len(0), Some(1));
-        assert_eq!(ctape.raw_bytes(ctape.nodes()[2]), Some(b"1".as_slice()));
-    }
+    assert!(parse_lim(reserved, DuplicateKeyPolicy::Refuse, zero_tags).is_ok());
+    assert_all_paths_ok(reserved, zero_tags, true, true);
 
     for real_tag in [real_space.as_slice(), real_tab.as_slice()] {
-        assert_eq!(
-            parse_yaml_to_tape_with_limits(real_tag, DuplicateKeyPolicy::Last, zero_tags)
-                .unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
+        assert_all_paths_err(
+            real_tag,
+            zero_tags,
+            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+            true,
+            true,
         );
-        assert_eq!(
-            validate_yaml_with_limits(real_tag, zero_tags).unwrap_err(),
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        assert_eq!(
-            validate_yaml_refuse_dups_with_limits_offset(real_tag, zero_tags, YamlSchema::Core)
-                .unwrap_err()
-                .err,
-            EE::Limit(CstLimitError::NodeLimitExceeded)
-        );
-        #[cfg(feature = "cst")]
-        {
-            let tree =
-                parse_yaml_cst(SourceBuf::from_utf8(real_tag.to_vec()).unwrap()).expect("CST");
-            assert_eq!(
-                project_yaml_document_tape_with_limits(
-                    &tree,
-                    0,
-                    DuplicateKeyPolicy::Last,
-                    zero_tags,
-                )
-                .unwrap_err(),
-                EE::Limit(CstLimitError::NodeLimitExceeded)
-            );
-        }
     }
 }
 
 #[test]
 fn yaml_cyclic_and_non_cyclic_complex_alias_keys() {
-    use crate::formats::yaml::cst::validate_yaml_with_limits;
-
     let cyclic_cases: &[&[u8]] = &[
         b"a: &r\n  *r : 1\n",
         b"a: &r\n  ? *r\n  : 1\n",
@@ -2988,59 +1943,17 @@ fn yaml_cyclic_and_non_cyclic_complex_alias_keys() {
     ];
     for &src in cyclic_cases {
         let limits = YamlProjectionLimits::for_source_len(src.len());
+        assert_all_paths_err(src, limits, Some(EE::SyntaxError), true, true);
         assert_eq!(
-            parse_yaml_to_tape(src).unwrap_err(),
-            EE::SyntaxError,
-            "parse_yaml_to_tape must reject cyclic alias key {:?}",
-            core::str::from_utf8(src)
-        );
-        assert_eq!(
-            parse_yaml_to_tape_with_depth(src, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::Refuse,)
-                .unwrap_err(),
-            EE::SyntaxError,
-            "parse_yaml_to_tape(Refuse) must reject {:?}",
-            core::str::from_utf8(src)
-        );
-        assert_eq!(
-            validate_yaml(src).unwrap_err(),
-            EE::SyntaxError,
-            "validate_yaml must reject {:?}",
-            core::str::from_utf8(src)
-        );
-        assert_eq!(
-            validate_yaml_with_limits(src, limits).unwrap_err(),
-            EE::SyntaxError
-        );
-        assert_eq!(
-            validate_yaml_refuse_dups_with_limits_offset(src, limits, YamlSchema::Core)
-                .unwrap_err()
-                .err,
-            EE::SyntaxError
-        );
-        assert_eq!(
-            for_each_yaml_doc_tape::<EE>(
+            parse_yaml_to_tape_with_opts(
                 src,
-                DEFAULT_YAML_MAX_DEPTH,
-                DuplicateKeyPolicy::Last,
-                |_| Ok(()),
+                opts_with_depth(src, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::Refuse)
             )
             .unwrap_err(),
             EE::SyntaxError
         );
         assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
-        #[cfg(feature = "cst")]
-        {
-            let tree = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
-                .expect("cyclic alias key syntax must parse into CST");
-            assert_eq!(
-                project_yaml_document_tape(&tree, 0, DuplicateKeyPolicy::Last).unwrap_err(),
-                EE::SyntaxError,
-                "CstBackend must reject {:?}",
-                core::str::from_utf8(src)
-            );
-        }
     }
-    // Unspaced `*r: 1` (colon glued into anchor name) also rejects across all entry points.
     for &src in &[
         b"a: &r\n  *r: 1\n".as_slice(),
         b"a: &r\n  b:\n    *r: 1\n".as_slice(),
@@ -3050,9 +1963,6 @@ fn yaml_cyclic_and_non_cyclic_complex_alias_keys() {
         assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
     }
 
-    // Non-cyclic complex alias keys (sibling, shadowed anchor name, complex-key anchor
-    // referenced by its own value, and DAG reuse) must succeed identically across all
-    // backends.
     for &(src, expected_key, expected_val) in &[
         (
             b"k: &k {x: 1}\nm:\n  *k : 2\n".as_slice(),
@@ -3087,21 +1997,10 @@ fn yaml_cyclic_and_non_cyclic_complex_alias_keys() {
     ] {
         let limits = YamlProjectionLimits::for_source_len(src.len());
         let tape = parse_yaml_to_tape(src).expect("non-cyclic complex alias key must pass");
-        let nodes = tape.nodes();
-        assert!(
-            nodes.windows(2).any(|w| {
-                tape.raw_bytes(w[0]) == Some(expected_key)
-                    && tape.raw_bytes(w[1]) == Some(expected_val)
-            }),
-            "expected ({:?} => {:?}) in tape for {:?}",
-            core::str::from_utf8(expected_key),
-            core::str::from_utf8(expected_val),
-            core::str::from_utf8(src),
-        );
-        assert!(validate_yaml(src).is_ok());
-        assert!(
-            validate_yaml_refuse_dups_with_limits_offset(src, limits, YamlSchema::Core).is_ok()
-        );
+        assert!(tape.nodes().windows(2).any(|w| {
+            tape.raw_bytes(w[0]) == Some(expected_key) && tape.raw_bytes(w[1]) == Some(expected_val)
+        }));
+        assert_all_paths_ok(src, limits, true, true);
         assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
         assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Refuse);
     }
@@ -3114,12 +2013,6 @@ fn yaml_cyclic_and_non_cyclic_complex_alias_keys() {
 
 #[test]
 fn yaml_hash_probe_cap_promotes_to_btree_fallback_across_all_paths() {
-    use alloc::format;
-    use alloc::string::String;
-    use alloc::vec::Vec;
-
-    // Craft 80 distinct string keys colliding into the same bucket mod 256 for a known seed
-    // so open-addressed tables exceed `MAX_PROBE = 64` and promote to `BTreeMap`/`BTreeSet`.
     let seed: u64 = 0x1234_5678_9ABC_DEF0;
     let mut keys: Vec<String> = Vec::new();
     let mut target_bucket: Option<usize> = None;
@@ -3142,40 +2035,30 @@ fn yaml_hash_probe_cap_promotes_to_btree_fallback_across_all_paths() {
     // 1. DirectTapeSink path (no aliases/duplicates) + duplicate Refuse check.
     let mut doc = String::new();
     for (i, k) in keys.iter().enumerate() {
-        doc.push_str(&format!("{k}: {i}\n"));
+        writeln!(doc, "{k}: {i}").unwrap();
     }
     let lim = YamlProjectionLimits::for_source_len(doc.len());
-    let tape = parse_yaml_to_tape_with_limits_and_seed(
+    let tape = parse_yaml_to_tape_with_opts(
         doc.as_bytes(),
-        DuplicateKeyPolicy::Refuse,
-        lim,
-        YamlSchema::Core,
-        seed,
+        opts_with_seed(DuplicateKeyPolicy::Refuse, lim, seed),
     )
     .expect("colliding keys must succeed via BTreeSet fallback");
     assert_eq!(tape.container_len(0), Some(80));
 
-    let mut dup_doc = doc.clone();
-    dup_doc.push_str(&format!("{}: 999\n", keys[79]));
+    let mut dup_doc = doc;
+    writeln!(dup_doc, "{}: 999", keys[79]).unwrap();
     assert!(
-        parse_yaml_to_tape_with_limits_and_seed(
+        parse_yaml_to_tape_with_opts(
             dup_doc.as_bytes(),
-            DuplicateKeyPolicy::Refuse,
-            lim,
-            YamlSchema::Core,
-            seed,
+            opts_with_seed(DuplicateKeyPolicy::Refuse, lim, seed),
         )
-        .is_err(),
-        "Refuse must still detect duplicate after BTree fallback"
+        .is_err()
     );
 
-    // 2. FastProjector dedup_entries path (duplicate key forces fallback out of DirectTapeSink).
-    let tape_last = parse_yaml_to_tape_with_limits_and_seed(
+    // 2. FastProjector dedup_entries path.
+    let tape_last = parse_yaml_to_tape_with_opts(
         dup_doc.as_bytes(),
-        DuplicateKeyPolicy::Last,
-        lim,
-        YamlSchema::Core,
-        seed,
+        opts_with_seed(DuplicateKeyPolicy::Last, lim, seed),
     )
     .expect("dedup_entries BTreeMap fallback must succeed");
     assert_eq!(tape_last.container_len(0), Some(80));
@@ -3183,20 +2066,17 @@ fn yaml_hash_probe_cap_promotes_to_btree_fallback_across_all_paths() {
     // 3. KeySet merge path (`<<: *base`).
     let mut merge_doc = String::from("base: &b\n");
     for (i, k) in keys.iter().enumerate() {
-        merge_doc.push_str(&format!("  {k}: {i}\n"));
+        writeln!(merge_doc, "  {k}: {i}").unwrap();
     }
     merge_doc.push_str("merged:\n  <<: *b\n");
     for (i, k) in keys.iter().take(70).enumerate() {
-        merge_doc.push_str(&format!("  {k}: {}\n", i + 1000));
+        writeln!(merge_doc, "  {k}: {}", i + 1000).unwrap();
     }
     let mlim = YamlProjectionLimits::for_source_len(merge_doc.len());
-    let mtape = parse_yaml_to_tape_with_limits_and_seed(
+    let mtape = parse_yaml_to_tape_with_opts(
         merge_doc.as_bytes(),
-        DuplicateKeyPolicy::Last,
-        mlim,
-        YamlSchema::Core,
-        seed,
+        opts_with_seed(DuplicateKeyPolicy::Last, mlim, seed),
     )
-    .expect("KeySet BTreeSet fallback during merge must succeed");
+    .expect("KeySet BTreeMap fallback during merge must succeed");
     assert_eq!(mtape.container_len(0), Some(2));
 }

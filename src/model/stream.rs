@@ -7,7 +7,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::columnar::ScalarValue;
-use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, node_flags, unescape_json_string};
+use crate::model::{
+    DemandSink, Node, NodeKind, NodeRole, SinkAction, node_flags, unescape_json_string,
+};
 
 /// Single path element emitted in `--stream` events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +304,10 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
         _flags: u16,
     ) -> ((), SinkAction) {
         if role == NodeRole::Key {
-            let key = format_typed_key(payload, meta, kind);
+            let bytes =
+                Node::new_raw(payload, meta, kind, role, 0).format_typed_key(&mut self.unesc_buf);
+            let key = String::from_utf8_lossy(if bytes.is_empty() { b"null" } else { bytes })
+                .into_owned();
             self.path.push(StreamPathStep::Key(key));
             return ((), SinkAction::Continue);
         }
@@ -389,35 +394,6 @@ fn decode_typed_scalar(payload: u64, meta: u32, kind: NodeKind) -> ScalarValue {
         },
         _ => ScalarValue::Null,
     }
-}
-
-fn format_typed_key(payload: u64, meta: u32, kind: NodeKind) -> String {
-    use crate::model::write::{
-        write_date32_bytes, write_decimal128_bytes, write_f64_json_bytes, write_i64_bytes,
-        write_timestamp64_raw_bytes, write_u64_bytes,
-    };
-    let mut buf = Vec::new();
-    match kind {
-        NodeKind::Int => write_i64_bytes(payload as i64, &mut buf),
-        NodeKind::Uint => write_u64_bytes(payload, &mut buf),
-        NodeKind::Float => write_f64_json_bytes(f64::from_bits(payload), &mut buf),
-        NodeKind::True => buf.extend_from_slice(b"true"),
-        NodeKind::False => buf.extend_from_slice(b"false"),
-        NodeKind::Date32 => write_date32_bytes(payload as i32, &mut buf),
-        NodeKind::Timestamp64 => {
-            write_timestamp64_raw_bytes(
-                payload as i64,
-                ((meta >> 16) & 3) as u8,
-                meta as u16,
-                &mut buf,
-            );
-        }
-        NodeKind::Decimal64 => {
-            write_decimal128_bytes(i128::from(payload as i64), (meta >> 8) as i8, &mut buf);
-        }
-        _ => buf.extend_from_slice(b"null"),
-    }
-    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Fused bounded-RAM `fromstream(truncate_depth | truncate_stream)` document reconstructor.

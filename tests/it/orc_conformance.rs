@@ -8,7 +8,8 @@
 //! - `orc <-> parquet <-> avro` cross-format roundtrips & CLI `fmt`/`validate`/`inspect`/`schema`/`outline`
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::common::mocks::TrackBudget;
 
 use stury::formats::orc::{
     OrcBatchWriter, OrcCodec, OrcReadOptions, OrcSource, OrcWriteOptions, read_orc_batches,
@@ -23,48 +24,6 @@ use stury::model::write::{FormatBatchWriter, WriteOptions};
 use stury::ops::query::{OrcTableSource, QueryEngine};
 
 const ORC_EPOCH_MS: i64 = 1_420_070_400_000;
-
-struct CapBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl CapBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-    fn used(&self) -> usize {
-        self.used.load(Ordering::SeqCst)
-    }
-}
-
-impl BudgetAccount for CapBudget {
-    fn try_reserve(&self, bytes: usize) -> bool {
-        let mut cur = self.used.load(Ordering::SeqCst);
-        loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.limit {
-                return false;
-            }
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-
-    fn release(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::SeqCst);
-    }
-}
 
 // Tiny local protobuf encoder for constructing raw ORC conformance fixtures.
 fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -407,7 +366,7 @@ fn orc_dictionary_v2_bomb_is_zero_copy_and_budget_bounded() {
         rows as u64,
     );
 
-    let budget = Arc::new(CapBudget::new(4 * 1024 * 1024)); // 4 MiB ceiling vs 200 MiB naive!
+    let budget = Arc::new(TrackBudget::capped(4 * 1024 * 1024)); // 4 MiB ceiling vs 200 MiB naive!
     let src = OrcSource::with_file_meta(
         Arc::new(OwnedReadAt::from_vec(file.clone())),
         Arc::new(

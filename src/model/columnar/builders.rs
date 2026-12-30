@@ -505,34 +505,23 @@ impl AdaptiveColStorage {
         let mut packer = StringViewPacker::with_capacity(row_idx + 1, growth);
         // Populate fallible string/binary arms while borrowing `self` so an error preserves the
         // existing column state instead of leaving `Self::AllNull`.
-        match self {
-            Self::Utf8 { packer: old, valid } => {
-                for (i, sv) in old.views.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        let bytes = resolve_view_bytes(sv, &old.pack, &old.buffers);
-                        packer.push_variant_str(bytes, budget)?;
-                    } else {
-                        packer.views.push(VariantColumn::null_view());
-                    }
-                }
-                let valid = core::mem::take(valid);
-                *self = Self::Variant { packer, valid };
-                return Ok(());
-            }
-            Self::Binary { packer: old, valid } => {
-                for (i, sv) in old.views.iter().enumerate() {
-                    if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                        let bytes = resolve_view_bytes(sv, &old.pack, &old.buffers);
+        let is_binary = matches!(self, Self::Binary { .. });
+        if let Self::Utf8 { packer: old, valid } | Self::Binary { packer: old, valid } = self {
+            for (i, sv) in old.views.iter().enumerate() {
+                if valid.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+                    let bytes = resolve_view_bytes(sv, &old.pack, &old.buffers);
+                    if is_binary {
                         packer.push_variant_binary(bytes, budget)?;
                     } else {
-                        packer.views.push(VariantColumn::null_view());
+                        packer.push_variant_str(bytes, budget)?;
                     }
+                } else {
+                    packer.views.push(VariantColumn::null_view());
                 }
-                let valid = core::mem::take(valid);
-                *self = Self::Variant { packer, valid };
-                return Ok(());
             }
-            _ => {}
+            let valid = core::mem::take(valid);
+            *self = Self::Variant { packer, valid };
+            return Ok(());
         }
         let valid = match core::mem::replace(self, Self::AllNull) {
             Self::AllNull => {
@@ -715,9 +704,8 @@ impl AdaptiveColStorage {
         };
     }
 
-    /// Appends a UTF-8 string payload, promoting to `Variant` on type drift.
     #[inline]
-    pub(crate) fn push_str(
+    fn push_bytes_typed<const IS_BINARY: bool>(
         &mut self,
         row_idx: usize,
         bytes: &[u8],
@@ -731,28 +719,55 @@ impl AdaptiveColStorage {
                 let mut packer = StringViewPacker::with_capacity(cap.max(row_idx + 1), growth);
                 packer.views.resize(row_idx, StringView::EMPTY);
                 packer.push_bytes(bytes, budget)?;
-                *self = Self::Utf8 {
-                    packer,
-                    valid: all_null_then_valid(row_idx),
+                let valid = all_null_then_valid(row_idx);
+                *self = if IS_BINARY {
+                    Self::Binary { packer, valid }
+                } else {
+                    Self::Utf8 { packer, valid }
                 };
             }
-            Self::Utf8 { packer, valid } => {
+            Self::Utf8 { packer, valid } if !IS_BINARY => {
+                packer.push_bytes(bytes, budget)?;
+                mark_valid(valid);
+            }
+            Self::Binary { packer, valid } if IS_BINARY => {
                 packer.push_bytes(bytes, budget)?;
                 mark_valid(valid);
             }
             Self::Variant { packer, valid } => {
-                packer.push_variant_str(bytes, budget)?;
+                if IS_BINARY {
+                    packer.push_variant_binary(bytes, budget)?;
+                } else {
+                    packer.push_variant_str(bytes, budget)?;
+                }
                 mark_valid(valid);
             }
             _ => {
                 self.promote_to_variant(row_idx, growth, budget)?;
                 if let Self::Variant { packer, valid } = self {
-                    packer.push_variant_str(bytes, budget)?;
+                    if IS_BINARY {
+                        packer.push_variant_binary(bytes, budget)?;
+                    } else {
+                        packer.push_variant_str(bytes, budget)?;
+                    }
                     mark_valid(valid);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Appends a UTF-8 string payload, promoting to `Variant` on type drift.
+    #[inline]
+    pub(crate) fn push_str(
+        &mut self,
+        row_idx: usize,
+        bytes: &[u8],
+        cap: usize,
+        growth: PackGrowth,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<(), PackError> {
+        self.push_bytes_typed::<false>(row_idx, bytes, cap, growth, budget)
     }
 
     /// Appends a raw binary payload, promoting to `Variant` on type drift.
@@ -765,34 +780,7 @@ impl AdaptiveColStorage {
         growth: PackGrowth,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(), PackError> {
-        self.assert_aligned(row_idx);
-        match self {
-            Self::AllNull => {
-                let mut packer = StringViewPacker::with_capacity(cap.max(row_idx + 1), growth);
-                packer.views.resize(row_idx, StringView::EMPTY);
-                packer.push_bytes(bytes, budget)?;
-                *self = Self::Binary {
-                    packer,
-                    valid: all_null_then_valid(row_idx),
-                };
-            }
-            Self::Binary { packer, valid } => {
-                packer.push_bytes(bytes, budget)?;
-                mark_valid(valid);
-            }
-            Self::Variant { packer, valid } => {
-                packer.push_variant_binary(bytes, budget)?;
-                mark_valid(valid);
-            }
-            _ => {
-                self.promote_to_variant(row_idx, growth, budget)?;
-                if let Self::Variant { packer, valid } = self {
-                    packer.push_variant_binary(bytes, budget)?;
-                    mark_valid(valid);
-                }
-            }
-        }
-        Ok(())
+        self.push_bytes_typed::<true>(row_idx, bytes, cap, growth, budget)
     }
 
     /// Finalizes this accumulator into a [`ColumnVector<'static>`].

@@ -1,9 +1,202 @@
 use super::*;
-use crate::host::{InlineExecutor, NeverCancel};
+use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
+use crate::engine::pipeline::{BatchSpool, CollectBatchSink, LockedSeqSink, SpoolBatchSink};
+use crate::engine::test_util::{CountingSpillIo, make_outline_utf8_col};
+use crate::host::{InlineExecutor, NeverCancel, SyncLock};
 use crate::ir::{FrameBound, WindowFrame};
-use crate::model::columnar::hash::f64_to_sortable_u64;
+use crate::model::columnar::hash::{f64_to_sortable_u64, hash_i64};
 use crate::model::columnar::{ColumnVector, ScalarValue, ValidityBitmap, VariantRef};
 use alloc::boxed::Box;
+use core::sync::atomic::AtomicU64;
+
+fn rn_spec_unbounded() -> WindowSpec {
+    WindowSpec::new(
+        vec![0],
+        Vec::new(),
+        WindowFrame {
+            kind: FrameKind::Rows,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::UnboundedFollowing,
+            exclude: crate::ir::FrameExclude::NoOthers,
+        },
+        vec![WindowOp::RowNumber],
+    )
+}
+
+fn rn_spec_ordered() -> WindowSpec {
+    WindowSpec::new(
+        vec![0],
+        vec![SortKey::asc(1)],
+        WindowFrame {
+            kind: FrameKind::Rows,
+            start: FrameBound::UnboundedPreceding,
+            end: FrameBound::CurrentRow,
+            exclude: crate::ir::FrameExclude::NoOthers,
+        },
+        vec![WindowOp::RowNumber],
+    )
+}
+
+fn make_wide_batch(
+    keys: &[i64],
+    str_len: usize,
+    fill: impl Fn(usize) -> u8,
+    seq: u64,
+) -> OwnedBatch {
+    VectorBatch::dense(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
+            make_outline_utf8_col((0..keys.len()).map(|i| vec![fill(i); str_len])),
+        ],
+        keys.len(),
+        seq,
+    )
+}
+
+fn make_wide_ord_batch(
+    keys: Vec<i64>,
+    ords: Vec<i64>,
+    str_len: usize,
+    fill: impl Fn(usize) -> u8,
+    seq: u64,
+) -> OwnedBatch {
+    let n = keys.len();
+    VectorBatch::dense(
+        vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
+            make_outline_utf8_col((0..n).map(|i| vec![fill(i); str_len])),
+        ],
+        n,
+        seq,
+    )
+}
+
+fn sub_bucket_of(k: i64, seed: u64) -> u64 {
+    let sub_seed = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(0xbf58_476d_1ce4_e5b9);
+    hash_i64(k, sub_seed) >> 60
+}
+
+fn pick_distinct_sub_keys(seed: u64, count: usize) -> Vec<i64> {
+    let (mut keys, mut seen) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    for k in 1i64..10_000 {
+        let sb = sub_bucket_of(k, seed);
+        if !seen.contains(&sb) {
+            seen.push(sb);
+            keys.push(k);
+            if keys.len() == count {
+                break;
+            }
+        }
+    }
+    assert_eq!(keys.len(), count);
+    keys
+}
+
+fn run_spool_window<R>(
+    limit: usize,
+    f: impl FnOnce(&BudgetPool, &SyncLock<LockedSeqSink<'_>>) -> R,
+    check: impl FnOnce(R, &[OwnedBatch]),
+) {
+    let budget = BudgetPool::new(limit, None);
+    let spilled = AtomicU64::new(0);
+    let mut sink = SpoolBatchSink(
+        BatchSpool::new(Vec::new(), budget.register_reservation(0)),
+        &spilled,
+    );
+    let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
+    let r = f(&budget, &locked_sink);
+    assert!(budget.peak() <= limit);
+    let _ = locked_sink.into_inner();
+    let out = sink.0.materialize_batches().unwrap();
+    check(r, &out);
+    drop(out);
+    drop(sink);
+    assert_eq!(budget.used(), 0);
+}
+
+fn extract_i64_col(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(|r| match b.columns[col].slice_row_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("expected Int64 at col {col}, got {other:?}"),
+            })
+        })
+        .collect()
+}
+
+fn extract_i64_pair_sorted(batches: &[OwnedBatch], c0: usize, c1: usize) -> Vec<(i64, i64)> {
+    let mut out: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(|r| {
+                match (
+                    b.columns[c0].slice_row_scalar(r),
+                    b.columns[c1].slice_row_scalar(r),
+                ) {
+                    (ScalarValue::Int64(a), ScalarValue::Int64(b)) => (a, b),
+                    other => panic!("expected (Int64, Int64), got {other:?}"),
+                }
+            })
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn extract_i64_triple_sorted(
+    batches: &[OwnedBatch],
+    c0: usize,
+    c1: usize,
+    c2: usize,
+) -> Vec<(i64, i64, i64)> {
+    let mut out: Vec<_> = batches
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(|r| {
+                match (
+                    b.columns[c0].slice_row_scalar(r),
+                    b.columns[c1].slice_row_scalar(r),
+                    b.columns[c2].slice_row_scalar(r),
+                ) {
+                    (ScalarValue::Int64(a), ScalarValue::Int64(b), ScalarValue::Int64(c)) => {
+                        (a, b, c)
+                    }
+                    other => panic!("expected (Int64, Int64, Int64), got {other:?}"),
+                }
+            })
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_sctx<'a, 's>(
+    schema: &'a [LogicalType],
+    in_w: usize,
+    out_w: usize,
+    spec: &'a WindowSpec,
+    budget: &'a BudgetPool,
+    spilled_counter: Option<&'a AtomicU64>,
+    sink: &'a SyncLock<LockedSeqSink<'s>>,
+) -> super::spill::SpillCtx<'a, 's> {
+    super::spill::SpillCtx {
+        schema,
+        in_w,
+        out_w,
+        spec,
+        cmp_mode: CmpMode::Sql3vl,
+        budget,
+        spilled_counter,
+        cancel: &NeverCancel,
+        sink,
+    }
+}
 
 #[test]
 fn swag_float_sum_has_zero_catastrophic_cancellation() {
@@ -1237,14 +1430,14 @@ fn segment_tree_range_frame_matches_general_bounds_with_floats_and_nans() {
 #[test]
 fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
     use crate::engine::{CollectBatchSink, MemoryReservation};
-    use crate::host::{IoError, MemSpillIo, SpillFile, SpillIo};
+    use crate::host::SpillIo;
     use crate::ir::{FrameBound, FrameKind, WindowFrame, WindowOp};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, DictKeys, ScalarValue, StringView, VariantColumn,
         VariantMetadataBuilder, variant_enc,
     };
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     // 1. WindowOp::Avg must reject non-numeric columns in window_output_schema.
     let bad_spec = WindowSpec::new(
@@ -1501,23 +1694,7 @@ fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
     assert_eq!(decoded_second, 16);
 
     // 5. WindowPartitionCollector spill multiplexes all 256 buckets into 1 SpillFile per flush!
-    struct CountingSpillIo {
-        inner: MemSpillIo,
-        created: AtomicUsize,
-    }
-    impl SpillIo for CountingSpillIo {
-        fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
-            self.created.fetch_add(1, AtomicOrdering::Relaxed);
-            self.inner.create_file()
-        }
-        fn spill_bytes(&self) -> u64 {
-            self.inner.spill_bytes()
-        }
-    }
-    let c_spill = Arc::new(CountingSpillIo {
-        inner: MemSpillIo::new(32 << 20),
-        created: AtomicUsize::new(0),
-    });
+    let c_spill = CountingSpillIo::new(32 << 20);
     let tight_pool = BudgetPool::new(16 * 1024, Some(Arc::clone(&c_spill) as _));
     let p_schema = [LogicalType::Int64, LogicalType::Int64];
     let mut sp_col = WindowPartitionCollector::new(
@@ -1526,9 +1703,8 @@ fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
         7,
         tight_pool.register_default_reservation(),
     );
-    // Push 1 batch spanning hundreds of distinct partition keys (> 16 KiB) -> 1 flush, 1 FD!
-    let sp_batch = VectorBatch {
-        columns: vec![
+    let sp_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64((0..1200i64).collect()),
@@ -1538,13 +1714,9 @@ fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
                 ColumnData::FlatI64((0..1200i64).collect()),
             ),
         ],
-        sel: None,
-        raw_len: 1200,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1200,
+        0,
+    );
     sp_col.push_batch(&sp_batch, None).unwrap();
     assert_eq!(
         c_spill.created.load(AtomicOrdering::Relaxed),
@@ -2554,116 +2726,63 @@ fn window_sum_i192_exact_associative_cancellation() {
 #[test]
 fn window_unspilled_wide_string_bucket_budgets_concat_and_output_copy() {
     use super::partition::{WindowPartitionCollector, eval_window_partitioned_into_sink};
-    use crate::engine::budget::BudgetPool;
-    use crate::engine::pipeline::CollectBatchSink;
     use crate::host::{MemSpillIo, SpillIo};
-    use crate::model::columnar::StringView;
 
     let schema = [LogicalType::Int64, LogicalType::Utf8];
-    let make_wide_batch = |keys: &[i64], tag: u8, seq: u64| {
-        let mut arena = Vec::with_capacity(keys.len() * 16 * 1024);
-        let mut views = Vec::with_capacity(keys.len());
-        for (i, _) in keys.iter().enumerate() {
-            let s = vec![tag.wrapping_add((i % 13) as u8); 16 * 1024];
-            let off = arena.len() as u32;
-            arena.extend_from_slice(&s);
-            views.push(StringView::new_outline(&s, 0, off));
-        }
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: crate::model::columnar::BufferBackingList::One(
-                            crate::model::columnar::BufferBacking::from_vec(arena),
-                        ),
-                    },
-                ),
-            ],
-            keys.len(),
-            seq,
-        )
-    };
-
-    // Two distinct keys that land in the same radix bucket across two collectors (multi-chunk).
     let seed = 0x55aa_u64;
     let bucket_shift = 64 - super::PARTITION_BUCKETS.trailing_zeros();
-    let hash_bucket =
-        |k: i64| (crate::model::columnar::hash::hash_i64(k, seed) >> bucket_shift) as usize;
+    let hash_bucket = |k: i64| (hash_i64(k, seed) >> bucket_shift) as usize;
     let k0 = 1i64;
     let target_b = hash_bucket(k0);
     let k1 = (2..10_000i64)
         .find(|&k| hash_bucket(k) == target_b)
         .unwrap();
-    let b0 = make_wide_batch(&[k0; 8], b'a', 0);
-    let b1 = make_wide_batch(&[k1; 8], b'A', 1);
-
-    // Exact logical bytes for 16 rows of (Int64 + 16 KiB Utf8), with `bb < limit < 2 * bb` so
-    // both chunks fit staged while the transient multi-chunk concat copy cannot.
-    let bb = 16 * (16 * 1024 + 8 + 16);
-    let limit = bb + bb / 2;
-    let spec = WindowSpec::new(
-        vec![0],
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
+    let b0 = make_wide_batch(
+        &[k0; 8],
+        16 * 1024,
+        |i| b'a'.wrapping_add((i % 13) as u8),
+        0,
+    );
+    let b1 = make_wide_batch(
+        &[k1; 8],
+        16 * 1024,
+        |i| b'A'.wrapping_add((i % 13) as u8),
+        1,
     );
 
-    // Without spill support, Wave 1 must return OOM instead of silently allocating 2 * bb.
+    let bb = 16 * (16 * 1024 + 8 + 16);
+    let limit = bb + bb / 2;
+    let spec = rn_spec_unbounded();
+
+    let run = |pool: &BudgetPool| {
+        let mut c0 =
+            WindowPartitionCollector::new(&schema, &[0], seed, pool.register_reservation(0));
+        let mut c1 =
+            WindowPartitionCollector::new(&schema, &[0], seed, pool.register_reservation(0));
+        c0.push_batch(&b0, None).unwrap();
+        c1.push_batch(&b1, None).unwrap();
+        let mut sink = CollectBatchSink::new();
+        eval_window_partitioned_into_sink(
+            vec![c0, c1],
+            &spec,
+            CmpMode::Sql3vl,
+            Some(pool),
+            None,
+            &InlineExecutor,
+            &NeverCancel,
+            &mut sink,
+        )
+        .map(|()| sink.batches().iter().map(VectorBatch::len).sum::<usize>())
+    };
+
     let no_spill_pool = BudgetPool::new(limit, None);
-    let mut c0 =
-        WindowPartitionCollector::new(&schema, &[0], seed, no_spill_pool.register_reservation(0));
-    let mut c1 =
-        WindowPartitionCollector::new(&schema, &[0], seed, no_spill_pool.register_reservation(0));
-    c0.push_batch(&b0, None).unwrap();
-    c1.push_batch(&b1, None).unwrap();
-    let mut sink = CollectBatchSink::new();
-    let err = eval_window_partitioned_into_sink(
-        vec![c0, c1],
-        &spec,
-        CmpMode::Sql3vl,
-        Some(&no_spill_pool),
-        None,
-        &InlineExecutor,
-        &NeverCancel,
-        &mut sink,
-    )
-    .unwrap_err();
-    assert_eq!(err, EngineError::OutOfMemory);
+    assert_eq!(run(&no_spill_pool).unwrap_err(), EngineError::OutOfMemory);
     assert_eq!(no_spill_pool.used(), 0);
 
-    // With spill support, Wave 1 falls back to re-partitioning/spilling and produces exact output.
     let spill = alloc::sync::Arc::new(MemSpillIo::new(16 << 20));
     let spill_pool = BudgetPool::new(limit, Some(alloc::sync::Arc::clone(&spill) as _));
-    let mut s0 =
-        WindowPartitionCollector::new(&schema, &[0], seed, spill_pool.register_reservation(0));
-    let mut s1 =
-        WindowPartitionCollector::new(&schema, &[0], seed, spill_pool.register_reservation(0));
-    s0.push_batch(&b0, None).unwrap();
-    s1.push_batch(&b1, None).unwrap();
-    let mut out_sink = CollectBatchSink::new();
-    eval_window_partitioned_into_sink(
-        vec![s0, s1],
-        &spec,
-        CmpMode::Sql3vl,
-        Some(&spill_pool),
-        None,
-        &InlineExecutor,
-        &NeverCancel,
-        &mut out_sink,
-    )
-    .unwrap();
-    let out_rows: usize = out_sink.batches().iter().map(VectorBatch::len).sum();
-    assert_eq!(out_rows, 16);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(spill_pool.used(), 0);
+    assert_eq!(run(&spill_pool).unwrap(), 16);
+    assert_eq!((spill.spill_bytes(), spill_pool.used()), (0, 0));
 }
 
 #[cfg(feature = "std")]
@@ -2674,9 +2793,7 @@ fn window_parallel_and_serial_i192_block_split_match() {
     }
     let n = 16_384usize;
     let mut vals = vec![0i128; n];
-    vals[0] = -10;
-    vals[4096] = i128::MAX;
-    vals[4097] = 5;
+    (vals[0], vals[4096], vals[4097]) = (-10, i128::MAX, 5);
     let ty = LogicalType::Decimal {
         precision: 38,
         scale: 0,
@@ -2698,32 +2815,21 @@ fn window_parallel_and_serial_i192_block_split_match() {
         vec![WindowOp::Sum(0)],
     );
     let exec = crate::host::ThreadPoolExecutor::new(4);
-    let serial = eval_window(
-        core::slice::from_ref(&batch),
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let parallel = eval_window(
-        core::slice::from_ref(&batch),
-        &spec,
-        CmpMode::Sql3vl,
-        &exec,
-        &NeverCancel,
-    )
-    .unwrap();
-    let collect = |batches: &[OwnedBatch]| -> Vec<ScalarValue> {
-        batches
-            .iter()
-            .flat_map(|b| (0..b.len()).map(|r| b.columns[1].slice_row_scalar(r)))
-            .collect()
+    let collect = |ex: &dyn crate::host::Executor| -> Vec<ScalarValue> {
+        eval_window(
+            core::slice::from_ref(&batch),
+            &spec,
+            CmpMode::Sql3vl,
+            ex,
+            &NeverCancel,
+        )
+        .unwrap()
+        .iter()
+        .flat_map(|b| (0..b.len()).map(|r| b.columns[1].slice_row_scalar(r)))
+        .collect()
     };
-    let ser = collect(&serial);
-    let par = collect(&parallel);
-    assert_eq!(ser.len(), n);
-    assert_eq!(par, ser);
+    let (ser, par) = (collect(&InlineExecutor), collect(&exec));
+    assert_eq!((ser.len(), &par), (n, &ser));
     assert_eq!(ser[0], ScalarValue::Int128(-10));
     assert_eq!(ser[4095], ScalarValue::Int128(-10));
     assert_eq!(ser[4096], ScalarValue::Int128(i128::MAX - 10));
@@ -2737,29 +2843,31 @@ fn window_prefix_overflow_uses_i192_exact_cancellation() {
         precision: 38,
         scale: 0,
     };
-    // Prefix overflows at row 1 (i128::MAX + 1), while row 2's bounded window [1, 2] sums to 0.
-    let vals = vec![i128::MAX, 1i128, -1i128, 5i128];
-    let batch = VectorBatch::dense(
-        vec![ColumnVector::new(ty, ColumnData::FlatI128(vals))],
-        4,
-        0,
-    );
-    let spec = WindowSpec::new(
-        Vec::new(),
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(1),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::Sum(0)],
-    );
-    // Row 1 window is [i128::MAX, 1] -> Overflow.
+    let mk_b = |vals: Vec<i128>| {
+        VectorBatch::dense(
+            vec![ColumnVector::new(ty.clone(), ColumnData::FlatI128(vals))],
+            4,
+            0,
+        )
+    };
+    let mk_spec = |start, end| {
+        WindowSpec::new(
+            Vec::new(),
+            Vec::new(),
+            WindowFrame {
+                kind: FrameKind::Rows,
+                start,
+                end,
+                exclude: crate::ir::FrameExclude::NoOthers,
+            },
+            vec![WindowOp::Sum(0)],
+        )
+    };
+    let batch = mk_b(vec![i128::MAX, 1, -1, 5]);
     assert_eq!(
         eval_window(
             core::slice::from_ref(&batch),
-            &spec,
+            &mk_spec(FrameBound::Preceding(1), FrameBound::CurrentRow),
             CmpMode::Sql3vl,
             &InlineExecutor,
             &NeverCancel,
@@ -2767,35 +2875,10 @@ fn window_prefix_overflow_uses_i192_exact_cancellation() {
         .unwrap_err(),
         EngineError::Overflow
     );
-    // With ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING, the prefix overflows i128 at row 1,
-    // while every window avoids the overflowing pair and succeeds via exact I192 cancellation.
-    let vals2 = vec![i128::MAX, 1i128, 10i128, 20i128];
-    let batch2 = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Decimal {
-                precision: 38,
-                scale: 0,
-            },
-            ColumnData::FlatI128(vals2),
-        )],
-        4,
-        0,
-    );
-    let spec2 = WindowSpec::new(
-        Vec::new(),
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Following(1),
-            end: FrameBound::Following(2),
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::Sum(0)],
-    );
-    // Rows 0: [1, 10]=11, 1: [10, 20]=30, 2: [20]=20, 3: NULL (empty).
+    let batch2 = mk_b(vec![i128::MAX, 1, 10, 20]);
     let out = eval_window(
         core::slice::from_ref(&batch2),
-        &spec2,
+        &mk_spec(FrameBound::Following(1), FrameBound::Following(2)),
         CmpMode::Sql3vl,
         &InlineExecutor,
         &NeverCancel,
@@ -2818,15 +2901,12 @@ fn window_prefix_overflow_uses_i192_exact_cancellation() {
 #[test]
 fn window_materialized_bucket_needs_spill_and_variant_meta_expansion() {
     use super::partition::{BucketScratch, WindowPartitionCollector};
-    use super::spill::SpillCtx;
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
     use crate::engine::radix_partition::{
         MaterializedBucket, RadixPartitionStore, materialize_buckets_owned,
     };
-    use crate::host::{MemSpillIo, SpillIo, SyncLock};
+    use crate::host::{MemSpillIo, SpillIo};
     use crate::model::columnar::{BufferBackingList, VariantColumn, VariantMetadataBuilder};
-    use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     let make_meta = |prefix: &str| {
         let mut b = VariantMetadataBuilder::new();
@@ -2835,15 +2915,13 @@ fn window_materialized_bucket_needs_spill_and_variant_meta_expansion() {
         }
         b.finish().0
     };
-    let m0 = make_meta("alpha");
-    let m1 = make_meta("beta_");
+    let (m0, m1) = (make_meta("alpha"), make_meta("beta_"));
     assert!(m0.len() > 12 && m1.len() > 12 && m0 != m1);
 
     let schema = [LogicalType::Int64, LogicalType::Variant];
-    let rows_per = 128usize;
-    let seed = 0x1234_u64;
+    let (rows_per, seed) = (128usize, 0x1234_u64);
     let shift = 64 - super::PARTITION_BUCKETS.trailing_zeros();
-    let bucket_of = |k: i64| (crate::model::columnar::hash::hash_i64(k, seed) >> shift) as usize;
+    let bucket_of = |k: i64| (hash_i64(k, seed) >> shift) as usize;
     let k0 = 7i64;
     let tb = bucket_of(k0);
     let k1 = (8..10_000i64).find(|&k| bucket_of(k) == tb).unwrap();
@@ -2863,105 +2941,87 @@ fn window_materialized_bucket_needs_spill_and_variant_meta_expansion() {
             seq,
         )
     };
-    let b0 = make_var_batch(k0, m0, 0);
-    let b1 = make_var_batch(k1, m1, 1);
+    let (b0, b1) = (make_var_batch(k0, m0, 0), make_var_batch(k1, m1, 1));
     let est = estimate_batch_untracked_bytes(&b0) + estimate_batch_untracked_bytes(&b1);
-    let expanded_extra = rows_per * 2 * 16; // Shared -> PerRow adds 16 B per row.
-
-    // Part A: limit sits strictly between `est` and `combined_bytes` so concat_res must stay
-    // shrunk-only instead of returning OOM from `materialize_buckets_owned`.
-    let mid_limit = est + expanded_extra / 2;
-    let mid_pool = BudgetPool::new(mid_limit, None);
-    let mut s0 = RadixPartitionStore::new(&schema, 2, mid_pool.register_reservation(0));
-    let mut s1 = RadixPartitionStore::new(&schema, 2, mid_pool.register_reservation(0));
+    let mid_limit = est + (rows_per * 2 * 16) / 2;
     let zhashes = vec![0u64; rows_per];
-    s0.push_batch_with_hashes(&b0, &zhashes, None).unwrap();
-    s1.push_batch_with_hashes(&b1, &zhashes, None).unwrap();
-    let (mut bs0, r0) = s0.into_parts();
-    let (mut bs1, r1) = s1.into_parts();
-    drop((r0, r1));
-    let staged = vec![bs0.swap_remove(0), bs1.swap_remove(0)];
-    let mat = materialize_buckets_owned(staged, &schema, Some(&mid_pool), None).unwrap();
-    let (combined, concat_res) = match mat {
-        MaterializedBucket::Combined(c, r) => (c, r.expect("budgeted concat reservation")),
-        MaterializedBucket::NeedsSpill(_) => {
-            panic!("expected Combined with shrink-only concat_res")
-        }
+    let stage = |bs: &[&OwnedBatch], pool: &BudgetPool| {
+        bs.iter()
+            .map(|b| {
+                let mut s = RadixPartitionStore::new(&schema, 2, pool.register_reservation(0));
+                s.push_batch_with_hashes(b, &zhashes, None).unwrap();
+                let (mut pbs, r) = s.into_parts();
+                drop(r);
+                pbs.swap_remove(0)
+            })
+            .collect::<Vec<_>>()
     };
+
+    // Part A: shrink-only concat_res under mid_limit.
+    let mid_pool = BudgetPool::new(mid_limit, None);
+    let MaterializedBucket::Combined(combined, concat_res) = materialize_buckets_owned(
+        stage(&[&b0, &b1], &mid_pool),
+        &schema,
+        Some(&mid_pool),
+        None,
+    )
+    .unwrap() else {
+        panic!("expected Combined with shrink-only concat_res")
+    };
+    let concat_res = concat_res.expect("budgeted concat reservation");
     assert!(estimate_batch_untracked_bytes(&combined) > mid_limit);
     assert_eq!(concat_res.used(), est);
     drop((combined, concat_res));
     assert_eq!(mid_pool.used(), 0);
 
-    // Part B: tight limit forces `MaterializedBucket::NeedsSpill`, then `sctx.eval_batches`
-    // evaluates the returned batches cleanly through spill re-partitioning. Use 3 distinct
-    // sub-bucket keys so each single-key partition fits `bb + max_out_est <= tight_limit` while
-    // all 3 chunks together exceed `tight_limit`.
-    let sub_seed = seed
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(0xbf58_476d_1ce4_e5b9);
-    let sub_of = |k: i64| crate::model::columnar::hash::hash_i64(k, sub_seed) >> 60;
-    let rk0 = 1i64;
-    let rk1 = (2..1000i64).find(|&k| sub_of(k) != sub_of(rk0)).unwrap();
-    let rk2 = (2..1000i64)
-        .find(|&k| sub_of(k) != sub_of(rk0) && sub_of(k) != sub_of(rk1))
-        .unwrap();
-    let rb0 = make_var_batch(rk0, make_meta("alpha"), 0);
-    let rb1 = make_var_batch(rk1, make_meta("beta_"), 1);
-    let rb2 = make_var_batch(rk2, make_meta("gamma"), 2);
+    // Part B: tight limit forces `NeedsSpill`, evaluated via `sctx.eval_batches`.
+    let rks = pick_distinct_sub_keys(seed, 3);
+    let (rb0, rb1, rb2) = (
+        make_var_batch(rks[0], make_meta("alpha"), 0),
+        make_var_batch(rks[1], make_meta("beta_"), 1),
+        make_var_batch(rks[2], make_meta("gamma"), 2),
+    );
     let est3 = estimate_batch_untracked_bytes(&rb0)
         + estimate_batch_untracked_bytes(&rb1)
         + estimate_batch_untracked_bytes(&rb2);
-    let tight_limit = est3.saturating_sub(1);
     let spill = alloc::sync::Arc::new(MemSpillIo::new(16 << 20));
-    let pool = BudgetPool::new(tight_limit, Some(alloc::sync::Arc::clone(&spill) as _));
-    let mut staged_b = Vec::new();
-    for b in [&rb0, &rb1, &rb2] {
-        let mut p = RadixPartitionStore::new(&schema, 2, pool.register_reservation(0));
-        p.push_batch_with_hashes(b, &zhashes, None).unwrap();
-        let (mut pbs, pr) = p.into_parts();
-        drop(pr);
-        staged_b.push(pbs.swap_remove(0));
-    }
-    let batches = match materialize_buckets_owned(staged_b, &schema, Some(&pool), None).unwrap() {
-        MaterializedBucket::NeedsSpill(bs) => bs,
-        MaterializedBucket::Combined(..) => panic!("expected NeedsSpill under tight budget"),
-    };
-    let spec = WindowSpec::new(
-        vec![0],
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
+    let pool = BudgetPool::new(
+        est3.saturating_sub(1),
+        Some(alloc::sync::Arc::clone(&spill) as _),
     );
+    let MaterializedBucket::NeedsSpill(batches) = materialize_buckets_owned(
+        stage(&[&rb0, &rb1, &rb2], &pool),
+        &schema,
+        Some(&pool),
+        None,
+    )
+    .unwrap() else {
+        panic!("expected NeedsSpill under tight budget")
+    };
+    let spec = rn_spec_unbounded();
     let mut sink = CollectBatchSink::new();
     let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
     let spilled = AtomicU64::new(0);
-    let sctx = SpillCtx {
-        schema: &schema,
-        in_w: 24,
-        out_w: 32,
-        spec: &spec,
-        cmp_mode: CmpMode::Sql3vl,
-        budget: &pool,
-        spilled_counter: Some(&spilled),
-        cancel: &NeverCancel,
-        sink: &locked_sink,
-    };
-    let mut sc = BucketScratch::default();
-    sctx.eval_batches(batches, None, rows_per * 3, seed, 0, true, None, &mut sc)
-        .unwrap();
-    let out_rows: usize = sink.batches().iter().map(VectorBatch::len).sum();
-    assert_eq!(out_rows, rows_per * 3);
+    let sctx = mk_sctx(&schema, 24, 32, &spec, &pool, Some(&spilled), &locked_sink);
+    sctx.eval_batches(
+        batches,
+        None,
+        rows_per * 3,
+        seed,
+        0,
+        true,
+        None,
+        &mut BucketScratch::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+        rows_per * 3
+    );
     assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(pool.used(), 0);
+    assert_eq!((spill.spill_bytes(), pool.used()), (0, 0));
 
-    // Ensure partitioned collector entry point also succeeds with VariantMeta expansion.
+    // Partitioned collector entry point with VariantMeta expansion.
     let mid_spill = alloc::sync::Arc::new(MemSpillIo::new(16 << 20));
     let part_pool = BudgetPool::new(mid_limit, Some(alloc::sync::Arc::clone(&mid_spill) as _));
     let mut c0 =
@@ -2996,254 +3056,127 @@ fn window_materialized_bucket_needs_spill_and_variant_meta_expansion() {
 #[test]
 fn window_eval_stream_post_feed_concat_reserve_failure_falls_back_to_rp() {
     use super::partition::BucketScratch;
-    use super::spill::SpillCtx;
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
-    use crate::host::{MemSpillIo, SpillIo, SyncLock};
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-    use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use crate::host::{MemSpillIo, SpillIo};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     let schema = [LogicalType::Int64, LogicalType::Utf8];
-    let make_wide = |key: i64, tag: u8, seq: u64| {
-        let mut arena = Vec::with_capacity(8 * 16 * 1024);
-        let mut views = Vec::with_capacity(8);
-        for i in 0..8usize {
-            let s = vec![tag.wrapping_add(i as u8); 16 * 1024];
-            let off = arena.len() as u32;
-            arena.extend_from_slice(&s);
-            views.push(StringView::new_outline(&s, 0, off));
-        }
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![key; 8])),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
-            ],
-            8,
-            seq,
-        )
-    };
     let seed = 0x55aa_u64;
-    let sub_seed = seed
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(0xbf58_476d_1ce4_e5b9);
-    let sub_bucket = |k: i64| crate::model::columnar::hash::hash_i64(k, sub_seed) >> 60;
-    let k0 = 1i64;
-    let k1 = (2..1000i64)
-        .find(|&k| sub_bucket(k) != sub_bucket(k0))
-        .unwrap();
-    let b0 = make_wide(k0, b'a', 0);
-    let b1 = make_wide(k1, b'A', 1);
+    let ks = pick_distinct_sub_keys(seed, 2);
+    let b0 = make_wide_batch(&[ks[0]; 8], 16 * 1024, |i| b'a'.wrapping_add(i as u8), 0);
+    let b1 = make_wide_batch(&[ks[1]; 8], 16 * 1024, |i| b'A'.wrapping_add(i as u8), 1);
     let sum_bytes = estimate_batch_untracked_bytes(&b0) + estimate_batch_untracked_bytes(&b1);
-    // All batches fit in `Mode::Mem` (`sum_bytes <= limit`), while post-feed concat reservation
-    // (`peak = sum_bytes + sum_bytes > limit`) fails and triggers `Mode::Rp` fallback.
-    let limit = sum_bytes + sum_bytes / 4;
     let spill = alloc::sync::Arc::new(MemSpillIo::new(16 << 20));
-    let pool = BudgetPool::new(limit, Some(alloc::sync::Arc::clone(&spill) as _));
-    let spec = WindowSpec::new(
-        vec![0],
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
+    let pool = BudgetPool::new(
+        sum_bytes + sum_bytes / 4,
+        Some(alloc::sync::Arc::clone(&spill) as _),
     );
+    let spec = rn_spec_unbounded();
     let mut sink = CollectBatchSink::new();
     let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
     let spilled = AtomicU64::new(0);
-    let sctx = SpillCtx {
-        schema: &schema,
-        in_w: 24,
-        out_w: 32,
-        spec: &spec,
-        cmp_mode: CmpMode::Sql3vl,
-        budget: &pool,
-        spilled_counter: Some(&spilled),
-        cancel: &NeverCancel,
-        sink: &locked_sink,
-    };
-    let mut sc = BucketScratch::default();
-    sctx.eval_batches(vec![b0, b1], None, 16, 0x55aa, 0, true, None, &mut sc)
-        .unwrap();
-    let out_rows: usize = sink.batches().iter().map(VectorBatch::len).sum();
-    assert_eq!(out_rows, 16);
+    let sctx = mk_sctx(&schema, 24, 32, &spec, &pool, Some(&spilled), &locked_sink);
+    sctx.eval_batches(
+        vec![b0, b1],
+        None,
+        16,
+        seed,
+        0,
+        true,
+        None,
+        &mut BucketScratch::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+        16
+    );
     assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(pool.used(), 0);
+    assert_eq!((spill.spill_bytes(), pool.used()), (0, 0));
 }
 
 #[test]
 fn window_eval_stream_mid_feed_mem_to_rp_drains_non_empty_prev() {
     use super::partition::BucketScratch;
-    use super::spill::SpillCtx;
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
-    use crate::host::{MemSpillIo, SpillIo, SyncLock};
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-    use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use crate::host::{MemSpillIo, SpillIo};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     let schema = [LogicalType::Int64, LogicalType::Utf8];
-    let rows_per = 4usize;
-    let str_len = if cfg!(miri) { 1024usize } else { 16 * 1024 };
-    let make_wide = |key: i64, tag: u8, seq: u64| {
-        let mut arena = Vec::with_capacity(rows_per * str_len);
-        let mut views = Vec::with_capacity(rows_per);
-        for i in 0..rows_per {
-            let s = vec![tag.wrapping_add(i as u8); str_len];
-            let off = arena.len() as u32;
-            arena.extend_from_slice(&s);
-            views.push(StringView::new_outline(&s, 0, off));
-        }
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![key; rows_per])),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
-            ],
-            rows_per,
-            seq,
-        )
-    };
-
-    // Pick 4 keys landing in distinct depth-0 re-partition sub-buckets so every sub-bucket
-    // fits `bb + max_out_est <= limit` while 3+ wide batches overflow `Mode::Mem` mid-feed.
-    let seed = 0x55aa_u64;
-    let sub_seed = seed
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(0xbf58_476d_1ce4_e5b9);
-    let sub_bucket = |k: i64| crate::model::columnar::hash::hash_i64(k, sub_seed) >> 60;
-    let mut keys = Vec::new();
-    let mut seen_buckets = Vec::new();
-    for k in 1..10_000i64 {
-        let sb = sub_bucket(k);
-        if !seen_buckets.contains(&sb) {
-            seen_buckets.push(sb);
-            keys.push(k);
-            if keys.len() == 4 {
-                break;
-            }
-        }
-    }
-    assert_eq!(keys.len(), 4);
-
-    let b0 = make_wide(keys[0], b'a', 0);
-    let b1 = make_wide(keys[1], b'e', 1);
-    let b2 = make_wide(keys[2], b'i', 2);
-    let b3 = make_wide(keys[3], b'm', 3);
-    let single_bytes = estimate_batch_untracked_bytes(&b0);
-    let total_rows = rows_per * 4;
-    let (in_w, out_w) = (24usize, 32usize);
-
-    // Budget satisfies:
-    // - `over_est == false` (`total_rows * (in_w + out_w) <= limit`), so `eval_stream` starts in `Mode::Mem`;
-    // - `b0 + b1` fit in `Mode::Mem` (so `prev` is non-empty), while `b2` overflows `Mode::Mem` mid-feed;
-    // - `b3` exercises the already-transitioned `Mode::Rp` arm;
-    // - each single-key sub-bucket (`bb + max_out_est`) fits comfortably within `limit`.
+    let (rows_per, str_len, seed) = (
+        4usize,
+        if cfg!(miri) { 1024 } else { 16 * 1024 },
+        0x55aa_u64,
+    );
+    let keys = pick_distinct_sub_keys(seed, 4);
+    let batches: Vec<_> = keys
+        .iter()
+        .zip([b'a', b'e', b'i', b'm'])
+        .enumerate()
+        .map(|(seq, (&k, tag))| {
+            make_wide_batch(
+                &vec![k; rows_per],
+                str_len,
+                |i| tag.wrapping_add(i as u8),
+                seq as u64,
+            )
+        })
+        .collect();
+    let single_bytes = estimate_batch_untracked_bytes(&batches[0]);
+    let (total_rows, in_w, out_w) = (rows_per * 4, 24usize, 32usize);
     let limit = single_bytes * 2 + single_bytes / 2;
     assert!(total_rows * (in_w + out_w) <= limit);
-    assert!(single_bytes * 2 <= limit);
-    assert!(single_bytes * 3 > limit);
+    assert!(single_bytes * 2 <= limit && single_bytes * 3 > limit);
 
     let spill = alloc::sync::Arc::new(MemSpillIo::new(16 << 20));
     let pool = BudgetPool::new(limit, Some(alloc::sync::Arc::clone(&spill) as _));
-    let spec = WindowSpec::new(
-        vec![0],
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
+    let spec = rn_spec_unbounded();
     let mut sink = CollectBatchSink::new();
     let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
     let spilled = AtomicU64::new(0);
-    let sctx = SpillCtx {
-        schema: &schema,
+    let sctx = mk_sctx(
+        &schema,
         in_w,
         out_w,
-        spec: &spec,
-        cmp_mode: CmpMode::Sql3vl,
-        budget: &pool,
-        spilled_counter: Some(&spilled),
-        cancel: &NeverCancel,
-        sink: &locked_sink,
-    };
-    let mut sc = BucketScratch::default();
+        &spec,
+        &pool,
+        Some(&spilled),
+        &locked_sink,
+    );
     sctx.eval_batches(
-        vec![b0, b1, b2, b3],
+        batches,
         None,
         total_rows,
         seed,
         0,
         true,
         None,
-        &mut sc,
+        &mut BucketScratch::default(),
     )
     .unwrap();
 
-    let mut got: Vec<(i64, i64)> = sink
-        .batches()
-        .iter()
-        .flat_map(|b| {
-            (0..b.len()).map(|r| {
-                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("expected Int64 key");
-                };
-                let ScalarValue::Int64(rn) = b.columns[2].slice_row_scalar(r) else {
-                    panic!("expected Int64 row_number");
-                };
-                (k, rn)
-            })
-        })
-        .collect();
-    got.sort_unstable();
     let mut want: Vec<(i64, i64)> = keys
         .iter()
         .flat_map(|&k| (1..=rows_per as i64).map(move |rn| (k, rn)))
         .collect();
     want.sort_unstable();
-    assert_eq!(got, want);
+    assert_eq!(extract_i64_pair_sorted(sink.batches(), 0, 2), want);
     assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
     assert!(pool.peak() <= limit);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(pool.used(), 0);
+    assert_eq!((spill.spill_bytes(), pool.used()), (0, 0));
 }
 
 #[test]
 fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
     use super::partition::{BucketScratch, eval_materialized_bucket_into_sink};
-    use super::spill::{SpillCtx, partition_out_est};
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
-    use crate::host::SyncLock;
+    use super::spill::partition_out_est;
     use crate::model::columnar::{BudgetAccount, BufferBacking, BufferBackingList, StringView};
     use alloc::sync::Arc;
 
     let schema = [LogicalType::Int64, LogicalType::Utf8];
-    let n = 8usize;
-    let str_len = 8 * 1024usize;
+    let (n, str_len, in_w, out_w) = (8usize, 8 * 1024usize, 24usize, 32usize);
     let tracked_bytes = n * str_len;
-    let (in_w, out_w) = (24usize, 32usize);
 
     let make_tracked_batch = |acct: &Arc<dyn BudgetAccount>| {
-        let mut arena = Vec::with_capacity(tracked_bytes);
-        let mut views = Vec::with_capacity(n);
+        let (mut arena, mut views) = (Vec::with_capacity(tracked_bytes), Vec::with_capacity(n));
         for i in 0..n {
             let off = arena.len() as u32;
             arena.extend(core::iter::repeat_n(b'x'.wrapping_add(i as u8), str_len));
@@ -3266,20 +3199,7 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
             0,
         )
     };
-    let spec = WindowSpec::new(
-        vec![0],
-        Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
-
-    // 1. Tight budget: fits `tracked_bytes + untracked_bb + small headroom`, so if
-    //    `partition_out_est` ignored `tracked_buffer_bytes()`, both calls would falsely succeed.
+    let spec = rn_spec_unbounded();
     let tight_limit = tracked_bytes + 16 * 1024;
     let tight_pool = Arc::new(BudgetPool::new(tight_limit, None));
     let tight_acct: Arc<dyn BudgetAccount> = Arc::clone(&tight_pool) as _;
@@ -3290,16 +3210,16 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
         let bb = estimate_batch_untracked_bytes(&batch);
         assert_eq!(batch.tracked_buffer_bytes(), tracked_bytes);
         assert!(bb < 1024);
-        let bb_total = bb + tracked_bytes;
-        let out_est = partition_out_est(bb_total, n, n, in_w, out_w);
-        assert!(tracked_bytes + bb + out_est > tight_limit);
+        assert!(
+            tracked_bytes + bb + partition_out_est(bb + tracked_bytes, n, n, in_w, out_w)
+                > tight_limit
+        );
         assert!(tracked_bytes + bb + partition_out_est(bb, n, n, in_w, out_w) < tight_limit);
 
         let mut res = tight_pool.register_reservation(0);
         res.set_usage(bb).unwrap();
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let mut sc = BucketScratch::default();
         let err = eval_materialized_bucket_into_sink(
             batch,
             true,
@@ -3310,7 +3230,7 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
             Some((&mut res, bb)),
             &NeverCancel,
             None,
-            &mut sc,
+            &mut BucketScratch::default(),
             &locked_sink,
         )
         .unwrap_err();
@@ -3325,63 +3245,48 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
         let res = tight_pool.register_reservation(0);
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w,
-            out_w,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &tight_pool,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        let mut sc = BucketScratch::default();
+        let sctx = mk_sctx(&schema, in_w, out_w, &spec, &tight_pool, None, &locked_sink);
         let err = sctx
-            .eval_checked(batch, res, 0x1234, 0, false, None, &mut sc)
+            .eval_checked(
+                batch,
+                res,
+                0x1234,
+                0,
+                false,
+                None,
+                &mut BucketScratch::default(),
+            )
             .unwrap_err();
         assert_eq!(err, EngineError::OutOfMemory);
         assert!(sink.batches().is_empty());
     }
     assert_eq!(tight_pool.used(), 0);
 
-    // 2. Sufficient budget: `eval_checked` -> `eval_materialized_bucket_into_sink` succeeds,
-    //    records `peak >= tracked_bytes + bb + partition_out_est(bb_total, ...)`, and frees all.
-    let ok_limit = tracked_bytes * 2 + 32 * 1024;
-    let ok_pool = Arc::new(BudgetPool::new(ok_limit, None));
+    // 2. Sufficient budget succeeds and records peak >= tracked_bytes + bb + partition_out_est(bb_total).
+    let ok_pool = Arc::new(BudgetPool::new(tracked_bytes * 2 + 32 * 1024, None));
     let ok_acct: Arc<dyn BudgetAccount> = Arc::clone(&ok_pool) as _;
     let batch = make_tracked_batch(&ok_acct);
     let bb = estimate_batch_untracked_bytes(&batch);
-    let bb_total = bb + batch.tracked_buffer_bytes();
-    let expected_peak = tracked_bytes + bb + partition_out_est(bb_total, n, n, in_w, out_w);
-    let res = ok_pool.register_reservation(0);
+    let expected_peak = tracked_bytes
+        + bb
+        + partition_out_est(bb + batch.tracked_buffer_bytes(), n, n, in_w, out_w);
     let mut sink = CollectBatchSink::new();
     let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-    let sctx = SpillCtx {
-        schema: &schema,
-        in_w,
-        out_w,
-        spec: &spec,
-        cmp_mode: CmpMode::Sql3vl,
-        budget: &ok_pool,
-        spilled_counter: None,
-        cancel: &NeverCancel,
-        sink: &locked_sink,
-    };
-    let mut sc = BucketScratch::default();
-    sctx.eval_checked(batch, res, 0x1234, 0, false, None, &mut sc)
-        .unwrap();
-    let rns: Vec<i64> = sink
-        .batches()
-        .iter()
-        .flat_map(|b| {
-            (0..b.len()).map(|r| match b.columns[2].slice_row_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("expected Int64 row_number, got {other:?}"),
-            })
-        })
-        .collect();
-    assert_eq!(rns, (1..=n as i64).collect::<Vec<_>>());
+    let sctx = mk_sctx(&schema, in_w, out_w, &spec, &ok_pool, None, &locked_sink);
+    sctx.eval_checked(
+        batch,
+        ok_pool.register_reservation(0),
+        0x1234,
+        0,
+        false,
+        None,
+        &mut BucketScratch::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        extract_i64_col(sink.batches(), 2),
+        (1..=n as i64).collect::<Vec<_>>()
+    );
     assert!(ok_pool.peak() >= expected_peak);
     assert_eq!(ok_pool.used(), 0);
 }
@@ -3393,62 +3298,24 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
         group_bucket_rows,
     };
     use super::spill::partition_out_est;
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{BatchSpool, LockedSeqSink, SpoolBatchSink};
-    use crate::host::SyncLock;
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-    use core::sync::atomic::AtomicU64;
 
     let seed = 0x517c_c1b7_2722_0a95u64;
     let n_per_group = if cfg!(miri) { 16usize } else { 2_048usize };
-    let str_len = if cfg!(miri) { 4 * 1024usize } else { 256usize };
+    let str_len = if cfg!(miri) { 4 * 1024 } else { 256 };
     let (in_row_w, out_row_w) = (32usize, 40usize);
-
-    let make_wide_batch = |keys: &[i64]| {
+    let make_wide = |keys: &[i64]| {
         let n = keys.len();
-        let mut arena = Vec::with_capacity(n * str_len);
-        let mut views = Vec::with_capacity(n);
-        let mut ords = Vec::with_capacity(n);
-        for i in 0..n {
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(
-                b'a'.wrapping_add((i % 26) as u8),
-                str_len,
-            ));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-            ords.push((n - i) as i64);
-        }
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
-            ],
-            n,
+        make_wide_ord_batch(
+            keys.to_vec(),
+            (0..n).map(|i| (n - i) as i64).collect(),
+            str_len,
+            |i| b'a'.wrapping_add((i % 26) as u8),
             0,
         )
     };
-    let spec = WindowSpec::new(
-        vec![0],
-        vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
+    let spec = rn_spec_ordered();
 
-    // 1a. Multi-batch single-group heavy hitter into budgeted SpoolBatchSink (no spill backend):
-    //     4 output batches with budget `< 2 * out_est`, proving `out_guard` releases per batch
-    //     before `BatchSpool::push` reserves each chunk.
+    // 1a. Multi-batch single-group heavy hitter into budgeted SpoolBatchSink.
     {
         let n = if cfg!(miri) { 64usize } else { 8_192usize };
         let batch = VectorBatch::dense(
@@ -3471,246 +3338,152 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
             0,
         );
         let (f_in_w, f_out_w) = (32usize, 40usize);
-        let in_bytes = estimate_batch_untracked_bytes(&batch);
-        let out_est = in_bytes
+        let out_est = estimate_batch_untracked_bytes(&batch)
             .max(n * f_in_w)
             .saturating_add(n * (f_out_w - f_in_w));
-        let headroom = if cfg!(miri) { 1024 } else { 64 * 1024 };
-        let limit = out_est + headroom;
-        assert!(
-            out_est * 2 > limit,
-            "single-group multi-batch double-count must exceed limit"
+        let limit = out_est + if cfg!(miri) { 1024 } else { 64 * 1024 };
+        assert!(out_est * 2 > limit);
+        run_spool_window(
+            limit,
+            |budget, locked_sink| {
+                let out_guard = Some(budget.reserve(out_est).unwrap());
+                eval_heavy_hitter_bucket_into_sink(
+                    batch,
+                    None,
+                    &spec,
+                    CmpMode::Sql3vl,
+                    seed,
+                    f_in_w,
+                    f_out_w,
+                    out_guard,
+                    &InlineExecutor,
+                    &NeverCancel,
+                    locked_sink,
+                )
+                .unwrap();
+            },
+            |(), out| {
+                if !cfg!(miri) {
+                    assert_eq!(out.len(), 4);
+                }
+                assert_eq!(extract_i64_col(out, 4), (1..=n as i64).collect::<Vec<_>>());
+            },
         );
-        let budget = BudgetPool::new(limit, None);
-        let out_guard = Some(budget.reserve(out_est).unwrap());
-        let spilled = AtomicU64::new(0);
-        let mut sink = SpoolBatchSink(
-            BatchSpool::new(Vec::new(), budget.register_reservation(0)),
-            &spilled,
-        );
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        eval_heavy_hitter_bucket_into_sink(
-            batch,
-            None,
-            &spec,
-            CmpMode::Sql3vl,
-            seed,
-            f_in_w,
-            f_out_w,
-            out_guard,
-            &InlineExecutor,
-            &NeverCancel,
-            &locked_sink,
-        )
-        .unwrap();
-        assert!(budget.peak() <= limit);
-        let _ = locked_sink.into_inner();
-        let out = sink.0.materialize_batches().unwrap();
-        if !cfg!(miri) {
-            assert_eq!(out.len(), 4);
-        }
-        let rns: Vec<i64> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[4].slice_row_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("expected Int64 row_number, got {other:?}"),
-                })
-            })
-            .collect();
-        assert_eq!(rns, (1..=n as i64).collect::<Vec<_>>());
-        drop(out);
-        drop(sink);
-        assert_eq!(budget.used(), 0);
     }
 
-    // 1b. Single-group wide-string heavy hitter into budgeted SpoolBatchSink (`< 2 * out_est`).
+    // 1b. Single-group wide-string heavy hitter into budgeted SpoolBatchSink.
     {
         let n = n_per_group;
-        let batch = make_wide_batch(&vec![7i64; n]);
-        let in_bytes = estimate_batch_untracked_bytes(&batch);
-        let out_est = in_bytes
+        let batch = make_wide(&vec![7i64; n]);
+        let out_est = estimate_batch_untracked_bytes(&batch)
             .max(n * in_row_w)
             .saturating_add(n * (out_row_w - in_row_w));
         let limit = out_est + 64 * 1024;
-        assert!(
-            out_est * 2 > limit,
-            "single-group wide-string double-count must exceed limit"
+        assert!(out_est * 2 > limit);
+        run_spool_window(
+            limit,
+            |budget, locked_sink| {
+                let out_guard = Some(budget.reserve(out_est).unwrap());
+                eval_heavy_hitter_bucket_into_sink(
+                    batch,
+                    None,
+                    &spec,
+                    CmpMode::Sql3vl,
+                    seed,
+                    in_row_w,
+                    out_row_w,
+                    out_guard,
+                    &InlineExecutor,
+                    &NeverCancel,
+                    locked_sink,
+                )
+                .unwrap();
+            },
+            |(), out| assert_eq!(extract_i64_col(out, 3), (1..=n as i64).collect::<Vec<_>>()),
         );
-        let budget = BudgetPool::new(limit, None);
-        let out_guard = Some(budget.reserve(out_est).unwrap());
-        let spilled = AtomicU64::new(0);
-        let mut sink = SpoolBatchSink(
-            BatchSpool::new(Vec::new(), budget.register_reservation(0)),
-            &spilled,
-        );
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        eval_heavy_hitter_bucket_into_sink(
-            batch,
-            None,
-            &spec,
-            CmpMode::Sql3vl,
-            seed,
-            in_row_w,
-            out_row_w,
-            out_guard,
-            &InlineExecutor,
-            &NeverCancel,
-            &locked_sink,
-        )
-        .unwrap();
-        assert!(budget.peak() <= limit);
-        let _ = locked_sink.into_inner();
-        let out = sink.0.materialize_batches().unwrap();
-        let rns: Vec<i64> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[3].slice_row_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("expected Int64 row_number, got {other:?}"),
-                })
-            })
-            .collect();
-        assert_eq!(rns, (1..=n as i64).collect::<Vec<_>>());
-        drop(out);
-        drop(sink);
-        assert_eq!(budget.used(), 0);
     }
 
-    // 2. Multi-group heavy hitter with wide strings and active `reload_res` into budgeted
-    //    SpoolBatchSink: budget fits `in_bytes + out_est + 64 KiB` (< in_bytes + 1.5 * out_est),
-    //    proving per-batch proportional wide-string release before handing ownership to sink.
+    // 2. Multi-group heavy hitter with wide strings and active `reload_res`.
+    let keys2: Vec<i64> = core::iter::repeat_n(1i64, n_per_group)
+        .chain(core::iter::repeat_n(2i64, n_per_group))
+        .collect();
     {
-        let mut keys = Vec::with_capacity(n_per_group * 2);
-        keys.extend(core::iter::repeat_n(1i64, n_per_group));
-        keys.extend(core::iter::repeat_n(2i64, n_per_group));
-        let n = keys.len();
-        let batch = make_wide_batch(&keys);
+        let n = keys2.len();
+        let batch = make_wide(&keys2);
         let in_bytes = estimate_batch_untracked_bytes(&batch);
         let out_est = in_bytes
             .max(n * in_row_w)
             .saturating_add(n * (out_row_w - in_row_w));
         let limit = in_bytes + out_est + 64 * 1024;
-        assert!(
-            in_bytes + out_est + out_est / 2 > limit,
-            "multi-group double-count must exceed limit"
+        assert!(in_bytes + out_est + out_est / 2 > limit);
+        run_spool_window(
+            limit,
+            |budget, locked_sink| {
+                let reload_res = Some(budget.reserve(in_bytes).unwrap());
+                let out_guard = Some(budget.reserve(out_est).unwrap());
+                eval_heavy_hitter_bucket_into_sink(
+                    batch,
+                    reload_res,
+                    &spec,
+                    CmpMode::Sql3vl,
+                    seed,
+                    in_row_w,
+                    out_row_w,
+                    out_guard,
+                    &InlineExecutor,
+                    &NeverCancel,
+                    locked_sink,
+                )
+                .unwrap();
+            },
+            |(), out| {
+                let want: Vec<_> = [1i64, 2]
+                    .into_iter()
+                    .flat_map(|k| (1..=n_per_group as i64).map(move |rn| (k, rn)))
+                    .collect();
+                assert_eq!(extract_i64_pair_sorted(out, 0, 3), want);
+            },
         );
-        let budget = BudgetPool::new(limit, None);
-        let reload_res = Some(budget.reserve(in_bytes).unwrap());
-        let out_guard = Some(budget.reserve(out_est).unwrap());
-        let spilled = AtomicU64::new(0);
-        let mut sink = SpoolBatchSink(
-            BatchSpool::new(Vec::new(), budget.register_reservation(0)),
-            &spilled,
-        );
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        eval_heavy_hitter_bucket_into_sink(
-            batch,
-            reload_res,
-            &spec,
-            CmpMode::Sql3vl,
-            seed,
-            in_row_w,
-            out_row_w,
-            out_guard,
-            &InlineExecutor,
-            &NeverCancel,
-            &locked_sink,
-        )
-        .unwrap();
-        assert!(budget.peak() <= limit);
-        let _ = locked_sink.into_inner();
-        let out = sink.0.materialize_batches().unwrap();
-        let mut pairs: Vec<(i64, i64)> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        panic!("key");
-                    };
-                    let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                        panic!("rn");
-                    };
-                    (k, rn)
-                })
-            })
-            .collect();
-        pairs.sort_unstable();
-        let mut want = Vec::with_capacity(n);
-        for k in [1i64, 2i64] {
-            for rn in 1..=n_per_group as i64 {
-                want.push((k, rn));
-            }
-        }
-        assert_eq!(pairs, want);
-        drop(out);
-        drop(sink);
-        assert_eq!(budget.used(), 0);
     }
 
-    // 3. `eval_materialized_bucket_into_sink` (multi-group) into budgeted SpoolBatchSink:
-    //    budget fits `bb + out_est + 64 KiB` (< bb + out_est + group_out_est).
+    // 3. `eval_materialized_bucket_into_sink` (multi-group) into budgeted SpoolBatchSink.
     {
-        let mut keys = Vec::with_capacity(n_per_group * 2);
-        keys.extend(core::iter::repeat_n(1i64, n_per_group));
-        keys.extend(core::iter::repeat_n(2i64, n_per_group));
-        let n = keys.len();
-        let batch = make_wide_batch(&keys);
+        let n = keys2.len();
+        let batch = make_wide(&keys2);
         let bb = estimate_batch_untracked_bytes(&batch);
         let out_est = partition_out_est(bb, n, n, in_row_w, out_row_w);
         let group_est = partition_out_est(bb, n_per_group, n, in_row_w, out_row_w);
         let limit = bb + out_est + 64 * 1024;
-        assert!(
-            bb + out_est + group_est > limit,
-            "materialized multi-group double-count must exceed limit"
+        assert!(bb + out_est + group_est > limit);
+        run_spool_window(
+            limit,
+            |budget, locked_sink| {
+                let mut res = budget.register_reservation(0);
+                res.set_usage(bb).unwrap();
+                let mut sc = BucketScratch::default();
+                let single = group_bucket_rows(&batch, &spec, seed, &mut sc);
+                assert!(!single);
+                eval_materialized_bucket_into_sink(
+                    batch,
+                    single,
+                    &spec,
+                    CmpMode::Sql3vl,
+                    in_row_w,
+                    out_row_w,
+                    Some((&mut res, bb)),
+                    &NeverCancel,
+                    None,
+                    &mut sc,
+                    locked_sink,
+                )
+                .unwrap();
+                assert_eq!((res.used(), res.reserved()), (0, 0));
+            },
+            |(), out| assert_eq!(out.iter().map(VectorBatch::len).sum::<usize>(), n),
         );
-        let budget = BudgetPool::new(limit, None);
-        let mut res = budget.register_reservation(0);
-        res.set_usage(bb).unwrap();
-        let spilled = AtomicU64::new(0);
-        let mut sink = SpoolBatchSink(
-            BatchSpool::new(Vec::new(), budget.register_reservation(0)),
-            &spilled,
-        );
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let mut sc = BucketScratch::default();
-        let single = group_bucket_rows(&batch, &spec, seed, &mut sc);
-        assert!(!single);
-        eval_materialized_bucket_into_sink(
-            batch,
-            single,
-            &spec,
-            CmpMode::Sql3vl,
-            in_row_w,
-            out_row_w,
-            Some((&mut res, bb)),
-            &NeverCancel,
-            None,
-            &mut sc,
-            &locked_sink,
-        )
-        .unwrap();
-        assert_eq!(res.used(), 0);
-        assert_eq!(res.reserved(), 0);
-        assert!(budget.peak() <= limit);
-        let _ = locked_sink.into_inner();
-        drop(res);
-        let out_rows: usize = sink
-            .0
-            .materialize_batches()
-            .unwrap()
-            .iter()
-            .map(VectorBatch::len)
-            .sum();
-        assert_eq!(out_rows, n);
-        drop(sink);
-        assert_eq!(budget.used(), 0);
     }
 
-    // 4. `eval_materialized_bucket_into_sink` single-group path with multi-batch output into
-    //    budgeted `SpoolBatchSink`: budget fits `bb + out_est + headroom` (`< 2 * out_est`),
-    //    proving `bucket_batch` drop + per-batch guard release prevent double-counting against
-    //    `BatchSpool::push`.
+    // 4. `eval_materialized_bucket_into_sink` single-group path with multi-batch output.
     {
         let n = if cfg!(miri) { 64usize } else { 6_144usize };
         let batch = VectorBatch::dense(
@@ -3735,165 +3508,107 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
             },
             vec![WindowOp::RowNumber, WindowOp::Sum(1), WindowOp::Min(1)],
         );
-        // Input: 2 × i64 (16 B/row); Output: 2 × i64 + RowNumber(i64) + Sum(i128) + Min(i64) = 48 B/row.
         let (sg_in_w, sg_out_w) = (16usize, 48usize);
         let bb = estimate_batch_untracked_bytes(&batch);
         let out_est = partition_out_est(bb, n, n, sg_in_w, sg_out_w);
-        let headroom = if cfg!(miri) { 512 } else { 32 * 1024 };
-        let limit = bb + out_est + headroom;
-        assert!(
-            out_est * 2 > limit,
-            "single-group multi-batch double-count ({}) must exceed limit ({limit})",
-            out_est * 2
+        let limit = bb + out_est + if cfg!(miri) { 512 } else { 32 * 1024 };
+        assert!(out_est * 2 > limit);
+        run_spool_window(
+            limit,
+            |budget, locked_sink| {
+                let mut res = budget.register_reservation(0);
+                res.set_usage(bb).unwrap();
+                let mut sc = BucketScratch::default();
+                let single = group_bucket_rows(&batch, &multi_op_spec, seed, &mut sc);
+                assert!(single);
+                eval_materialized_bucket_into_sink(
+                    batch,
+                    single,
+                    &multi_op_spec,
+                    CmpMode::Sql3vl,
+                    sg_in_w,
+                    sg_out_w,
+                    Some((&mut res, bb)),
+                    &NeverCancel,
+                    None,
+                    &mut sc,
+                    locked_sink,
+                )
+                .unwrap();
+            },
+            |(), out| {
+                if !cfg!(miri) {
+                    assert_eq!(out.len(), 3);
+                }
+                let mut idx = 0usize;
+                for b in out {
+                    for r in 0..b.len() {
+                        let v = idx as i64;
+                        assert_eq!(
+                            (
+                                b.columns[2].slice_row_scalar(r),
+                                b.columns[3].slice_row_scalar(r),
+                                b.columns[4].slice_row_scalar(r),
+                            ),
+                            (
+                                ScalarValue::Int64(v + 1),
+                                ScalarValue::Int128(i128::from(v) * i128::from(v + 1) / 2),
+                                ScalarValue::Int64(0),
+                            )
+                        );
+                        idx += 1;
+                    }
+                }
+                assert_eq!(idx, n);
+            },
         );
-        let budget = BudgetPool::new(limit, None);
-        let mut res = budget.register_reservation(0);
-        res.set_usage(bb).unwrap();
-        let spilled = AtomicU64::new(0);
-        let mut sink = SpoolBatchSink(
-            BatchSpool::new(Vec::new(), budget.register_reservation(0)),
-            &spilled,
-        );
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let mut sc = BucketScratch::default();
-        let single = group_bucket_rows(&batch, &multi_op_spec, seed, &mut sc);
-        assert!(single);
-        eval_materialized_bucket_into_sink(
-            batch,
-            single,
-            &multi_op_spec,
-            CmpMode::Sql3vl,
-            sg_in_w,
-            sg_out_w,
-            Some((&mut res, bb)),
-            &NeverCancel,
-            None,
-            &mut sc,
-            &locked_sink,
-        )
-        .unwrap();
-        assert!(budget.peak() <= limit);
-        let _ = locked_sink.into_inner();
-        drop(res);
-        let out = sink.0.materialize_batches().unwrap();
-        if !cfg!(miri) {
-            assert_eq!(out.len(), 3);
-        }
-        let mut got = Vec::with_capacity(n);
-        for b in &out {
-            for r in 0..b.len() {
-                let ScalarValue::Int64(rn) = b.columns[2].slice_row_scalar(r) else {
-                    panic!("expected Int64 row_number");
-                };
-                let ScalarValue::Int128(sum) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("expected Int128 sum");
-                };
-                let ScalarValue::Int64(min_v) = b.columns[4].slice_row_scalar(r) else {
-                    panic!("expected Int64 min");
-                };
-                got.push((rn, sum, min_v));
-            }
-        }
-        assert_eq!(got.len(), n);
-        for (i, &(rn, sum, min_v)) in got.iter().enumerate() {
-            let v = i as i64;
-            let expected_sum = i128::from(v) * i128::from(v + 1) / 2;
-            assert_eq!((rn, sum, min_v), ((i + 1) as i64, expected_sum, 0));
-        }
-        drop(out);
-        drop(sink);
-        assert_eq!(budget.used(), 0);
     }
 }
 
 #[test]
 fn window_wave1_single_direct_atomic_transfer_and_repart_accounting() {
     use super::partition::{BucketScratch, WindowPartitionCollector};
-    use super::spill::{SpillCtx, partition_out_est};
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
-    use crate::host::{MemSpillIo, SpillIo, SyncLock};
-    use crate::model::columnar::hash::hash_i64;
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
+    use super::spill::partition_out_est;
+    use crate::host::{MemSpillIo, SpillIo};
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     let seed = 0x517c_c1b7_2722_0a95u64;
     let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
-    let spec = WindowSpec::new(
-        vec![0],
-        vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
-
+    let spec = rn_spec_ordered();
     let make_wide_rows = |rows: &[(i64, i64)], str_len: usize| {
-        let mut arena = Vec::with_capacity(rows.len() * str_len);
-        let mut views = Vec::with_capacity(rows.len());
-        let mut keys = Vec::with_capacity(rows.len());
-        let mut ords = Vec::with_capacity(rows.len());
-        for (i, &(k, o)) in rows.iter().enumerate() {
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(
-                b'a'.wrapping_add((i % 26) as u8),
-                str_len,
-            ));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-            keys.push(k);
-            ords.push(o);
-        }
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
-            ],
-            rows.len(),
+        make_wide_ord_batch(
+            rows.iter().map(|&(k, _)| k).collect(),
+            rows.iter().map(|&(_, o)| o).collect(),
+            str_len,
+            |i| b'a'.wrapping_add((i % 26) as u8),
             0,
         )
     };
 
-    // 1. Wave 1 `single_direct` tight budget with non-chunk-aligned staged bytes:
-    //    Verifies `res.shrink_to_fit()` releases coarse-chunk slack on `input_reservations` and
-    //    `transfer_to` hands off `single_direct` bucket bytes without spurious OOM.
+    // 1. Wave 1 `single_direct` tight budget with non-chunk-aligned staged bytes.
     {
         let k0 = 0i64;
         let b0 = (hash_i64(k0, seed) >> 56) as usize;
         let k1 = (1i64..100_000)
             .find(|&k| (hash_i64(k, seed) >> 56) as usize != b0)
             .expect("distinct bucket key");
-        let n0 = if cfg!(miri) { 32usize } else { 1_024usize };
-        let n1 = if cfg!(miri) { 16usize } else { 512usize };
-        let str_len = 200usize;
-        let mut rows = Vec::with_capacity(n0 + n1);
-        for i in 0..n0 {
-            rows.push((k0, (n0 - i) as i64));
-        }
-        for i in 0..n1 {
-            rows.push((k1, (n1 - i) as i64));
-        }
+        let (n0, n1, str_len) = (
+            if cfg!(miri) { 32 } else { 1_024 },
+            if cfg!(miri) { 16 } else { 512 },
+            200usize,
+        );
+        let rows: Vec<_> = (0..n0)
+            .map(|i| (k0, (n0 - i) as i64))
+            .chain((0..n1).map(|i| (k1, (n1 - i) as i64)))
+            .collect();
         let batch = make_wide_rows(&rows, str_len);
-        // Each row stages `32 + str_len` bytes (`in_row_w = 32`, `out_row_w = 40`).
         let row_bytes = 32 + str_len;
-        let b0_bytes = n0 * row_bytes;
-        let b1_bytes = n1 * row_bytes;
-        let total_staged = b0_bytes + b1_bytes;
-        let max_out_est = partition_out_est(b0_bytes, n0, n0, 32, 40);
-        // Headroom (4 KiB) is intentionally smaller than the leftover coarse-chunk slack on
-        // `total_staged` (36 KiB for non-miri) so unshrunk slack would OOM.
-        let headroom = if cfg!(miri) { 1024 } else { 4 * 1024 };
-        let limit = total_staged + max_out_est + headroom;
+        let (b0_bytes, b1_bytes) = (n0 * row_bytes, n1 * row_bytes);
+        let limit = b0_bytes
+            + b1_bytes
+            + partition_out_est(b0_bytes, n0, n0, 32, 40)
+            + if cfg!(miri) { 1024 } else { 4 * 1024 };
         let budget = BudgetPool::new(limit, None);
         let mut col = WindowPartitionCollector::new(
             &schema,
@@ -3916,46 +3631,23 @@ fn window_wave1_single_direct_atomic_transfer_and_repart_accounting() {
         .unwrap();
         assert!(budget.peak() <= limit);
         assert_eq!(budget.used(), 0);
-        let mut got: Vec<(i64, i64)> = sink
-            .batches()
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        panic!("key");
-                    };
-                    let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                        panic!("rn");
-                    };
-                    (k, rn)
-                })
-            })
-            .collect();
-        got.sort_unstable();
-        let mut want: Vec<(i64, i64)> = (1..=n0 as i64)
+        let mut want: Vec<_> = (1..=n0 as i64)
             .map(|rn| (k0, rn))
             .chain((1..=n1 as i64).map(|rn| (k1, rn)))
             .collect();
         want.sort_unstable();
-        assert_eq!(got, want);
+        assert_eq!(extract_i64_pair_sorted(sink.batches(), 0, 3), want);
     }
 
-    // 2. `SpillCtx::eval_checked` keeps `res` alive while re-partitioning `batch` into `st`,
-    //    spilling cleanly without exceeding `budget.limit()` and freeing all memory/spill bytes.
+    // 2. `SpillCtx::eval_checked` keeps `res` alive while re-partitioning `batch` into `st`.
     {
         let n_per = if cfg!(miri) { 16usize } else { 256usize };
-        let str_len = 256usize;
-        let mut rows = Vec::with_capacity(n_per * 2);
-        for i in 0..n_per {
-            rows.push((10i64, (n_per - i) as i64));
-            rows.push((20i64, (n_per - i) as i64));
-        }
-        let batch = make_wide_rows(&rows, str_len);
+        let rows: Vec<_> = (0..n_per)
+            .flat_map(|i| [(10i64, (n_per - i) as i64), (20i64, (n_per - i) as i64)])
+            .collect();
+        let batch = make_wide_rows(&rows, 256);
         let bb = estimate_batch_untracked_bytes(&batch);
         let half_out = partition_out_est(bb, n_per, n_per * 2, 32, 40);
-        // Fits live `batch` (`bb`) and each re-partitioned single-key sub-bucket (`half + half_out`),
-        // but NOT `bb + half_out`, forcing `eval_checked` down the re-partitioning branch while
-        // `res` stays held until `drop(batch)`.
         let limit = bb + half_out / 2;
         assert!(bb + half_out > limit);
         let spill = Arc::new(MemSpillIo::new(16 << 20));
@@ -3965,90 +3657,76 @@ fn window_wave1_single_direct_atomic_transfer_and_repart_accounting() {
         res.set_usage(bb).unwrap();
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 32,
-            out_w: 40,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: Some(&spilled),
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        let mut sc = BucketScratch::default();
-        sctx.eval_checked(batch, res, seed, 0, true, None, &mut sc)
-            .unwrap();
+        let sctx = mk_sctx(
+            &schema,
+            32,
+            40,
+            &spec,
+            &budget,
+            Some(&spilled),
+            &locked_sink,
+        );
+        sctx.eval_checked(
+            batch,
+            res,
+            seed,
+            0,
+            true,
+            None,
+            &mut BucketScratch::default(),
+        )
+        .unwrap();
         assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
         assert!(budget.peak() <= limit);
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
-        let out_rows: usize = sink.batches().iter().map(VectorBatch::len).sum();
-        assert_eq!(out_rows, n_per * 2);
+        assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
+        assert_eq!(
+            sink.batches().iter().map(VectorBatch::len).sum::<usize>(),
+            n_per * 2
+        );
     }
 
-    // 3. Direct `SpillCtx::eval_batches(..., Some(held_res), ...)`:
-    //    exercises upfront `held_res.shrink_to_fit()`, per-batch `transfer_to` / `release`, and
-    //    post-feed `drop(held_res)` across multiple batches.
+    // 3. Direct `SpillCtx::eval_batches(..., Some(held_res), ...)`.
     {
-        // 3a. Tight spillable budget (`limit < total_bytes + 2 * batch_bytes`) where
-        //     `batch_bytes < 2 * chunk_size` so upfront `shrink_to_fit` + per-batch `transfer_to`
-        //     / `release` are required while feeding batches.
-        let num_batches = 4usize;
-        let rows_per_key_per_batch = if cfg!(miri) { 4usize } else { 32usize };
+        let (num_batches, rows_per_key_per_batch) = (4usize, if cfg!(miri) { 4 } else { 32 });
         let keys = [10i64, 20, 30, 40];
-        let str_len = 256usize;
-        let mut batches = Vec::with_capacity(num_batches);
-        for bi in 0..num_batches {
-            let mut rows = Vec::with_capacity(keys.len() * rows_per_key_per_batch);
-            for &k in &keys {
-                for r in 0..rows_per_key_per_batch {
-                    let ord = (bi * rows_per_key_per_batch + r) as i64;
-                    rows.push((k, ord));
-                }
-            }
-            batches.push(make_wide_rows(&rows, str_len));
-        }
+        let batches: Vec<_> = (0..num_batches)
+            .map(|bi| {
+                let rows: Vec<_> = keys
+                    .iter()
+                    .flat_map(|&k| {
+                        (0..rows_per_key_per_batch)
+                            .map(move |r| (k, (bi * rows_per_key_per_batch + r) as i64))
+                    })
+                    .collect();
+                make_wide_rows(&rows, 256)
+            })
+            .collect();
         let batch_bytes = estimate_batch_untracked_bytes(&batches[0]);
         let total_bytes: usize = batches.iter().map(estimate_batch_untracked_bytes).sum();
         let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
-        let headroom = if cfg!(miri) { 4 * 1024 } else { 16 * 1024 };
-        let limit = total_bytes + batch_bytes + headroom;
-        assert!(
-            total_bytes + 2 * batch_bytes > limit,
-            "holding two extra batches without per-batch release must exceed limit"
-        );
+        let limit = total_bytes + batch_bytes + if cfg!(miri) { 4 * 1024 } else { 16 * 1024 };
+        assert!(total_bytes + 2 * batch_bytes > limit);
         let chunk_size = (limit / 8).clamp(1024, 64 * 1024);
-        assert!(
-            batch_bytes < chunk_size * 2,
-            "batch_bytes ({batch_bytes}) must be < 2 * chunk_size ({}) so shrink_to_fit is exercised",
-            chunk_size * 2
-        );
+        assert!(batch_bytes < chunk_size * 2);
 
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let budget = BudgetPool::new(limit, Some(Arc::clone(&spill) as _));
         let spilled = AtomicU64::new(0);
         let mut held_res = budget.register_reservation(0);
         held_res.set_usage(total_bytes).unwrap();
-        assert!(
-            held_res.reserved() > held_res.used(),
-            "held_res should start with coarse-chunk slack"
-        );
+        assert!(held_res.reserved() > held_res.used());
 
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 32,
-            out_w: 40,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: Some(&spilled),
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        let mut sc = BucketScratch::default();
+        let sctx = mk_sctx(
+            &schema,
+            32,
+            40,
+            &spec,
+            &budget,
+            Some(&spilled),
+            &locked_sink,
+        );
         sctx.eval_batches(
             batches.clone(),
             Some(held_res),
@@ -4057,65 +3735,38 @@ fn window_wave1_single_direct_atomic_transfer_and_repart_accounting() {
             0,
             true,
             None,
-            &mut sc,
+            &mut BucketScratch::default(),
         )
         .unwrap();
         assert!(budget.peak() <= limit);
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
-        let mut got: Vec<(i64, i64, i64)> = sink
-            .batches()
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        panic!("key");
-                    };
-                    let ScalarValue::Int64(ord) = b.columns[1].slice_row_scalar(r) else {
-                        panic!("ord");
-                    };
-                    let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                        panic!("rn");
-                    };
-                    (k, ord, rn)
-                })
-            })
-            .collect();
-        got.sort_unstable();
+        assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
         let per_key = num_batches * rows_per_key_per_batch;
-        let mut want = Vec::with_capacity(total_rows);
-        for &k in &keys {
-            for i in 0..per_key {
-                want.push((k, i as i64, (i + 1) as i64));
-            }
-        }
+        let mut want: Vec<_> = keys
+            .iter()
+            .flat_map(|&k| (0..per_key).map(move |i| (k, i as i64, (i + 1) as i64)))
+            .collect();
         want.sort_unstable();
-        assert_eq!(got, want);
+        assert_eq!(extract_i64_triple_sorted(sink.batches(), 0, 1, 3), want);
 
-        // 3b. No-spill tight budget (`limit < 3 * total_bytes`) with over-estimated `held_res`:
-        //     proves per-batch `transfer_to` + post-feed `drop(held_res)` release any remaining
-        //     over-estimated balance before `concat_to_owned_batch` and `eval_checked`.
+        // 3b. No-spill tight budget with over-estimated `held_res`.
         let extra = if cfg!(miri) { 512usize } else { 2048usize };
-        let no_spill_headroom = if cfg!(miri) { 2048usize } else { 16 * 1024 };
-        let no_spill_limit = 2 * total_bytes + (total_bytes / 4) + no_spill_headroom;
+        let no_spill_limit =
+            2 * total_bytes + (total_bytes / 4) + if cfg!(miri) { 2048 } else { 16 * 1024 };
         assert!(3 * total_bytes > no_spill_limit);
         let no_spill_budget = BudgetPool::new(no_spill_limit, None);
         let mut held_over = no_spill_budget.register_reservation(0);
         held_over.set_usage(total_bytes + extra).unwrap();
         let mut sink2 = CollectBatchSink::new();
         let locked_sink2 = SyncLock::new(LockedSeqSink::new(&mut sink2));
-        let sctx2 = SpillCtx {
-            schema: &schema,
-            in_w: 32,
-            out_w: 40,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &no_spill_budget,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink2,
-        };
-        let mut sc2 = BucketScratch::default();
+        let sctx2 = mk_sctx(
+            &schema,
+            32,
+            40,
+            &spec,
+            &no_spill_budget,
+            None,
+            &locked_sink2,
+        );
         sctx2
             .eval_batches(
                 batches,
@@ -4125,13 +3776,15 @@ fn window_wave1_single_direct_atomic_transfer_and_repart_accounting() {
                 0,
                 false,
                 None,
-                &mut sc2,
+                &mut BucketScratch::default(),
             )
             .unwrap();
         assert!(no_spill_budget.peak() <= no_spill_limit);
         assert_eq!(no_spill_budget.used(), 0);
-        let out_rows2: usize = sink2.batches().iter().map(VectorBatch::len).sum();
-        assert_eq!(out_rows2, total_rows);
+        assert_eq!(
+            sink2.batches().iter().map(VectorBatch::len).sum::<usize>(),
+            total_rows
+        );
     }
 }
 
@@ -4140,71 +3793,30 @@ fn window_wave1_single_direct_atomic_transfer_and_repart_accounting() {
 fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
     use super::partition::WindowPartitionCollector;
     use super::spill::partition_out_est;
-    use crate::engine::budget::BudgetPool;
-    use crate::engine::pipeline::{BatchSpool, CollectBatchSink, SpoolBatchSink};
-    use crate::host::{Executor, SyncLock, ThreadPoolExecutor};
-    use crate::model::columnar::hash::hash_i64;
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+    use crate::host::{Executor, ThreadPoolExecutor};
+    use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     let seed = 0x517c_c1b7_2722_0a95u64;
-    let spec = WindowSpec::new(
-        vec![0],
-        vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
+    let spec = rn_spec_ordered();
 
-    // 1. Wave 1 `single_direct` atomic transfer under concurrent `BudgetPool` contention:
-    //    A competing worker probes for `out_est + 16 KiB`, which is larger than free headroom
-    //    while `bucket_batch` stays accounted (`transfer_to`), so it can only steal if the
-    //    bucket were transiently released before `eval_checked`.
+    // 1. Wave 1 `single_direct` atomic transfer under concurrent `BudgetPool` contention.
     {
         let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
-        let n = if cfg!(miri) { 64usize } else { 1_024usize };
-        let str_len = 200usize;
-        let row_bytes = 32 + str_len;
-        let bb = n * row_bytes;
+        let (n, str_len) = (if cfg!(miri) { 64 } else { 1_024 }, 200usize);
+        let bb = n * (32 + str_len);
         let out_est = partition_out_est(bb, n, n, 32, 40);
-        let limit = bb + out_est + 4 * 1024;
-        let probe_bytes = out_est + 16 * 1024;
-        assert!(limit - bb < probe_bytes);
-        assert!(limit >= probe_bytes);
+        let (limit, probe_bytes) = (bb + out_est + 4 * 1024, out_est + 16 * 1024);
+        assert!(limit - bb < probe_bytes && limit >= probe_bytes);
 
-        let mut arena = Vec::with_capacity(n * str_len);
-        let mut views = Vec::with_capacity(n);
-        for _ in 0..n {
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(b'k', str_len));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-        }
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0i64; n])),
-                ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64((0..n as i64).rev().collect()),
-                ),
-                ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views,
-                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                    },
-                ),
-            ],
-            n,
+        let batch = make_wide_ord_batch(
+            vec![0i64; n],
+            (0..n as i64).rev().collect(),
+            str_len,
+            |_| b'k',
             0,
         );
-
         let exec_race = ThreadPoolExecutor::new(2);
-        let rounds = if cfg!(miri) { 2usize } else { 8usize };
-        for _ in 0..rounds {
+        for _ in 0..if cfg!(miri) { 2 } else { 8 } {
             let budget = BudgetPool::new(limit, None);
             let mut col = WindowPartitionCollector::new(
                 &schema,
@@ -4245,25 +3857,21 @@ fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
                     }
                 }
             });
-
             let total_out = res_slot
                 .into_inner()
                 .expect("worker 0 ran")
                 .expect("atomic transfer_to must prevent spurious OOM under contention");
             assert!(budget.peak() <= limit);
-            assert_eq!(budget.used(), 0);
-            assert_eq!(total_out, n);
+            assert_eq!((budget.used(), total_out), (0, n));
         }
     }
 
-    // 2. Wave 1 `single_direct` siblings + Wave 3 `heavy_bucket` into budgeted `SpoolBatchSink`
-    //    under tight exact-threshold budget (`limit = 2 * (in_est + out_est)`).
+    // 2. Wave 1 `single_direct` siblings + Wave 3 `heavy_bucket` into budgeted `SpoolBatchSink`.
     if !cfg!(miri) {
         let schema = [LogicalType::Int64, LogicalType::Int64];
-        let heavy_n = SINGLE_PART_PAR_MIN_ROWS;
+        let (heavy_n, sib_n) = (SINGLE_PART_PAR_MIN_ROWS, 512usize);
         let b0 = (hash_i64(0, seed) >> 56) as usize;
-        let mut sibling_keys = Vec::with_capacity(4);
-        let mut used_buckets = vec![b0];
+        let (mut sibling_keys, mut used_buckets) = (Vec::with_capacity(4), vec![b0]);
         for k in 1i64..100_000 {
             let b = (hash_i64(k, seed) >> 56) as usize;
             if !used_buckets.contains(&b) {
@@ -4274,20 +3882,22 @@ fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
                 }
             }
         }
-        let sib_n = 512usize;
         let total = heavy_n + sibling_keys.len() * sib_n;
-        let mut pkeys = Vec::with_capacity(total);
-        let mut ords = Vec::with_capacity(total);
-        for i in 0..heavy_n {
-            pkeys.push(0i64);
-            ords.push((heavy_n - i) as i64);
-        }
-        for &sk in &sibling_keys {
-            for i in 0..sib_n {
-                pkeys.push(sk);
-                ords.push((sib_n - i) as i64);
-            }
-        }
+        let pkeys: Vec<i64> = core::iter::repeat_n(0i64, heavy_n)
+            .chain(
+                sibling_keys
+                    .iter()
+                    .flat_map(|&sk| core::iter::repeat_n(sk, sib_n)),
+            )
+            .collect();
+        let ords: Vec<i64> = (0..heavy_n)
+            .map(|i| (heavy_n - i) as i64)
+            .chain(
+                sibling_keys
+                    .iter()
+                    .flat_map(|_| (0..sib_n).map(|i| (sib_n - i) as i64)),
+            )
+            .collect();
         let batch = VectorBatch::dense(
             vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
@@ -4296,10 +3906,7 @@ fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
             total,
             0,
         );
-
-        let hb_in_est = heavy_n * 16;
-        let hb_out_est = heavy_n * 24;
-        let limit = 2 * (hb_in_est + hb_out_est);
+        let limit = 2 * (heavy_n * 16 + heavy_n * 24);
         let budget = BudgetPool::new(limit, None);
         let mut col = WindowPartitionCollector::new(
             &schema,
@@ -4308,7 +3915,6 @@ fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
             budget.register_default_reservation(),
         );
         col.push_batch(&batch, None).unwrap();
-
         let exec = ThreadPoolExecutor::new(2);
         let spilled = AtomicU64::new(0);
         let mut sink = SpoolBatchSink(
@@ -4328,10 +3934,8 @@ fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
         .unwrap();
         assert!(budget.peak() <= limit);
         let out = sink.0.materialize_batches().unwrap();
-        let total_out: usize = out.iter().map(VectorBatch::len).sum();
-        assert_eq!(total_out, total);
-        drop(out);
-        drop(sink);
+        assert_eq!(out.iter().map(VectorBatch::len).sum::<usize>(), total);
+        drop((out, sink));
         assert_eq!(budget.used(), 0);
     }
 }
@@ -4339,85 +3943,40 @@ fn window_wave1_single_direct_concurrent_contention_and_wave3_tight_budget() {
 #[test]
 fn window_eval_batches_mem_atomic_transfer_avoids_double_charge() {
     use super::partition::BucketScratch;
-    use super::spill::SpillCtx;
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
-    use crate::host::SyncLock;
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
 
     let seed = 0x517c_c1b7_2722_0a95u64;
     let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
-    let spec = WindowSpec::new(
-        vec![0],
-        vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
-
-    // 32 rows across 4 distinct keys with 3,168 B strings -> exact 100 KiB batch
-    // (32 * (8 + 8 + 16 + 3168) = 102,400 B), while each 8-row group's output is ~25 KiB.
-    let keys = [10i64, 20, 30, 40];
-    let per_key = 8usize;
+    let spec = rn_spec_ordered();
+    let (keys, per_key, str_len) = ([10i64, 20, 30, 40], 8usize, 3_168usize);
     let total_rows = keys.len() * per_key;
-    let str_len = 3_168usize;
-    let mut pkeys = Vec::with_capacity(total_rows);
-    let mut ords = Vec::with_capacity(total_rows);
-    let mut arena = Vec::with_capacity(total_rows * str_len);
-    let mut views = Vec::with_capacity(total_rows);
-    for &k in &keys {
-        for r in 0..per_key {
-            pkeys.push(k);
-            ords.push((per_key - r) as i64);
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(b'a' + (r as u8), str_len));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-        }
-    }
-    let b0 = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                },
-            ),
-        ],
-        total_rows,
+    let b0 = make_wide_ord_batch(
+        keys.iter()
+            .flat_map(|&k| core::iter::repeat_n(k, per_key))
+            .collect(),
+        keys.iter()
+            .flat_map(|_| (0..per_key).map(|r| (per_key - r) as i64))
+            .collect(),
+        str_len,
+        |i| b'a' + (i % per_key) as u8,
         0,
     );
-    let bb = estimate_batch_untracked_bytes(&b0);
-    let limit = 150 * 1024usize;
+    let (bb, limit) = (estimate_batch_untracked_bytes(&b0), 150 * 1024usize);
     assert_eq!(bb, 100 * 1024);
     assert!(bb < limit && bb * 2 > limit);
 
-    // Exact held_res (~100 KiB) under 150 KiB budget with spill_io = None: atomic transfer_to
-    // moves b0 into Mode::Mem without double-charging and succeeds instead of spurious OOM.
+    let mut want: Vec<_> = keys
+        .iter()
+        .flat_map(|&k| (1..=per_key as i64).map(move |r| (k, r, r)))
+        .collect();
+    want.sort_unstable();
+
     for extra in [0usize, 4096usize] {
         let budget = BudgetPool::new(limit, None);
         let mut held_res = budget.register_reservation(0);
         held_res.set_usage(bb + extra).unwrap();
         let mut sink = CollectBatchSink::new();
         let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = SpillCtx {
-            schema: &schema,
-            in_w: 32,
-            out_w: 40,
-            spec: &spec,
-            cmp_mode: CmpMode::Sql3vl,
-            budget: &budget,
-            spilled_counter: None,
-            cancel: &NeverCancel,
-            sink: &locked_sink,
-        };
-        let mut sc = BucketScratch::default();
+        let sctx = mk_sctx(&schema, 32, 40, &spec, &budget, None, &locked_sink);
         sctx.eval_batches(
             vec![b0.clone()],
             Some(held_res),
@@ -4426,39 +3985,12 @@ fn window_eval_batches_mem_atomic_transfer_avoids_double_charge() {
             0,
             false,
             None,
-            &mut sc,
+            &mut BucketScratch::default(),
         )
         .unwrap();
         assert!(budget.peak() <= limit);
         assert_eq!(budget.used(), 0);
-
-        let mut got: Vec<(i64, i64, i64)> = sink
-            .batches()
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                        panic!("key");
-                    };
-                    let ScalarValue::Int64(ord) = b.columns[1].slice_row_scalar(r) else {
-                        panic!("ord");
-                    };
-                    let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                        panic!("rn");
-                    };
-                    (k, ord, rn)
-                })
-            })
-            .collect();
-        got.sort_unstable();
-        let mut want = Vec::with_capacity(total_rows);
-        for &k in &keys {
-            for r in 1..=per_key as i64 {
-                want.push((k, r, r));
-            }
-        }
-        want.sort_unstable();
-        assert_eq!(got, want);
+        assert_eq!(extract_i64_triple_sorted(sink.batches(), 0, 1, 3), want);
     }
 }
 
@@ -4468,15 +4000,11 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
         return;
     }
     use super::partition::BucketScratch;
-    use super::spill::{SpillCtx, partition_out_est};
-    use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
-    use crate::engine::pipeline::{CollectBatchSink, LockedSeqSink};
-    use crate::host::{IoError, MemSpillIo, SpillFile, SpillIo, SyncLock};
-    use crate::model::columnar::hash::hash_i64;
-    use crate::model::columnar::{BATCH_SIZE, BufferBacking, BufferBackingList, StringView};
-    use alloc::boxed::Box;
+    use super::spill::partition_out_est;
+    use crate::host::{IoError, MemSpillIo, SpillFile, SpillIo};
+    use crate::model::columnar::BATCH_SIZE;
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     #[derive(Default)]
     struct FlushTracker {
@@ -4485,13 +4013,11 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
         flushes: usize,
         max_flush_bytes: u64,
     }
-
     struct TrackingSpillFile {
         inner: Box<dyn SpillFile>,
         counter: Arc<AtomicU64>,
         tracker: Arc<SyncLock<FlushTracker>>,
     }
-
     impl SpillFile for TrackingSpillFile {
         fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), IoError> {
             self.inner.write_at(offset, data)?;
@@ -4503,29 +4029,22 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
                     t.last_counter = cnt;
                     t.cur_start = offset;
                 }
-                let span = end.saturating_sub(t.cur_start);
-                if span > t.max_flush_bytes {
-                    t.max_flush_bytes = span;
-                }
+                t.max_flush_bytes = t.max_flush_bytes.max(end.saturating_sub(t.cur_start));
             });
             Ok(())
         }
-
         fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
             self.inner.read_exact_at(offset, dst)
         }
-
         fn len(&self) -> u64 {
             self.inner.len()
         }
     }
-
     struct TrackingSpillIo {
         inner: Arc<MemSpillIo>,
         counter: Arc<AtomicU64>,
         tracker: Arc<SyncLock<FlushTracker>>,
     }
-
     impl SpillIo for TrackingSpillIo {
         fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
             Ok(Box::new(TrackingSpillFile {
@@ -4534,88 +4053,30 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
                 tracker: Arc::clone(&self.tracker),
             }))
         }
-
         fn spill_bytes(&self) -> u64 {
             self.inner.spill_bytes()
         }
     }
 
     let seed = 0x517c_c1b7_2722_0a95u64;
-    let sub_seed = seed
-        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add(0xbf58_476d_1ce4_e5b9);
-    // Pick 4 keys that land in 4 distinct `REPART_BUCKETS = 16` sub-buckets at depth 0.
-    let mut keys = Vec::with_capacity(4);
-    let mut seen_b = Vec::with_capacity(4);
-    for k in 1i64..10_000 {
-        let b = (hash_i64(k, sub_seed) >> 60) as usize;
-        if !seen_b.contains(&b) {
-            seen_b.push(b);
-            keys.push(k);
-            if keys.len() == 4 {
-                break;
-            }
-        }
-    }
-    assert_eq!(keys.len(), 4);
-
-    // 6 * BATCH_SIZE = 12,288 rows (3,072/key) with 64 B strings -> 96 B/row:
-    // total `bb = 1,152 KiB`, single `BATCH_SIZE` slice = `192 KiB`, `max_out_est = 312 KiB`.
+    let keys = pick_distinct_sub_keys(seed, 4);
     let num_slices = 6usize;
     let total_rows = num_slices * BATCH_SIZE;
     let per_key = total_rows / keys.len();
-    let str_len = 64usize;
-    let mut pkeys = Vec::with_capacity(total_rows);
-    let mut ords = Vec::with_capacity(total_rows);
-    let mut arena = Vec::with_capacity(total_rows * str_len);
-    let mut views = Vec::with_capacity(total_rows);
-    for i in 0..total_rows {
-        let k = keys[i % keys.len()];
-        let r = i / keys.len();
-        pkeys.push(k);
-        ords.push((per_key - r) as i64);
-        let off = arena.len() as u32;
-        arena.extend(core::iter::repeat_n(
-            b'a'.wrapping_add((i % 26) as u8),
-            str_len,
-        ));
-        views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-    }
-
     let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
-    let spec = WindowSpec::new(
-        vec![0],
-        vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
-        vec![WindowOp::RowNumber],
-    );
-    let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                },
-            ),
-        ],
-        total_rows,
+    let spec = rn_spec_ordered();
+    let batch = make_wide_ord_batch(
+        (0..total_rows).map(|i| keys[i % keys.len()]).collect(),
+        (0..total_rows)
+            .map(|i| (per_key - i / keys.len()) as i64)
+            .collect(),
+        64,
+        |i| b'a'.wrapping_add((i % 26) as u8),
         0,
     );
     let bb = estimate_batch_untracked_bytes(&batch);
-    let max_out_est = partition_out_est(bb, per_key, total_rows, 32, 40);
-    // Headroom (128 KiB) is smaller than BOTH `max_out_est` (312 KiB) and a single `BATCH_SIZE`
-    // slice (192 KiB), so `eval_checked` enters repartitioning and flushes every `BATCH_SIZE`
-    // slice incrementally instead of buffering the full 1,152 KiB batch in RAM before spilling.
     let limit = bb + 128 * 1024;
-    assert!(bb + max_out_est > limit);
+    assert!(bb + partition_out_est(bb, per_key, total_rows, 32, 40) > limit);
 
     let mem_spill = Arc::new(MemSpillIo::new(32 << 20));
     let spilled = Arc::new(AtomicU64::new(0));
@@ -4631,20 +4092,25 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
 
     let mut sink = CollectBatchSink::new();
     let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-    let sctx = SpillCtx {
-        schema: &schema,
-        in_w: 32,
-        out_w: 40,
-        spec: &spec,
-        cmp_mode: CmpMode::Sql3vl,
-        budget: &budget,
-        spilled_counter: Some(spilled.as_ref()),
-        cancel: &NeverCancel,
-        sink: &locked_sink,
-    };
-    let mut sc = BucketScratch::default();
-    sctx.eval_checked(batch, res, seed, 0, true, None, &mut sc)
-        .unwrap();
+    let sctx = mk_sctx(
+        &schema,
+        32,
+        40,
+        &spec,
+        &budget,
+        Some(spilled.as_ref()),
+        &locked_sink,
+    );
+    sctx.eval_checked(
+        batch,
+        res,
+        seed,
+        0,
+        true,
+        None,
+        &mut BucketScratch::default(),
+    )
+    .unwrap();
 
     let (flushes, max_flush_bytes) = tracker.with(|t| (t.flushes, t.max_flush_bytes));
     assert!(
@@ -4656,36 +4122,14 @@ fn window_eval_checked_repart_multi_batch_size_stays_bounded() {
         "each incremental flush ({max_flush_bytes} B) must stay well below full batch ({bb} B)"
     );
     assert!(budget.peak() <= limit);
-    assert_eq!(budget.used(), 0);
-    assert_eq!(mem_spill.spill_bytes(), 0);
+    assert_eq!((budget.used(), mem_spill.spill_bytes()), (0, 0));
 
-    let mut got: Vec<(i64, i64, i64)> = sink
-        .batches()
+    let mut want: Vec<_> = keys
         .iter()
-        .flat_map(|b| {
-            (0..b.len()).map(|r| {
-                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("key");
-                };
-                let ScalarValue::Int64(ord) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("ord");
-                };
-                let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("rn");
-                };
-                (k, ord, rn)
-            })
-        })
+        .flat_map(|&k| (1..=per_key as i64).map(move |r| (k, r, r)))
         .collect();
-    got.sort_unstable();
-    let mut want = Vec::with_capacity(total_rows);
-    for &k in &keys {
-        for r in 1..=per_key as i64 {
-            want.push((k, r, r));
-        }
-    }
     want.sort_unstable();
-    assert_eq!(got, want);
+    assert_eq!(extract_i64_triple_sorted(sink.batches(), 0, 1, 3), want);
 }
 
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -4695,31 +4139,20 @@ fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
         return;
     }
     use super::partition::WindowPartitionCollector;
-    use crate::engine::budget::BudgetPool;
-    use crate::engine::pipeline::{BatchSink, BatchSpool, SpoolBatchSink};
+    use crate::engine::pipeline::BatchSink;
     use crate::host::{MemSpillIo, SpillIo, ThreadPoolExecutor};
-    use crate::model::columnar::hash::hash_i64;
-    use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use core::sync::atomic::Ordering as AtomicOrdering;
 
     let seed = 0x517c_c1b7_2722_0a95u64;
     let b0 = (hash_i64(0, seed) >> 56) as usize;
-    // 4 hash-colliding keys in the heavy bucket `b0` so `sctx.eval_checked` evaluates per-group.
-    let mut hb_keys = vec![0i64];
-    for k in 1i64..100_000 {
-        if (hash_i64(k, seed) >> 56) as usize == b0 {
-            hb_keys.push(k);
-            if hb_keys.len() == 4 {
-                break;
-            }
-        }
-    }
+    let hb_keys: Vec<i64> = core::iter::once(0i64)
+        .chain((1i64..100_000).filter(|&k| (hash_i64(k, seed) >> 56) as usize == b0))
+        .take(4)
+        .collect();
     assert_eq!(hb_keys.len(), 4);
 
-    // 8 Wave 1 sibling keys in distinct non-`b0` buckets.
-    let mut sib_keys = Vec::with_capacity(8);
-    let mut used_buckets = vec![b0];
+    let (mut sib_keys, mut used_buckets) = (Vec::with_capacity(8), vec![b0]);
     for k in 1i64..100_000 {
         let b = (hash_i64(k, seed) >> 56) as usize;
         if !used_buckets.contains(&b) {
@@ -4732,35 +4165,35 @@ fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
     }
     assert_eq!(sib_keys.len(), 8);
 
-    let heavy_n = SINGLE_PART_PAR_MIN_ROWS;
+    let (heavy_n, sib_per_key, sib_str_len) = (SINGLE_PART_PAR_MIN_ROWS, 1_024usize, 160usize);
     let hb_per_key = heavy_n / hb_keys.len();
-    let sib_per_key = 1_024usize;
     let sib_total = sib_keys.len() * sib_per_key;
     let total = heavy_n + sib_total;
     assert!(heavy_n > total / 2);
 
-    let sib_str_len = 160usize;
-    let mut pkeys = Vec::with_capacity(total);
-    let mut ords = Vec::with_capacity(total);
-    let mut arena = Vec::with_capacity(sib_total * sib_str_len);
-    let mut views = Vec::with_capacity(total);
-    for &k in &hb_keys {
-        for r in 0..hb_per_key {
-            pkeys.push(k);
-            ords.push((hb_per_key - r) as i64);
-            views.push(StringView::try_new_inline(b"hb").unwrap());
-        }
-    }
-    for &sk in &sib_keys {
-        for r in 0..sib_per_key {
-            pkeys.push(sk);
-            ords.push((sib_per_key - r) as i64);
-            let off = arena.len() as u32;
-            arena.extend(core::iter::repeat_n(b'w', sib_str_len));
-            views.push(StringView::new_outline(&arena[off as usize..], 0, off));
-        }
-    }
-
+    let pkeys: Vec<i64> = hb_keys
+        .iter()
+        .flat_map(|&k| core::iter::repeat_n(k, hb_per_key))
+        .chain(
+            sib_keys
+                .iter()
+                .flat_map(|&sk| core::iter::repeat_n(sk, sib_per_key)),
+        )
+        .collect();
+    let ords: Vec<i64> = hb_keys
+        .iter()
+        .flat_map(|_| (0..hb_per_key).map(|r| (hb_per_key - r) as i64))
+        .chain(
+            sib_keys
+                .iter()
+                .flat_map(|_| (0..sib_per_key).map(|r| (sib_per_key - r) as i64)),
+        )
+        .collect();
+    let w_pay = vec![b'w'; sib_str_len];
+    let str_col = make_outline_utf8_col(
+        core::iter::repeat_n(b"hb".as_slice(), heavy_n)
+            .chain(core::iter::repeat_n(w_pay.as_slice(), sib_total)),
+    );
     let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8];
     let spec = WindowSpec::new(
         vec![0],
@@ -4782,25 +4215,13 @@ fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
         vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                },
-            ),
+            str_col,
         ],
         total,
         0,
     );
 
-    // `in_row_w = 32`, `out_row_w = 72` (32 + RowNumber:8 + Sum:16 + Min:8 + Max:8).
-    // `hb_in_est = 512 KiB`, `hb_out_est = 1,152 KiB`, `limit = 2 * (512 + 1,152) = 3,328 KiB`.
-    // Wave 1 fills the shared `SpoolBatchSink` with `8,192 * (72 + 160) = 1,856 KiB` so Wave 3
-    // enters with `512 + 1,856 = 2,368 KiB` used, causing `sctx.budget.reserve(1,152 KiB)` to
-    // fail (`3,520 > 3,328`) and fall back to `sctx.eval_checked` (4 groups × 288 KiB each).
-    let hb_in_est = heavy_n * 32;
-    let hb_out_est = heavy_n * 72;
+    let (hb_in_est, hb_out_est) = (heavy_n * 32, heavy_n * 72);
     let limit = 2 * (hb_in_est + hb_out_est);
     let wave1_spool_bytes = sib_total * (72 + sib_str_len);
     assert!(hb_in_est + wave1_spool_bytes + hb_out_est > limit);
@@ -4822,7 +4243,6 @@ fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
         wave1_verified: bool,
         hb_out_est: usize,
     }
-
     impl BatchSink for CheckedWave1SpoolSink<'_> {
         fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
             if self.seen_rows < self.wave1_rows {
@@ -4839,17 +4259,8 @@ fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
             self.seen_rows += batch.len();
             self.inner.push_batch(batch)?;
             if self.seen_rows == self.wave1_rows {
-                assert!(
-                    !self.inner.0.is_spilled(),
-                    "Wave 1 must keep SpoolBatchSink resident entering Wave 3"
-                );
-                assert!(
-                    self.budget.used().saturating_add(self.hb_out_est) > self.budget.limit(),
-                    "Wave 1 spool ({}) + hb_out_est ({}) must exceed limit ({}) so Wave 3 falls back to eval_checked",
-                    self.budget.used(),
-                    self.hb_out_est,
-                    self.budget.limit()
-                );
+                assert!(!self.inner.0.is_spilled());
+                assert!(self.budget.used().saturating_add(self.hb_out_est) > self.budget.limit());
                 self.wave1_verified = true;
             }
             Ok(())
@@ -4884,54 +4295,48 @@ fn window_wave3_heavy_bucket_reserve_oom_falls_back_to_eval_checked() {
     )
     .unwrap();
 
-    assert!(sink.wave1_verified);
-    assert!(sink.inner.0.is_spilled());
+    assert!(sink.wave1_verified && sink.inner.0.is_spilled());
     assert!(budget.peak() <= limit);
     let out = sink.inner.0.materialize_batches().unwrap();
-    let mut got: Vec<(i64, i64, i64, i128, i64, i64)> = out
+    let mut got: Vec<_> = out
         .iter()
         .flat_map(|b| {
             (0..b.len()).map(|r| {
-                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("key");
-                };
-                let ScalarValue::Int64(ord) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("ord");
-                };
-                let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("rn");
-                };
-                let ScalarValue::Int128(sum) = b.columns[4].slice_row_scalar(r) else {
-                    panic!("sum");
-                };
-                let ScalarValue::Int64(min_v) = b.columns[5].slice_row_scalar(r) else {
-                    panic!("min");
-                };
-                let ScalarValue::Int64(max_v) = b.columns[6].slice_row_scalar(r) else {
-                    panic!("max");
-                };
-                (k, ord, rn, sum, min_v, max_v)
+                match (
+                    b.columns[0].slice_row_scalar(r),
+                    b.columns[1].slice_row_scalar(r),
+                    b.columns[3].slice_row_scalar(r),
+                    b.columns[4].slice_row_scalar(r),
+                    b.columns[5].slice_row_scalar(r),
+                    b.columns[6].slice_row_scalar(r),
+                ) {
+                    (
+                        ScalarValue::Int64(k),
+                        ScalarValue::Int64(ord),
+                        ScalarValue::Int64(rn),
+                        ScalarValue::Int128(sum),
+                        ScalarValue::Int64(min_v),
+                        ScalarValue::Int64(max_v),
+                    ) => (k, ord, rn, sum, min_v, max_v),
+                    other => panic!("unexpected row {other:?}"),
+                }
             })
         })
         .collect();
     got.sort_unstable();
-    let mut want = Vec::with_capacity(total);
-    for &k in &hb_keys {
-        for r in 1..=hb_per_key as i64 {
-            let sum = i128::from(r) * i128::from(r + 1) / 2;
-            want.push((k, r, r, sum, 1, r));
-        }
-    }
-    for &sk in &sib_keys {
-        for r in 1..=sib_per_key as i64 {
-            let sum = i128::from(r) * i128::from(r + 1) / 2;
-            want.push((sk, r, r, sum, 1, r));
-        }
-    }
+    let mut want: Vec<_> = hb_keys
+        .iter()
+        .flat_map(|&k| {
+            (1..=hb_per_key as i64)
+                .map(move |r| (k, r, r, i128::from(r) * i128::from(r + 1) / 2, 1, r))
+        })
+        .chain(sib_keys.iter().flat_map(|&sk| {
+            (1..=sib_per_key as i64)
+                .map(move |r| (sk, r, r, i128::from(r) * i128::from(r + 1) / 2, 1, r))
+        }))
+        .collect();
     want.sort_unstable();
     assert_eq!(got, want);
-    drop(out);
-    drop(sink);
-    assert_eq!(budget.used(), 0);
-    assert_eq!(spill.spill_bytes(), 0);
+    drop((out, sink));
+    assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
 }

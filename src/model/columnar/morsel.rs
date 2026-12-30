@@ -75,18 +75,21 @@ pub trait DynMorselSource<'src>: Send + Sync {
     }
 }
 
-struct MorselCursorAdapter<'a, 'src, S: MorselSource<'src>> {
-    source: &'a S,
+struct MorselCursor<'src, R, S: MorselSource<'src>> {
+    source: R,
     morsel: Option<S::Morsel>,
     state: S::WorkerState,
 }
 
-impl<'src, S: MorselSource<'src>> DynMorselCursor<'src> for MorselCursorAdapter<'_, 'src, S> {
+impl<'src, R: core::borrow::Borrow<S> + Send, S: MorselSource<'src>> DynMorselCursor<'src>
+    for MorselCursor<'src, R, S>
+{
     fn next_batch(
         &mut self,
         out: &mut VectorBatch<'src>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
+        let src = self.source.borrow();
         loop {
             if self.morsel.is_none() {
                 if cancel.is_cancelled() {
@@ -96,15 +99,13 @@ impl<'src, S: MorselSource<'src>> DynMorselCursor<'src> for MorselCursorAdapter<
                         "scan cancelled",
                     ));
                 }
-                self.morsel = self.source.claim_morsel();
+                self.morsel = src.claim_morsel();
                 if self.morsel.is_none() {
                     return Ok(false);
                 }
             }
             if let Some(morsel) = self.morsel.as_mut()
-                && self
-                    .source
-                    .next_batch(morsel, &mut self.state, out, cancel)?
+                && src.next_batch(morsel, &mut self.state, out, cancel)?
             {
                 return Ok(true);
             }
@@ -129,7 +130,7 @@ impl<'src, S: MorselSource<'src>> DynMorselSource<'src> for S {
     where
         'src: 'a,
     {
-        Box::new(MorselCursorAdapter {
+        Box::new(MorselCursor::<&'a S, S> {
             source: self,
             morsel: None,
             state: self.new_worker_state(),
@@ -141,49 +142,11 @@ impl<'src, S: MorselSource<'src>> DynMorselSource<'src> for S {
         Self: 'src,
     {
         let state = self.new_worker_state();
-        Some(Box::new(OwnedMorselCursorGen {
+        Some(Box::new(MorselCursor::<S, S> {
             source: *self,
             morsel: None,
             state,
         }))
-    }
-}
-
-struct OwnedMorselCursorGen<'src, S: MorselSource<'src>> {
-    source: S,
-    morsel: Option<S::Morsel>,
-    state: S::WorkerState,
-}
-
-impl<'src, S: MorselSource<'src>> DynMorselCursor<'src> for OwnedMorselCursorGen<'src, S> {
-    fn next_batch(
-        &mut self,
-        out: &mut VectorBatch<'src>,
-        cancel: &dyn CancelToken,
-    ) -> Result<bool, SourceError> {
-        loop {
-            if self.morsel.is_none() {
-                if cancel.is_cancelled() {
-                    return Err(SourceError::new(
-                        "morsel",
-                        SourceErrorKind::Cancelled,
-                        "scan cancelled",
-                    ));
-                }
-                self.morsel = self.source.claim_morsel();
-                if self.morsel.is_none() {
-                    return Ok(false);
-                }
-            }
-            if let Some(morsel) = self.morsel.as_mut()
-                && self
-                    .source
-                    .next_batch(morsel, &mut self.state, out, cancel)?
-            {
-                return Ok(true);
-            }
-            self.morsel = None;
-        }
     }
 }
 
@@ -254,7 +217,7 @@ impl dyn DynMorselSource<'static> {
             return Err(cancelled_err());
         }
         let mut batches = collected.into_inner();
-        batches.sort_unstable_by_key(|b| b.batch_seq);
+        batches.sort_unstable_by_key(|b| (b.batch_seq, b.batch_sub_seq));
         Ok(batches)
     }
 }

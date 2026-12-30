@@ -542,8 +542,17 @@ impl NdjsonReadAtSource {
             usize::try_from(self.file_len.saturating_sub(read_base)).unwrap_or(usize::MAX),
         );
 
-        if let Some(full_arc) = &self.shared_bytes {
-            let full: &[u8] = full_arc;
+        let full_slice = self
+            .shared_bytes
+            .as_deref()
+            .or_else(|| self.reader.as_slice());
+        let overhang =
+            usize::from(m.raw_end < self.file_len && want >= 64 * 1024) * READ_AT_TAIL_OVERHANG;
+        let init_len = lead
+            .saturating_add(want)
+            .saturating_add(overhang)
+            .min(max_avail);
+        let (slice_sub, rb, mut guard) = if let Some(full) = full_slice {
             let rb = usize::try_from(read_base).map_err(|_| {
                 SourceError::new(
                     "json",
@@ -551,67 +560,12 @@ impl NdjsonReadAtSource {
                     "NDJSON offset overflow",
                 )
             })?;
-            let sub = &full[rb..];
-            let start_in = if m.raw_start == 0 {
-                let Some(s) = stream_start_offset(sub, self.common.framing, so, &NeverCancel)?
-                else {
-                    return Ok(None);
-                };
-                s
-            } else {
-                let end = (if is_rs { lead + want } else { want }).min(sub.len());
-                let Some(p) = memchr_delim_with_tier(&sub[..end], delim, tier) else {
-                    return Ok(None);
-                };
-                p + skip
-            };
-            let from = (lead + want).saturating_sub(skip);
-            let end_in = if m.raw_end >= self.file_len {
-                sub.len()
-            } else if let Some(rel) = memchr_delim_with_tier(&sub[from..], delim, tier) {
-                from + rel + skip
-            } else {
-                sub.len()
-            };
-            if end_in <= start_in {
-                return Ok(None);
-            }
-            let len = end_in - start_in;
-            if len > MAX_STREAM_RECORD_BYTES {
-                return Err(SourceError::new(
-                    "json",
-                    SourceErrorKind::OutOfMemory,
-                    "NDJSON record exceeds MAX_STREAM_RECORD_BYTES",
-                ));
-            }
-            let tracked = if let Some(acct) = &self.budget {
-                if !acct.try_reserve(len) {
-                    return Err(SourceError::new(
-                        "json",
-                        SourceErrorKind::OutOfMemory,
-                        "NDJSON chunk OOM",
-                    ));
-                }
-                Arc::new(TrackedBuf::from_shared_with_budget(
-                    Arc::clone(full_arc),
-                    len,
-                    Arc::clone(acct),
-                ))
-            } else {
-                Arc::clone(
-                    self.shared_buf
-                        .as_ref()
-                        .expect("shared_buf present when budget is None"),
-                )
-            };
-            return Ok(Some(SnappedChunk {
-                tracked,
-                buf_offset: rb + start_in,
-                buf_len: len,
-                file_off: read_base + start_in as u64,
-                start_pos: 0,
-            }));
-        }
+            (Some(&full[rb..]), rb, None)
+        } else {
+            let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
+            let g = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
+            (None, 0, Some(g))
+        };
 
         let mut step = 8192usize;
         let mut grow = |g: &mut SlabGuard<'_>,
@@ -648,43 +602,25 @@ impl NdjsonReadAtSource {
                 .map_err(|e| SourceError::new("json", SourceErrorKind::Io(e), "ReadAt failed"))?;
             Ok(true)
         };
-
-        let (slice_full, mut guard) = if let Some(full) = self.reader.as_slice() {
-            let rb = usize::try_from(read_base).map_err(|_| {
-                SourceError::new(
-                    "json",
-                    SourceErrorKind::OutOfMemory,
-                    "NDJSON offset overflow",
-                )
-            })?;
-            (
-                Some(&full[rb..]),
-                SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?,
-            )
-        } else {
-            let overhang =
-                usize::from(m.raw_end < self.file_len && want >= 64 * 1024) * READ_AT_TAIL_OVERHANG;
-            let init_len = lead
-                .saturating_add(want)
-                .saturating_add(overhang)
-                .min(max_avail);
-            let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
-            let mut g = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
-            grow(&mut g, Some(init_len))?;
-            (None, g)
-        };
+        if let Some(g) = guard.as_mut() {
+            grow(g, Some(init_len))?;
+        }
 
         let start_in = if m.raw_start == 0 {
             loop {
-                let buf = slice_full.unwrap_or(&guard.buf);
-                match stream_start_offset(buf, self.common.framing, so, &NeverCancel)? {
-                    Some(s) => break s,
-                    None if slice_full.is_none() && grow(&mut guard, None)? => {}
-                    None => return Ok(None),
+                let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
+                if let Some(s) = stream_start_offset(buf, self.common.framing, so, &NeverCancel)? {
+                    break s;
+                }
+                let Some(g) = guard.as_mut() else {
+                    return Ok(None);
+                };
+                if !grow(g, None)? {
+                    return Ok(None);
                 }
             }
         } else {
-            let buf = slice_full.unwrap_or(&guard.buf);
+            let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
             let end = (if is_rs { lead + want } else { want }).min(buf.len());
             let Some(p) = memchr_delim_with_tier(&buf[..end], delim, tier) else {
                 return Ok(None);
@@ -694,15 +630,18 @@ impl NdjsonReadAtSource {
 
         let mut from = (lead + want).saturating_sub(skip);
         let end_in = if m.raw_end >= self.file_len {
-            slice_full.map_or(guard.buf.len(), <[u8]>::len)
+            slice_sub.map_or_else(|| guard.as_ref().unwrap().buf.len(), <[u8]>::len)
         } else {
             loop {
-                let buf = slice_full.unwrap_or(&guard.buf);
+                let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
                 if let Some(rel) = memchr_delim_with_tier(&buf[from..], delim, tier) {
                     break from + rel + skip;
                 }
                 from = buf.len();
-                if slice_full.is_some() || !grow(&mut guard, None)? {
+                let Some(g) = guard.as_mut() else {
+                    break from;
+                };
+                if !grow(g, None)? {
                     break from;
                 }
             }
@@ -710,22 +649,51 @@ impl NdjsonReadAtSource {
         if end_in <= start_in {
             return Ok(None);
         }
-        if let Some(full) = slice_full {
-            let s = &full[start_in..end_in];
-            if s.len() > MAX_STREAM_RECORD_BYTES {
+        let len = end_in - start_in;
+        if let Some(sub) = slice_sub {
+            if len > MAX_STREAM_RECORD_BYTES {
                 return Err(SourceError::new(
                     "json",
                     SourceErrorKind::OutOfMemory,
                     "NDJSON record exceeds MAX_STREAM_RECORD_BYTES",
                 ));
             }
-            guard.ensure(s.len())?;
-            guard
-                .buf
-                .try_reserve_exact(s.len())
+            if let Some(full_arc) = &self.shared_bytes {
+                let tracked = if let Some(acct) = &self.budget {
+                    if !acct.try_reserve(len) {
+                        return Err(SourceError::new(
+                            "json",
+                            SourceErrorKind::OutOfMemory,
+                            "NDJSON chunk OOM",
+                        ));
+                    }
+                    Arc::new(TrackedBuf::from_shared_with_budget(
+                        Arc::clone(full_arc),
+                        len,
+                        Arc::clone(acct),
+                    ))
+                } else {
+                    Arc::clone(
+                        self.shared_buf
+                            .as_ref()
+                            .expect("shared_buf present when budget is None"),
+                    )
+                };
+                return Ok(Some(SnappedChunk {
+                    tracked,
+                    buf_offset: rb + start_in,
+                    buf_len: len,
+                    file_off: read_base + start_in as u64,
+                    start_pos: 0,
+                }));
+            }
+            let mut g = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?;
+            g.ensure(len)?;
+            g.buf
+                .try_reserve_exact(len)
                 .map_err(|_| SourceError::new("json", SourceErrorKind::OutOfMemory, "OOM"))?;
-            guard.buf.extend_from_slice(s);
-            let tracked = guard.commit();
+            g.buf.extend_from_slice(&sub[start_in..end_in]);
+            let tracked = g.commit();
             let buf_len = tracked.len();
             Ok(Some(SnappedChunk {
                 tracked,
@@ -735,8 +703,9 @@ impl NdjsonReadAtSource {
                 start_pos: 0,
             }))
         } else {
-            guard.buf.truncate(end_in);
-            let tracked = guard.commit();
+            let mut g = guard.unwrap();
+            g.buf.truncate(end_in);
+            let tracked = g.commit();
             let buf_len = tracked.len();
             Ok(Some(SnappedChunk {
                 tracked,
@@ -831,8 +800,84 @@ impl NdjsonReadAtSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::OwnedReadAt;
+    use crate::host::{IoError, OwnedReadAt};
     use crate::model::columnar::{ColSpec, Duplicates, NumericDriftMode};
+    use core::sync::atomic::AtomicUsize;
+
+    struct NonSliceReadAt(Vec<u8>);
+    impl ReadAt for NonSliceReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    struct TrackedBudget(AtomicUsize);
+    impl BudgetAccount for TrackedBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            self.0.fetch_add(bytes, Ordering::AcqRel);
+            true
+        }
+        fn release(&self, bytes: usize) {
+            self.0.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn drain_src(src: &NdjsonSource<'_>, cap: usize) -> usize {
+        let (mut ws, mut total) = (src.new_worker_state(), 0);
+        let mut batch = VectorBatch::new_with_schema(src.projected_types(), cap);
+        while let Some(mut m) = src.claim_morsel() {
+            while src
+                .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+                .unwrap()
+            {
+                total += batch.raw_len;
+            }
+        }
+        total
+    }
+
+    fn drain_ra(ra: &NdjsonReadAtSource, cap: usize) -> usize {
+        let (mut ws, mut total) = (ra.new_worker_state(), 0);
+        let mut batch = VectorBatch::new_with_schema(ra.projected_types(), cap);
+        while let Some(mut m) = ra.claim_morsel() {
+            while ra
+                .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+                .unwrap()
+            {
+                total += batch.raw_len;
+            }
+        }
+        total
+    }
+
+    fn interleave_pair<M>(
+        mut m1: M,
+        mut m2: M,
+        mut step: impl FnMut(&mut M) -> Option<usize>,
+    ) -> usize {
+        let (mut total, mut d1, mut d2) = (0usize, false, false);
+        while !d1 || !d2 {
+            if !d1 {
+                match step(&mut m1) {
+                    Some(n) => total += n,
+                    None => d1 = true,
+                }
+            }
+            if !d2 {
+                match step(&mut m2) {
+                    Some(n) => total += n,
+                    None => d2 = true,
+                }
+            }
+        }
+        total
+    }
 
     #[test]
     fn miri_ndjson_and_readat_sources_agree() {
@@ -854,58 +899,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let (mut ws, mut n1, mut n2) = (src.new_worker_state(), 0, 0);
-        let mut b1 = VectorBatch::new_with_schema(src.projected_types(), 8);
-        let mut b2 = VectorBatch::new_with_schema(ra.projected_types(), 8);
-        while let Some(mut m) = src.claim_morsel() {
-            while src
-                .next_batch(&mut m, &mut ws, &mut b1, &NeverCancel)
-                .unwrap()
-            {
-                n1 += b1.raw_len;
-            }
-        }
-        while let Some(mut m) = ra.claim_morsel() {
-            while ra
-                .next_batch(&mut m, &mut ws, &mut b2, &NeverCancel)
-                .unwrap()
-            {
-                n2 += b2.raw_len;
-            }
-        }
-        assert_eq!((n1, n2), (4, 4));
+        assert_eq!((drain_src(&src, 8), drain_ra(&ra, 8)), (4, 4));
     }
 
     #[test]
     fn read_at_non_slice_uses_slab_pool_and_releases_exact_budget() {
-        use crate::host::IoError;
-        use core::sync::atomic::AtomicUsize;
-
-        struct NonSliceReadAt(Vec<u8>);
-        impl ReadAt for NonSliceReadAt {
-            fn len(&self) -> u64 {
-                self.0.len() as u64
-            }
-            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-                let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-                let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-                buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
-                Ok(())
-            }
-        }
-        struct TrackedBudget {
-            used: AtomicUsize,
-        }
-        impl BudgetAccount for TrackedBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                self.used.fetch_add(bytes, Ordering::AcqRel);
-                true
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::AcqRel);
-            }
-        }
-
         let mut payload = Vec::new();
         for i in 0..400usize {
             payload.extend_from_slice(
@@ -921,58 +919,27 @@ mod tests {
             NumericDriftMode::Sql3vl,
         )
         .unwrap();
-        let budget = Arc::new(TrackedBudget {
-            used: AtomicUsize::new(0),
-        });
+        let budget = Arc::new(TrackedBudget(AtomicUsize::new(0)));
         let opts = NdjsonScanOptions {
             chunk_size: 4096,
             ..Default::default()
         };
-        {
+        let readers: [Arc<dyn ReadAt>; 2] = [
+            Arc::new(NonSliceReadAt(payload.clone())),
+            Arc::new(OwnedReadAt::from_vec(payload)),
+        ];
+        for rd in readers {
             let ra = NdjsonReadAtSource::new(
-                Arc::new(NonSliceReadAt(payload.clone())),
+                rd,
                 plan.clone(),
                 opts,
                 Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
             )
             .unwrap();
-            let mut ws = ra.new_worker_state();
-            let mut batch = VectorBatch::new_with_schema(ra.projected_types(), 64);
-            let mut rows = 0usize;
-            while let Some(mut m) = ra.claim_morsel() {
-                while ra
-                    .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
-                    .unwrap()
-                {
-                    rows += batch.raw_len;
-                }
-            }
-            assert_eq!(rows, 400);
+            assert_eq!(drain_ra(&ra, 64), 400);
+            drop(ra);
+            assert_eq!(budget.0.load(Ordering::Acquire), 0);
         }
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
-
-        {
-            let ra_slice = NdjsonReadAtSource::new(
-                Arc::new(OwnedReadAt::from_vec(payload)),
-                plan,
-                opts,
-                Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
-            )
-            .unwrap();
-            let mut ws = ra_slice.new_worker_state();
-            let mut batch = VectorBatch::new_with_schema(ra_slice.projected_types(), 64);
-            let mut rows = 0usize;
-            while let Some(mut m) = ra_slice.claim_morsel() {
-                while ra_slice
-                    .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
-                    .unwrap()
-                {
-                    rows += batch.raw_len;
-                }
-            }
-            assert_eq!(rows, 400);
-        }
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
     fn run_ndjson_plan(plan: &ProjectionPlan, rows: &[&[u8]]) -> VectorBatch<'static> {
@@ -1003,7 +970,6 @@ mod tests {
             NumericDriftMode::Sql3vl,
         )
         .expect("compile plan");
-
         let rows: &[&[u8]] = &[
             br#"{"id":1,"extra":{"skip":[1,2,3]},"tags":["rust","simd","columnar"],"meta":{"env":"prod","ver":2,"ok":true}}"#,
             br#"{"id":2,"tags":[10,20,{"k":"nested_long_string_payload"}],"meta":{"env":"stage","ver":3,"ok":false}}"#,
@@ -1013,9 +979,7 @@ mod tests {
         ];
 
         let batch = run_ndjson_plan(&plan, rows);
-        assert_eq!(batch.raw_len, 5);
-        assert!(batch.outlier_mask.is_none());
-        assert!(batch.outlier_rows.is_none());
+        assert!(batch.raw_len == 5 && batch.outlier_mask.is_none() && batch.outlier_rows.is_none());
         assert_eq!(
             batch.columns[0].slice_row_typed_scalar(0),
             ScalarValue::Int64(1)
@@ -1032,25 +996,25 @@ mod tests {
             panic!("expected Variant column for meta");
         };
 
-        let VariantRef::Array(arr0) = tags_vc.value_ref(0).expect("row0 tags") else {
-            panic!("expected array");
+        let VariantRef::Array(arr0) = tags_vc.value_ref(0).unwrap() else {
+            panic!()
         };
         assert_eq!(arr0.len(), 3);
         assert!(matches!(arr0.get(0), Some(VariantRef::Str(b"rust"))));
         assert!(matches!(arr0.get(2), Some(VariantRef::Str(b"columnar"))));
-        let VariantRef::Object(obj0) = meta_vc.value_ref(0).expect("row0 meta") else {
-            panic!("expected object");
+        let VariantRef::Object(obj0) = meta_vc.value_ref(0).unwrap() else {
+            panic!()
         };
         assert!(matches!(obj0.get(b"env"), Some(VariantRef::Str(b"prod"))));
         assert!(matches!(obj0.get(b"ver"), Some(VariantRef::Int8(2))));
         assert!(matches!(obj0.get(b"ok"), Some(VariantRef::Bool(true))));
 
-        let VariantRef::Array(arr1) = tags_vc.value_ref(1).expect("row1 tags") else {
-            panic!("expected array");
+        let VariantRef::Array(arr1) = tags_vc.value_ref(1).unwrap() else {
+            panic!()
         };
         assert!(matches!(arr1.get(0), Some(VariantRef::Int8(10))));
-        let VariantRef::Object(inner1) = arr1.get(2).expect("inner obj") else {
-            panic!("expected nested obj");
+        let VariantRef::Object(inner1) = arr1.get(2).unwrap() else {
+            panic!()
         };
         assert!(matches!(
             inner1.get(b"k"),
@@ -1062,8 +1026,8 @@ mod tests {
             Some(VariantRef::Str(b"scalar_string_longer_than_12_bytes"))
         ));
         assert!(!meta_vc.metadata.is_shared());
-        let VariantRef::Object(obj2) = meta_vc.value_ref(2).expect("row2 meta") else {
-            panic!("expected object");
+        let VariantRef::Object(obj2) = meta_vc.value_ref(2).unwrap() else {
+            panic!()
         };
         assert!(matches!(obj2.get(b"env"), Some(VariantRef::Str(b"dev"))));
         assert!(matches!(obj2.get(b"extra_key"), Some(VariantRef::Null)));
@@ -1072,13 +1036,13 @@ mod tests {
             batch.columns[1].slice_row_typed_scalar(3),
             ScalarValue::Null
         );
-        let VariantRef::Object(obj3) = meta_vc.value_ref(3).expect("row3 meta") else {
-            panic!("expected object");
+        let VariantRef::Object(obj3) = meta_vc.value_ref(3).unwrap() else {
+            panic!()
         };
         assert!(matches!(obj3.get(b"a"), Some(VariantRef::Int8(2))));
 
-        let VariantRef::Array(arr4) = tags_vc.value_ref(4).expect("row4 tags") else {
-            panic!("expected array");
+        let VariantRef::Array(arr4) = tags_vc.value_ref(4).unwrap() else {
+            panic!()
         };
         assert_eq!(arr4.len(), 2);
         assert!(matches!(arr4.get(1), Some(VariantRef::Int8(8))));
@@ -1099,11 +1063,11 @@ mod tests {
         );
         assert!(uniform_batch.outlier_mask.is_none());
         let ColumnData::Variant(ref uvc) = uniform_batch.columns[0].data else {
-            panic!("expected Variant");
+            panic!()
         };
         assert!(uvc.metadata.is_shared());
         let VariantRef::Object(u0) = uvc.value_ref(0).unwrap() else {
-            panic!("expected object");
+            panic!()
         };
         assert!(matches!(u0.get(b"a"), Some(VariantRef::Int8(2))));
         assert!(matches!(u0.get(b"b"), Some(VariantRef::Int8(1))));
@@ -1171,78 +1135,85 @@ mod tests {
         assert!(matches!(batch.columns[4].data, ColumnData::FlatI64(_)));
         assert!(matches!(batch.columns[5].data, ColumnData::FlatI128(_)));
 
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Date32(19782)
-        );
-        assert_eq!(
-            batch.columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Timestamp64 {
-                ticks: (19782i64 * 86_400 + 12 * 3600 + 30 * 60 + 45) * 1_000_000 + 123_456,
-                tz_id: 1,
-                unit: TimeUnit::Microsecond,
-            }
-        );
-        assert_eq!(
-            batch.columns[2].slice_row_typed_scalar(0),
-            ScalarValue::Timestamp64 {
-                ticks: 60,
-                tz_id: 0,
-                unit: TimeUnit::Second,
-            }
-        );
-        assert_eq!(
-            batch.columns[3].slice_row_typed_scalar(0),
-            ScalarValue::Decimal128 {
-                value: 1234,
-                precision: 9,
-                scale: 2,
-            }
-        );
-        assert_eq!(
-            batch.columns[4].slice_row_typed_scalar(0),
-            ScalarValue::Decimal128 {
-                value: -987_654_321,
-                precision: 18,
-                scale: 4,
-            }
-        );
-        assert_eq!(
-            batch.columns[5].slice_row_typed_scalar(0),
-            ScalarValue::Decimal128 {
-                value: 12_345_678_901_234_567_890_123_456,
-                precision: 38,
-                scale: 6,
-            }
-        );
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Null
-        );
-        assert_eq!(
-            batch.columns[1].slice_row_typed_scalar(1),
-            ScalarValue::Timestamp64 {
-                ticks: -500_000,
-                tz_id: 1,
-                unit: TimeUnit::Microsecond,
-            }
-        );
-        assert_eq!(
-            batch.columns[3].slice_row_typed_scalar(1),
-            ScalarValue::Decimal128 {
-                value: 50,
-                precision: 9,
-                scale: 2,
-            }
-        );
-        assert_eq!(
-            batch.columns[4].slice_row_typed_scalar(1),
-            ScalarValue::Decimal128 {
-                value: 1_500_000,
-                precision: 18,
-                scale: 4,
-            }
-        );
+        let expected: &[(usize, usize, ScalarValue)] = &[
+            (0, 0, ScalarValue::Date32(19782)),
+            (
+                1,
+                0,
+                ScalarValue::Timestamp64 {
+                    ticks: (19782i64 * 86_400 + 12 * 3600 + 30 * 60 + 45) * 1_000_000 + 123_456,
+                    tz_id: 1,
+                    unit: TimeUnit::Microsecond,
+                },
+            ),
+            (
+                2,
+                0,
+                ScalarValue::Timestamp64 {
+                    ticks: 60,
+                    tz_id: 0,
+                    unit: TimeUnit::Second,
+                },
+            ),
+            (
+                3,
+                0,
+                ScalarValue::Decimal128 {
+                    value: 1234,
+                    precision: 9,
+                    scale: 2,
+                },
+            ),
+            (
+                4,
+                0,
+                ScalarValue::Decimal128 {
+                    value: -987_654_321,
+                    precision: 18,
+                    scale: 4,
+                },
+            ),
+            (
+                5,
+                0,
+                ScalarValue::Decimal128 {
+                    value: 12_345_678_901_234_567_890_123_456,
+                    precision: 38,
+                    scale: 6,
+                },
+            ),
+            (0, 1, ScalarValue::Null),
+            (
+                1,
+                1,
+                ScalarValue::Timestamp64 {
+                    ticks: -500_000,
+                    tz_id: 1,
+                    unit: TimeUnit::Microsecond,
+                },
+            ),
+            (
+                3,
+                1,
+                ScalarValue::Decimal128 {
+                    value: 50,
+                    precision: 9,
+                    scale: 2,
+                },
+            ),
+            (
+                4,
+                1,
+                ScalarValue::Decimal128 {
+                    value: 1_500_000,
+                    precision: 18,
+                    scale: 4,
+                },
+            ),
+        ];
+        for (col, row, want) in expected {
+            assert_eq!(batch.columns[*col].slice_row_typed_scalar(*row), *want);
+        }
         assert_eq!(batch.outlier_raw_bytes(0), None);
         assert_eq!(batch.outlier_raw_bytes(1), None);
         assert_eq!(batch.outlier_raw_bytes(2), Some(rows[2]));
@@ -1250,25 +1221,17 @@ mod tests {
 
     #[test]
     fn interleaved_morsels_auto_reset_member_gaps() {
-        // Under Miri, keep row count tiny (16) while padding `big` rows so `big.len()` still
-        // crosses `NdjsonReadAtSource`'s 4096-byte minimum chunk clamp and yields 2 morsels.
         let n_rows = if cfg!(miri) { 16usize } else { 3_000usize };
-        let mut big = Vec::new();
+        let (mut big, mut small) = (Vec::new(), Vec::new());
+        let pad = if cfg!(miri) {
+            "x".repeat(256)
+        } else {
+            alloc::string::String::new()
+        };
         for i in 0..n_rows {
-            if cfg!(miri) {
-                let pad = "x".repeat(256);
-                big.extend_from_slice(
-                    alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}_{pad}\",\"c\":true}}\n")
-                        .as_bytes(),
-                );
-            } else {
-                big.extend_from_slice(
-                    alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}\",\"c\":true}}\n").as_bytes(),
-                );
-            }
-        }
-        let mut small = Vec::new();
-        for i in 0..n_rows {
+            big.extend_from_slice(
+                alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}{pad}\",\"c\":true}}\n").as_bytes(),
+            );
             small.extend_from_slice(alloc::format!("{{\"a\":{i},\"b\":\"s\"}}\n").as_bytes());
         }
         let mut combined = Vec::with_capacity(big.len() + small.len());
@@ -1286,78 +1249,44 @@ mod tests {
             ..Default::default()
         };
 
-        // Interleave two morsels sharing one `NdjsonWorkerState` on `NdjsonSource`.
         let src = NdjsonSource::new(&combined, plan.clone(), opts).unwrap();
-        let mut m1 = src.claim_morsel().expect("morsel 1");
-        let mut m2 = src.claim_morsel().expect("morsel 2");
-        let mut ws = src.new_worker_state();
-        let mut batch = VectorBatch::new_with_schema(src.projected_types(), 128);
-        let mut total = 0usize;
-        let (mut d1, mut d2) = (false, false);
-        while !d1 || !d2 {
-            if !d1 {
-                if src
-                    .next_batch(&mut m1, &mut ws, &mut batch, &NeverCancel)
+        let (mut ws, mut batch) = (
+            src.new_worker_state(),
+            VectorBatch::new_with_schema(src.projected_types(), 128),
+        );
+        let total = interleave_pair(
+            src.claim_morsel().expect("morsel 1"),
+            src.claim_morsel().expect("morsel 2"),
+            |m| {
+                src.next_batch(m, &mut ws, &mut batch, &NeverCancel)
                     .unwrap()
-                {
-                    total += batch.raw_len;
-                } else {
-                    d1 = true;
-                }
-            }
-            if !d2 {
-                if src
-                    .next_batch(&mut m2, &mut ws, &mut batch, &NeverCancel)
-                    .unwrap()
-                {
-                    total += batch.raw_len;
-                } else {
-                    d2 = true;
-                }
-            }
-        }
+                    .then_some(batch.raw_len)
+            },
+        );
         assert_eq!(total, n_rows * 2);
 
-        // Interleave two morsels sharing one `NdjsonWorkerState` on `NdjsonReadAtSource`.
         let ra =
             NdjsonReadAtSource::new(Arc::new(OwnedReadAt::from_vec(combined)), plan, opts, None)
                 .unwrap();
-        let mut rm1 = ra.claim_morsel().expect("readat morsel 1");
-        let mut rm2 = ra.claim_morsel().expect("readat morsel 2");
-        let mut rws = ra.new_worker_state();
-        let mut rbatch = VectorBatch::new_with_schema(ra.projected_types(), 128);
-        let mut rtotal = 0usize;
-        let (mut rd1, mut rd2) = (false, false);
-        while !rd1 || !rd2 {
-            if !rd1 {
-                if ra
-                    .next_batch(&mut rm1, &mut rws, &mut rbatch, &NeverCancel)
+        let (mut rws, mut rbatch) = (
+            ra.new_worker_state(),
+            VectorBatch::new_with_schema(ra.projected_types(), 128),
+        );
+        let rtotal = interleave_pair(
+            ra.claim_morsel().expect("readat morsel 1"),
+            ra.claim_morsel().expect("readat morsel 2"),
+            |m| {
+                ra.next_batch(m, &mut rws, &mut rbatch, &NeverCancel)
                     .unwrap()
-                {
-                    rtotal += rbatch.raw_len;
-                } else {
-                    rd1 = true;
-                }
-            }
-            if !rd2 {
-                if ra
-                    .next_batch(&mut rm2, &mut rws, &mut rbatch, &NeverCancel)
-                    .unwrap()
-                {
-                    rtotal += rbatch.raw_len;
-                } else {
-                    rd2 = true;
-                }
-            }
-        }
+                    .then_some(rbatch.raw_len)
+            },
+        );
         assert_eq!(rtotal, n_rows * 2);
     }
 
     #[cfg(not(miri))]
     #[test]
     fn read_at_rejects_record_exceeding_max_stream_record_bytes() {
-        use crate::host::IoError;
-
         struct GiantLineReadAt(u64);
         impl ReadAt for GiantLineReadAt {
             fn len(&self) -> u64 {
@@ -1381,22 +1310,23 @@ mod tests {
             NumericDriftMode::Sql3vl,
         )
         .unwrap();
-        let opts = NdjsonScanOptions {
-            chunk_size: 4096,
-            ..Default::default()
-        };
         let ra = NdjsonReadAtSource::new(
             Arc::new(GiantLineReadAt(
                 (MAX_STREAM_RECORD_BYTES + 1024 * 1024) as u64,
             )),
             plan,
-            opts,
+            NdjsonScanOptions {
+                chunk_size: 4096,
+                ..Default::default()
+            },
             None,
         )
         .unwrap();
-        let mut m = ra.claim_morsel().expect("first morsel");
-        let mut ws = ra.new_worker_state();
-        let mut batch = VectorBatch::new_with_schema(ra.projected_types(), 16);
+        let (mut m, mut ws, mut batch) = (
+            ra.claim_morsel().expect("first morsel"),
+            ra.new_worker_state(),
+            VectorBatch::new_with_schema(ra.projected_types(), 16),
+        );
         let err = ra
             .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
             .expect_err("oversized newline-free record must fail with OutOfMemory");

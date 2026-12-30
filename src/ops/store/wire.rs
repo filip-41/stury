@@ -874,68 +874,6 @@ pub(crate) fn split_mvcc_key(mk: &[u8]) -> Result<(&[u8], CommitSeq), DbError> {
     ))
 }
 
-fn encode_scalar_rec(val: &ScalarValue, out: &mut Vec<u8>, depth: usize) -> Result<(), DbError> {
-    if depth > MAX_NESTING_DEPTH {
-        return Err(DbError::InvalidArgument("row nesting depth exceeded"));
-    }
-    let big = DbError::InvalidArgument("scalar exceeds wire limit");
-    match val {
-        ScalarValue::Null => push_checked(out, &[0]),
-        ScalarValue::Absent => push_checked(out, &[1]),
-        ScalarValue::Bool(b) => push_tagged(out, 2, &[u8::from(*b)]),
-        ScalarValue::Int32(v) => push_tagged(out, 3, &v.to_le_bytes()),
-        ScalarValue::Int64(v) => push_tagged(out, 4, &v.to_le_bytes()),
-        ScalarValue::UInt64(v) => push_tagged(out, 5, &v.to_le_bytes()),
-        ScalarValue::Int128(v) => push_tagged(out, 6, &v.to_le_bytes()),
-        ScalarValue::Decimal128 {
-            value,
-            precision,
-            scale,
-        } => {
-            push_tagged(out, 7, &value.to_le_bytes())?;
-            push_checked(out, &[*precision, *scale as u8])
-        }
-        ScalarValue::Date32(v) => push_tagged(out, 8, &v.to_le_bytes()),
-        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-            push_tagged(out, 9, &ticks.to_le_bytes())?;
-            let [t0, t1] = tz_id.to_le_bytes();
-            push_checked(out, &[t0, t1, *unit as u8])
-        }
-        ScalarValue::Float64(v) => push_tagged(out, 10, &v.to_bits().to_le_bytes()),
-        ScalarValue::Utf8(s) => {
-            push_checked(out, &[11])?;
-            push_len_bytes(out, s.as_bytes(), true, big)
-        }
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
-            push_checked(
-                out,
-                &[if matches!(val, ScalarValue::Binary(_)) {
-                    12
-                } else {
-                    13
-                }],
-            )?;
-            push_len_bytes(out, b, true, big)
-        }
-        ScalarValue::Struct(fields) => {
-            let n = u32::try_from(fields.len()).map_err(|_| big.clone())?;
-            push_tagged(out, 14, &n.to_le_bytes())?;
-            for (name, v) in fields {
-                push_len_bytes(out, name.as_bytes(), false, big.clone())?;
-                encode_scalar_rec(v, out, depth + 1)?;
-            }
-            Ok(())
-        }
-        ScalarValue::List(items) => {
-            let n = u32::try_from(items.len()).map_err(|_| big)?;
-            push_tagged(out, 15, &n.to_le_bytes())?;
-            items
-                .iter()
-                .try_for_each(|it| encode_scalar_rec(it, out, depth + 1))
-        }
-    }
-}
-
 fn decode_vec_checked<T>(
     c: &mut LeCursor<'_>,
     n: usize,
@@ -1020,42 +958,54 @@ fn decode_scalar_rec(c: &mut LeCursor<'_>, depth: usize) -> Result<ScalarValue, 
     }
 }
 
-fn scalar_encoded_len(val: &ScalarValue, depth: usize) -> Option<usize> {
+fn scalar_encoded_len(val: &ScalarValue, depth: usize) -> Result<usize, DbError> {
     if depth > MAX_NESTING_DEPTH {
-        return None;
+        return Err(DbError::InvalidArgument("row nesting depth exceeded"));
     }
-    Some(match val {
-        ScalarValue::Null | ScalarValue::Absent => 1,
-        ScalarValue::Bool(_) => 2,
-        ScalarValue::Int32(_) | ScalarValue::Date32(_) => 5,
-        ScalarValue::Int64(_) | ScalarValue::UInt64(_) | ScalarValue::Float64(_) => 9,
-        ScalarValue::Timestamp64 { .. } => 12,
-        ScalarValue::Int128(_) => 17,
-        ScalarValue::Decimal128 { .. } => 19,
-        ScalarValue::Utf8(s) => 5usize.checked_add(s.len())?,
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => 5usize.checked_add(b.len())?,
+    let big = || DbError::InvalidArgument("scalar exceeds wire limit");
+    match val {
+        ScalarValue::Null | ScalarValue::Absent => Ok(1),
+        ScalarValue::Bool(_) => Ok(2),
+        ScalarValue::Int32(_) | ScalarValue::Date32(_) => Ok(5),
+        ScalarValue::Int64(_) | ScalarValue::UInt64(_) | ScalarValue::Float64(_) => Ok(9),
+        ScalarValue::Timestamp64 { .. } => Ok(12),
+        ScalarValue::Int128(_) => Ok(17),
+        ScalarValue::Decimal128 { .. } => Ok(19),
+        ScalarValue::Utf8(s) => {
+            u32::try_from(s.len()).map_err(|_| big())?;
+            5usize.checked_add(s.len()).ok_or(DbError::OutOfMemory)
+        }
+        ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
+            u32::try_from(b.len()).map_err(|_| big())?;
+            5usize.checked_add(b.len()).ok_or(DbError::OutOfMemory)
+        }
         ScalarValue::Struct(fields) => {
+            u32::try_from(fields.len()).map_err(|_| big())?;
             let mut sum = 5usize;
             for (name, v) in fields {
+                u16::try_from(name.len()).map_err(|_| big())?;
+                let val_len = scalar_encoded_len(v, depth + 1)?;
                 sum = sum
-                    .checked_add(2)?
-                    .checked_add(name.len())?
-                    .checked_add(scalar_encoded_len(v, depth + 1)?)?;
+                    .checked_add(2)
+                    .and_then(|s| s.checked_add(name.len()))
+                    .and_then(|s| s.checked_add(val_len))
+                    .ok_or(DbError::OutOfMemory)?;
             }
-            sum
+            Ok(sum)
         }
         ScalarValue::List(items) => {
+            u32::try_from(items.len()).map_err(|_| big())?;
             let mut sum = 5usize;
             for it in items {
-                sum = sum.checked_add(scalar_encoded_len(it, depth + 1)?)?;
+                let item_len = scalar_encoded_len(it, depth + 1)?;
+                sum = sum.checked_add(item_len).ok_or(DbError::OutOfMemory)?;
             }
-            sum
+            Ok(sum)
         }
-    })
+    }
 }
 
-fn encode_scalar_prealloc(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(), DbError> {
-    let big = DbError::InvalidArgument("scalar exceeds wire limit");
+fn encode_scalar_prealloc(val: &ScalarValue, out: &mut Vec<u8>) {
     match val {
         ScalarValue::Null => out.push(0),
         ScalarValue::Absent => out.push(1),
@@ -1101,60 +1051,51 @@ fn encode_scalar_prealloc(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(), Db
         }
         ScalarValue::Utf8(s) => {
             let b = s.as_bytes();
-            let n = u32::try_from(b.len()).map_err(|_| big)?;
             out.push(11);
-            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(b);
         }
         ScalarValue::Binary(b) | ScalarValue::Variant(b) => {
-            let n = u32::try_from(b.len()).map_err(|_| big)?;
             out.push(if matches!(val, ScalarValue::Binary(_)) {
                 12
             } else {
                 13
             });
-            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(b);
         }
         ScalarValue::Struct(fields) => {
-            let n = u32::try_from(fields.len()).map_err(|_| big.clone())?;
             out.push(14);
-            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&(fields.len() as u32).to_le_bytes());
             for (name, v) in fields {
-                let nl = u16::try_from(name.len()).map_err(|_| big.clone())?;
-                out.extend_from_slice(&nl.to_le_bytes());
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
                 out.extend_from_slice(name.as_bytes());
-                encode_scalar_prealloc(v, out)?;
+                encode_scalar_prealloc(v, out);
             }
         }
         ScalarValue::List(items) => {
-            let n = u32::try_from(items.len()).map_err(|_| big)?;
             out.push(15);
-            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&(items.len() as u32).to_le_bytes());
             for it in items {
-                encode_scalar_prealloc(it, out)?;
+                encode_scalar_prealloc(it, out);
             }
         }
     }
-    Ok(())
 }
 
 pub(crate) fn encode_row_payload(vals: &[ScalarValue], out: &mut Vec<u8>) -> Result<(), DbError> {
     let n = u32::try_from(vals.len()).map_err(|_| DbError::InvalidArgument("row cols overflow"))?;
-    let mut exact = Some(4usize);
+    let mut exact = 4usize;
     for v in vals {
-        exact = exact
-            .zip(scalar_encoded_len(v, 0))
-            .and_then(|(a, b)| a.checked_add(b));
+        let len = scalar_encoded_len(v, 0)?;
+        exact = exact.checked_add(len).ok_or(DbError::OutOfMemory)?;
     }
-    if let Some(len) = exact {
-        try_reserve_exact_checked(out, len)?;
-        out.extend_from_slice(&n.to_le_bytes());
-        vals.iter().try_for_each(|v| encode_scalar_prealloc(v, out))
-    } else {
-        push_checked(out, &n.to_le_bytes())?;
-        vals.iter().try_for_each(|v| encode_scalar_rec(v, out, 0))
+    try_reserve_exact_checked(out, exact)?;
+    out.extend_from_slice(&n.to_le_bytes());
+    for v in vals {
+        encode_scalar_prealloc(v, out);
     }
+    Ok(())
 }
 
 pub(crate) fn decode_row_payload(

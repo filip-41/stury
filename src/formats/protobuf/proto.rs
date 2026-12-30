@@ -9,8 +9,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::model::hex_nibble;
-
 use super::{
     DEFAULT_MAX_IMPORT_DEPTH, DEFAULT_MAX_IMPORTS, MAX_PROTO_DEPTH, MAX_PROTO_FIELDS,
     MAX_PROTO_TYPES, ProtobufError,
@@ -1604,95 +1602,19 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_string_bytes(&mut self, q: u8) -> Result<Vec<u8>, ProtobufError> {
-        self.pos += 1;
+        let start = self.pos;
+        let end = super::textproto::scan_quoted_textproto_str(self.b, start, q)
+            .map_err(|m| self.err(m))?;
+        self.pos = end;
         let mut out = Vec::new();
-        while self.pos < self.b.len() {
-            let c = self.b[self.pos];
-            self.pos += 1;
-            if c == q {
-                return Ok(out);
-            }
-            if c == b'\n' {
-                return Err(self.err("unterminated string literal"));
-            }
-            if c == b'\\' {
-                let esc = *self
-                    .b
-                    .get(self.pos)
-                    .ok_or_else(|| self.err("unterminated escape"))?;
-                self.pos += 1;
-                match esc {
-                    b'a' => out.push(0x07),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0C),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'v' => out.push(0x0B),
-                    b'\\' => out.push(b'\\'),
-                    b'\'' => out.push(b'\''),
-                    b'"' => out.push(b'"'),
-                    b'?' => out.push(b'?'),
-                    b'x' | b'X' => {
-                        let (val, used) = parse_hex_run(&self.b[self.pos..], 2, false, self.pos)?;
-                        self.pos += used;
-                        out.push(val as u8);
-                    }
-                    b'u' => {
-                        let (cp, used) = parse_hex_run(&self.b[self.pos..], 4, true, self.pos)?;
-                        self.pos += used;
-                        let full_cp = if (0xD800..=0xDBFF).contains(&cp) {
-                            if self.b.get(self.pos) != Some(&b'\\')
-                                || self.b.get(self.pos + 1) != Some(&b'u')
-                            {
-                                return Err(self.err("unpaired UTF-16 high surrogate"));
-                            }
-                            self.pos += 2;
-                            let (lo, lo_used) =
-                                parse_hex_run(&self.b[self.pos..], 4, true, self.pos)?;
-                            self.pos += lo_used;
-                            if !(0xDC00..=0xDFFF).contains(&lo) {
-                                return Err(self.err("invalid UTF-16 low surrogate"));
-                            }
-                            0x10_000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
-                        } else {
-                            cp
-                        };
-                        let ch = char::from_u32(full_cp)
-                            .ok_or_else(|| self.err("invalid Unicode escape"))?;
-                        let mut tmp = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                    }
-                    b'U' => {
-                        let (cp, used) = parse_hex_run(&self.b[self.pos..], 8, true, self.pos)?;
-                        self.pos += used;
-                        let ch = char::from_u32(cp)
-                            .ok_or_else(|| self.err("invalid \\U Unicode escape"))?;
-                        let mut tmp = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                    }
-                    b'0'..=b'7' => {
-                        let mut val = u32::from(esc - b'0');
-                        for _ in 0..2 {
-                            if let Some(&d @ b'0'..=b'7') = self.b.get(self.pos) {
-                                val = val * 8 + u32::from(d - b'0');
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        if val > 255 {
-                            return Err(self.err("octal escape out of range"));
-                        }
-                        out.push(val as u8);
-                    }
-                    _ => return Err(self.err(format!("invalid escape '\\{}'", char::from(esc)))),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        Err(self.err("unterminated string literal"))
+        super::textproto::decode_textproto_str_into_bounded(
+            &self.b[start..end],
+            q,
+            usize::MAX,
+            &mut out,
+        )
+        .map_err(|m| self.err(m))?;
+        Ok(out)
     }
 
     fn peek(&mut self) -> Result<Option<&Tok>, ProtobufError> {
@@ -1888,30 +1810,4 @@ fn parse_proto_u64(s: &str) -> Option<u64> {
     } else {
         s.parse::<u64>().ok()
     }
-}
-
-fn parse_hex_run(
-    b: &[u8],
-    max: usize,
-    exact: bool,
-    offset: usize,
-) -> Result<(u32, usize), ProtobufError> {
-    let mut val = 0u32;
-    let mut used = 0usize;
-    while used < max {
-        let Some(&c) = b.get(used) else { break };
-        let d = hex_nibble(c);
-        if d == 0xFF {
-            break;
-        }
-        val = (val << 4) | u32::from(d);
-        used += 1;
-    }
-    if used == 0 || (exact && used != max) {
-        return Err(ProtobufError::SchemaSyntax(
-            offset as u64,
-            "invalid hex escape".into(),
-        ));
-    }
-    Ok((val, used))
 }

@@ -17,15 +17,15 @@
 //!   (`fmt --to sty`, `validate`, `fmt --to csv`, `--sql`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
+
+use crate::common::mocks::{CountingReadAt, FlagCancel};
 
 use stury::formats::sty::{
     StyError, StyFileSource, StyReadOptions, StyReader, StyWriteOptions, StyWriter,
     read_sty_batches, validate_sty, write_sty_batches,
 };
-use stury::host::{
-    CancelToken, InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt, ThreadPoolExecutor,
-};
+use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt, ThreadPoolExecutor};
 use stury::io::checksum::{crc32c, mask_crc32c};
 use stury::model::columnar::{
     BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnPredicate, ColumnVector, DictKeys,
@@ -39,65 +39,8 @@ use stury::model::write::FormatBatchWriter;
 // Shared Test Helpers
 // ============================================================================
 
-struct CountingReadAt {
-    inner: OwnedReadAt,
-    reads: AtomicUsize,
-    bytes: AtomicUsize,
-}
-
-impl CountingReadAt {
-    fn new(data: Vec<u8>) -> Self {
-        Self {
-            inner: OwnedReadAt::new(data.into()),
-            reads: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-        }
-    }
-
-    fn reset(&self) {
-        self.reads.store(0, Ordering::SeqCst);
-        self.bytes.store(0, Ordering::SeqCst);
-    }
-
-    fn reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
-    }
-
-    fn bytes(&self) -> usize {
-        self.bytes.load(Ordering::SeqCst)
-    }
-}
-
-impl ReadAt for CountingReadAt {
-    fn len(&self) -> u64 {
-        self.inner.len()
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.bytes.fetch_add(buf.len(), Ordering::SeqCst);
-        self.inner.read_exact_at(offset, buf)
-    }
-}
-
-struct FlagCancel(AtomicBool);
-
-impl CancelToken for FlagCancel {
-    fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
 fn dense_batch(cols: Vec<ColumnVector<'static>>, raw_len: usize, seq: u64) -> VectorBatch<'static> {
-    VectorBatch {
-        columns: cols,
-        sel: None,
-        raw_len,
-        batch_seq: seq,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+    VectorBatch::dense(cols, raw_len, seq)
 }
 
 fn make_string_col(ty: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<'static> {

@@ -198,15 +198,7 @@ fn make_i64_table_batch(cols: &[(&str, Vec<i64>)]) -> (TableSchema, OwnedBatch) 
             ColumnData::FlatI64(vals.clone()),
         ));
     }
-    let batch = OwnedBatch {
-        columns,
-        sel: None,
-        raw_len: row_count,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    let batch = OwnedBatch::dense(columns, row_count, 0);
     (TableSchema { columns: col_defs }, batch)
 }
 

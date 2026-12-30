@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::common::mocks::NoopDemandSink;
 use crate::common::{find_first_key, find_first_key_with_tier};
 use stury::formats::json::{
     ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, build_with_options,
@@ -256,35 +257,6 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
     let short_u = build(br#""\u00E9""#).unwrap();
     assert_eq!(short_u.nodes()[0].flags() & node_flags::PURE_ASCII, 0);
 
-    struct NoopFinishSink {
-        finished: bool,
-    }
-    impl DemandSink for NoopFinishSink {
-        const IS_NOOP: bool = true;
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, _: ()) {
-            self.finished = true;
-        }
-        fn on_scalar(
-            &mut self,
-            _: (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_open(&mut self, _: (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, _: (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-    }
-
     let trailing_opts = ParseOptions {
         allow_trailing: true,
         allow_bom: false,
@@ -299,7 +271,7 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
             (br#"123"hi""#, 3),
             (br#"{"a":1}123"#, 7),
         ] {
-            let mut s = NoopFinishSink { finished: false };
+            let mut s = NoopDemandSink::new();
             let off = parse_with_tier(input, &mut s, tier, trailing_opts).unwrap();
             assert_eq!(off, expect_end, "input={input:?}");
             assert!(s.finished);
@@ -311,7 +283,7 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
             br#"truefalse"#,
             b"\xEF\xBB\xBF1",
         ] {
-            let mut s = NoopFinishSink { finished: false };
+            let mut s = NoopDemandSink::new();
             assert!(
                 parse_with_tier(bad, &mut s, tier, trailing_opts).is_err(),
                 "expected err on {bad:?}"

@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
+use crate::host::CancelToken;
 use crate::ir::{AsofCmp, AsofTolerance, CmpMode, JoinSpec};
 use crate::model::columnar::hash::{hash_col_row, mix64};
 use crate::model::columnar::{
@@ -635,6 +636,45 @@ const fn time_unit_nanos(unit: TimeUnit) -> i128 {
     }
 }
 
+const WIDE_TEMPORAL: PhysicalKeyDomain = PhysicalKeyDomain::WideI128 {
+    is_temporal: true,
+    decimal_scale: None,
+    left_f64_right_int: false,
+};
+
+#[inline(always)]
+const fn wide_decimal(scale: i8) -> PhysicalKeyDomain {
+    PhysicalKeyDomain::WideI128 {
+        is_temporal: false,
+        decimal_scale: Some(scale),
+        left_f64_right_int: false,
+    }
+}
+
+#[inline]
+fn tol_u64(tol: Option<AsofTolerance>) -> ScaledTolerance {
+    match tol {
+        None | Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
+        Some(AsofTolerance::Int(v)) => {
+            debug_assert!(v >= 0);
+            // Any two 64-bit integer/date/tick values differ by at most `u64::MAX`.
+            u64::try_from(v).map_or(ScaledTolerance::None, ScaledTolerance::U64)
+        }
+        Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
+    }
+}
+
+#[inline]
+fn tol_u128(tol: Option<AsofTolerance>, allow_interval: bool) -> ScaledTolerance {
+    match tol {
+        None => ScaledTolerance::None,
+        Some(AsofTolerance::Int(v)) => ScaledTolerance::U128(v as u128),
+        Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
+        Some(AsofTolerance::Interval(iv)) if allow_interval => ScaledTolerance::Interval(iv),
+        Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
+    }
+}
+
 /// Atomically lowers `(left_ty, right_ty, tol)` into `(PhysicalKeyDomain, ScaledTolerance)` so
 /// tolerance scaling can never drift out of sync with key scaling (e.g., `Decimal(10, 2)` scales
 /// `tol = 5` to `500` atomically).
@@ -647,43 +687,14 @@ pub(crate) fn resolve_asof_key_domain(
     let r = unwrap_dict_type(right_ty);
     match (&l, &r) {
         (LogicalType::Int32 | LogicalType::Int64, LogicalType::Int32 | LogicalType::Int64) => {
-            let stol = match tol {
-                None => ScaledTolerance::None,
-                Some(AsofTolerance::Int(v)) => {
-                    debug_assert!(v >= 0);
-                    match u64::try_from(v) {
-                        Ok(u) => ScaledTolerance::U64(u),
-                        // Any two `Int32`/`Int64` values differ by at most `u64::MAX`.
-                        Err(_) => ScaledTolerance::None,
-                    }
-                }
-                Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
-                Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
-            };
-            (PhysicalKeyDomain::Int64, stol)
+            (PhysicalKeyDomain::Int64, tol_u64(tol))
         }
-        (LogicalType::UInt64, LogicalType::UInt64) => {
-            let stol = match tol {
-                None => ScaledTolerance::None,
-                Some(AsofTolerance::Int(v)) => {
-                    debug_assert!(v >= 0);
-                    match u64::try_from(v) {
-                        Ok(u) => ScaledTolerance::U64(u),
-                        // Any two `UInt64` values differ by at most `u64::MAX`.
-                        Err(_) => ScaledTolerance::None,
-                    }
-                }
-                Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
-                Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
-            };
-            (PhysicalKeyDomain::UInt64, stol)
-        }
+        (LogicalType::UInt64, LogicalType::UInt64) => (PhysicalKeyDomain::UInt64, tol_u64(tol)),
         (LogicalType::Float64, LogicalType::Float64) => {
             let stol = match tol {
-                None => ScaledTolerance::None,
+                None | Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
                 Some(AsofTolerance::Int(v)) => ScaledTolerance::Int(v),
                 Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
-                Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
             };
             (PhysicalKeyDomain::Float64, stol)
         }
@@ -699,27 +710,8 @@ pub(crate) fn resolve_asof_key_domain(
             (PhysicalKeyDomain::Generic, ScaledTolerance::None)
         }
         (LogicalType::Date32, LogicalType::Date32) => match tol {
-            None => (PhysicalKeyDomain::Date32Days, ScaledTolerance::None),
-            Some(AsofTolerance::Int(v)) => {
-                debug_assert!(v >= 0);
-                let stol = match u64::try_from(v) {
-                    Ok(u) => ScaledTolerance::U64(u),
-                    // Any two `Date32` values differ by at most `u32::MAX` days (`<= u64::MAX`).
-                    Err(_) => ScaledTolerance::None,
-                };
-                (PhysicalKeyDomain::Date32Days, stol)
-            }
-            Some(AsofTolerance::Float(f)) => {
-                (PhysicalKeyDomain::Date32Days, ScaledTolerance::Float(f))
-            }
-            Some(AsofTolerance::Interval(iv)) => (
-                PhysicalKeyDomain::WideI128 {
-                    is_temporal: true,
-                    decimal_scale: None,
-                    left_f64_right_int: false,
-                },
-                ScaledTolerance::Interval(iv),
-            ),
+            Some(AsofTolerance::Interval(iv)) => (WIDE_TEMPORAL, ScaledTolerance::Interval(iv)),
+            other => (PhysicalKeyDomain::Date32Days, tol_u64(other)),
         },
         (LogicalType::Timestamp64 { unit: ul, .. }, LogicalType::Timestamp64 { unit: ur, .. })
             if ul == ur =>
@@ -731,95 +723,33 @@ pub(crate) fn resolve_asof_key_domain(
                     PhysicalKeyDomain::Timestamp64 { unit },
                     ScaledTolerance::None,
                 ),
-                Some(AsofTolerance::Int(v)) => {
-                    if unit == TimeUnit::Nanosecond {
-                        debug_assert!(v >= 0);
-                        let stol = match u64::try_from(v) {
-                            Ok(u) => ScaledTolerance::U64(u),
-                            // Any two `Timestamp64` values differ by at most `u64::MAX` ticks.
-                            Err(_) => ScaledTolerance::None,
-                        };
-                        (PhysicalKeyDomain::Timestamp64 { unit }, stol)
-                    } else {
-                        (
-                            PhysicalKeyDomain::WideI128 {
-                                is_temporal: true,
-                                decimal_scale: None,
-                                left_f64_right_int: false,
-                            },
-                            ScaledTolerance::U128(v as u128),
-                        )
-                    }
+                Some(AsofTolerance::Int(_)) if unit == TimeUnit::Nanosecond => {
+                    (PhysicalKeyDomain::Timestamp64 { unit }, tol_u64(tol))
                 }
+                Some(AsofTolerance::Int(v)) => (WIDE_TEMPORAL, ScaledTolerance::U128(v as u128)),
                 Some(AsofTolerance::Interval(iv)) if iv.months == 0 => {
                     let total_ns = i128::from(iv.days)
                         .checked_mul(NANOS_PER_DAY)
                         .and_then(|d| d.checked_add(i128::from(iv.nanos)));
                     match total_ns {
-                        Some(ns) if ns % unit_ns == 0 => {
-                            let ticks = ns / unit_ns;
-                            match u64::try_from(ticks) {
-                                Ok(u) => (
-                                    PhysicalKeyDomain::Timestamp64 { unit },
-                                    ScaledTolerance::U64(u),
-                                ),
-                                Err(_) => (
-                                    PhysicalKeyDomain::WideI128 {
-                                        is_temporal: true,
-                                        decimal_scale: None,
-                                        left_f64_right_int: false,
-                                    },
-                                    ScaledTolerance::U128(ns as u128),
-                                ),
-                            }
-                        }
-                        _ => (
-                            PhysicalKeyDomain::WideI128 {
-                                is_temporal: true,
-                                decimal_scale: None,
-                                left_f64_right_int: false,
-                            },
-                            ScaledTolerance::Interval(iv),
-                        ),
+                        Some(ns) if ns % unit_ns == 0 => match u64::try_from(ns / unit_ns) {
+                            Ok(u) => (
+                                PhysicalKeyDomain::Timestamp64 { unit },
+                                ScaledTolerance::U64(u),
+                            ),
+                            Err(_) => (WIDE_TEMPORAL, ScaledTolerance::U128(ns as u128)),
+                        },
+                        _ => (WIDE_TEMPORAL, ScaledTolerance::Interval(iv)),
                     }
                 }
-                Some(AsofTolerance::Interval(iv)) => (
-                    PhysicalKeyDomain::WideI128 {
-                        is_temporal: true,
-                        decimal_scale: None,
-                        left_f64_right_int: false,
-                    },
-                    ScaledTolerance::Interval(iv),
-                ),
-                Some(AsofTolerance::Float(f)) => (
-                    PhysicalKeyDomain::WideI128 {
-                        is_temporal: true,
-                        decimal_scale: None,
-                        left_f64_right_int: false,
-                    },
-                    ScaledTolerance::Float(f),
-                ),
+                Some(AsofTolerance::Interval(iv)) => (WIDE_TEMPORAL, ScaledTolerance::Interval(iv)),
+                Some(AsofTolerance::Float(f)) => (WIDE_TEMPORAL, ScaledTolerance::Float(f)),
             }
         }
         (
             LogicalType::Timestamp64 { .. } | LogicalType::Date32,
             LogicalType::Timestamp64 { .. } | LogicalType::Date32,
-        ) => {
-            let stol = match tol {
-                None => ScaledTolerance::None,
-                Some(AsofTolerance::Int(v)) => ScaledTolerance::U128(v as u128),
-                Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
-                Some(AsofTolerance::Interval(iv)) => ScaledTolerance::Interval(iv),
-            };
-            (
-                PhysicalKeyDomain::WideI128 {
-                    is_temporal: true,
-                    decimal_scale: None,
-                    left_f64_right_int: false,
-                },
-                stol,
-            )
-        }
+        ) => (WIDE_TEMPORAL, tol_u128(tol, true)),
         (
             LogicalType::Decimal {
                 precision: p1,
@@ -831,13 +761,12 @@ pub(crate) fn resolve_asof_key_domain(
             },
         ) => {
             let max_scale = i32::from(*s1).max(i32::from(*s2));
-            let max_int_digits = i32::from(*p1) - i32::from(*s1);
-            let max_int_digits2 = i32::from(*p2) - i32::from(*s2);
-            let eff_prec = max_int_digits.max(max_int_digits2) + max_scale;
+            let eff_prec =
+                (i32::from(*p1) - i32::from(*s1)).max(i32::from(*p2) - i32::from(*s2)) + max_scale;
             if eff_prec <= 18 && max_scale >= 0 && max_scale <= i32::from(i8::MAX) {
                 let ms = max_scale as i8;
                 let stol = match tol {
-                    None => ScaledTolerance::None,
+                    None | Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
                     Some(AsofTolerance::Int(v)) => {
                         match pow10_i128(max_scale as u32)
                             .and_then(|m| v.checked_mul(m))
@@ -846,29 +775,19 @@ pub(crate) fn resolve_asof_key_domain(
                             Some(u) => ScaledTolerance::U64(u),
                             None => {
                                 return (
-                                    PhysicalKeyDomain::WideI128 {
-                                        is_temporal: false,
-                                        decimal_scale: Some(ms),
-                                        left_f64_right_int: false,
-                                    },
+                                    wide_decimal(ms),
                                     ScaledTolerance::MixedNumeric(AsofTolerance::Int(v)),
                                 );
                             }
                         }
                     }
                     Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
-                    Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
                 };
                 (PhysicalKeyDomain::Decimal64 { scale: ms }, stol)
             } else if eff_prec <= 38 && max_scale >= 0 && max_scale <= i32::from(i8::MAX) {
-                let stol = tol.map_or(ScaledTolerance::None, ScaledTolerance::MixedNumeric);
                 (
-                    PhysicalKeyDomain::WideI128 {
-                        is_temporal: false,
-                        decimal_scale: Some(max_scale as i8),
-                        left_f64_right_int: false,
-                    },
-                    stol,
+                    wide_decimal(max_scale as i8),
+                    tol.map_or(ScaledTolerance::None, ScaledTolerance::MixedNumeric),
                 )
             } else {
                 (PhysicalKeyDomain::Generic, ScaledTolerance::None)
@@ -894,41 +813,66 @@ pub(crate) fn resolve_asof_key_domain(
             } else {
                 19
             };
-            let dec_int_digits = i32::from(*p) - i32::from(*s);
-            let eff_prec = dec_int_digits.max(int_digits) + max_scale;
+            let eff_prec = (i32::from(*p) - i32::from(*s)).max(int_digits) + max_scale;
             if eff_prec <= 38 && max_scale <= i32::from(i8::MAX) {
-                let stol = tol.map_or(ScaledTolerance::None, ScaledTolerance::MixedNumeric);
                 (
-                    PhysicalKeyDomain::WideI128 {
-                        is_temporal: false,
-                        decimal_scale: Some(max_scale as i8),
-                        left_f64_right_int: false,
-                    },
-                    stol,
+                    wide_decimal(max_scale as i8),
+                    tol.map_or(ScaledTolerance::None, ScaledTolerance::MixedNumeric),
                 )
             } else {
                 (PhysicalKeyDomain::Generic, ScaledTolerance::None)
             }
         }
         (LogicalType::Int32 | LogicalType::Int64, LogicalType::UInt64)
-        | (LogicalType::UInt64, LogicalType::Int32 | LogicalType::Int64) => {
-            let stol = match tol {
-                None => ScaledTolerance::None,
-                Some(AsofTolerance::Int(v)) => ScaledTolerance::U128(v as u128),
-                Some(AsofTolerance::Float(f)) => ScaledTolerance::Float(f),
-                Some(AsofTolerance::Interval(_)) => ScaledTolerance::None,
-            };
-            (
-                PhysicalKeyDomain::WideI128 {
-                    is_temporal: false,
-                    decimal_scale: None,
-                    left_f64_right_int: false,
-                },
-                stol,
-            )
-        }
+        | (LogicalType::UInt64, LogicalType::Int32 | LogicalType::Int64) => (
+            PhysicalKeyDomain::WideI128 {
+                is_temporal: false,
+                decimal_scale: None,
+                left_f64_right_int: false,
+            },
+            tol_u128(tol, false),
+        ),
         _ => (PhysicalKeyDomain::Generic, ScaledTolerance::None),
     }
+}
+
+/// Validates all qualified rows of `ord_cols` in `arena` against a shared runtime order-key
+/// category and timezone, honoring an optional per-batch row gate mask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_generic_order_cols(
+    arena: &PinnedBatchArena<'_>,
+    eq_cols: &[usize],
+    null_eq: &[bool],
+    ord_cols: &[usize],
+    runtime_cat: &mut Option<OrderKeyCategory>,
+    runtime_tz: &mut Option<u16>,
+    gate: Option<&[[u64; 32]]>,
+    cancel: &dyn CancelToken,
+) -> Result<(), EngineError> {
+    for (bi, b) in arena.batches().iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let mut mask = build_qualified_mask(b, eq_cols, null_eq, ord_cols);
+        if let Some(g) = gate {
+            for w in 0..32 {
+                mask[w] &= g[bi][w];
+            }
+        }
+        let n_words = b.raw_len.div_ceil(64);
+        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
+            let mut w = mw;
+            while w != 0 {
+                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+                for &c in ord_cols {
+                    let sv = b.columns[c].slice_row_typed_scalar(p);
+                    let _ = validate_generic_order_scalar(&sv, runtime_cat, runtime_tz, None)?;
+                }
+                w &= w - 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the common `u64`-encodable `PhysicalKeyDomain` for range joins (two or three columns);

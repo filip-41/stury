@@ -22,6 +22,45 @@ use stury::model::columnar::{
 };
 use stury::model::{NodeKind, ParseError, ParseErrorKind};
 
+fn build_zip(stored: &[(&str, &[u8])], deflated: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zw = ZipWriter::new();
+    for &(name, data) in stored {
+        zw.add_stored(name, data).unwrap();
+    }
+    for &(name, data) in deflated {
+        zw.add_deflated(name, data).unwrap();
+    }
+    zw.finish().unwrap()
+}
+
+fn build_ods(content_xml: &[u8]) -> Vec<u8> {
+    build_zip(
+        &[(
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        )],
+        &[("content.xml", content_xml)],
+    )
+}
+
+fn build_xlsx(sheet_name: &str, sheet_xml: &[u8], extras: &[(&str, &[u8])]) -> Vec<u8> {
+    let wb = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    const RELS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let mut deflated = Vec::with_capacity(3 + extras.len());
+    deflated.push(("xl/workbook.xml", wb.as_bytes()));
+    deflated.push(("xl/_rels/workbook.xml.rels", RELS));
+    deflated.extend_from_slice(extras);
+    deflated.push(("xl/worksheets/sheet1.xml", sheet_xml));
+    build_zip(&[], &deflated)
+}
+
 fn sample_workbook(format: SheetFormat, date_1904: bool) -> WorkbookData {
     let mut s1 = SheetData::new("Sales");
     s1.set(0, 0, CellData::value(CellValue::Str("item".into())));
@@ -222,14 +261,7 @@ fn ods_roundtrip_all_value_types_and_mimetype_first() {
   </table:table-row>
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#;
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("content.xml", custom_content).unwrap();
-    let ods_bytes = zw.finish().unwrap();
+    let ods_bytes = build_ods(custom_content);
 
     let r = SheetReader::open(&ods_bytes).unwrap();
     let wb_eval = r
@@ -285,45 +317,8 @@ fn xlsx_1900_and_1904_epoch_dates_and_custom_styles() {
     );
 
     // Verify custom formatCode & cellStyleXfs inheritance in styles.xml + rich sharedStrings + inlineStr!
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Dates" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/styles.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts>
-<cellStyleXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellStyleXfs>
-<cellXfs count="3">
-  <xf numFmtId="0" xfId="0"/>
-  <xf numFmtId="164" xfId="0" applyNumberFormat="1"/>
-  <xf numFmtId="0" xfId="1" applyNumberFormat="0"/>
-</cellXfs></styleSheet>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/sharedStrings.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">
-  <si><r><t>Hello</t></r><r><t>_x0020_World</t></r><rPh sb="0" eb="5"><t>ignored</t></rPh></si>
-</sst>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/worksheets/sheet1.xml",
+    let custom_xlsx = build_xlsx(
+        "Dates",
         br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row r="1">
@@ -344,9 +339,28 @@ fn xlsx_1900_and_1904_epoch_dates_and_custom_styles() {
   <c r="C3"><f t="shared" si="0"/><v>0</v></c>
 </row>
 </sheetData></worksheet>"#,
-    )
-    .unwrap();
-    let custom_xlsx = zw.finish().unwrap();
+        &[
+            (
+                "xl/styles.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts>
+<cellStyleXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellStyleXfs>
+<cellXfs count="3">
+  <xf numFmtId="0" xfId="0"/>
+  <xf numFmtId="164" xfId="0" applyNumberFormat="1"/>
+  <xf numFmtId="0" xfId="1" applyNumberFormat="0"/>
+</cellXfs></styleSheet>"#,
+            ),
+            (
+                "xl/sharedStrings.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">
+  <si><r><t>Hello</t></r><r><t>_x0020_World</t></r><rPh sb="0" eb="5"><t>ignored</t></rPh></si>
+</sst>"#,
+            ),
+        ],
+    );
 
     let r = SheetReader::open(&custom_xlsx).unwrap();
     let wb = r
@@ -387,14 +401,7 @@ fn ods_repeated_cell_expansion_cap_dos_protection() {
   </table:table-row>
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#;
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("content.xml", empty_repeat_xml).unwrap();
-    let safe_ods = zw.finish().unwrap();
+    let safe_ods = build_ods(empty_repeat_xml);
 
     let r = SheetReader::open(&safe_ods).expect("open sparse ods");
     let wb = r
@@ -416,14 +423,7 @@ fn ods_repeated_cell_expansion_cap_dos_protection() {
   </table:table-row>
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#;
-    let mut zw2 = ZipWriter::new();
-    zw2.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw2.add_deflated("content.xml", bomb_col_xml).unwrap();
-    let bomb_ods = zw2.finish().unwrap();
+    let bomb_ods = build_ods(bomb_col_xml);
 
     let r2 = SheetReader::open(&bomb_ods).unwrap();
     let err = r2.read_workbook(&SheetReadOptions::default()).unwrap_err();
@@ -442,14 +442,7 @@ fn ods_repeated_cell_expansion_cap_dos_protection() {
   </table:table-row>
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#;
-    let mut zw3 = ZipWriter::new();
-    zw3.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw3.add_deflated("content.xml", bomb_row_xml).unwrap();
-    let bomb_row_ods = zw3.finish().unwrap();
+    let bomb_row_ods = build_ods(bomb_row_xml);
     let r3 = SheetReader::open(&bomb_row_ods).unwrap();
     let err3 = r3
         .read_workbook(&SheetReadOptions {
@@ -467,10 +460,7 @@ fn ods_repeated_cell_expansion_cap_dos_protection() {
 fn zip_bomb_zip_slip_crc_and_security_rejections() {
     // 1. Cumulative decompression-bomb budget (2 entries x 40 KiB > 64 KiB budget).
     let payload = vec![b'A'; 40 * 1024];
-    let mut zw = ZipWriter::new();
-    zw.add_deflated("a.txt", &payload).unwrap();
-    zw.add_deflated("b.txt", &payload).unwrap();
-    let zbytes = zw.finish().unwrap();
+    let zbytes = build_zip(&[], &[("a.txt", &payload), ("b.txt", &payload)]);
 
     let tight_limits = SheetLimits {
         max_uncompressed_bytes: 64 * 1024,
@@ -512,11 +502,7 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
     ));
 
     // Forge a valid ZIP containing `a/../b.xml` by mutating a clean 10-byte entry name in place.
-    let mut forged = {
-        let mut w = ZipWriter::new();
-        w.add_stored("aa/bb/c.xm", b"hi").unwrap();
-        w.finish().unwrap()
-    };
+    let mut forged = build_zip(&[("aa/bb/c.xm", b"hi")], &[]);
     for idx in 0..forged.len().saturating_sub(10) {
         if &forged[idx..idx + 10] == b"aa/bb/c.xm" {
             forged[idx..idx + 10].copy_from_slice(b"aa/../c.xm");
@@ -531,11 +517,7 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
     );
 
     // 4. CRC-32 mismatch rejection.
-    let mut bad_crc = {
-        let mut w = ZipWriter::new();
-        w.add_stored("ok.txt", b"hello world").unwrap();
-        w.finish().unwrap()
-    };
+    let mut bad_crc = build_zip(&[("ok.txt", b"hello world")], &[]);
     let pos = bad_crc
         .windows(11)
         .position(|w| w == b"hello world")
@@ -556,9 +538,7 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
     // 6. XML DOCTYPE billion-laughs DTD bomb rejection.
     let dtd_xml =
         br#"<?xml version="1.0"?><!DOCTYPE lol [<!ENTITY lol "lol">]><office:document-content/>"#;
-    let mut dtd_zw = ZipWriter::new();
-    dtd_zw.add_deflated("content.xml", dtd_xml).unwrap();
-    let dtd_zip = dtd_zw.finish().unwrap();
+    let dtd_zip = build_zip(&[], &[("content.xml", dtd_xml)]);
     let err_dtd = SheetReader::open(&dtd_zip).err().unwrap();
     assert!(
         matches!(err_dtd, SheetError::InvalidXml(_)),
@@ -866,23 +846,21 @@ fn surgical_ooxml_writeback_preserves_untouched_entries_and_sanitizes_calc_chain
   <sheetData><row r="1"><c r="A1" t="s"><v>1</v></c></row></sheetData>
 </worksheet>"#;
 
-    let mut zw = ZipWriter::new();
-    zw.add_deflated("[Content_Types].xml", content_types)
-        .unwrap();
-    zw.add_deflated("xl/workbook.xml", wb_xml).unwrap();
-    zw.add_deflated("xl/_rels/workbook.xml.rels", wb_rels)
-        .unwrap();
-    zw.add_deflated("xl/styles.xml", styles_xml).unwrap();
-    zw.add_deflated("xl/sharedStrings.xml", sst_xml).unwrap();
-    zw.add_deflated("xl/calcChain.xml", calc_chain_xml).unwrap();
-    zw.add_deflated("xl/drawings/chart1.xml", chart_xml)
-        .unwrap();
-    zw.add_deflated("xl/vbaProject.bin", &vba_bin).unwrap();
-    zw.add_deflated("xl/worksheets/sheet1.xml", sheet1_xml)
-        .unwrap();
-    zw.add_deflated("xl/worksheets/sheet2.xml", sheet2_xml)
-        .unwrap();
-    let orig_bytes = zw.finish().unwrap();
+    let orig_bytes = build_zip(
+        &[],
+        &[
+            ("[Content_Types].xml", content_types),
+            ("xl/workbook.xml", wb_xml),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/styles.xml", styles_xml),
+            ("xl/sharedStrings.xml", sst_xml),
+            ("xl/calcChain.xml", calc_chain_xml),
+            ("xl/drawings/chart1.xml", chart_xml),
+            ("xl/vbaProject.bin", &vba_bin),
+            ("xl/worksheets/sheet1.xml", sheet1_xml),
+            ("xl/worksheets/sheet2.xml", sheet2_xml),
+        ],
+    );
 
     let orig_arc = ZipArchive::open(&orig_bytes, &SheetLimits::default()).unwrap();
     let orig_styles_raw = orig_arc
@@ -1306,14 +1284,7 @@ fn sparse_far_corner_cells_enforce_max_dense_cells_budget() {
   </table:table-row>
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#;
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("content.xml", sparse_ods_xml).unwrap();
-    let ods = zw.finish().unwrap();
+    let ods = build_ods(sparse_ods_xml);
 
     let ro = SheetReader::open(&ods).unwrap();
     assert!(matches!(
@@ -1337,15 +1308,7 @@ fn ods_text_space_and_repeated_row_memory_expansion_bounded() {
 <table:table-cell office:value-type="string"><text:p>{spaces}</text:p></table:table-cell>
 </table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
     );
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("content.xml", space_xml.as_bytes())
-        .unwrap();
-    let bytes = zw.finish().unwrap();
+    let bytes = build_ods(space_xml.as_bytes());
 
     let r = SheetReader::open(&bytes).unwrap();
     let err = r
@@ -1369,14 +1332,7 @@ fn ods_text_space_and_repeated_row_memory_expansion_bounded() {
 <table:table-cell office:value-type="string"><text:p>{big_str}</text:p></table:table-cell>
 </table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
     );
-    let mut zw2 = ZipWriter::new();
-    zw2.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw2.add_deflated("content.xml", row_xml.as_bytes()).unwrap();
-    let bytes2 = zw2.finish().unwrap();
+    let bytes2 = build_ods(row_xml.as_bytes());
 
     let r2 = SheetReader::open(&bytes2).unwrap();
     let err2 = r2
@@ -1445,11 +1401,8 @@ fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budge
     assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
 
     // 2. Repeated reads of an entry whose actual DEFLATE output mismatches CRC still charge budget.
-    let mut zw = ZipWriter::new();
     let payload = vec![b'Z'; 40 * 1024];
-    zw.add_deflated("a.bin", &payload).unwrap();
-    zw.add_deflated("b.bin", &payload).unwrap();
-    let mut zbytes = zw.finish().unwrap();
+    let mut zbytes = build_zip(&[], &[("a.bin", &payload), ("b.bin", &payload)]);
     // Corrupt CRC of `a.bin` in both LFH and Central Directory so read_entry fails AFTER inflating 40 KiB.
     let cd_pos = zbytes
         .windows(4)
@@ -1537,33 +1490,16 @@ fn full_sheet_sparse_range_evaluation_and_interval_dag_recalculation() {
 
 #[test]
 fn xlsx_patch_materializes_shared_formula_followers_when_master_touched() {
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/worksheets/sheet1.xml",
+    let base = build_xlsx(
+        "S",
         br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row r="1"><c r="A1"><v>10</v></c><c r="B1"><v>2</v></c><c r="C1"><f t="shared" si="0" ref="C1:C3">A1*B1</f><v>20</v></c></row>
 <row r="2"><c r="A2"><v>5</v></c><c r="B2"><v>3</v></c><c r="C2"><f t="shared" si="0"/><v>15</v></c></row>
 <row r="3"><c r="A3"><v>7</v></c><c r="B3"><v>4</v></c><c r="C3"><f t="shared" si="0"/><v>28</v></c></row>
 </sheetData></worksheet>"#,
-    )
-    .unwrap();
-    let base = zw.finish().unwrap();
+        &[],
+    );
 
     // Case 1: Touching A1 causes master C1 to be rewritten -> followers C2 and C3 must stay valid!
     let p1 = patch_xlsx(
@@ -1627,34 +1563,17 @@ fn xlsx_patch_materializes_shared_formula_followers_when_master_touched() {
 
 #[test]
 fn xlsx_patch_preserves_coordinates_of_unaddressed_cells_and_rows() {
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="NoR" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-    )
-    .unwrap();
     // Row 1 and Row 2 omit `r` on both <row> and <c>; Row 3 has explicit r="3", Row 4 omits `r`.
-    zw.add_deflated(
-        "xl/worksheets/sheet1.xml",
+    let base = build_xlsx(
+        "NoR",
         br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row><c><v>10</v></c><c><v>20</v></c><c><v>30</v></c></row>
 <row r="4"><c><v>40</v></c></row>
 <row><c><v>50</v></c></row>
 </sheetData></worksheet>"#,
-    )
-    .unwrap();
-    let base = zw.finish().unwrap();
+        &[],
+    );
 
     // Clear A1 (shifts following unaddressed B1/C1 if `r` is not injected) AND insert new row 2
     // before unaddressed row 5!
@@ -1690,35 +1609,34 @@ fn xlsx_patch_preserves_coordinates_of_unaddressed_cells_and_rows() {
 
 #[test]
 fn xlsx_patch_preserves_namespace_prefixes_across_worksheet_sst_and_workbook() {
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
+    let base = build_zip(
+        &[],
+        &[
+            (
+                "xl/workbook.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
 <x:sheets><x:sheet name="Prefixed" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 </Relationships>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/sharedStrings.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
+            ),
+            (
+                "xl/sharedStrings.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <x:sst xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"/>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/worksheets/sheet1.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#,
-    )
-    .unwrap();
-    let base = zw.finish().unwrap();
+            ),
+        ],
+    );
 
     let patched = patch_xlsx(
         &base,
@@ -1802,43 +1720,43 @@ fn ods_formula_serialization_emits_valid_openformula_syntax() {
 
 #[test]
 fn formula_utf8_literals_and_quoted_sheet_names_survive_normalization_and_shifting() {
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+    let bytes = build_zip(
+        &[],
+        &[
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Données" sheetId="1" r:id="rId1"/><sheet name="Calc" sheetId="2" r:id="rId2"/></sheets></workbook>"#.as_bytes(),
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
+<sheets><sheet name="Données" sheetId="1" r:id="rId1"/><sheet name="Calc" sheetId="2" r:id="rId2"/></sheets></workbook>"#
+                    .as_bytes(),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
 </Relationships>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/worksheets/sheet1.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row r="1"><c r="A1"><v>10</v></c></row>
 <row r="2"><c r="A2"><v>20</v></c></row>
 </sheetData></worksheet>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/worksheets/sheet2.xml",
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row r="1"><c r="A1"><f t="shared" si="0" ref="A1:A2">"café:"&amp;'Données'!A1</f><v/></c></row>
 <row r="2"><c r="A2"><f t="shared" si="0"/><v/></c></row>
 </sheetData></worksheet>"#
-            .as_bytes(),
-    )
-    .unwrap();
-    let bytes = zw.finish().unwrap();
+                    .as_bytes(),
+            ),
+        ],
+    );
 
     let wb = SheetReader::open(&bytes)
         .unwrap()
@@ -1950,14 +1868,13 @@ fn ods_patch_handles_case_insensitive_entries_and_preserves_columns_and_rows() {
 </office:spreadsheet></office:body></office:document-content>"#;
 
     // Uppercase MIMETYPE and CONTENT.XML!
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "MIMETYPE",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("CONTENT.XML", content).unwrap();
-    let orig = zw.finish().unwrap();
+    let orig = build_zip(
+        &[(
+            "MIMETYPE",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        )],
+        &[("CONTENT.XML", content)],
+    );
 
     // Verify covered-table-cell hides its child <text:p> on read.
     let wb0 = SheetReader::open(&orig)
@@ -2007,20 +1924,14 @@ fn zip_rejects_duplicate_case_colliding_overlapping_and_backslash_entries() {
     ));
 
     // 2. Duplicate / case-colliding entries rejected.
-    let mut dw = ZipWriter::new();
-    dw.add_stored("xl/a.xml", b"1").unwrap();
-    dw.add_stored("XL/A.XML", b"2").unwrap();
-    let dup_zip = dw.finish().unwrap();
+    let dup_zip = build_zip(&[("xl/a.xml", b"1"), ("XL/A.XML", b"2")], &[]);
     assert!(matches!(
         ZipArchive::open(&dup_zip, &SheetLimits::default()),
         Err(SheetError::InvalidZip(_))
     ));
 
     // 3. Overlapping entry spans rejected (both CD entries point to local_offset 0).
-    let mut ow = ZipWriter::new();
-    ow.add_stored("a.txt", b"hello").unwrap();
-    ow.add_stored("b.txt", b"world").unwrap();
-    let mut ov_zip = ow.finish().unwrap();
+    let mut ov_zip = build_zip(&[("a.txt", b"hello"), ("b.txt", b"world")], &[]);
     let cd_positions: Vec<usize> = ov_zip
         .windows(4)
         .enumerate()
@@ -2099,23 +2010,19 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
         b"<?xml version=\"1.0\"?><a></b>".as_slice(),
         b"<?xml version=\"1.0\"?><table:table table:name=\"&#+65;\"/>".as_slice(),
     ] {
-        let mut zw = ZipWriter::new();
-        zw.add_deflated("content.xml", bad_xml).unwrap();
-        let z = zw.finish().unwrap();
+        let z = build_zip(&[], &[("content.xml", bad_xml)]);
         assert!(
             matches!(SheetReader::open(&z), Err(SheetError::InvalidXml(_))),
             "bad XML should be rejected"
         );
     }
-    let bad_ent_ods = {
-        let mut zw = ZipWriter::new();
-        zw.add_deflated(
+    let bad_ent_ods = build_zip(
+        &[],
+        &[(
             "content.xml",
             br#"<?xml version="1.0"?><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>&#+65;</text:p></table:table-cell></table:table-row></table:table>"#,
-        )
-        .unwrap();
-        zw.finish().unwrap()
-    };
+        )],
+    );
     assert!(matches!(
         SheetReader::open(&bad_ent_ods)
             .unwrap()
@@ -2125,24 +2032,8 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
 
     // 3. OOXML surrogate pairs, control byte escaping, rejected `_x+041_`, follower-before-master,
     //    and shared formula upper-bound overflow -> `#REF!`.
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Edge" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/worksheets/sheet1.xml",
+    let edge_xlsx = build_xlsx(
+        "Edge",
         br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
 <row r="1">
@@ -2159,9 +2050,8 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
   <c r="E3"><f t="shared" si="1"/><v>0</v></c>
 </row>
 </sheetData></worksheet>"#,
-    )
-    .unwrap();
-    let edge_xlsx = zw.finish().unwrap();
+        &[],
+    );
     let edge_wb = SheetReader::open(&edge_xlsx)
         .unwrap()
         .read_workbook(&SheetReadOptions {
@@ -2230,28 +2120,7 @@ fn archive_read_limits_single_pass_patch_xml_wellformedness_and_edge_cases() {
 }
 
 fn minimal_xlsx_with_parts(sheet_xml: &[u8], sst_xml: Option<&[u8]>) -> Vec<u8> {
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-    )
-    .unwrap();
-    if let Some(sst) = sst_xml {
-        zw.add_deflated("xl/sharedStrings.xml", sst).unwrap();
-    }
-    zw.add_deflated("xl/worksheets/sheet1.xml", sheet_xml)
-        .unwrap();
-    zw.finish().unwrap()
+    minimal_xlsx_with_styles(sheet_xml, sst_xml, None)
 }
 
 #[test]
@@ -2298,16 +2167,8 @@ fn non_finite_numeric_cells_and_nan_lookup_indices_return_errors_without_panicki
     );
 
     // 2. ODS XML with NaN / -inf floats decodes to #NUM!.
-    let ods = {
-        let mut zw = ZipWriter::new();
-        zw.add_stored(
-            "mimetype",
-            b"application/vnd.oasis.opendocument.spreadsheet",
-        )
-        .unwrap();
-        zw.add_deflated(
-            "content.xml",
-            br#"<?xml version="1.0" encoding="UTF-8"?>
+    let ods = build_ods(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
 <office:document-content
   xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
   xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
@@ -2320,10 +2181,7 @@ fn non_finite_numeric_cells_and_nan_lookup_indices_return_errors_without_panicki
   </table:table-row>
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#,
-        )
-        .unwrap();
-        zw.finish().unwrap()
-    };
+    );
     let ods_wb = SheetReader::open(&ods)
         .unwrap()
         .read_workbook(&SheetReadOptions::default())
@@ -2578,14 +2436,7 @@ fn ods_patch_preserves_header_rows_row_groups_and_trailing_elements() {
 </table:table>
 </office:spreadsheet></office:body></office:document-content>"#;
 
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("content.xml", content).unwrap();
-    let orig = zw.finish().unwrap();
+    let orig = build_ods(content);
 
     // Patch existing row inside <table:table-rows> AND append a new trailing row.
     let patched = patch_ods(
@@ -2944,31 +2795,14 @@ fn minimal_xlsx_with_styles(
     sst_xml: Option<&[u8]>,
     styles_xml: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut zw = ZipWriter::new();
-    zw.add_deflated(
-        "xl/workbook.xml",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
-    )
-    .unwrap();
-    zw.add_deflated(
-        "xl/_rels/workbook.xml.rels",
-        br#"<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>"#,
-    )
-    .unwrap();
+    let mut extras = Vec::new();
     if let Some(styles) = styles_xml {
-        zw.add_deflated("xl/styles.xml", styles).unwrap();
+        extras.push(("xl/styles.xml", styles));
     }
     if let Some(sst) = sst_xml {
-        zw.add_deflated("xl/sharedStrings.xml", sst).unwrap();
+        extras.push(("xl/sharedStrings.xml", sst));
     }
-    zw.add_deflated("xl/worksheets/sheet1.xml", sheet_xml)
-        .unwrap();
-    zw.finish().unwrap()
+    build_xlsx("Sheet1", sheet_xml, &extras)
 }
 
 fn assert_batches_match_ref(xlsx: &[u8], opts: &SheetReadOptions) {
@@ -3203,12 +3037,12 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
     assert_batches_match_ref(&carry_xlsx, &opts_nohdr);
 
     // Forged STORED entry with raw.len() != uncomp_size rejects upfront without charging budget.
-    let mut zw = ZipWriter::new();
     let forged_payload = vec![b'X'; 32 * 1024];
     let ok_payload = vec![b'Y'; 8 * 1024];
-    zw.add_stored("forged.bin", &forged_payload).unwrap();
-    zw.add_stored("ok.bin", &ok_payload).unwrap();
-    let mut zbytes = zw.finish().unwrap();
+    let mut zbytes = build_zip(
+        &[("forged.bin", &forged_payload), ("ok.bin", &ok_payload)],
+        &[],
+    );
     // Mutate LFH and CDFH uncomp_size of `forged.bin` from 32 KiB to 4 bytes while comp_size stays 32 KiB.
     let lfh_uncomp_pos = 22;
     assert_eq!(
@@ -3318,14 +3152,7 @@ fn sheet_dos_caps_sparse_tape_formula_fuel_xml_attrs_and_ods_overflow() {
     ods_p.push_str(
         "</table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>",
     );
-    let mut zw = ZipWriter::new();
-    zw.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw.add_deflated("content.xml", ods_p.as_bytes()).unwrap();
-    let ods_bytes = zw.finish().unwrap();
+    let ods_bytes = build_ods(ods_p.as_bytes());
     let err_ods = SheetReader::open(&ods_bytes)
         .unwrap()
         .read_workbook(&SheetReadOptions {
@@ -3380,15 +3207,7 @@ fn sheet_dos_caps_sparse_tape_formula_fuel_xml_attrs_and_ods_overflow() {
     let ods_dur_xml = format!(
         r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="T"><table:table-row><table:table-cell office:value-type="time" office:time-value="{huge_dur}"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
     );
-    let mut zw2 = ZipWriter::new();
-    zw2.add_stored(
-        "mimetype",
-        b"application/vnd.oasis.opendocument.spreadsheet",
-    )
-    .unwrap();
-    zw2.add_deflated("content.xml", ods_dur_xml.as_bytes())
-        .unwrap();
-    let ods_dur_bytes = zw2.finish().unwrap();
+    let ods_dur_bytes = build_ods(ods_dur_xml.as_bytes());
     let wb_dur = SheetReader::open(&ods_dur_bytes)
         .unwrap()
         .read_workbook(&SheetReadOptions::default())
@@ -3488,8 +3307,8 @@ fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types()
         LogicalType::Struct(vec![("k".into(), LogicalType::Utf8)].into()),
         LogicalType::Variant,
     ];
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(schema[0].clone(), ColumnData::FlatI32(vec![12_345])),
             ColumnVector::new(schema[1].clone(), ColumnData::FlatI64(vec![5])),
             ColumnVector::new(schema[2].clone(), ColumnData::FlatI128(vec![-98_765])),
@@ -3546,13 +3365,9 @@ fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types()
             ),
             ColumnVector::new(schema[8].clone(), ColumnData::Variant(Box::new(vc))),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
 
     let cols = [
         "d32", "d64", "d128", "dconst", "u64c", "i128c", "lst", "obj", "var",

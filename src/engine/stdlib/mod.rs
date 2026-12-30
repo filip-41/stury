@@ -33,7 +33,7 @@ use super::row_store::{append_arena_view, flush_arena_chunk};
 
 pub(crate) use datetime::{
     CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, extract_date_part,
-    extract_date_part_from_parts, format_strftime_tm, parse_strptime_tm,
+    extract_date_part_from_parts, format_strftime_tm, parse_strptime_tm, ticks_to_us,
 };
 #[allow(unused_imports)]
 pub(crate) use datetime::{civil_from_days, day_of_year, parse_iso_date32, parse_iso_timestamp_us};

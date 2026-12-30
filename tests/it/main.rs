@@ -5,7 +5,6 @@
 //! guard-page tests remain isolated in `tests/guard_page.rs` (they provoke SIGSEGV on bounds
 //! violations and are excluded from AddressSanitizer runs).
 
-#[cfg(all(feature = "std", feature = "fmt-json"))]
 #[path = "../common/mod.rs"]
 mod common;
 

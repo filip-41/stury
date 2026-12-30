@@ -4,7 +4,6 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
@@ -183,30 +182,6 @@ impl KeyAtom {
         Self::from_json_num(&format!("{value}e{}", -i32::from(scale)))
     }
 
-    fn from_variant(vr: VariantRef<'_>, sv: &SV) -> Option<Self> {
-        Some(match vr {
-            VariantRef::Null => return None,
-            VariantRef::Bool(b) => Self::Bool(b),
-            VariantRef::Int8(n) => Self::num(i128::from(n)),
-            VariantRef::Int16(n) => Self::num(i128::from(n)),
-            VariantRef::Int32(n) => Self::num(i128::from(n)),
-            VariantRef::Int64(n) => Self::num(i128::from(n)),
-            VariantRef::Float64(f) => Self::from_f64(f),
-            VariantRef::Decimal4 { value, scale } => Self::from_decimal(i128::from(value), scale),
-            VariantRef::Decimal8 { value, scale } => Self::from_decimal(i128::from(value), scale),
-            VariantRef::Decimal16 { value, scale } => Self::from_decimal(value, scale),
-            VariantRef::Date32(d) => return Self::from_scalar(SV::Date32(d)),
-            VariantRef::Timestamp64 { ticks, tz_id, unit } => {
-                return Self::from_scalar(SV::Timestamp64 { ticks, tz_id, unit });
-            }
-            VariantRef::Str(s) => Self::Str(String::from_utf8_lossy(s).into_owned()),
-            VariantRef::Binary(b) => Self::Bytes(b.to_vec()),
-            VariantRef::Array(_) | VariantRef::Object(_) => {
-                Self::Json(canonicalize_json_str(compact_json_scalar(sv).as_bytes()))
-            }
-        })
-    }
-
     fn from_scalar(sv: SV) -> Option<Self> {
         Some(match sv {
             SV::Null | SV::Absent => return None,
@@ -226,7 +201,31 @@ impl KeyAtom {
                 if let Some((meta, val)) = sv.variant_parts()
                     && let Some(vr) = VariantRef::decode(meta, val)
                 {
-                    return Self::from_variant(vr, &sv);
+                    return Some(match vr {
+                        VariantRef::Null => return None,
+                        VariantRef::Bool(b) => Self::Bool(b),
+                        VariantRef::Int8(n) => Self::num(i128::from(n)),
+                        VariantRef::Int16(n) => Self::num(i128::from(n)),
+                        VariantRef::Int32(n) => Self::num(i128::from(n)),
+                        VariantRef::Int64(n) => Self::num(i128::from(n)),
+                        VariantRef::Float64(f) => Self::from_f64(f),
+                        VariantRef::Decimal4 { value, scale } => {
+                            Self::from_decimal(i128::from(value), scale)
+                        }
+                        VariantRef::Decimal8 { value, scale } => {
+                            Self::from_decimal(i128::from(value), scale)
+                        }
+                        VariantRef::Decimal16 { value, scale } => Self::from_decimal(value, scale),
+                        VariantRef::Date32(d) => return Self::from_scalar(SV::Date32(d)),
+                        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
+                            return Self::from_scalar(SV::Timestamp64 { ticks, tz_id, unit });
+                        }
+                        VariantRef::Str(s) => Self::Str(String::from_utf8_lossy(s).into_owned()),
+                        VariantRef::Binary(b) => Self::Bytes(b.to_vec()),
+                        VariantRef::Array(_) | VariantRef::Object(_) => {
+                            Self::Json(canonicalize_json_str(compact_json_scalar(&sv).as_bytes()))
+                        }
+                    });
                 }
                 let SV::Variant(b) = sv else { unreachable!() };
                 Self::Bytes(b)
@@ -238,44 +237,45 @@ impl KeyAtom {
     }
 }
 
-struct DdlKeyViolation {
-    rule_id: &'static str,
-    instance_path: String,
-    schema_path: String,
-    message: String,
+type DdlKeyViolation = (ValidationDetail, String);
+
+#[derive(PartialEq, Eq, Hash)]
+enum KeyTuple {
+    One(KeyAtom),
+    Many(Box<[KeyAtom]>),
 }
 
-enum KeySet {
-    Single(HashMap<KeyAtom, u64>),
-    Composite(HashMap<Box<[KeyAtom]>, u64>),
+impl KeyTuple {
+    fn entry_bytes(&self) -> usize {
+        let atoms = match self {
+            Self::One(a) => core::slice::from_ref(a),
+            Self::Many(xs) => xs.as_ref(),
+        };
+        64usize
+            .saturating_add(atoms.len().saturating_mul(core::mem::size_of::<KeyAtom>()))
+            .saturating_add(atoms.iter().map(KeyAtom::heap_bytes).sum::<usize>())
+    }
 }
 
 struct TrackedConstraint {
     is_pk: bool,
     col_names: Vec<String>,
     col_indices: Vec<usize>,
-    seen: KeySet,
-}
-
-#[inline]
-fn key_entry_bytes(atoms: &[KeyAtom]) -> usize {
-    64usize
-        .saturating_add(atoms.len().saturating_mul(core::mem::size_of::<KeyAtom>()))
-        .saturating_add(atoms.iter().map(KeyAtom::heap_bytes).sum::<usize>())
-}
-
-fn fill_tuple(col_indices: &[usize], vals: &[Option<KeyAtom>], buf: &mut Vec<KeyAtom>) -> bool {
-    buf.clear();
-    for &ci in col_indices {
-        let Some(v) = vals.get(ci).and_then(Option::as_ref) else {
-            return false;
-        };
-        buf.push(v.clone());
-    }
-    true
+    seen: HashMap<KeyTuple, u64>,
 }
 
 impl TrackedConstraint {
+    fn extract(&self, vals: &[Option<KeyAtom>]) -> Option<KeyTuple> {
+        if let &[ci] = self.col_indices.as_slice() {
+            return vals.get(ci)?.as_ref().cloned().map(KeyTuple::One);
+        }
+        let mut tuple = Vec::with_capacity(self.col_indices.len());
+        for &ci in &self.col_indices {
+            tuple.push(vals.get(ci)?.as_ref()?.clone());
+        }
+        Some(KeyTuple::Many(tuple.into_boxed_slice()))
+    }
+
     fn violation(&self, row: u64, first_row: u64, array_idx: Option<usize>) -> DdlKeyViolation {
         let (kind, rule_id) = if self.is_pk {
             ("PRIMARY KEY", "primary-key")
@@ -300,51 +300,16 @@ impl TrackedConstraint {
                 format!("columns ({})", self.col_names.join(", ")),
             )
         };
-        DdlKeyViolation {
-            rule_id,
-            instance_path,
-            schema_path,
-            message: format!(
+        (
+            ValidationDetail {
+                rule_id,
+                instance_path,
+                schema_path,
+            },
+            format!(
                 "duplicate {kind} value for {target} at row {row} (first seen at row {first_row})"
             ),
-        }
-    }
-
-    fn lookup(
-        &self,
-        vals: &[Option<KeyAtom>],
-        buf: &mut Vec<KeyAtom>,
-    ) -> Option<Result<usize, u64>> {
-        match &self.seen {
-            KeySet::Single(map) => {
-                let atom = vals.get(self.col_indices[0]).and_then(Option::as_ref)?;
-                Some(
-                    map.get(atom)
-                        .copied()
-                        .map_or_else(|| Ok(key_entry_bytes(core::slice::from_ref(atom))), Err),
-                )
-            }
-            KeySet::Composite(map) => fill_tuple(&self.col_indices, vals, buf).then(|| {
-                map.get(buf.as_slice())
-                    .copied()
-                    .map_or_else(|| Ok(key_entry_bytes(buf)), Err)
-            }),
-        }
-    }
-
-    fn insert_from(&mut self, vals: &[Option<KeyAtom>], buf: &mut Vec<KeyAtom>, row: u64) {
-        match &mut self.seen {
-            KeySet::Single(map) => {
-                if let Some(atom) = vals.get(self.col_indices[0]).and_then(Option::as_ref) {
-                    map.insert(atom.clone(), row);
-                }
-            }
-            KeySet::Composite(map) => {
-                if fill_tuple(&self.col_indices, vals, buf) {
-                    map.insert(buf.drain(..).collect(), row);
-                }
-            }
-        }
+        )
     }
 }
 
@@ -360,7 +325,6 @@ struct DdlKeyTracker {
     vals_scratch: Vec<Option<KeyAtom>>,
     seen_col_scratch: Vec<bool>,
     decode_buf: Vec<u8>,
-    tuple_buf: Vec<KeyAtom>,
 }
 
 impl DdlKeyTracker {
@@ -374,7 +338,7 @@ impl DdlKeyTracker {
         let mut tracked_cols: Vec<String> = Vec::new();
         let mut constraints = Vec::with_capacity(ddl_keys.len());
         for (is_pk, cols) in ddl_keys.iter().filter(|(_, c)| !c.is_empty()) {
-            let col_indices: Vec<usize> = cols
+            let col_indices = cols
                 .iter()
                 .map(|c| {
                     tracked_cols.iter().position(|x| x == c).unwrap_or_else(|| {
@@ -383,16 +347,11 @@ impl DdlKeyTracker {
                     })
                 })
                 .collect();
-            let seen = if col_indices.len() == 1 {
-                KeySet::Single(HashMap::new())
-            } else {
-                KeySet::Composite(HashMap::new())
-            };
             constraints.push(TrackedConstraint {
                 is_pk: *is_pk,
                 col_names: cols.clone(),
                 col_indices,
-                seen,
+                seen: HashMap::new(),
             });
         }
         let n_cols = (!constraints.is_empty()).then_some(tracked_cols.len())?;
@@ -408,7 +367,6 @@ impl DdlKeyTracker {
             vals_scratch: vec![None; n_cols],
             seen_col_scratch: vec![false; n_cols],
             decode_buf: Vec::new(),
-            tuple_buf: Vec::new(),
         })
     }
 
@@ -419,13 +377,6 @@ impl DdlKeyTracker {
             .collect()
     }
 
-    fn mem_err(&self) -> String {
-        format!(
-            "PRIMARY KEY / UNIQUE key tracker exceeds memory limit ({} bytes)",
-            self.max_bytes
-        )
-    }
-
     /// Transactional per-row key check: commits to `seen` only when zero constraints fail
     /// and the cumulative memory budget holds.
     fn check_vals_scratch(
@@ -434,63 +385,36 @@ impl DdlKeyTracker {
         array_idx: Option<usize>,
         out: &mut Vec<DdlKeyViolation>,
     ) -> Result<(), String> {
-        // Fast path for a single single-column constraint: `entry()` avoids double hashing & clone.
-        if let [c] = self.constraints.as_mut_slice()
-            && let KeySet::Single(map) = &mut c.seen
-        {
-            let Some(atom) = self
-                .vals_scratch
-                .get_mut(c.col_indices[0])
-                .and_then(Option::take)
-            else {
-                return Ok(());
+        let mut pending = Vec::with_capacity(self.constraints.len());
+        let (mut had_viol, mut add_bytes) = (false, 0usize);
+        for (idx, c) in self.constraints.iter().enumerate() {
+            let Some(key) = c.extract(&self.vals_scratch) else {
+                continue;
             };
-            match map.entry(atom) {
-                Entry::Occupied(occ) => {
-                    let first_row = *occ.get();
-                    if self.errors_emitted < self.max_errors {
-                        self.errors_emitted += 1;
-                        out.push(c.violation(row, first_row, array_idx));
-                    }
+            if let Some(&first_row) = c.seen.get(&key) {
+                had_viol = true;
+                if self.errors_emitted < self.max_errors {
+                    self.errors_emitted += 1;
+                    out.push(c.violation(row, first_row, array_idx));
                 }
-                Entry::Vacant(vac) => {
-                    let next = self
-                        .used_bytes
-                        .saturating_add(key_entry_bytes(core::slice::from_ref(vac.key())));
-                    if next > self.max_bytes {
-                        return Err(self.mem_err());
-                    }
-                    self.used_bytes = next;
-                    vac.insert(row);
-                }
-            }
-            return Ok(());
-        }
-
-        let (mut had_violation, mut pending_bytes) = (false, 0usize);
-        for c in &self.constraints {
-            match c.lookup(&self.vals_scratch, &mut self.tuple_buf) {
-                None => {}
-                Some(Err(first_row)) => {
-                    had_violation = true;
-                    if self.errors_emitted < self.max_errors {
-                        self.errors_emitted += 1;
-                        out.push(c.violation(row, first_row, array_idx));
-                    }
-                }
-                Some(Ok(bytes)) => pending_bytes = pending_bytes.saturating_add(bytes),
+            } else {
+                add_bytes = add_bytes.saturating_add(key.entry_bytes());
+                pending.push((idx, key));
             }
         }
-        if had_violation {
+        if had_viol {
             return Ok(());
         }
-        let next_used = self.used_bytes.saturating_add(pending_bytes);
-        if next_used > self.max_bytes {
-            return Err(self.mem_err());
+        let next = self.used_bytes.saturating_add(add_bytes);
+        if next > self.max_bytes {
+            return Err(format!(
+                "PRIMARY KEY / UNIQUE key tracker exceeds memory limit ({} bytes)",
+                self.max_bytes
+            ));
         }
-        self.used_bytes = next_used;
-        for c in &mut self.constraints {
-            c.insert_from(&self.vals_scratch, &mut self.tuple_buf, row);
+        self.used_bytes = next;
+        for (idx, key) in pending {
+            self.constraints[idx].seen.insert(key, row);
         }
         Ok(())
     }
@@ -621,28 +545,24 @@ impl DemandSink for JsonArrayElemSink<'_> {
         lo: u64,
         len: u32,
         kind: NodeKind,
-        _role: NodeRole,
-        _flags: u16,
+        _: NodeRole,
+        _: u16,
     ) -> ((), SinkAction) {
         let act = self.tick();
         if act != SinkAction::Continue {
             return ((), act);
         }
         if self.depth == 1 {
-            let (s, e) = if kind == NodeKind::String {
-                (
-                    (lo as usize).saturating_sub(1),
-                    (lo as usize) + (len as usize) + 1,
-                )
-            } else {
-                (lo as usize, (lo as usize) + (len as usize))
-            };
-            self.elems.push((s, e));
+            let pad = usize::from(kind == NodeKind::String);
+            self.elems.push((
+                (lo as usize).saturating_sub(pad),
+                lo as usize + len as usize + pad,
+            ));
         }
         ((), SinkAction::Continue)
     }
 
-    fn on_open(&mut self, (): (), lo: u64, _kind: NodeKind, _role: NodeRole) -> ((), SinkAction) {
+    fn on_open(&mut self, (): (), lo: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
         let act = self.tick();
         if act != SinkAction::Continue {
             return ((), act);
@@ -654,7 +574,7 @@ impl DemandSink for JsonArrayElemSink<'_> {
         ((), SinkAction::Continue)
     }
 
-    fn on_close(&mut self, (): (), close_offset: u64, _kind: NodeKind) -> ((), SinkAction) {
+    fn on_close(&mut self, (): (), close_offset: u64, _: NodeKind) -> ((), SinkAction) {
         self.depth = self.depth.saturating_sub(1);
         if self.depth == 1 {
             self.elems
@@ -707,33 +627,27 @@ impl DemandSink for JsonRowKeySink<'_> {
         }
         let raw = self
             .src
-            .get(lo as usize..(lo as usize) + (len as usize))
+            .get(lo as usize..lo as usize + len as usize)
             .unwrap_or(&[]);
         if role == NodeRole::Key {
             self.active_col = decode_json_str(raw, flags, self.decode_buf)
                 .and_then(|b| core::str::from_utf8(b).ok())
                 .and_then(|k| self.tracked_cols.iter().position(|c| c == k))
                 .filter(|&ci| {
-                    if self.first_wins {
-                        if self.seen_col[ci] {
-                            return false;
-                        }
-                        self.seen_col[ci] = true;
-                    }
-                    true
+                    !self.first_wins || !core::mem::replace(&mut self.seen_col[ci], true)
                 });
-            let act = if self.active_col.is_some() {
-                SinkAction::Continue
-            } else {
-                SinkAction::SkipSubtree
-            };
-            return ((), act);
+            return (
+                (),
+                if self.active_col.is_some() {
+                    SinkAction::Continue
+                } else {
+                    SinkAction::SkipSubtree
+                },
+            );
         }
         if let Some(ci) = self.active_col.take() {
             self.vals[ci] = match kind {
-                NodeKind::Null => None,
-                NodeKind::True => Some(KeyAtom::Bool(true)),
-                NodeKind::False => Some(KeyAtom::Bool(false)),
+                NodeKind::True | NodeKind::False => Some(KeyAtom::Bool(kind == NodeKind::True)),
                 NodeKind::Number => core::str::from_utf8(raw).ok().map(KeyAtom::from_json_num),
                 NodeKind::String => decode_json_str(raw, flags, self.decode_buf)
                     .map(|b| KeyAtom::Str(String::from_utf8_lossy(b).into_owned())),
@@ -743,7 +657,7 @@ impl DemandSink for JsonRowKeySink<'_> {
         ((), SinkAction::Continue)
     }
 
-    fn on_open(&mut self, (): (), lo: u64, kind: NodeKind, _role: NodeRole) -> ((), SinkAction) {
+    fn on_open(&mut self, (): (), lo: u64, kind: NodeKind, _: NodeRole) -> ((), SinkAction) {
         if self.depth == 0 {
             self.is_object = kind == NodeKind::Object;
             if !self.is_object {
@@ -759,7 +673,7 @@ impl DemandSink for JsonRowKeySink<'_> {
         ((), SinkAction::Continue)
     }
 
-    fn on_close(&mut self, (): (), close_offset: u64, _kind: NodeKind) -> ((), SinkAction) {
+    fn on_close(&mut self, (): (), close_offset: u64, _: NodeKind) -> ((), SinkAction) {
         self.depth = self.depth.saturating_sub(1);
         if self.depth == 1
             && let Some(ci) = self.active_col.take()
@@ -838,11 +752,11 @@ fn validate_sql_json_array_rows(
         let (rule_id, message, truncated) = if sink.hit_max_nodes {
             (
                 "max-nodes",
-                String::from("node count exceeds max_nodes limit"),
+                "node count exceeds max_nodes limit".into(),
                 true,
             )
         } else if pe.kind == ParseErrorKind::DepthExceeded {
-            ("max-depth", String::from("max depth exceeded"), true)
+            ("max-depth", "max depth exceeded".into(), true)
         } else {
             ("syntax", format!("json syntax error: {pe}"), opts.fail_fast)
         };
@@ -851,7 +765,7 @@ fn validate_sql_json_array_rows(
             length: 1,
             line: None,
             column: None,
-            format: Some(String::from("json")),
+            format: Some("json".into()),
             file: None,
         });
         return Ok(single_error_report(
@@ -914,13 +828,8 @@ fn validate_sql_json_array_rows(
             if let Some(ref mut tr) = tracker {
                 key_viols.clear();
                 tr.check_json_row((idx + 1) as u64, Some(idx), row_bytes, &mut key_viols)?;
-                for v in key_viols.drain(..) {
-                    let det = ValidationDetail {
-                        rule_id: v.rule_id,
-                        instance_path: v.instance_path,
-                        schema_path: v.schema_path,
-                    };
-                    if !push_report_err(&mut out, err_cap, det, v.message) {
+                for (det, msg) in key_viols.drain(..) {
+                    if !push_report_err(&mut out, err_cap, det, msg) {
                         break;
                     }
                 }
@@ -1264,7 +1173,7 @@ pub(crate) fn validate_schema_file(path: &str, o: &CliOptions) -> Result<(), E> 
     load_schema_doc(path, o).map(|_| ())
 }
 
-fn validate_opts(o: &CliOptions) -> ValidateOptions {
+pub(crate) fn validate_opts(o: &CliOptions) -> ValidateOptions {
     let mut vo = ValidateOptions::default();
     vo.assert_format = o.schema_format_assert;
     if let Some(d) = o.max_depth {
@@ -1472,11 +1381,11 @@ fn quarantine_report_with_extra(
             message: msg,
         })
         .collect();
-    for v in extra {
+    for (det, msg) in extra {
         probs.push(QuarantineProblem {
-            pointer: &v.instance_path,
-            code: v.rule_id,
-            message: &v.message,
+            pointer: &det.instance_path,
+            code: det.rule_id,
+            message: msg,
         });
     }
     g.record_bad(
@@ -1490,14 +1399,14 @@ fn quarantine_report_with_extra(
 }
 
 fn push_key_viols(file: &str, rec: Option<u64>, viols: &[DdlKeyViolation], out: &mut Vec<FailRow>) {
-    for v in viols {
+    for (det, msg) in viols {
         out.push(FailRow {
             file: file.into(),
             record: rec,
-            rule: v.rule_id.into(),
-            instance_path: v.instance_path.clone(),
-            schema_path: v.schema_path.clone(),
-            message: v.message.clone(),
+            rule: det.rule_id.into(),
+            instance_path: det.instance_path.clone(),
+            schema_path: det.schema_path.clone(),
+            message: msg.clone(),
         });
     }
 }
@@ -1795,14 +1704,14 @@ fn run_check_schema_with_cancel(
                                     if was_cancelled {
                                         return Err(cancel::cancelled_error());
                                     }
-                                    for (row_1based, v) in batch_key_viols.drain(..) {
+                                    for (row_1based, (det, message)) in batch_key_viols.drain(..) {
                                         fails.push(FailRow {
                                             file: nm.clone(),
                                             record: Some(row_1based),
-                                            rule: v.rule_id.into(),
-                                            instance_path: v.instance_path,
-                                            schema_path: v.schema_path,
-                                            message: v.message,
+                                            rule: det.rule_id.into(),
+                                            instance_path: det.instance_path,
+                                            schema_path: det.schema_path,
+                                            message,
                                         });
                                     }
                                 }
@@ -2316,200 +2225,16 @@ fn run_convert(o: &CliOptions) -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::test_util::{TempDir, exit_code, parse_cli};
 
-    #[test]
-    fn validate_doc_bytes_enforces_max_nodes_on_xml() {
-        let doc = load_schema_bytes(
-            br#"<!ELEMENT root (a,b)><!ELEMENT a (#PCDATA)><!ELEMENT b (#PCDATA)>"#,
-            SchemaDialect::XmlDtd,
+    fn load_inline(bytes: &[u8], dialect: SchemaDialect) -> SchemaDoc {
+        load_schema_bytes(
+            bytes,
+            dialect,
             &SchemaLoadOptions::default(),
             &stury::ops::schema::EmptyResolver,
         )
-        .unwrap();
-        let mut ro = ReadOptions::default();
-        ro.max_nodes = Some(2);
-        let mut sc = ValidateScratch::new();
-        let rep = validate_doc_bytes(
-            &doc,
-            F::Xml,
-            br#"<root><a>1</a><b>2</b></root>"#,
-            &ValidateOptions::default(),
-            &ro,
-            &mut sc,
-            None,
-        );
-        assert!(!rep.valid, "expected max_nodes failure on XML");
-        assert!(rep.truncated, "expected truncated=true on XML max_nodes");
-        assert_eq!(rep.details.first().map(|d| d.rule_id), Some("max-nodes"));
-    }
-
-    #[test]
-    fn validate_doc_bytes_allows_xml_dtd_with_max_nodes_cap() {
-        let doc = load_schema_bytes(
-            br#"<!ELEMENT root (a,b)><!ELEMENT a (#PCDATA)><!ELEMENT b (#PCDATA)>"#,
-            SchemaDialect::XmlDtd,
-            &SchemaLoadOptions::default(),
-            &stury::ops::schema::EmptyResolver,
-        )
-        .unwrap();
-        let mut ro = ReadOptions::default();
-        ro.max_nodes = Some(100_000);
-        let mut sc = ValidateScratch::new();
-        let rep = validate_doc_bytes(
-            &doc,
-            F::Xml,
-            br#"<!DOCTYPE root [<!ELEMENT root (a,b)>]><root><a>1</a><b>2</b></root>"#,
-            &ValidateOptions::default(),
-            &ro,
-            &mut sc,
-            None,
-        );
-        assert!(
-            rep.valid,
-            "expected valid XML DTD doc with max_nodes: {rep:?}"
-        );
-    }
-
-    #[test]
-    fn validate_doc_bytes_enforces_max_nodes_on_json() {
-        let doc = load_schema_bytes(
-            br#"{"type":"array"}"#,
-            SchemaDialect::JsonDraft202012,
-            &SchemaLoadOptions::default(),
-            &stury::ops::schema::EmptyResolver,
-        )
-        .unwrap();
-        let mut sc = ValidateScratch::new();
-        let mut vo = ValidateOptions::default();
-        vo.max_nodes = Some(3);
-        let rep = validate_doc_bytes(
-            &doc,
-            F::Json,
-            br#"[1,2,3,4]"#,
-            &vo,
-            &ReadOptions::default(),
-            &mut sc,
-            None,
-        );
-        assert!(!rep.valid, "expected max_nodes failure on JSON");
-        assert!(rep.truncated, "expected truncated=true on JSON max_nodes");
-        assert_eq!(rep.details.first().map(|d| d.rule_id), Some("max-nodes"));
-
-        // Tighter ro.max_nodes wins over looser opts.max_nodes.
-        let mut ro_tight = ReadOptions::default();
-        ro_tight.max_nodes = Some(2);
-        let mut vo_loose = ValidateOptions::default();
-        vo_loose.max_nodes = Some(100);
-        let rep_ro = validate_doc_bytes(
-            &doc,
-            F::Json,
-            br#"[1,2,3]"#,
-            &vo_loose,
-            &ro_tight,
-            &mut sc,
-            None,
-        );
-        assert!(!rep_ro.valid, "expected tighter ro.max_nodes failure");
-        assert!(rep_ro.truncated, "expected truncated=true on ro.max_nodes");
-        assert_eq!(rep_ro.details.first().map(|d| d.rule_id), Some("max-nodes"));
-
-        // Tighter ro.max_depth wins over looser opts.max_depth on JSON.
-        let mut ro_depth = ReadOptions::default();
-        ro_depth.max_depth = Some(2);
-        let rep_depth = validate_doc_bytes(
-            &doc,
-            F::Json,
-            br#"[[[1]]]"#,
-            &vo_loose,
-            &ro_depth,
-            &mut sc,
-            None,
-        );
-        assert!(!rep_depth.valid, "expected tighter ro.max_depth failure");
-        assert_eq!(
-            rep_depth.details.first().map(|d| d.rule_id),
-            Some("max-depth")
-        );
-
-        // NDJSON line path enforces ValidateOptions.max_nodes via validate_json_bytes.
-        let rep_line = validate_json_bytes(&doc, br#"[1,2,3,4]"#, &vo, &mut sc);
-        assert!(!rep_line.valid, "expected max_nodes failure on NDJSON line");
-        assert_eq!(
-            rep_line.details.first().map(|d| d.rule_id),
-            Some("max-nodes")
-        );
-    }
-
-    #[test]
-    fn classify_source_error_avoids_false_depth_and_node_matches() {
-        for msg in [
-            "unknown field 'depth'",
-            "unknown field 'max_depth'",
-            "message 'depth' not found",
-            "sheet 'depth' does not exist",
-            "sheet 'max_depth' does not exist",
-        ] {
-            let e = SourceError::new("protobuf", SourceErrorKind::Corrupt, msg);
-            let (rule, _, truncated) = classify_source_error(F::Protobuf, &e, Some(100));
-            assert_eq!(rule, "syntax", "msg={msg}");
-            assert!(!truncated, "msg={msg}");
-        }
-
-        for msg in [
-            "source buffer exceeds 4 GiB CST limit",
-            "token span exceeds 2 GiB - 1 CST limit",
-            "synthetic arena exceeds 4 GiB CST limit",
-            "CST token count exceeds index limit",
-            "CST child slab exceeds index limit",
-            "CST trivia slab exceeds index limit",
-            "unbalanced CST builder node stack",
-            "formula exceeds max AST nodes",
-            "out of memory",
-        ] {
-            let e = SourceError::new("yaml", SourceErrorKind::OutOfMemory, msg);
-            let (rule, _, truncated) = classify_source_error(F::Yaml, &e, Some(100));
-            assert_eq!(rule, "syntax", "msg={msg}");
-            assert!(!truncated, "msg={msg}");
-        }
-
-        for msg in [
-            "nesting depth limit exceeded",
-            "CBOR depth exceeded at 12",
-            "protobuf nesting depth exceeded at byte 5",
-            "MessagePack nesting depth exceeded at offset 9",
-            "HTML nesting depth limit exceeded",
-        ] {
-            let e = SourceError::new("cbor", SourceErrorKind::OutOfMemory, msg);
-            let (rule, _, truncated) = classify_source_error(F::Cbor, &e, None);
-            assert_eq!(rule, "max-depth", "msg={msg}");
-            assert!(truncated, "msg={msg}");
-        }
-
-        for msg in [
-            "CST node count exceeds index limit",
-            "node count exceeds max_nodes",
-            "HTML node count limit exceeded",
-            "markdown node limit exceeded",
-            "node or scalar size limit exceeded",
-        ] {
-            let e = SourceError::new("xml", SourceErrorKind::OutOfMemory, msg);
-            let (rule, _, truncated) = classify_source_error(F::Xml, &e, Some(100));
-            assert_eq!(rule, "max-nodes", "msg={msg}");
-            assert!(truncated, "msg={msg}");
-        }
-    }
-
-    fn mk_tmp(tag: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "stury-cli-schema-{}-{}-{}",
-            std::process::id(),
-            tag,
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        .unwrap()
     }
 
     struct CancelAfter(std::sync::atomic::AtomicUsize);
@@ -2528,290 +2253,249 @@ mod tests {
         }
     }
 
-    fn parse_cli(args: &[&str]) -> CliOptions {
-        super::super::args::parse_args_from(lexopt::Parser::from_args(args.iter().copied()))
-            .expect("valid CLI args")
+    #[test]
+    fn validate_doc_bytes_enforces_max_nodes_and_depth_on_xml_and_json() {
+        let mut sc = ValidateScratch::new();
+        let dtd = load_inline(
+            br#"<!ELEMENT root (a,b)><!ELEMENT a (#PCDATA)><!ELEMENT b (#PCDATA)>"#,
+            SchemaDialect::XmlDtd,
+        );
+        let mut ro = ReadOptions::default();
+        ro.max_nodes = Some(2);
+        let rep = validate_doc_bytes(
+            &dtd,
+            F::Xml,
+            br#"<root><a>1</a><b>2</b></root>"#,
+            &ValidateOptions::default(),
+            &ro,
+            &mut sc,
+            None,
+        );
+        assert!(!rep.valid && rep.truncated);
+        assert_eq!(rep.details.first().map(|d| d.rule_id), Some("max-nodes"));
+
+        ro.max_nodes = Some(100_000);
+        let rep_dtd = validate_doc_bytes(
+            &dtd,
+            F::Xml,
+            br#"<!DOCTYPE root [<!ELEMENT root (a,b)>]><root><a>1</a><b>2</b></root>"#,
+            &ValidateOptions::default(),
+            &ro,
+            &mut sc,
+            None,
+        );
+        assert!(rep_dtd.valid, "expected valid XML DTD doc: {rep_dtd:?}");
+
+        let arr_doc = load_inline(br#"{"type":"array"}"#, SchemaDialect::JsonDraft202012);
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&[u8], Option<usize>, Option<usize>, Option<usize>, &str)] = &[
+            (br#"[1,2,3,4]"#, Some(3), None, None, "max-nodes"),
+            (br#"[1,2,3]"#, Some(100), Some(2), None, "max-nodes"),
+            (br#"[[[1]]]"#, Some(100), None, Some(2), "max-depth"),
+        ];
+        for &(bytes, vo_nodes, ro_nodes, ro_depth, want) in cases {
+            let (mut vo, mut ro) = (ValidateOptions::default(), ReadOptions::default());
+            vo.max_nodes = vo_nodes;
+            ro.max_nodes = ro_nodes;
+            ro.max_depth = ro_depth;
+            let rep = validate_doc_bytes(&arr_doc, F::Json, bytes, &vo, &ro, &mut sc, None);
+            assert!(
+                !rep.valid && rep.details.first().map(|d| d.rule_id) == Some(want),
+                "{rep:?}"
+            );
+            if want == "max-nodes" {
+                assert!(rep.truncated, "{rep:?}");
+            }
+        }
+        let mut vo = ValidateOptions::default();
+        vo.max_nodes = Some(3);
+        let rep_line = validate_json_bytes(&arr_doc, br#"[1,2,3,4]"#, &vo, &mut sc);
+        assert!(
+            !rep_line.valid && rep_line.details.first().map(|d| d.rule_id) == Some("max-nodes")
+        );
+    }
+
+    #[test]
+    fn classify_source_error_avoids_false_depth_and_node_matches() {
+        #[allow(clippy::type_complexity)]
+        let groups: &[(F, SourceErrorKind, Option<usize>, &str, bool, &[&str])] = &[
+            (
+                F::Protobuf,
+                SourceErrorKind::Corrupt,
+                Some(100),
+                "syntax",
+                false,
+                &[
+                    "unknown field 'depth'",
+                    "unknown field 'max_depth'",
+                    "message 'depth' not found",
+                    "sheet 'depth' does not exist",
+                    "sheet 'max_depth' does not exist",
+                ],
+            ),
+            (
+                F::Yaml,
+                SourceErrorKind::OutOfMemory,
+                Some(100),
+                "syntax",
+                false,
+                &[
+                    "source buffer exceeds 4 GiB CST limit",
+                    "token span exceeds 2 GiB - 1 CST limit",
+                    "synthetic arena exceeds 4 GiB CST limit",
+                    "CST token count exceeds index limit",
+                    "CST child slab exceeds index limit",
+                    "CST trivia slab exceeds index limit",
+                    "unbalanced CST builder node stack",
+                    "formula exceeds max AST nodes",
+                    "out of memory",
+                ],
+            ),
+            (
+                F::Cbor,
+                SourceErrorKind::OutOfMemory,
+                None,
+                "max-depth",
+                true,
+                &[
+                    "nesting depth limit exceeded",
+                    "CBOR depth exceeded at 12",
+                    "protobuf nesting depth exceeded at byte 5",
+                    "MessagePack nesting depth exceeded at offset 9",
+                    "HTML nesting depth limit exceeded",
+                ],
+            ),
+            (
+                F::Xml,
+                SourceErrorKind::OutOfMemory,
+                Some(100),
+                "max-nodes",
+                true,
+                &[
+                    "CST node count exceeds index limit",
+                    "node count exceeds max_nodes",
+                    "HTML node count limit exceeded",
+                    "markdown node limit exceeded",
+                    "node or scalar size limit exceeded",
+                ],
+            ),
+        ];
+        for &(fmt, kind, max_n, want_rule, want_trunc, msgs) in groups {
+            for &msg in msgs {
+                let e = SourceError::new(fmt.name(), kind, msg);
+                let (rule, _, truncated) = classify_source_error(fmt, &e, max_n);
+                assert_eq!((rule, truncated), (want_rule, want_trunc), "msg={msg}");
+            }
+        }
     }
 
     #[test]
     fn run_check_schema_classifies_limits_on_non_json_xml_formats() {
-        let dir = mk_tmp("limits");
-        let schema = dir.join("schema.json");
-        let toml_file = dir.join("doc.toml");
-        let yaml_file = dir.join("doc.yaml");
-        let cbor_file = dir.join("doc.cbor");
+        let dir = TempDir::new("schema-limits");
+        let schema_s = dir
+            .write("schema.json", r#"{"type":"object"}"#)
+            .to_string_lossy()
+            .into_owned();
         let out_file = dir.join("report.json");
+        let out_s = out_file.to_string_lossy().into_owned();
+        let toml_s = dir
+            .write("doc.toml", "a = 1\nb = 2\nc = 3\n")
+            .to_string_lossy()
+            .into_owned();
+        let yaml_s = dir
+            .write("doc.yaml", "a:\n  b:\n    c:\n      d: 1\n")
+            .to_string_lossy()
+            .into_owned();
+        let yaml_multi_s = dir
+            .write("multi.yaml", "---\na: 1\n---\na:\n  b:\n    c: 1\n")
+            .to_string_lossy()
+            .into_owned();
+        let cbor_s = dir
+            .write("doc.cbor", [0x81u8, 0x81, 0x81, 0x01])
+            .to_string_lossy()
+            .into_owned();
+        let mp_s = dir
+            .write("deep.msgpack", [0x91u8, 0x91, 0x91, 0x01])
+            .to_string_lossy()
+            .into_owned();
+        let cbor_w_s = dir
+            .write("wide.cbor", [0x84u8, 0x01, 0x02, 0x03, 0x04])
+            .to_string_lossy()
+            .into_owned();
 
-        std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
-        std::fs::write(&toml_file, "a = 1\nb = 2\nc = 3\n").unwrap();
-        std::fs::write(&yaml_file, "a:\n  b:\n    c:\n      d: 1\n").unwrap();
-        // CBOR nested array [[[1]]] (depth 3).
-        std::fs::write(&cbor_file, [0x81u8, 0x81, 0x81, 0x01]).unwrap();
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (&toml_s, &["--max-nodes", "2"], &[r#""rule":"max-nodes""#]),
+            (&yaml_s, &["--max-nodes", "2"], &[r#""rule":"max-nodes""#]),
+            (&yaml_s, &["--max-depth", "2"], &[r#""rule":"max-depth""#]),
+            (
+                &yaml_s,
+                &["--max-depth", "2", "--max-nodes", "1000"],
+                &[r#""rule":"max-depth""#],
+            ),
+            (
+                &yaml_s,
+                &["--facts-policy", "preserve", "--max-depth", "2"],
+                &[r#""rule":"max-depth""#],
+            ),
+            (
+                &yaml_multi_s,
+                &["--max-depth", "2"],
+                &[r#""rule":"max-depth""#, r#""record":2"#],
+            ),
+            (&cbor_s, &["--max-depth", "2"], &[r#""rule":"max-depth""#]),
+            (&mp_s, &["--max-depth", "2"], &[r#""rule":"max-depth""#]),
+            (&cbor_w_s, &["--max-nodes", "2"], &[r#""rule":"max-nodes""#]),
+        ];
+        for &(file, extra, needles) in cases {
+            let mut argv = vec![
+                "check", "--schema", &schema_s, "--format", "json", "-o", &out_s,
+            ];
+            argv.extend_from_slice(extra);
+            argv.push(file);
+            assert_eq!(
+                exit_code(run_check_schema(&parse_cli(&argv), None).unwrap()),
+                EXIT_FALSE_OR_DIRTY
+            );
+            let rep = std::fs::read_to_string(&out_file).unwrap();
+            for n in needles {
+                assert!(rep.contains(n), "missing {n} for {file} {extra:?}: {rep}");
+            }
+        }
 
-        let schema_s = schema.to_str().unwrap();
-        let toml_s = toml_file.to_str().unwrap();
-        let yaml_s = yaml_file.to_str().unwrap();
-        let cbor_s = cbor_file.to_str().unwrap();
-        let out_s = out_file.to_str().unwrap();
-
-        // 1. TOML hitting --max-nodes emits a "max-nodes" finding (exit 1), not a runtime error.
-        let o_toml = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-nodes",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            toml_s,
-        ]);
-        let ex_toml =
-            run_check_schema(&o_toml, None).expect("TOML max-nodes must not be runtime error");
-        assert!(matches!(ex_toml, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_toml = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_toml.contains(r#""rule":"max-nodes""#),
-            "expected max-nodes rule in TOML report: {rep_toml}"
+        // Verify validate_doc_bytes directly with preserve_facts = true on YAML.
+        let yaml_doc_schema = load_inline(br#"{"type":"object"}"#, SchemaDialect::JsonDraft202012);
+        let (mut sc, mut vo, mut ro) = (
+            ValidateScratch::new(),
+            ValidateOptions::default(),
+            ReadOptions::default(),
         );
-
-        // 2. YAML hitting --max-nodes emits a "max-nodes" finding.
-        let o_yaml_nodes = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-nodes",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            yaml_s,
-        ]);
-        let ex_yaml_nodes = run_check_schema(&o_yaml_nodes, None)
-            .expect("YAML max-nodes must not be runtime error");
-        assert!(matches!(ex_yaml_nodes, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_yaml_nodes = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_yaml_nodes.contains(r#""rule":"max-nodes""#),
-            "expected max-nodes rule in YAML report: {rep_yaml_nodes}"
-        );
-
-        // YAML hitting --max-depth without --max-nodes emits "max-depth".
-        let o_yaml_depth = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-depth",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            yaml_s,
-        ]);
-        let ex_yaml_depth = run_check_schema(&o_yaml_depth, None)
-            .expect("YAML max-depth must not be runtime error");
-        assert!(matches!(ex_yaml_depth, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_yaml_depth = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_yaml_depth.contains(r#""rule":"max-depth""#),
-            "expected max-depth rule in YAML report without --max-nodes: {rep_yaml_depth}"
-        );
-
-        // YAML hitting --max-depth with --max-nodes 1000 still emits "max-depth" (not "max-nodes").
-        let o_yaml_depth_with_nodes = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-depth",
-            "2",
-            "--max-nodes",
-            "1000",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            yaml_s,
-        ]);
-        let ex_yaml_depth_with_nodes = run_check_schema(&o_yaml_depth_with_nodes, None)
-            .expect("YAML max-depth with --max-nodes must not be runtime error");
-        assert!(matches!(
-            ex_yaml_depth_with_nodes,
-            RunExit::Code(EXIT_FALSE_OR_DIRTY)
-        ));
-        let rep_yaml_depth_with_nodes = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_yaml_depth_with_nodes.contains(r#""rule":"max-depth""#),
-            "expected max-depth rule in YAML report with --max-nodes: {rep_yaml_depth_with_nodes}"
-        );
-
-        // YAML hitting --max-depth with --facts-policy preserve still emits "max-depth".
-        let o_yaml_facts = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--facts-policy",
-            "preserve",
-            "--max-depth",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            yaml_s,
-        ]);
-        let ex_yaml_facts = run_check_schema(&o_yaml_facts, None)
-            .expect("YAML --facts-policy preserve --max-depth must not be runtime error");
-        assert!(matches!(ex_yaml_facts, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_yaml_facts = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_yaml_facts.contains(r#""rule":"max-depth""#),
-            "expected max-depth rule in YAML report with --facts-policy preserve: {rep_yaml_facts}"
-        );
-
-        // Also verify validate_doc_bytes directly when caller passes preserve_facts = true.
-        let yaml_doc_schema = load_schema_bytes(
-            br#"{"type":"object"}"#,
-            SchemaDialect::JsonDraft202012,
-            &SchemaLoadOptions::default(),
-            &stury::ops::schema::EmptyResolver,
-        )
-        .unwrap();
-        let mut sc_facts = ValidateScratch::new();
-        let mut vo_facts = ValidateOptions::default();
-        vo_facts.max_depth = 2;
-        let mut ro_facts = ReadOptions::default();
-        ro_facts.preserve_facts = true;
-        let rep_vdb_facts = validate_doc_bytes(
+        vo.max_depth = 2;
+        ro.preserve_facts = true;
+        let rep = validate_doc_bytes(
             &yaml_doc_schema,
             F::Yaml,
             b"a:\n  b:\n    c:\n      d: 1\n",
-            &vo_facts,
-            &ro_facts,
-            &mut sc_facts,
+            &vo,
+            &ro,
+            &mut sc,
             None,
         );
         assert!(
-            !rep_vdb_facts.valid
-                && rep_vdb_facts.truncated
-                && rep_vdb_facts.details.first().map(|d| d.rule_id) == Some("max-depth"),
-            "validate_doc_bytes with preserve_facts=true on YAML must emit max-depth: {rep_vdb_facts:?}"
+            !rep.valid
+                && rep.truncated
+                && rep.details.first().map(|d| d.rule_id) == Some("max-depth"),
+            "{rep:?}"
         );
-
-        // Multi-doc YAML where doc #2 truncates on --max-depth preserves 1-based record = 2.
-        let yaml_multi = dir.join("multi.yaml");
-        std::fs::write(&yaml_multi, "---\na: 1\n---\na:\n  b:\n    c: 1\n").unwrap();
-        let o_yaml_multi = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-depth",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            yaml_multi.to_str().unwrap(),
-        ]);
-        let ex_yaml_multi = run_check_schema(&o_yaml_multi, None)
-            .expect("multi-doc YAML max-depth must not be runtime error");
-        assert!(matches!(ex_yaml_multi, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_yaml_multi = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_yaml_multi.contains(r#""rule":"max-depth""#)
-                && rep_yaml_multi.contains(r#""record":2"#),
-            "expected max-depth with record=2 in multi-doc YAML report: {rep_yaml_multi}"
-        );
-
-        // 3. CBOR hitting --max-depth emits a "max-depth" finding.
-        let o_cbor_depth = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-depth",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            cbor_s,
-        ]);
-        let ex_cbor_depth = run_check_schema(&o_cbor_depth, None)
-            .expect("CBOR max-depth must not be runtime error");
-        assert!(matches!(ex_cbor_depth, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_cbor_depth = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_cbor_depth.contains(r#""rule":"max-depth""#),
-            "expected max-depth rule in CBOR report: {rep_cbor_depth}"
-        );
-
-        // 4. MsgPack hitting --max-depth emits a "max-depth" finding.
-        let msgpack_deep = dir.join("deep.msgpack");
-        // MessagePack nested array [[[1]]] (depth 3).
-        std::fs::write(&msgpack_deep, [0x91u8, 0x91, 0x91, 0x01]).unwrap();
-        let o_mp_depth = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-depth",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            msgpack_deep.to_str().unwrap(),
-        ]);
-        let ex_mp_depth = run_check_schema(&o_mp_depth, None)
-            .expect("MsgPack max-depth must not be runtime error");
-        assert!(matches!(ex_mp_depth, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_mp_depth = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_mp_depth.contains(r#""rule":"max-depth""#),
-            "expected max-depth rule in MsgPack report: {rep_mp_depth}"
-        );
-
-        // 5. CBOR hitting --max-nodes emits a "max-nodes" finding.
-        let cbor_wide = dir.join("wide.cbor");
-        // CBOR array [1, 2, 3, 4] (5 tape nodes > 2).
-        std::fs::write(&cbor_wide, [0x84u8, 0x01, 0x02, 0x03, 0x04]).unwrap();
-        let o_cbor_nodes = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-nodes",
-            "2",
-            "--format",
-            "json",
-            "-o",
-            out_s,
-            cbor_wide.to_str().unwrap(),
-        ]);
-        let ex_cbor_nodes = run_check_schema(&o_cbor_nodes, None)
-            .expect("CBOR max-nodes must not be runtime error");
-        assert!(matches!(ex_cbor_nodes, RunExit::Code(EXIT_FALSE_OR_DIRTY)));
-        let rep_cbor_nodes = std::fs::read_to_string(&out_file).unwrap();
-        assert!(
-            rep_cbor_nodes.contains(r#""rule":"max-nodes""#),
-            "expected max-nodes rule in CBOR report: {rep_cbor_nodes}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validate_doc_bytes_and_run_check_schema_propagate_cancellation() {
-        let doc = load_schema_bytes(
+        let doc = load_inline(
             br#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
             SchemaDialect::JsonDraft202012,
-            &SchemaLoadOptions::default(),
-            &stury::ops::schema::EmptyResolver,
-        )
-        .unwrap();
+        );
         let mut sc = ValidateScratch::new();
 
-        // 1. SourceErrorKind::Cancelled always yields a cancelled report even when cancel is None.
         let cancelled_src_err =
             SourceError::new("toml", SourceErrorKind::Cancelled, "parser cancelled");
         let rep_src = source_error_report(
@@ -2821,531 +2505,282 @@ mod tests {
             &ValidateOptions::default(),
             None,
         );
-        assert!(!rep_src.valid && rep_src.truncated && rep_src.cancelled);
-        assert!(rep_src.details.is_empty());
+        assert!(
+            !rep_src.valid && rep_src.truncated && rep_src.cancelled && rep_src.details.is_empty()
+        );
 
-        // Invalid JSON and YAML match Diag::new's cap rule on max_errors = 0 (with and without fail_fast).
-        let mut vo_zero = ValidateOptions::default();
-        vo_zero.max_errors = 0;
-        let mut vo_zero_ff = vo_zero.clone();
-        vo_zero_ff.fail_fast = true;
         for (fmt, bytes) in [
             (F::Json, br#"{"a":"#.as_slice()),
             (F::Yaml, b"a: [1, 2\n".as_slice()),
         ] {
-            let rep_zero = validate_doc_bytes(
-                &doc,
-                fmt,
-                bytes,
-                &vo_zero,
-                &ReadOptions::default(),
-                &mut sc,
-                None,
-            );
-            assert!(
-                !rep_zero.valid
-                    && !rep_zero.truncated
-                    && !rep_zero.cancelled
-                    && rep_zero.details.len() == 1
-                    && rep_zero.result.findings.len() == 1
-                    && rep_zero.details[0].rule_id == "syntax",
-                "{fmt:?} max_errors=0 must emit 1 syntax finding without truncating: {rep_zero:?}"
-            );
-
-            let rep_ff = validate_doc_bytes(
-                &doc,
-                fmt,
-                bytes,
-                &vo_zero_ff,
-                &ReadOptions::default(),
-                &mut sc,
-                None,
-            );
-            assert!(
-                !rep_ff.valid
-                    && rep_ff.truncated
-                    && !rep_ff.cancelled
-                    && rep_ff.details.len() == 1
-                    && rep_ff.result.findings.len() == 1
-                    && rep_ff.details[0].rule_id == "syntax",
-                "{fmt:?} max_errors=0 + fail_fast must emit 1 syntax finding and truncate: {rep_ff:?}"
-            );
+            for fail_fast in [false, true] {
+                let mut vo = ValidateOptions::default();
+                vo.max_errors = 0;
+                vo.fail_fast = fail_fast;
+                let rep = validate_doc_bytes(
+                    &doc,
+                    fmt,
+                    bytes,
+                    &vo,
+                    &ReadOptions::default(),
+                    &mut sc,
+                    None,
+                );
+                assert!(
+                    !rep.valid
+                        && rep.truncated == fail_fast
+                        && !rep.cancelled
+                        && rep.details.len() == 1
+                        && rep.result.findings.len() == 1
+                        && rep.details[0].rule_id == "syntax",
+                    "{fmt:?} fail_fast={fail_fast}: {rep:?}"
+                );
+            }
         }
 
-        // 2. validate_doc_bytes returns cancelled report on pre-cancelled and mid-validation tokens.
         for (fmt, bytes) in [
             (F::Json, br#"{"a":1}"#.as_slice()),
             (F::Toml, b"a = 1\n".as_slice()),
             (F::Yaml, b"a: 1\n".as_slice()),
         ] {
-            let pre = CancelAfter::new(0);
-            let rep_pre = validate_doc_bytes(
-                &doc,
-                fmt,
-                bytes,
-                &ValidateOptions::default(),
-                &ReadOptions::default(),
-                &mut sc,
-                Some(&pre),
-            );
-            assert!(
-                !rep_pre.valid && rep_pre.truncated && rep_pre.cancelled,
-                "expected pre-cancelled report for {fmt:?}: {rep_pre:?}"
-            );
-
-            let mid = CancelAfter::new(1);
-            let rep_mid = validate_doc_bytes(
-                &doc,
-                fmt,
-                bytes,
-                &ValidateOptions::default(),
-                &ReadOptions::default(),
-                &mut sc,
-                Some(&mid),
-            );
-            assert!(
-                !rep_mid.valid && rep_mid.truncated && rep_mid.cancelled,
-                "expected mid-validation cancelled report for {fmt:?}: {rep_mid:?}"
-            );
+            for n in [0, 1] {
+                let tok = CancelAfter::new(n);
+                let rep = validate_doc_bytes(
+                    &doc,
+                    fmt,
+                    bytes,
+                    &ValidateOptions::default(),
+                    &ReadOptions::default(),
+                    &mut sc,
+                    Some(&tok),
+                );
+                assert!(
+                    !rep.valid && rep.truncated && rep.cancelled,
+                    "{fmt:?} n={n}: {rep:?}"
+                );
+            }
         }
 
-        // 3. run_check_schema_with_cancel propagates cancellation across internal --dtd,
-        //    columnar + --quarantine, columnar non-quarantine, and non-JSON/XML tape paths.
-        let dir = mk_tmp("cancel");
-        let schema = dir.join("schema.json");
-        let dtd_xml = dir.join("doc.xml");
-        let csv_file = dir.join("rows.csv");
-        let toml_file = dir.join("doc.toml");
-        let quarantine = dir.join("bad.ndjson");
+        let dir = TempDir::new("schema-cancel");
+        let schema_s = dir
+            .write(
+                "schema.json",
+                r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
+            )
+            .to_string_lossy()
+            .into_owned();
+        let pat_s = dir
+            .write(
+                "pat_schema.json",
+                r#"{"type":"object","patternProperties":{"^a$":{"type":"integer"}}}"#,
+            )
+            .to_string_lossy()
+            .into_owned();
+        let dtd_s = dir.write("doc.xml", r#"<!DOCTYPE root [<!ELEMENT root (item+)><!ELEMENT item (#PCDATA)>]><root><item>x</item><item>y</item></root>"#).to_string_lossy().into_owned();
+        let csv_s = dir
+            .write("rows.csv", "a\n1\n2\n3\n")
+            .to_string_lossy()
+            .into_owned();
+        let empty_csv_s = dir.write("empty.csv", "a\n").to_string_lossy().into_owned();
+        let toml_s = dir
+            .write("doc.toml", "a = 1\n")
+            .to_string_lossy()
+            .into_owned();
+        let q_s = dir.path_str("bad.ndjson");
 
-        std::fs::write(
-            &schema,
-            r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            &dtd_xml,
-            r#"<!DOCTYPE root [<!ELEMENT root (item+)><!ELEMENT item (#PCDATA)>]><root><item>x</item><item>y</item></root>"#,
-        )
-        .unwrap();
-        std::fs::write(&csv_file, "a\n1\n2\n3\n").unwrap();
-        std::fs::write(&toml_file, "a = 1\n").unwrap();
-
-        let schema_s = schema.to_str().unwrap();
-        let dtd_s = dtd_xml.to_str().unwrap();
-        let csv_s = csv_file.to_str().unwrap();
-        let toml_s = toml_file.to_str().unwrap();
-        let q_s = quarantine.to_str().unwrap();
-
-        // Internal --dtd: top-of-file check passes once (1), then DTD validator sees cancel;
-        //     also test mid-validation cancel (2) after parse_dtd enters XML validation.
-        let o_dtd = parse_cli(&["check", "--dtd", dtd_s]);
-        let tok_dtd = CancelAfter::new(1);
-        let err_dtd = run_check_schema_with_cancel(&o_dtd, None, &tok_dtd)
-            .expect_err("internal --dtd cancellation must return Err");
-        assert_eq!(err_dtd.exit_code, super::super::diag::EXIT_SIGINT);
-        let tok_dtd_mid = CancelAfter::new(2);
-        let err_dtd_mid = run_check_schema_with_cancel(&o_dtd, None, &tok_dtd_mid)
-            .expect_err("internal --dtd mid-validation cancellation must return Err");
-        assert_eq!(err_dtd_mid.exit_code, super::super::diag::EXIT_SIGINT);
-
-        // Columnar + --quarantine: file check (1) + first row check (1) pass, then
-        //     validate_json_bytes_with_cancel returns rep.cancelled = true.
-        let o_col_q = parse_cli(&["check", "--schema", schema_s, "--quarantine", q_s, csv_s]);
-        let tok_col_q = CancelAfter::new(2);
-        let err_col_q = run_check_schema_with_cancel(&o_col_q, None, &tok_col_q)
-            .expect_err("columnar --quarantine cancellation must return Err");
-        assert_eq!(err_col_q.exit_code, super::super::diag::EXIT_SIGINT);
-
-        // Columnar non-quarantine: file check (1) passes, then scan_col_checked / tbl.scan
-        //     or batch validation cancels cleanly.
-        let o_col = parse_cli(&["check", "--schema", schema_s, csv_s]);
-        let tok_col = CancelAfter::new(1);
-        let err_col = run_check_schema_with_cancel(&o_col, None, &tok_col)
-            .expect_err("columnar non-quarantine cancellation must return Err");
-        assert_eq!(err_col.exit_code, super::super::diag::EXIT_SIGINT);
-
-        // Columnar non-quarantine mid-batch cancellation inside validate_batch_named_with_cancel.
-        let pat_schema = dir.join("pat_schema.json");
-        std::fs::write(
-            &pat_schema,
-            r#"{"type":"object","patternProperties":{"^a$":{"type":"integer"}}}"#,
-        )
-        .unwrap();
-        let o_col_mid = parse_cli(&["check", "--schema", pat_schema.to_str().unwrap(), csv_s]);
-        // Allow file check + CSV scan + scan_col_checked post-check + batch loop check + first row,
-        // then cancel mid-batch.
-        let tok_col_mid = CancelAfter::new(6);
-        let err_col_mid = run_check_schema_with_cancel(&o_col_mid, None, &tok_col_mid)
-            .expect_err("columnar mid-batch cancellation must return Err");
-        assert_eq!(err_col_mid.exit_code, super::super::diag::EXIT_SIGINT);
-
-        // Zero-row CSV columnar cancellation caught by scan_col_checked even with 0 batches/rows.
-        let empty_csv = dir.join("empty.csv");
-        std::fs::write(&empty_csv, "a\n").unwrap();
-        let o_col_empty = parse_cli(&["check", "--schema", schema_s, empty_csv.to_str().unwrap()]);
-        // File check (1) passes; post-scan cancel check in scan_col_checked catches cancel even
-        // when tbl.scan returns 0 rows.
-        let tok_col_empty = CancelAfter::new(1);
-        let err_col_empty = run_check_schema_with_cancel(&o_col_empty, None, &tok_col_empty)
-            .expect_err("0-row columnar cancellation must return Err");
-        assert_eq!(err_col_empty.exit_code, super::super::diag::EXIT_SIGINT);
-
-        // Non-JSON/XML (`other` branch): file check (1) passes, then validate_tape_with_cancel
-        //     returns r.cancelled -> SourceErrorKind::Cancelled -> cancelled_error().
-        let o_toml = parse_cli(&["check", "--schema", schema_s, toml_s]);
-        let tok_toml = CancelAfter::new(1);
-        let err_toml = run_check_schema_with_cancel(&o_toml, None, &tok_toml)
-            .expect_err("TOML cancellation must return Err");
-        assert_eq!(err_toml.exit_code, super::super::diag::EXIT_SIGINT);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let cancel_cases: &[(&[&str], usize)] = &[
+            (&["check", "--dtd", &dtd_s], 1),
+            (&["check", "--dtd", &dtd_s], 2),
+            (
+                &["check", "--schema", &schema_s, "--quarantine", &q_s, &csv_s],
+                2,
+            ),
+            (&["check", "--schema", &schema_s, &csv_s], 1),
+            (&["check", "--schema", &pat_s, &csv_s], 6),
+            (&["check", "--schema", &schema_s, &empty_csv_s], 1),
+            (&["check", "--schema", &schema_s, &toml_s], 1),
+        ];
+        for &(argv, after) in cancel_cases {
+            let err =
+                run_check_schema_with_cancel(&parse_cli(argv), None, &CancelAfter::new(after))
+                    .expect_err("expected cancellation");
+            assert_eq!(
+                err.exit_code,
+                super::super::diag::EXIT_SIGINT,
+                "argv={argv:?} after={after}"
+            );
+        }
     }
 
     #[test]
     fn sql_ddl_check_json_array_ndjson_csv_pk_unique_and_null_semantics() {
-        let dir = mk_tmp("sql-ddl-keys");
-        let schema = dir.join("items.sql");
-        let comp_schema = dir.join("composite.sql");
-        let real_schema = dir.join("real_pk.sql");
+        let dir = TempDir::new("sql-ddl-keys");
+        let schema_s = dir.write(
+            "items.sql",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL CHECK (qty >= 0 AND qty <= 100), max_qty INTEGER DEFAULT 100 CHECK (max_qty >= 0), name TEXT NOT NULL UNIQUE, code TEXT UNIQUE) STRICT;\n",
+        ).to_string_lossy().into_owned();
+        let comp_s = dir.write(
+            "composite.sql",
+            "CREATE TABLE memberships (a INTEGER NOT NULL, b INTEGER NOT NULL, u1 INTEGER, u2 TEXT, PRIMARY KEY (a, b), UNIQUE (u1, u2)) STRICT;\n",
+        ).to_string_lossy().into_owned();
+        let real_s = dir
+            .write(
+                "real_pk.sql",
+                "CREATE TABLE nums (id REAL PRIMARY KEY) STRICT;\n",
+            )
+            .to_string_lossy()
+            .into_owned();
         let out_file = dir.join("report.json");
+        let out_s = out_file.to_string_lossy().into_owned();
 
-        std::fs::write(
-            &schema,
-            "CREATE TABLE items (\n\
-               id INTEGER PRIMARY KEY,\n\
-               qty INTEGER NOT NULL CHECK (qty >= 0 AND qty <= 100),\n\
-               max_qty INTEGER DEFAULT 100 CHECK (max_qty >= 0),\n\
-               name TEXT NOT NULL UNIQUE,\n\
-               code TEXT UNIQUE\n\
-             ) STRICT;\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &comp_schema,
-            "CREATE TABLE memberships (\n\
-               a INTEGER NOT NULL,\n\
-               b INTEGER NOT NULL,\n\
-               u1 INTEGER,\n\
-               u2 TEXT,\n\
-               PRIMARY KEY (a, b),\n\
-               UNIQUE (u1, u2)\n\
-             ) STRICT;\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &real_schema,
-            "CREATE TABLE nums (id REAL PRIMARY KEY) STRICT;\n",
-        )
-        .unwrap();
-
-        let schema_s = schema.to_str().unwrap();
-        let comp_s = comp_schema.to_str().unwrap();
-        let real_s = real_schema.to_str().unwrap();
-        let out_s = out_file.to_str().unwrap();
-
-        let run_case = |sp: &str, name: &str, bytes: &[u8]| -> (u8, String) {
-            let f = dir.join(name);
-            std::fs::write(&f, bytes).unwrap();
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, &str, &[u8], u8, &[&str])] = &[
+            (&schema_s, "single_ok.json", br#"{"id":1,"qty":5,"name":"a","code":null}"#, EXIT_OK, &[]),
+            (&schema_s, "single_null_pk.json", br#"{"id":null,"qty":5,"name":"a","code":null}"#, EXIT_FALSE_OR_DIRTY, &[r#""instance_path":"/id""#]),
+            (&schema_s, "empty.json", b"[]", EXIT_OK, &[]),
+            (&schema_s, "arr_ok.json", br#"[{"id":1,"qty":5,"name":"a","code":null},{"id":2,"qty":10,"name":"b","code":null},{"id":3,"qty":0,"name":"c"}]"#, EXIT_OK, &[]),
+            (&schema_s, "arr_pk_dup.json", br#"[{"id":1,"qty":5,"name":"a"},{"id":1,"qty":6,"name":"b"}]"#, EXIT_FALSE_OR_DIRTY, &[r#""rule":"primary-key""#, r#""instance_path":"/1/id""#, r#""record":2"#]),
+            (&schema_s, "arr_uniq_dup.json", br#"[{"id":1,"qty":5,"name":"a","code":"x"},{"id":2,"qty":6,"name":"\u0061","code":"y"}]"#, EXIT_FALSE_OR_DIRTY, &[r#""rule":"unique""#, r#""instance_path":"/1/name""#, r#""record":2"#]),
+            (&real_s, "real_dup.json", br#"[{"id":1},{"id":1.0}]"#, EXIT_FALSE_OR_DIRTY, &[r#""rule":"primary-key""#]),
+            (&comp_s, "comp_ok.json", br#"[{"a":1,"b":1,"u1":1,"u2":null},{"a":1,"b":2,"u1":1,"u2":null},{"a":2,"b":1,"u1":null,"u2":"z"},{"a":2,"b":2,"u1":null,"u2":"z"}]"#, EXIT_OK, &[]),
+            (&comp_s, "comp_pk_dup.json", br#"[{"a":1,"b":2,"u1":1,"u2":"x"},{"a":1,"b":2,"u1":2,"u2":"y"}]"#, EXIT_FALSE_OR_DIRTY, &[r#""rule":"primary-key""#, r#""instance_path":"/1""#, "columns (a, b)"]),
+            (&comp_s, "comp_uniq_dup.json", br#"[{"a":1,"b":1,"u1":7,"u2":"k"},{"a":1,"b":2,"u1":7,"u2":"k"}]"#, EXIT_FALSE_OR_DIRTY, &[r#""rule":"unique""#, "columns (u1, u2)"]),
+            (&schema_s, "ok.csv", b"id,qty,max_qty,name,code\n1,5,10,a,\n2,6,10,b,\n", EXIT_OK, &[]),
+            (&schema_s, "pk_dup.csv", b"id,qty,max_qty,name,code\n1,5,10,a,c1\n1,6,10,b,c2\n", EXIT_FALSE_OR_DIRTY, &[r#""rule":"primary-key""#, r#""instance_path":"/id""#, r#""record":2"#]),
+            (&schema_s, "uniq_dup.csv", b"id,qty,max_qty,name,code\n1,5,10,same,c1\n2,6,10,same,c2\n", EXIT_FALSE_OR_DIRTY, &[r#""rule":"unique""#, r#""instance_path":"/name""#, r#""record":2"#]),
+            (&schema_s, "ok.ndjson", b"{\"id\":1,\"qty\":1,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":2,\"name\":\"b\",\"code\":null}\n", EXIT_OK, &[]),
+            (&schema_s, "dup.ndjson", b"{\"id\":1,\"qty\":1,\"name\":\"a\",\"code\":\"x\"}\n{\"id\":2,\"qty\":2,\"name\":\"b\",\"code\":\"x\"}\n", EXIT_FALSE_OR_DIRTY, &[r#""rule":"unique""#, r#""instance_path":"/code""#, r#""record":2"#]),
+        ];
+        for &(sp, name, bytes, want_code, needles) in cases {
+            let f = dir.write(name, bytes).to_string_lossy().into_owned();
             let o = parse_cli(&[
-                "check",
-                "--schema",
-                sp,
-                "--format",
-                "json",
-                "-o",
-                out_s,
-                f.to_str().unwrap(),
+                "check", "--schema", sp, "--format", "json", "-o", &out_s, &f,
             ]);
-            let ex = run_check_schema(&o, None).expect("check must not error");
-            let code = match ex {
-                RunExit::Code(c) => c,
-                RunExit::BrokenPipe => 255,
-            };
-            (code, std::fs::read_to_string(&out_file).unwrap())
-        };
+            assert_eq!(
+                exit_code(run_check_schema(&o, None).unwrap()),
+                want_code,
+                "case={name}"
+            );
+            let rep = std::fs::read_to_string(&out_file).unwrap();
+            for n in needles {
+                assert!(rep.contains(n), "case={name} missing {n}: {rep}");
+            }
+        }
 
-        // 1. Single-row JSON object (valid + default missing col + NULL PK rejected).
-        let (c, _) = run_case(
-            schema_s,
-            "single_ok.json",
-            br#"{"id":1,"qty":5,"name":"a","code":null}"#,
-        );
-        assert_eq!(c, EXIT_OK);
-        let (c, r) = run_case(
-            schema_s,
-            "single_null_pk.json",
-            br#"{"id":null,"qty":5,"name":"a","code":null}"#,
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(r.contains(r#""instance_path":"/id""#), "report: {r}");
-
-        // 2. Empty JSON array and valid multi-row JSON array (including NULL UNIQUE distinct).
-        let (c, _) = run_case(schema_s, "empty.json", b"[]");
-        assert_eq!(c, EXIT_OK);
-        let (c, _) = run_case(
-            schema_s,
-            "arr_ok.json",
-            br#"[
-              {"id":1,"qty":5,"name":"a","code":null},
-              {"id":2,"qty":10,"name":"b","code":null},
-              {"id":3,"qty":0,"name":"c"}
-            ]"#,
-        );
-        assert_eq!(c, EXIT_OK);
-
-        // 3. JSON array PK dup, UNIQUE dup, and escaped-string UNIQUE dup.
-        let (c, r) = run_case(
-            schema_s,
-            "arr_pk_dup.json",
-            br#"[{"id":1,"qty":5,"name":"a"},{"id":1,"qty":6,"name":"b"}]"#,
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"primary-key""#)
-                && r.contains(r#""instance_path":"/1/id""#)
-                && r.contains(r#""record":2"#),
-            "report: {r}"
-        );
-
-        let (c, r) = run_case(
-            schema_s,
-            "arr_uniq_dup.json",
-            br#"[{"id":1,"qty":5,"name":"a","code":"x"},{"id":2,"qty":6,"name":"\u0061","code":"y"}]"#,
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"unique""#)
-                && r.contains(r#""instance_path":"/1/name""#)
-                && r.contains(r#""record":2"#),
-            "report: {r}"
-        );
-
-        // 4. Numeric equality (1 == 1.0) in PRIMARY KEY.
-        let (c, r) = run_case(real_s, "real_dup.json", br#"[{"id":1},{"id":1.0}]"#);
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(r.contains(r#""rule":"primary-key""#), "report: {r}");
-
-        // 5. Composite PRIMARY KEY (a, b) and composite UNIQUE (u1, u2) with NULL semantics.
-        let (c, _) = run_case(
-            comp_s,
-            "comp_ok.json",
-            br#"[
-              {"a":1,"b":1,"u1":1,"u2":null},
-              {"a":1,"b":2,"u1":1,"u2":null},
-              {"a":2,"b":1,"u1":null,"u2":"z"},
-              {"a":2,"b":2,"u1":null,"u2":"z"}
-            ]"#,
-        );
-        assert_eq!(c, EXIT_OK);
-
-        let (c, r) = run_case(
-            comp_s,
-            "comp_pk_dup.json",
-            br#"[{"a":1,"b":2,"u1":1,"u2":"x"},{"a":1,"b":2,"u1":2,"u2":"y"}]"#,
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"primary-key""#)
-                && r.contains(r#""instance_path":"/1""#)
-                && r.contains("columns (a, b)"),
-            "report: {r}"
-        );
-
-        let (c, r) = run_case(
-            comp_s,
-            "comp_uniq_dup.json",
-            br#"[{"a":1,"b":1,"u1":7,"u2":"k"},{"a":1,"b":2,"u1":7,"u2":"k"}]"#,
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"unique""#) && r.contains("columns (u1, u2)"),
-            "report: {r}"
-        );
-
-        // 6. CSV PK ok, PK dup, UNIQUE dup, and NULL UNIQUE distinct.
-        let (c, _) = run_case(
-            schema_s,
-            "ok.csv",
-            b"id,qty,max_qty,name,code\n1,5,10,a,\n2,6,10,b,\n",
-        );
-        assert_eq!(c, EXIT_OK);
-
-        let (c, r) = run_case(
-            schema_s,
-            "pk_dup.csv",
-            b"id,qty,max_qty,name,code\n1,5,10,a,c1\n1,6,10,b,c2\n",
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"primary-key""#)
-                && r.contains(r#""instance_path":"/id""#)
-                && r.contains(r#""record":2"#),
-            "report: {r}"
-        );
-
-        let (c, r) = run_case(
-            schema_s,
-            "uniq_dup.csv",
-            b"id,qty,max_qty,name,code\n1,5,10,same,c1\n2,6,10,same,c2\n",
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"unique""#)
-                && r.contains(r#""instance_path":"/name""#)
-                && r.contains(r#""record":2"#),
-            "report: {r}"
-        );
-
-        // 7. NDJSON ok (with NULL UNIQUE), PK dup, UNIQUE dup.
-        let (c, _) = run_case(
-            schema_s,
-            "ok.ndjson",
-            b"{\"id\":1,\"qty\":1,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":2,\"name\":\"b\",\"code\":null}\n",
-        );
-        assert_eq!(c, EXIT_OK);
-
-        let (c, r) = run_case(
-            schema_s,
-            "dup.ndjson",
-            b"{\"id\":1,\"qty\":1,\"name\":\"a\",\"code\":\"x\"}\n{\"id\":2,\"qty\":2,\"name\":\"b\",\"code\":\"x\"}\n",
-        );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
-        assert!(
-            r.contains(r#""rule":"unique""#)
-                && r.contains(r#""instance_path":"/code""#)
-                && r.contains(r#""record":2"#),
-            "report: {r}"
-        );
-
-        // 8. Bounded memory cap on key tracker returns a clean runtime error.
+        // Bounded memory cap on key tracker returns a clean runtime error.
         let big_rows: String = (0..20)
             .map(|i| format!(r#"{{"id":{i},"qty":1,"name":"n{i}"}}"#))
             .collect::<Vec<_>>()
             .join("\n");
-        let mem_file = dir.join("mem.ndjson");
-        std::fs::write(&mem_file, big_rows).unwrap();
-        let o_mem = parse_cli(&[
-            "check",
-            "--schema",
-            schema_s,
-            "--max-memory",
-            "512",
-            mem_file.to_str().unwrap(),
-        ]);
-        let mem_err = run_check_schema(&o_mem, None).expect_err("expected key tracker memory cap");
+        let mem_f = dir
+            .write("mem.ndjson", big_rows)
+            .to_string_lossy()
+            .into_owned();
+        let mem_err = run_check_schema(
+            &parse_cli(&[
+                "check",
+                "--schema",
+                &schema_s,
+                "--max-memory",
+                "512",
+                &mem_f,
+            ]),
+            None,
+        )
+        .unwrap_err();
         assert!(
             mem_err.message.contains("key tracker exceeds memory limit"),
-            "unexpected err: {}",
+            "{}",
             mem_err.message
         );
 
-        // 9. validate_doc_bytes directly handles JSON arrays + limits with non-exhaustive ReadOptions.
-        let doc = load_schema_doc(schema_s, &parse_cli(&["check"])).unwrap();
+        // validate_doc_bytes directly handles JSON arrays + limits + composite UNIQUE.
+        let doc = load_schema_doc(&schema_s, &parse_cli(&["check"])).unwrap();
+        let comp_doc = load_schema_doc(&comp_s, &parse_cli(&["check"])).unwrap();
         let mut sc = ValidateScratch::new();
-        let ro = {
-            #[allow(clippy::field_reassign_with_default)]
-            {
-                let mut ro = ReadOptions::default();
-                ro.max_nodes = Some(4);
-                ro
-            }
-        };
+        let mut ro_lim = ReadOptions::default();
+        ro_lim.max_nodes = Some(4);
         let rep_nodes = validate_doc_bytes(
             &doc,
             F::Json,
             br#"[{"id":1,"qty":1,"name":"a"}]"#,
             &ValidateOptions::default(),
-            &ro,
+            &ro_lim,
             &mut sc,
             None,
         );
         assert!(
             !rep_nodes.valid
                 && rep_nodes.truncated
-                && rep_nodes.details.first().map(|d| d.rule_id) == Some("max-nodes"),
-            "expected max-nodes on SQL DDL JSON array: {rep_nodes:?}"
+                && rep_nodes.details.first().map(|d| d.rule_id) == Some("max-nodes")
         );
-
-        let ro_ok = ReadOptions::default();
         let rep_dup = validate_doc_bytes(
             &doc,
             F::Json,
             br#"[{"id":1,"qty":1,"name":"a"},{"id":1,"qty":2,"name":"b"}]"#,
             &ValidateOptions::default(),
-            &ro_ok,
+            &ReadOptions::default(),
             &mut sc,
             None,
         );
         assert!(
             !rep_dup.valid
-                && rep_dup.details.first().map(|d| d.rule_id) == Some("primary-key")
-                && rep_dup.details.first().map(|d| d.instance_path.as_str()) == Some("/1/id"),
-            "expected primary-key failure from validate_doc_bytes: {rep_dup:?}"
+                && rep_dup
+                    .details
+                    .first()
+                    .map(|d| (d.rule_id, d.instance_path.as_str()))
+                    == Some(("primary-key", "/1/id"))
         );
-
-        // Composite UNIQUE (u1, u2) is also enforced directly via validate_doc_bytes.
-        let comp_doc = load_schema_doc(comp_s, &parse_cli(&["check"])).unwrap();
-        let rep_comp_uq = validate_doc_bytes(
+        let rep_comp = validate_doc_bytes(
             &comp_doc,
             F::Json,
             br#"[{"a":1,"b":1,"u1":7,"u2":"k"},{"a":1,"b":2,"u1":7,"u2":"k"}]"#,
             &ValidateOptions::default(),
-            &ro_ok,
+            &ReadOptions::default(),
             &mut sc,
             None,
         );
         assert!(
-            !rep_comp_uq.valid
-                && rep_comp_uq.details.first().map(|d| d.rule_id) == Some("unique")
-                && rep_comp_uq
+            !rep_comp.valid
+                && rep_comp
                     .details
                     .first()
-                    .map(|d| d.instance_path.as_str())
-                    == Some("/1"),
-            "expected composite UNIQUE failure from validate_doc_bytes: {rep_comp_uq:?}"
+                    .map(|d| (d.rule_id, d.instance_path.as_str()))
+                    == Some(("unique", "/1"))
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn sql_ddl_quarantine_transactional_bignum_variant_and_dups_regressions() {
-        let dir = mk_tmp("sql-ddl-regressions");
-        let schema = dir.join("users.sql");
-        let nums_schema = dir.join("nums.sql");
+        let dir = TempDir::new("sql-ddl-regressions");
+        let schema_s = dir.write(
+            "users.sql",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL CHECK (qty >= 0), email TEXT NOT NULL UNIQUE) STRICT;\n",
+        ).to_string_lossy().into_owned();
+        let nums_s = dir
+            .write(
+                "nums.sql",
+                "CREATE TABLE nums (id REAL PRIMARY KEY) STRICT;\n",
+            )
+            .to_string_lossy()
+            .into_owned();
         let out_file = dir.join("report.json");
-        std::fs::write(
-            &schema,
-            "CREATE TABLE users (\n\
-               id INTEGER PRIMARY KEY,\n\
-               qty INTEGER NOT NULL CHECK (qty >= 0),\n\
-               email TEXT NOT NULL UNIQUE\n\
-             ) STRICT;\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &nums_schema,
-            "CREATE TABLE nums (id REAL PRIMARY KEY) STRICT;\n",
-        )
-        .unwrap();
-        let (schema_s, nums_s, out_s) = (
-            schema.to_str().unwrap(),
-            nums_schema.to_str().unwrap(),
-            out_file.to_str().unwrap(),
-        );
+        let out_s = out_file.to_string_lossy().into_owned();
         let run_q = |name: &str, bytes: &[u8]| -> usize {
-            let (f, q) = (dir.join(name), dir.join(format!("q_{name}.ndjson")));
-            std::fs::write(&f, bytes).unwrap();
-            let o = parse_cli(&[
-                "check",
-                "--schema",
-                schema_s,
-                "--quarantine",
-                q.to_str().unwrap(),
-                f.to_str().unwrap(),
-            ]);
-            run_check_schema(&o, None).unwrap();
+            let f = dir.write(name, bytes).to_string_lossy().into_owned();
+            let q = dir.join(format!("q_{name}.ndjson"));
+            run_check_schema(
+                &parse_cli(&[
+                    "check",
+                    "--schema",
+                    &schema_s,
+                    "--quarantine",
+                    q.to_str().unwrap(),
+                    &f,
+                ]),
+                None,
+            )
+            .unwrap();
             std::fs::read_to_string(&q)
                 .unwrap()
                 .lines()
@@ -3353,26 +2788,19 @@ mod tests {
                 .count()
         };
         let run_rep = |name: &str, bytes: &[u8]| -> (u8, String) {
-            let f = dir.join(name);
-            std::fs::write(&f, bytes).unwrap();
-            let o = parse_cli(&[
-                "check",
-                "--schema",
-                schema_s,
-                "--format",
-                "json",
-                "-o",
-                out_s,
-                f.to_str().unwrap(),
-            ]);
-            let code = match run_check_schema(&o, None).unwrap() {
-                RunExit::Code(c) => c,
-                RunExit::BrokenPipe => 255,
-            };
-            (code, std::fs::read_to_string(&out_file).unwrap())
+            let f = dir.write(name, bytes).to_string_lossy().into_owned();
+            let c = exit_code(
+                run_check_schema(
+                    &parse_cli(&[
+                        "check", "--schema", &schema_s, "--format", "json", "-o", &out_s, &f,
+                    ]),
+                    None,
+                )
+                .unwrap(),
+            );
+            (c, std::fs::read_to_string(&out_file).unwrap())
         };
 
-        // 1. Quarantine with >64 duplicate rows: row #65..#75 MUST still be quarantined.
         let nd_75 = (0..75)
             .map(|i| format!(r#"{{"id":1,"qty":1,"email":"u{i}@x"}}"#))
             .collect::<Vec<_>>()
@@ -3388,28 +2816,24 @@ mod tests {
         );
         assert_eq!(run_q("dup75.csv", csv_75.as_bytes()), 74);
 
-        // 2. Invalid row (fails CHECK) does NOT poison `seen` for a later valid row with same PK.
         let (c, rep_p) = run_rep(
             "poison_check.json",
             br#"[{"id":1,"qty":-5,"email":"a@x"},{"id":1,"qty":5,"email":"b@x"}]"#,
         );
-        assert_eq!(c, EXIT_FALSE_OR_DIRTY);
         assert!(
-            !rep_p.contains("primary-key") && rep_p.contains(r#""error_count":1"#),
+            c == EXIT_FALSE_OR_DIRTY
+                && !rep_p.contains("primary-key")
+                && rep_p.contains(r#""error_count":1"#),
             "{rep_p}"
         );
-        assert_eq!(
-            run_q("poison_check.ndjson", b"{\"id\":1,\"qty\":-5,\"email\":\"a@x\"}\n{\"id\":1,\"qty\":5,\"email\":\"b@x\"}\n"),
-            1
+        assert_eq!(run_q("poison_check.ndjson", b"{\"id\":1,\"qty\":-5,\"email\":\"a@x\"}\n{\"id\":1,\"qty\":5,\"email\":\"b@x\"}\n"), 1);
+        assert!(
+            !run_rep("poison_check.csv", b"id,qty,email\n1,-5,a@x\n1,5,b@x\n")
+                .1
+                .contains("primary-key")
         );
-        let (_, rep_csv) = run_rep("poison_check.csv", b"id,qty,email\n1,-5,a@x\n1,5,b@x\n");
-        assert!(!rep_csv.contains("primary-key"), "{rep_csv}");
 
-        // 3. Multi-constraint transactionality: failing UNIQUE on row 2 must NOT poison PK for row 3.
-        let (_, rep_tx) = run_rep(
-            "tx.json",
-            br#"[{"id":1,"qty":1,"email":"a@x"},{"id":2,"qty":1,"email":"a@x"},{"id":2,"qty":1,"email":"b@x"}]"#,
-        );
+        let (_, rep_tx) = run_rep("tx.json", br#"[{"id":1,"qty":1,"email":"a@x"},{"id":2,"qty":1,"email":"a@x"},{"id":2,"qty":1,"email":"b@x"}]"#);
         assert!(
             rep_tx.contains(r#""rule":"unique""#)
                 && !rep_tx.contains("primary-key")
@@ -3417,64 +2841,27 @@ mod tests {
             "{rep_tx}"
         );
 
-        // 4. Huge numbers (`1e309` vs `2e309`, `10^39` vs `10^39+1`, `1e-400` vs `0`) & `--dups first`.
-        let run_nums = |name: &str, args: &[&str], bytes: &[u8]| -> u8 {
-            let f = dir.join(name);
-            std::fs::write(&f, bytes).unwrap();
-            let mut argv = vec!["check", "--schema", nums_s];
+        let num_cases: &[(&str, &[&str], &[u8], u8)] = &[
+            ("inf_dist.json", &[], br#"[{"id":1e309},{"id":2e309}]"#, EXIT_OK),
+            ("inf_eq.json", &[], br#"[{"id":1e309},{"id":10e308}]"#, EXIT_FALSE_OR_DIRTY),
+            ("pow39_dist.json", &[], br#"[{"id":1000000000000000000000000000000000000000},{"id":1000000000000000000000000000000000000001}]"#, EXIT_OK),
+            ("tiny_zero.json", &[], br#"[{"id":1e-400},{"id":0}]"#, EXIT_OK),
+            ("dups_first_ok.json", &["--dups", "first"], br#"[{"id":1,"id":2},{"id":2}]"#, EXIT_OK),
+            ("dups_first_dup.json", &["--dups", "first"], br#"[{"id":1,"id":2},{"id":1}]"#, EXIT_FALSE_OR_DIRTY),
+            ("dups_last_dup.json", &["--dups", "last"], br#"[{"id":1,"id":2},{"id":2}]"#, EXIT_FALSE_OR_DIRTY),
+        ];
+        for &(name, args, bytes, want) in num_cases {
+            let f = dir.write(name, bytes).to_string_lossy().into_owned();
+            let mut argv = vec!["check", "--schema", &nums_s];
             argv.extend_from_slice(args);
-            argv.push(f.to_str().unwrap());
-            match run_check_schema(&parse_cli(&argv), None).unwrap() {
-                RunExit::Code(c) => c,
-                RunExit::BrokenPipe => 255,
-            }
-        };
-        assert_eq!(
-            run_nums("inf_dist.json", &[], br#"[{"id":1e309},{"id":2e309}]"#),
-            EXIT_OK
-        );
-        assert_eq!(
-            run_nums("inf_eq.json", &[], br#"[{"id":1e309},{"id":10e308}]"#),
-            EXIT_FALSE_OR_DIRTY
-        );
-        assert_eq!(
-            run_nums(
-                "pow39_dist.json",
-                &[],
-                br#"[{"id":1000000000000000000000000000000000000000},{"id":1000000000000000000000000000000000000001}]"#
-            ),
-            EXIT_OK
-        );
-        assert_eq!(
-            run_nums("tiny_zero.json", &[], br#"[{"id":1e-400},{"id":0}]"#),
-            EXIT_OK
-        );
-        assert_eq!(
-            run_nums(
-                "dups_first_ok.json",
-                &["--dups", "first"],
-                br#"[{"id":1,"id":2},{"id":2}]"#
-            ),
-            EXIT_OK
-        );
-        assert_eq!(
-            run_nums(
-                "dups_first_dup.json",
-                &["--dups", "first"],
-                br#"[{"id":1,"id":2},{"id":1}]"#
-            ),
-            EXIT_FALSE_OR_DIRTY
-        );
-        assert_eq!(
-            run_nums(
-                "dups_last_dup.json",
-                &["--dups", "last"],
-                br#"[{"id":1,"id":2},{"id":2}]"#
-            ),
-            EXIT_FALSE_OR_DIRTY
-        );
+            argv.push(&f);
+            assert_eq!(
+                exit_code(run_check_schema(&parse_cli(&argv), None).unwrap()),
+                want,
+                "case={name}"
+            );
+        }
 
-        // 5. KeyAtom::from_scalar Variant decoding & negative-scale Decimal128 overflow -> BigNum.
         use stury::model::columnar::{VARIANT_EMPTY_METADATA, variant_enc};
         let mk_var = |f: fn(&mut Vec<u8>)| {
             let mut v = Vec::new();
@@ -3507,17 +2894,14 @@ mod tests {
                 scale: -5
             })
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn validate_opts_honors_max_errors() {
-        let o = CliOptions {
+        let vo = validate_opts(&CliOptions {
             max_errors: Some(3),
             ..CliOptions::default()
-        };
-        let vo = validate_opts(&o);
+        });
         assert_eq!(vo.max_errors, 3);
     }
 }

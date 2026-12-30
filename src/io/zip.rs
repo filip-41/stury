@@ -1290,6 +1290,77 @@ mod tests {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_lfh(
+        buf: &mut Vec<u8>,
+        ver: u16,
+        flags: u16,
+        method: u16,
+        crc: u32,
+        comp: u32,
+        uncomp: u32,
+        name: &[u8],
+        extra: &[u8],
+    ) {
+        push_le!(
+            buf,
+            SIG_LFH,
+            ver,
+            flags,
+            method,
+            0u16,
+            0u16,
+            crc,
+            comp,
+            uncomp,
+            name.len() as u16,
+            extra.len() as u16
+        );
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(extra);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_cdfh(
+        buf: &mut Vec<u8>,
+        ver: u16,
+        flags: u16,
+        method: u16,
+        crc: u32,
+        comp: u32,
+        uncomp: u32,
+        name: &[u8],
+        lfh_off: u32,
+    ) {
+        push_le!(
+            buf,
+            SIG_CDFH,
+            ver,
+            ver,
+            flags,
+            method,
+            0u16,
+            0u16,
+            crc,
+            comp,
+            uncomp,
+            name.len() as u16,
+            0u16,
+            0u16,
+            0u16,
+            0u16,
+            0u32,
+            lfh_off
+        );
+        buf.extend_from_slice(name);
+    }
+
+    fn push_eocd(buf: &mut Vec<u8>, count: u16, cd_size: u32, cd_off: u32) {
+        push_le!(
+            buf, SIG_EOCD, 0u16, 0u16, count, count, cd_size, cd_off, 0u16
+        );
+    }
+
     #[test]
     fn streaming_deflate_data_descriptor_roundtrips_in_stream_writer() {
         let mut payload = Vec::new();
@@ -1329,27 +1400,10 @@ mod tests {
     fn zip_rejects_overlap_amplification_symlinks_path_collisions_and_cd_lfh_mismatches() {
         // 1. Overlapping ~290 KiB crafted ZIP with huge LFH extra rejected before duplicating extra.
         let mut buf = Vec::new();
-        let name = b"a.bin";
-        let extra = vec![0xAAu8; 60_000];
-        let payload = b"hello";
+        let (name, extra, payload) = (b"a.bin", vec![0xAAu8; 60_000], b"hello");
         let crc = crc32_ieee(payload);
-        let lfh_off = 0u32;
-        push_le!(
-            &mut buf,
-            SIG_LFH,
-            20u16,
-            0u16,
-            METHOD_STORE,
-            0u16,
-            0u16,
-            crc,
-            payload.len() as u32,
-            payload.len() as u32,
-            name.len() as u16,
-            extra.len() as u16
-        );
-        buf.extend_from_slice(name);
-        buf.extend_from_slice(&extra);
+        let plen = payload.len() as u32;
+        push_lfh(&mut buf, 20, 0, METHOD_STORE, crc, plen, plen, name, &extra);
         buf.extend_from_slice(payload);
         let cd_off = buf.len() as u32;
         let cd_entries: u16 = if cfg!(miri) { 64 } else { 4000 };
@@ -1359,32 +1413,20 @@ mod tests {
             } else {
                 alloc::format!("f{i:04}.bin")
             };
-            push_le!(
+            push_cdfh(
                 &mut buf,
-                SIG_CDFH,
-                20u16,
-                20u16,
-                0u16,
+                20,
+                0,
                 METHOD_STORE,
-                0u16,
-                0u16,
                 crc,
-                payload.len() as u32,
-                payload.len() as u32,
-                ename.len() as u16,
-                0u16,
-                0u16,
-                0u16,
-                0u16,
-                0u32,
-                lfh_off
+                plen,
+                plen,
+                ename.as_bytes(),
+                0,
             );
-            buf.extend_from_slice(ename.as_bytes());
         }
-        let cd_size = buf.len() as u32 - cd_off;
-        push_le!(
-            &mut buf, SIG_EOCD, 0u16, 0u16, cd_entries, cd_entries, cd_size, cd_off, 0u16
-        );
+        let cd_sz = buf.len() as u32 - cd_off;
+        push_eocd(&mut buf, cd_entries, cd_sz, cd_off);
         assert_eq!(
             ZipArchive::open(&buf, ZipLimits::default()).err(),
             Some(ZipError::Invalid("overlapping ZIP entries detected"))
@@ -1393,86 +1435,46 @@ mod tests {
         // 1b. Out-of-order overlap (entry 0 at higher offset, entry 1 at lower offset extending past
         // entry 0's local header) exercises `spans.range(local_offset..).next()`.
         let mut ooo = Vec::new();
-        let lo_name = b"lo.bin";
-        let hi_name = b"hi.bin";
-        let hi_payload = b"hi";
+        let (lo_name, hi_name, hi_payload, lo_span_len) = (b"lo.bin", b"hi.bin", b"hi", 10u32);
         let hi_crc = crc32_ieee(hi_payload);
-        let lo_span_len = 10u32;
-        push_le!(
+        push_lfh(
             &mut ooo,
-            SIG_LFH,
-            20u16,
-            0u16,
+            20,
+            0,
             METHOD_STORE,
-            0u16,
-            0u16,
-            0u32, // patched once overlapping span bytes exist
+            0,
             lo_span_len,
             lo_span_len,
-            lo_name.len() as u16,
-            0u16
+            lo_name,
+            &[],
         );
-        ooo.extend_from_slice(lo_name);
         let lo_data_off = ooo.len();
         ooo.extend_from_slice(b"ab");
         let hi_off = ooo.len() as u32;
-        push_le!(
+        let hi_len = hi_payload.len() as u32;
+        push_lfh(
             &mut ooo,
-            SIG_LFH,
-            20u16,
-            0u16,
+            20,
+            0,
             METHOD_STORE,
-            0u16,
-            0u16,
             hi_crc,
-            hi_payload.len() as u32,
-            hi_payload.len() as u32,
-            hi_name.len() as u16,
-            0u16
+            hi_len,
+            hi_len,
+            hi_name,
+            &[],
         );
-        ooo.extend_from_slice(hi_name);
         ooo.extend_from_slice(hi_payload);
         let lo_crc = crc32_ieee(&ooo[lo_data_off..lo_data_off + lo_span_len as usize]);
         ooo[14..18].copy_from_slice(&lo_crc.to_le_bytes());
         let ooo_cd_off = ooo.len() as u32;
         for (ename, ecrc, elen, eoff) in [
-            (hi_name.as_slice(), hi_crc, hi_payload.len() as u32, hi_off),
+            (hi_name.as_slice(), hi_crc, hi_len, hi_off),
             (lo_name.as_slice(), lo_crc, lo_span_len, 0u32),
         ] {
-            push_le!(
-                &mut ooo,
-                SIG_CDFH,
-                20u16,
-                20u16,
-                0u16,
-                METHOD_STORE,
-                0u16,
-                0u16,
-                ecrc,
-                elen,
-                elen,
-                ename.len() as u16,
-                0u16,
-                0u16,
-                0u16,
-                0u16,
-                0u32,
-                eoff
-            );
-            ooo.extend_from_slice(ename);
+            push_cdfh(&mut ooo, 20, 0, METHOD_STORE, ecrc, elen, elen, ename, eoff);
         }
-        let ooo_cd_size = ooo.len() as u32 - ooo_cd_off;
-        push_le!(
-            &mut ooo,
-            SIG_EOCD,
-            0u16,
-            0u16,
-            2u16,
-            2u16,
-            ooo_cd_size,
-            ooo_cd_off,
-            0u16
-        );
+        let ooo_cd_sz = ooo.len() as u32 - ooo_cd_off;
+        push_eocd(&mut ooo, 2, ooo_cd_sz, ooo_cd_off);
         assert_eq!(
             ZipArchive::open(&ooo, ZipLimits::default()).err(),
             Some(ZipError::Invalid("overlapping ZIP entries detected"))
@@ -1673,57 +1675,35 @@ mod tests {
 
         let build_zip_with_lfh_zip64 =
             |lfh_comp: u32, lfh_uncomp: u32, lfh_extra: &[u8]| -> Vec<u8> {
-                let name = b"a.txt";
-                let data = b"hello";
-                let crc = crc32_ieee(data);
+                let (name, data) = (b"a.txt", b"hello");
+                let (crc, dlen) = (crc32_ieee(data), data.len() as u32);
                 let mut z = Vec::new();
-                // Local file header with caller-controlled 32-bit size fields.
-                z.extend_from_slice(&SIG_LFH.to_le_bytes());
-                z.extend_from_slice(&45u16.to_le_bytes());
-                z.extend_from_slice(&FLAG_UTF8.to_le_bytes());
-                z.extend_from_slice(&METHOD_STORE.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
-                z.extend_from_slice(&crc.to_le_bytes());
-                z.extend_from_slice(&lfh_comp.to_le_bytes());
-                z.extend_from_slice(&lfh_uncomp.to_le_bytes());
-                z.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                z.extend_from_slice(&(lfh_extra.len() as u16).to_le_bytes());
-                z.extend_from_slice(name);
-                z.extend_from_slice(lfh_extra);
+                push_lfh(
+                    &mut z,
+                    45,
+                    FLAG_UTF8,
+                    METHOD_STORE,
+                    crc,
+                    lfh_comp,
+                    lfh_uncomp,
+                    name,
+                    lfh_extra,
+                );
                 z.extend_from_slice(data);
-
-                // Central directory header with matching 32-bit sizes.
                 let cd_off = z.len() as u32;
-                z.extend_from_slice(&SIG_CDFH.to_le_bytes());
-                z.extend_from_slice(&45u16.to_le_bytes());
-                z.extend_from_slice(&45u16.to_le_bytes());
-                z.extend_from_slice(&FLAG_UTF8.to_le_bytes());
-                z.extend_from_slice(&METHOD_STORE.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
-                z.extend_from_slice(&crc.to_le_bytes());
-                z.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                z.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                z.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes()); // extra len
-                z.extend_from_slice(&0u16.to_le_bytes()); // comment len
-                z.extend_from_slice(&0u16.to_le_bytes()); // disk start
-                z.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-                z.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-                z.extend_from_slice(&0u32.to_le_bytes()); // local header offset
-                z.extend_from_slice(name);
-                let cd_size = (z.len() as u32) - cd_off;
-
-                // End of central directory.
-                z.extend_from_slice(&SIG_EOCD.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
-                z.extend_from_slice(&1u16.to_le_bytes());
-                z.extend_from_slice(&1u16.to_le_bytes());
-                z.extend_from_slice(&cd_size.to_le_bytes());
-                z.extend_from_slice(&cd_off.to_le_bytes());
-                z.extend_from_slice(&0u16.to_le_bytes());
+                push_cdfh(
+                    &mut z,
+                    45,
+                    FLAG_UTF8,
+                    METHOD_STORE,
+                    crc,
+                    dlen,
+                    dlen,
+                    name,
+                    0,
+                );
+                let cd_sz = z.len() as u32 - cd_off;
+                push_eocd(&mut z, 1, cd_sz, cd_off);
                 z
             };
 
@@ -2233,6 +2213,157 @@ mod tests {
         z
     }
 
+    fn run_shared_deflate_budget_scenarios<F>(
+        inflate: F,
+        corrupt_err: &'static str,
+        trunc_err: &'static str,
+        trail_err: &'static str,
+        empty_blocks: usize,
+        trailing_pad: usize,
+    ) where
+        F: for<'a, 'b> Fn(&'a ZipArchive<'b>, &ZipEntry, usize) -> Result<Vec<u8>, ZipError>,
+    {
+        const BUDGET_ERR: ZipError = ZipError::LimitExceeded("ZIP exceeds decompression budget");
+        fn open(zip: &[u8], max_uncompressed_bytes: usize) -> ZipArchive<'_> {
+            ZipArchive::open(
+                zip,
+                ZipLimits {
+                    max_uncompressed_bytes,
+                    max_entries: 16,
+                },
+            )
+            .unwrap()
+        }
+
+        // 1. 0-output corrupt DEFLATE charges raw.len() monotonically; tight cap fails with 0 charge.
+        let corrupt_raw = [0xFFu8; 16];
+        let corrupt_zip = make_custom_deflate_zip("bad.bin", &corrupt_raw, 32, 0);
+        let arc = open(&corrupt_zip, 48);
+        let entry = arc.find_entry("bad.bin").unwrap();
+        assert_eq!(inflate(&arc, entry, 31), Err(BUDGET_ERR));
+        assert_eq!(arc.cumulative_inflated.get(), 0);
+        for mult in [1, 2] {
+            assert_eq!(
+                inflate(&arc, entry, usize::MAX),
+                Err(ZipError::Invalid(corrupt_err))
+            );
+            assert_eq!(arc.cumulative_inflated.get(), corrupt_raw.len() * mult);
+        }
+        assert_eq!(inflate(&arc, entry, usize::MAX), Err(BUDGET_ERR));
+        assert_eq!(arc.cumulative_inflated.get(), corrupt_raw.len() * 2);
+
+        // 2. Truncated empty stored blocks (0 output, large `raw`) charges `raw.len()` monotonically.
+        let trunc_raw = make_empty_stored_blocks(empty_blocks, false);
+        let trunc_zip = make_custom_deflate_zip("trunc_empty.bin", &trunc_raw, 1, 0);
+        let arc = open(&trunc_zip, trunc_raw.len() * 2);
+        let entry = arc.find_entry("trunc_empty.bin").unwrap();
+        for mult in [1, 2] {
+            assert_eq!(
+                inflate(&arc, entry, usize::MAX),
+                Err(ZipError::Invalid(trunc_err))
+            );
+            assert_eq!(arc.cumulative_inflated.get(), trunc_raw.len() * mult);
+        }
+        assert_eq!(inflate(&arc, entry, usize::MAX), Err(BUDGET_ERR));
+
+        // 3. Trailing bytes after valid 0-output `[0x03, 0x00]` charges full `raw.len()`.
+        let mut zero_trail_raw = Vec::with_capacity(2 + trailing_pad);
+        zero_trail_raw.extend_from_slice(&[0x03, 0x00]);
+        zero_trail_raw.resize(2 + trailing_pad, 0xAA);
+        let zero_trail_zip = make_custom_deflate_zip("zero_trail.bin", &zero_trail_raw, 0, 0);
+        let arc = ZipArchive::open(&zero_trail_zip, ZipLimits::default()).unwrap();
+        let entry = arc.find_entry("zero_trail.bin").unwrap();
+        for mult in [1, 2] {
+            assert_eq!(
+                inflate(&arc, entry, usize::MAX),
+                Err(ZipError::Invalid(trail_err))
+            );
+            assert_eq!(arc.cumulative_inflated.get(), zero_trail_raw.len() * mult);
+        }
+
+        // 4. `uncomp_size = 0` declared-size overshoot on a large-`raw` stream charges `raw.len()`.
+        let mut over0_raw = make_empty_stored_blocks(empty_blocks, false);
+        over0_raw.extend_from_slice(&[0x01, 0x01, 0x00, 0xFE, 0xFF, b'X']);
+        let over0_zip = make_custom_deflate_zip("over0_large.bin", &over0_raw, 0, 0);
+        let arc = ZipArchive::open(&over0_zip, ZipLimits::default()).unwrap();
+        let entry = arc.find_entry("over0_large.bin").unwrap();
+        assert_eq!(
+            inflate(&arc, entry, usize::MAX),
+            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
+        );
+        assert_eq!(arc.cumulative_inflated.get(), over0_raw.len());
+
+        // 5. Post-inflate size mismatch on 0-output large-`raw` valid DEFLATE charges `raw.len()`.
+        let zero_valid_raw = make_empty_stored_blocks(empty_blocks, true);
+        let sm_zip = make_custom_deflate_zip("zero_size_bad.bin", &zero_valid_raw, 1, 0);
+        let arc = open(&sm_zip, zero_valid_raw.len() * 2);
+        let entry = arc.find_entry("zero_size_bad.bin").unwrap();
+        for mult in [1, 2] {
+            assert_eq!(
+                inflate(&arc, entry, usize::MAX),
+                Err(ZipError::Invalid("ZIP entry size mismatches header"))
+            );
+            assert_eq!(arc.cumulative_inflated.get(), zero_valid_raw.len() * mult);
+        }
+        assert_eq!(inflate(&arc, entry, usize::MAX), Err(BUDGET_ERR));
+
+        // 6. Post-inflate CRC-32 mismatch on 0-output large-`raw` valid DEFLATE charges `raw.len()`.
+        let cm_zip = make_custom_deflate_zip("zero_crc_bad.bin", &zero_valid_raw, 0, 1);
+        let arc = open(&cm_zip, zero_valid_raw.len() * 2 - 1);
+        let entry = arc.find_entry("zero_crc_bad.bin").unwrap();
+        assert_eq!(
+            inflate(&arc, entry, usize::MAX),
+            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
+        );
+        assert_eq!(arc.cumulative_inflated.get(), zero_valid_raw.len());
+        assert_eq!(
+            inflate(&arc, entry, zero_valid_raw.len() - 1),
+            Err(BUDGET_ERR)
+        );
+        assert_eq!(
+            arc.read_entry_bounded(entry, zero_valid_raw.len() - 1),
+            Err(BUDGET_ERR)
+        );
+        assert_eq!(arc.cumulative_inflated.get(), zero_valid_raw.len());
+        assert_eq!(
+            inflate(&arc, entry, usize::MAX),
+            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
+        );
+        assert_eq!(arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
+        assert_eq!(inflate(&arc, entry, usize::MAX), Err(BUDGET_ERR));
+        assert_eq!(arc.read_entry_bounded(entry, usize::MAX), Err(BUDGET_ERR));
+        assert_eq!(arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
+
+        // 7. Valid `uncomp_size == 0` entries succeed at `used == cap` and fail when `used > cap`.
+        let zero_ok_zip = make_custom_deflate_zip("zero_ok.bin", &[0x03, 0x00], 0, 0);
+        let arc = open(&zero_ok_zip, 0);
+        let entry = arc.find_entry("zero_ok.bin").unwrap();
+        assert_eq!(inflate(&arc, entry, 0), Ok(Vec::new()));
+        assert_eq!(arc.read_entry_bounded(entry, 0), Ok(Vec::new()));
+        assert_eq!(arc.cumulative_inflated.get(), 0);
+
+        let multi_zip = make_multi_entry_empty_zip();
+        let multi_arc = open(&multi_zip, 4);
+        assert_eq!(
+            multi_arc
+                .read_entry(multi_arc.find_entry("fill.bin").unwrap())
+                .unwrap(),
+            b"abcd"
+        );
+        let empty_store = multi_arc.find_entry("empty_store.bin").unwrap();
+        let empty_def = multi_arc.find_entry("empty_def.bin").unwrap();
+        assert_eq!(multi_arc.read_entry(empty_store), Ok(Vec::new()));
+        assert_eq!(inflate(&multi_arc, empty_def, 4), Ok(Vec::new()));
+        assert_eq!(multi_arc.read_entry_bounded(empty_def, 4), Ok(Vec::new()));
+        assert_eq!(
+            multi_arc.read_entry_bounded(empty_store, 3),
+            Err(BUDGET_ERR)
+        );
+        assert_eq!(inflate(&multi_arc, empty_def, 3), Err(BUDGET_ERR));
+        assert_eq!(multi_arc.read_entry_bounded(empty_def, 3), Err(BUDGET_ERR));
+        assert_eq!(multi_arc.cumulative_inflated.get(), 4);
+    }
+
     #[test]
     fn zip_inflate_entry_miniz_paths_and_monotonic_budget() {
         // 1. Valid inflate (multi-chunk > 8 KiB) succeeds and charges exact payload size.
@@ -2244,398 +2375,131 @@ mod tests {
         let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
         let mut raw_valid = Vec::new();
         compress_deflate_raw(&payload, level, &mut raw_valid).unwrap();
-        let valid_crc = crc32_ieee(&payload);
-        let valid_zip =
-            make_custom_deflate_zip("ok.bin", &raw_valid, payload.len() as u32, valid_crc);
+        let valid_zip = make_custom_deflate_zip(
+            "ok.bin",
+            &raw_valid,
+            payload.len() as u32,
+            crc32_ieee(&payload),
+        );
         let arc = ZipArchive::open(&valid_zip, ZipLimits::default()).unwrap();
-        let entry = arc.find_entry("ok.bin").unwrap();
-        let inflated = arc.inflate_entry_miniz(entry, usize::MAX).unwrap();
-        assert_eq!(inflated, payload);
+        assert_eq!(
+            arc.inflate_entry_miniz(arc.find_entry("ok.bin").unwrap(), usize::MAX)
+                .unwrap(),
+            payload
+        );
         assert_eq!(arc.cumulative_inflated.get(), payload.len());
 
-        // 2. Declared-size overshoot returns Corrupt/Invalid("DEFLATE exceeded declared size")
-        //    (not OutOfMemory) and monotonically charges `(declared_uncomp + 1).max(raw.len())`,
-        //    matching native `stream_entry_with_carry`'s 1-byte overshoot probe.
+        // 2. Declared-size overshoot variants (`< raw`, `>= raw`, `== 0`) match native byte-for-byte.
         let small_payload = b"declared-size overshoot test payload repeated repeated repeated!";
         let mut raw_small = Vec::new();
         compress_deflate_raw(small_payload, level, &mut raw_small).unwrap();
         let small_crc = crc32_ieee(small_payload);
-        let declared_small = 16usize;
-        let overshoot_zip =
-            make_custom_deflate_zip("over.bin", &raw_small, declared_small as u32, small_crc);
-        let over_arc = ZipArchive::open(&overshoot_zip, ZipLimits::default()).unwrap();
-        let over_entry = over_arc.find_entry("over.bin").unwrap();
-        assert_eq!(
-            over_arc.inflate_entry_miniz(over_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        let first_charge = over_arc.cumulative_inflated.get();
-        assert_eq!(first_charge, (declared_small + 1).max(raw_small.len()));
-        #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        {
-            let native_over_arc = ZipArchive::open(&overshoot_zip, ZipLimits::default()).unwrap();
-            let native_over_entry = native_over_arc.find_entry("over.bin").unwrap();
-            assert_eq!(
-                native_over_arc.read_entry(native_over_entry),
-                Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-            );
-            assert_eq!(native_over_arc.cumulative_inflated.get(), first_charge);
-        }
-
-        // Overshoot where `declared_uncomp >= raw.len()` verifies the exact `+ 1` probe charge
-        // matches native `stream_entry_with_carry` byte-for-byte.
         let declared_hi = small_payload.len() - 4;
         assert!(declared_hi >= raw_small.len());
-        let overshoot_hi_zip =
-            make_custom_deflate_zip("over.bin", &raw_small, declared_hi as u32, small_crc);
-        let over_hi_arc = ZipArchive::open(&overshoot_hi_zip, ZipLimits::default()).unwrap();
-        let over_hi_entry = over_hi_arc.find_entry("over.bin").unwrap();
-        assert_eq!(
-            over_hi_arc.inflate_entry_miniz(over_hi_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(over_hi_arc.cumulative_inflated.get(), declared_hi + 1);
-        #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        {
-            let native_hi_arc = ZipArchive::open(&overshoot_hi_zip, ZipLimits::default()).unwrap();
-            let native_hi_entry = native_hi_arc.find_entry("over.bin").unwrap();
+        for (name, declared, expected_charge) in [
+            ("over.bin", 16usize, 17usize.max(raw_small.len())),
+            ("over.bin", declared_hi, declared_hi + 1),
+            ("over0.bin", 0usize, raw_small.len()),
+        ] {
+            let zip = make_custom_deflate_zip(name, &raw_small, declared as u32, small_crc);
+            let a = ZipArchive::open(&zip, ZipLimits::default()).unwrap();
             assert_eq!(
-                native_hi_arc.read_entry(native_hi_entry),
+                a.inflate_entry_miniz(a.find_entry(name).unwrap(), usize::MAX),
                 Err(ZipError::Invalid("DEFLATE exceeded declared size"))
             );
-            assert_eq!(
-                native_hi_arc.cumulative_inflated.get(),
-                over_hi_arc.cumulative_inflated.get()
-            );
+            assert_eq!(a.cumulative_inflated.get(), expected_charge);
+            #[cfg(all(not(target_family = "wasm"), not(miri)))]
+            {
+                let na = ZipArchive::open(&zip, ZipLimits::default()).unwrap();
+                assert_eq!(
+                    na.read_entry(na.find_entry(name).unwrap()),
+                    Err(ZipError::Invalid("DEFLATE exceeded declared size"))
+                );
+                assert_eq!(na.cumulative_inflated.get(), expected_charge);
+            }
         }
 
-        // Overshoot with declared_uncomp == 0 still charges raw.len() (> 0) monotonically.
-        let overshoot_zero_zip = make_custom_deflate_zip("over0.bin", &raw_small, 0, small_crc);
-        let over0_arc = ZipArchive::open(&overshoot_zero_zip, ZipLimits::default()).unwrap();
-        let over0_entry = over0_arc.find_entry("over0.bin").unwrap();
-        assert_eq!(
-            over0_arc.inflate_entry_miniz(over0_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(over0_arc.cumulative_inflated.get(), raw_small.len());
-        assert!(over0_arc.cumulative_inflated.get() > 0);
-        #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        {
-            let native_over0_arc =
-                ZipArchive::open(&overshoot_zero_zip, ZipLimits::default()).unwrap();
-            let native_over0_entry = native_over0_arc.find_entry("over0.bin").unwrap();
-            assert_eq!(
-                native_over0_arc.read_entry(native_over0_entry),
-                Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-            );
-            assert_eq!(
-                native_over0_arc.cumulative_inflated.get(),
-                over0_arc.cumulative_inflated.get()
-            );
-        }
-
-        // 3. Declared-size underflow returns size mismatch and charges actual decoded bytes.
-        let underflow_zip = make_custom_deflate_zip(
-            "under.bin",
-            &raw_small,
-            (small_payload.len() + 10) as u32,
-            small_crc,
-        );
-        let under_arc = ZipArchive::open(&underflow_zip, ZipLimits::default()).unwrap();
-        let under_entry = under_arc.find_entry("under.bin").unwrap();
-        assert_eq!(
-            under_arc.inflate_entry_miniz(under_entry, usize::MAX),
-            Err(ZipError::Invalid("ZIP entry size mismatches header"))
-        );
-        assert_eq!(under_arc.cumulative_inflated.get(), small_payload.len());
-
-        // 4. Trailing bytes after valid DEFLATE stream rejected and budget monotonically charged.
+        // 3–5. Underflow, trailing bytes, and CRC-32 mismatch charge actual bytes monotonically.
         let mut raw_trailing = raw_small.clone();
         raw_trailing.push(0xAA);
-        let trailing_zip = make_custom_deflate_zip(
-            "trail.bin",
-            &raw_trailing,
-            small_payload.len() as u32,
-            small_crc,
-        );
-        let trail_arc = ZipArchive::open(&trailing_zip, ZipLimits::default()).unwrap();
-        let trail_entry = trail_arc.find_entry("trail.bin").unwrap();
-        assert_eq!(
-            trail_arc.inflate_entry_miniz(trail_entry, usize::MAX),
-            Err(ZipError::Invalid("trailing bytes after deflate stream"))
-        );
-        assert_eq!(
-            trail_arc.cumulative_inflated.get(),
-            small_payload.len().max(raw_trailing.len())
-        );
+        for (name, raw, uncomp, crc, expected_err, expected_charge) in [
+            (
+                "under.bin",
+                raw_small.as_slice(),
+                (small_payload.len() + 10) as u32,
+                small_crc,
+                "ZIP entry size mismatches header",
+                small_payload.len(),
+            ),
+            (
+                "trail.bin",
+                raw_trailing.as_slice(),
+                small_payload.len() as u32,
+                small_crc,
+                "trailing bytes after deflate stream",
+                small_payload.len().max(raw_trailing.len()),
+            ),
+            (
+                "crc.bin",
+                raw_small.as_slice(),
+                small_payload.len() as u32,
+                small_crc ^ 1,
+                "ZIP entry CRC-32 mismatch",
+                small_payload.len(),
+            ),
+        ] {
+            let zip = make_custom_deflate_zip(name, raw, uncomp, crc);
+            let a = ZipArchive::open(&zip, ZipLimits::default()).unwrap();
+            assert_eq!(
+                a.inflate_entry_miniz(a.find_entry(name).unwrap(), usize::MAX),
+                Err(ZipError::Invalid(expected_err))
+            );
+            assert_eq!(a.cumulative_inflated.get(), expected_charge);
+        }
 
-        // 5. CRC-32 mismatch rejected and budget charged.
-        let bad_crc_zip = make_custom_deflate_zip(
-            "crc.bin",
-            &raw_small,
-            small_payload.len() as u32,
-            small_crc ^ 1,
-        );
-        let crc_arc = ZipArchive::open(&bad_crc_zip, ZipLimits::default()).unwrap();
-        let crc_entry = crc_arc.find_entry("crc.bin").unwrap();
-        assert_eq!(
-            crc_arc.inflate_entry_miniz(crc_entry, usize::MAX),
-            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
-        );
-        assert_eq!(crc_arc.cumulative_inflated.get(), small_payload.len());
-
-        // 6. Corrupt DEFLATE producing 0 output bytes still charges raw.len() monotonically until
-        //    cumulative budget is exhausted (LimitExceeded), and budget_cap is enforced up front.
-        let corrupt_raw = [0xFFu8; 16];
-        let corrupt_zip = make_custom_deflate_zip("bad.bin", &corrupt_raw, 32, 0);
-        let limits = ZipLimits {
-            max_uncompressed_bytes: 48,
-            max_entries: 16,
-        };
-        let corrupt_arc = ZipArchive::open(&corrupt_zip, limits).unwrap();
-        let corrupt_entry = corrupt_arc.find_entry("bad.bin").unwrap();
-
-        // Tight per-call budget_cap < entry.uncomp_size fails up front with zero charge.
-        assert_eq!(
-            corrupt_arc.inflate_entry_miniz(corrupt_entry, 31),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), 0);
-
-        // First corrupt call: 0 output bytes, charges raw.len() == 16 (remaining = 32).
-        assert_eq!(
-            corrupt_arc.inflate_entry_miniz(corrupt_entry, usize::MAX),
-            Err(ZipError::Invalid("deflate inflate failed"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), corrupt_raw.len());
-
-        // Second corrupt call: charges another 16 (total = 32, remaining = 16 < 32).
-        assert_eq!(
-            corrupt_arc.inflate_entry_miniz(corrupt_entry, usize::MAX),
-            Err(ZipError::Invalid("deflate inflate failed"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), corrupt_raw.len() * 2);
-
-        // Third call: remaining budget (16) < declared entry size (32) -> LimitExceeded.
-        assert_eq!(
-            corrupt_arc.inflate_entry_miniz(corrupt_entry, usize::MAX),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), corrupt_raw.len() * 2);
-
-        // 7. Truncated empty stored blocks (0 output, large `raw`) charges `raw.len()`
-        //    monotonically until budget is exhausted.
-        let empty_blocks = if cfg!(miri) { 64 } else { 3200 };
-        let trunc_empty_raw = make_empty_stored_blocks(empty_blocks, false);
-        let trunc_empty_zip = make_custom_deflate_zip("trunc_empty.bin", &trunc_empty_raw, 1, 0);
-        let trunc_limits = ZipLimits {
-            max_uncompressed_bytes: trunc_empty_raw.len() * 2,
-            max_entries: 16,
-        };
-        let trunc_arc = ZipArchive::open(&trunc_empty_zip, trunc_limits).unwrap();
-        let trunc_entry = trunc_arc.find_entry("trunc_empty.bin").unwrap();
-        assert_eq!(
-            trunc_arc.inflate_entry_miniz(trunc_entry, usize::MAX),
-            Err(ZipError::Invalid("deflate inflate failed"))
-        );
-        assert_eq!(trunc_arc.cumulative_inflated.get(), trunc_empty_raw.len());
-        assert_eq!(
-            trunc_arc.inflate_entry_miniz(trunc_entry, usize::MAX),
-            Err(ZipError::Invalid("deflate inflate failed"))
-        );
-        assert_eq!(
-            trunc_arc.cumulative_inflated.get(),
-            trunc_empty_raw.len() * 2
-        );
-        assert_eq!(
-            trunc_arc.inflate_entry_miniz(trunc_entry, usize::MAX),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-
-        // 8. Trailing bytes after valid 0-output `[0x03, 0x00]` charges full `raw.len()`.
-        let trailing_pad = if cfg!(miri) { 128 } else { 4096 };
-        let mut zero_trailing_raw = Vec::with_capacity(2 + trailing_pad);
-        zero_trailing_raw.extend_from_slice(&[0x03, 0x00]);
-        zero_trailing_raw.resize(2 + trailing_pad, 0xAA);
-        let zero_trailing_zip = make_custom_deflate_zip("zero_trail.bin", &zero_trailing_raw, 0, 0);
-        let zero_trailing_arc = ZipArchive::open(&zero_trailing_zip, ZipLimits::default()).unwrap();
-        let zero_trailing_entry = zero_trailing_arc.find_entry("zero_trail.bin").unwrap();
-        assert_eq!(
-            zero_trailing_arc.inflate_entry_miniz(zero_trailing_entry, usize::MAX),
-            Err(ZipError::Invalid("trailing bytes after deflate stream"))
-        );
-        assert_eq!(
-            zero_trailing_arc.cumulative_inflated.get(),
-            zero_trailing_raw.len()
-        );
-
-        // 9. Multi-chunk `0 < total < raw.len()` corrupt stream (> 8 KiB decoded before error,
-        //    padded with empty stored blocks so `raw.len() > total`) charges full `raw.len()`.
+        // 6. Multi-chunk `0 < total < raw.len()` corrupt stream (> 8 KiB decoded before error).
         let mc_total = 8 * 1024 + 64;
-        let mc_pad_blocks = if cfg!(miri) { 64 } else { 1024 };
-        let mc_raw = make_stored_block_prefix_corrupt(mc_total as u16, mc_pad_blocks);
+        let mc_raw =
+            make_stored_block_prefix_corrupt(mc_total as u16, if cfg!(miri) { 64 } else { 1024 });
         assert!(mc_raw.len() > mc_total);
         let mc_zip = make_custom_deflate_zip("mc.bin", &mc_raw, (mc_total + 512) as u32, 0);
         let mc_arc = ZipArchive::open(&mc_zip, ZipLimits::default()).unwrap();
-        let mc_entry = mc_arc.find_entry("mc.bin").unwrap();
         assert_eq!(
-            mc_arc.inflate_entry_miniz(mc_entry, usize::MAX),
+            mc_arc.inflate_entry_miniz(mc_arc.find_entry("mc.bin").unwrap(), usize::MAX),
             Err(ZipError::Invalid("deflate inflate failed"))
         );
         assert_eq!(mc_arc.cumulative_inflated.get(), mc_raw.len());
 
-        // 10. `uncomp_size = 0` declared-size overshoot on a large-`raw` stream charges `raw.len()`.
-        let mut over0_large_raw = make_empty_stored_blocks(empty_blocks, false);
-        over0_large_raw.extend_from_slice(&[0x01, 0x01, 0x00, 0xFE, 0xFF, b'X']);
-        let over0_large_zip = make_custom_deflate_zip("over0_large.bin", &over0_large_raw, 0, 0);
-        let over0_large_arc = ZipArchive::open(&over0_large_zip, ZipLimits::default()).unwrap();
-        let over0_large_entry = over0_large_arc.find_entry("over0_large.bin").unwrap();
-        assert_eq!(
-            over0_large_arc.inflate_entry_miniz(over0_large_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
+        // 7. Shared 0-output / empty / mismatch / zero-budget scenarios.
+        run_shared_deflate_budget_scenarios(
+            |arc, e, cap| arc.inflate_entry_miniz(e, cap),
+            "deflate inflate failed",
+            "deflate inflate failed",
+            "trailing bytes after deflate stream",
+            if cfg!(miri) { 64 } else { 3200 },
+            if cfg!(miri) { 128 } else { 4096 },
         );
-        assert_eq!(
-            over0_large_arc.cumulative_inflated.get(),
-            over0_large_raw.len()
-        );
-
-        // 11. Post-inflate size mismatch and CRC-32 mismatch on 0-output large-`raw` valid
-        //     DEFLATE streams still charge `raw.len()` monotonically.
-        let zero_valid_raw = make_empty_stored_blocks(empty_blocks, true);
-        let size_mismatch_zip = make_custom_deflate_zip("zero_size_bad.bin", &zero_valid_raw, 1, 0);
-        let sm_limits = ZipLimits {
-            max_uncompressed_bytes: zero_valid_raw.len() * 2,
-            max_entries: 16,
-        };
-        let sm_arc = ZipArchive::open(&size_mismatch_zip, sm_limits).unwrap();
-        let sm_entry = sm_arc.find_entry("zero_size_bad.bin").unwrap();
-        assert_eq!(
-            sm_arc.inflate_entry_miniz(sm_entry, usize::MAX),
-            Err(ZipError::Invalid("ZIP entry size mismatches header"))
-        );
-        assert_eq!(sm_arc.cumulative_inflated.get(), zero_valid_raw.len());
-        assert_eq!(
-            sm_arc.inflate_entry_miniz(sm_entry, usize::MAX),
-            Err(ZipError::Invalid("ZIP entry size mismatches header"))
-        );
-        assert_eq!(sm_arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
-        assert_eq!(
-            sm_arc.inflate_entry_miniz(sm_entry, usize::MAX),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-
-        let crc_mismatch_zip = make_custom_deflate_zip("zero_crc_bad.bin", &zero_valid_raw, 0, 1);
-        let cm_limits = ZipLimits {
-            max_uncompressed_bytes: zero_valid_raw.len() * 2 - 1,
-            max_entries: 16,
-        };
-        let cm_arc = ZipArchive::open(&crc_mismatch_zip, cm_limits).unwrap();
-        let cm_entry = cm_arc.find_entry("zero_crc_bad.bin").unwrap();
-        assert_eq!(
-            cm_arc.inflate_entry_miniz(cm_entry, usize::MAX),
-            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len());
-        // Tight per-call cap below `cumulative_inflated` rejects `uncomp_size == 0` immediately.
-        assert_eq!(
-            cm_arc.inflate_entry_miniz(cm_entry, zero_valid_raw.len() - 1),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(
-            cm_arc.read_entry_bounded(cm_entry, zero_valid_raw.len() - 1),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len());
-        assert_eq!(
-            cm_arc.inflate_entry_miniz(cm_entry, usize::MAX),
-            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
-        // Once `cumulative_inflated > max_uncompressed_bytes`, `uncomp_size == 0` is rejected.
-        assert_eq!(
-            cm_arc.inflate_entry_miniz(cm_entry, usize::MAX),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(
-            cm_arc.read_entry_bounded(cm_entry, usize::MAX),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
-
-        // 12. Valid `uncomp_size == 0` entries succeed at `used == cap` (including
-        //     `max_uncompressed_bytes == 0`) and fail when `cumulative_inflated > budget_cap`.
-        let zero_ok_zip = make_custom_deflate_zip("zero_ok.bin", &[0x03, 0x00], 0, 0);
-        let zero_ok_arc = ZipArchive::open(
-            &zero_ok_zip,
-            ZipLimits {
-                max_uncompressed_bytes: 0,
-                max_entries: 16,
-            },
-        )
-        .unwrap();
-        let zero_ok_entry = zero_ok_arc.find_entry("zero_ok.bin").unwrap();
-        assert_eq!(
-            zero_ok_arc.inflate_entry_miniz(zero_ok_entry, 0),
-            Ok(Vec::new())
-        );
-        assert_eq!(
-            zero_ok_arc.read_entry_bounded(zero_ok_entry, 0),
-            Ok(Vec::new())
-        );
-        assert_eq!(zero_ok_arc.cumulative_inflated.get(), 0);
-
-        let multi_zip = make_multi_entry_empty_zip();
-        let multi_arc = ZipArchive::open(
-            &multi_zip,
-            ZipLimits {
-                max_uncompressed_bytes: 4,
-                max_entries: 16,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            multi_arc
-                .read_entry(multi_arc.find_entry("fill.bin").unwrap())
-                .unwrap(),
-            b"abcd"
-        );
-        let empty_store = multi_arc.find_entry("empty_store.bin").unwrap();
-        let empty_def = multi_arc.find_entry("empty_def.bin").unwrap();
-        assert_eq!(multi_arc.read_entry(empty_store), Ok(Vec::new()));
-        assert_eq!(multi_arc.inflate_entry_miniz(empty_def, 4), Ok(Vec::new()));
-        assert_eq!(multi_arc.read_entry_bounded(empty_def, 4), Ok(Vec::new()));
-        assert_eq!(
-            multi_arc.read_entry_bounded(empty_store, 3),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(
-            multi_arc.inflate_entry_miniz(empty_def, 3),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(
-            multi_arc.read_entry_bounded(empty_def, 3),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(multi_arc.cumulative_inflated.get(), 4);
     }
 
     #[cfg(all(not(target_family = "wasm"), not(miri)))]
     #[test]
     fn zip_native_deflate_errors_charge_cumulative_budget() {
-        // 1. Native DEFLATE stream that produces 200 output bytes (> raw.len()) before corrupting
-        //    on a reserved block type (`BTYPE = 11`).
+        const BUDGET_ERR: ZipError = ZipError::LimitExceeded("ZIP exceeds decompression budget");
+
+        // 1. Native DEFLATE stream producing 200 output bytes (> raw.len()) before BTYPE=11.
         let mut def = zlib_rs::Deflate::new(6, false, 15);
         let mut partial_raw = vec![0u8; 64];
-        let status = def
-            .compress(
+        assert_eq!(
+            def.compress(
                 &[b'A'; 200],
                 &mut partial_raw,
-                zlib_rs::DeflateFlush::SyncFlush,
+                zlib_rs::DeflateFlush::SyncFlush
             )
-            .unwrap();
-        assert_eq!(status, zlib_rs::Status::Ok);
+            .unwrap(),
+            zlib_rs::Status::Ok
+        );
         partial_raw.truncate(def.total_out() as usize);
-        partial_raw.push(0x06); // BFINAL=0, BTYPE=11 (invalid/reserved)
+        partial_raw.push(0x06);
         assert!(partial_raw.len() < 200);
 
         let partial_zip = make_custom_deflate_zip("partial.bin", &partial_raw, 256, 0);
@@ -2645,30 +2509,17 @@ mod tests {
         };
         let arc = ZipArchive::open(&partial_zip, limits).unwrap();
         let entry = arc.find_entry("partial.bin").unwrap();
-
-        // Call 1: produces 200 bytes before error -> charges 200 (remaining = 350 >= 256).
-        assert_eq!(
-            arc.read_entry(entry),
-            Err(ZipError::Invalid("raw DEFLATE failed"))
-        );
-        assert_eq!(arc.cumulative_inflated.get(), 200);
-
-        // Call 2: produces another 200 bytes before error -> charges 200 (total = 400, remaining = 150 < 256).
-        assert_eq!(
-            arc.read_entry(entry),
-            Err(ZipError::Invalid("raw DEFLATE failed"))
-        );
+        for expected_total in [200usize, 400] {
+            assert_eq!(
+                arc.read_entry(entry),
+                Err(ZipError::Invalid("raw DEFLATE failed"))
+            );
+            assert_eq!(arc.cumulative_inflated.get(), expected_total);
+        }
+        assert_eq!(arc.read_entry(entry), Err(BUDGET_ERR));
         assert_eq!(arc.cumulative_inflated.get(), 400);
 
-        // Call 3: remaining budget (150) < declared entry size (256) -> LimitExceeded.
-        assert_eq!(
-            arc.read_entry(entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(arc.cumulative_inflated.get(), 400);
-
-        // 2. Multi-chunk streaming inflate (`total > 0` before error): charges prior chunks plus
-        //    the final failing chunk's produced bytes monotonically without double-charging `raw.len()`.
+        // 2. Multi-chunk streaming inflate (`total > 0` before error) charges monotonically.
         let stream_arc = ZipArchive::open(&partial_zip, limits).unwrap();
         let stream_entry = stream_arc.find_entry("partial.bin").unwrap();
         for expected_total in [200usize, 400] {
@@ -2681,113 +2532,22 @@ mod tests {
             assert_eq!(res.err(), Some(ZipError::Invalid("raw DEFLATE failed")));
             assert_eq!(stream_arc.cumulative_inflated.get(), expected_total);
         }
-        assert_eq!(
-            stream_arc.read_entry(stream_entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
+        assert_eq!(stream_arc.read_entry(stream_entry), Err(BUDGET_ERR));
         assert_eq!(stream_arc.cumulative_inflated.get(), 400);
 
-        // 3. 0-output corrupt DEFLATE stream still charges `raw.len()` monotonically until
-        //    cumulative budget is exhausted (`LimitExceeded`), matching `inflate_entry_miniz`.
-        let corrupt_raw = [0xFFu8; 16];
-        let corrupt_zip = make_custom_deflate_zip("bad.bin", &corrupt_raw, 32, 0);
-        let corrupt_limits = ZipLimits {
-            max_uncompressed_bytes: 48,
-            max_entries: 16,
-        };
-        let corrupt_arc = ZipArchive::open(&corrupt_zip, corrupt_limits).unwrap();
-        let corrupt_entry = corrupt_arc.find_entry("bad.bin").unwrap();
-
-        assert_eq!(
-            corrupt_arc.read_entry_bounded(corrupt_entry, 31),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), 0);
-
-        assert_eq!(
-            corrupt_arc.read_entry(corrupt_entry),
-            Err(ZipError::Invalid("raw DEFLATE failed"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), corrupt_raw.len());
-
-        assert_eq!(
-            corrupt_arc.read_entry(corrupt_entry),
-            Err(ZipError::Invalid("raw DEFLATE failed"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), corrupt_raw.len() * 2);
-
-        assert_eq!(
-            corrupt_arc.read_entry(corrupt_entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(corrupt_arc.cumulative_inflated.get(), corrupt_raw.len() * 2);
-
-        // 4. Truncated empty stored blocks (0 output, ~16 KiB `raw`) charges `raw.len()`
-        //    monotonically until budget is exhausted.
-        let trunc_empty_raw = make_empty_stored_blocks(3200, false);
-        let trunc_empty_zip = make_custom_deflate_zip("trunc_empty.bin", &trunc_empty_raw, 1, 0);
-        let trunc_limits = ZipLimits {
-            max_uncompressed_bytes: trunc_empty_raw.len() * 2,
-            max_entries: 16,
-        };
-        let trunc_arc = ZipArchive::open(&trunc_empty_zip, trunc_limits).unwrap();
-        let trunc_entry = trunc_arc.find_entry("trunc_empty.bin").unwrap();
-        assert_eq!(
-            trunc_arc.read_entry(trunc_entry),
-            Err(ZipError::Invalid("truncated DEFLATE"))
-        );
-        assert_eq!(trunc_arc.cumulative_inflated.get(), trunc_empty_raw.len());
-        assert_eq!(
-            trunc_arc.read_entry(trunc_entry),
-            Err(ZipError::Invalid("truncated DEFLATE"))
-        );
-        assert_eq!(
-            trunc_arc.cumulative_inflated.get(),
-            trunc_empty_raw.len() * 2
-        );
-        assert_eq!(
-            trunc_arc.read_entry(trunc_entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-
-        // 5. Trailing bytes after valid 0-output `[0x03, 0x00]` charges full `raw.len()`.
-        let mut zero_trailing_raw = Vec::with_capacity(2 + 4096);
-        zero_trailing_raw.extend_from_slice(&[0x03, 0x00]);
-        zero_trailing_raw.resize(2 + 4096, 0xAA);
-        let zero_trailing_zip = make_custom_deflate_zip("zero_trail.bin", &zero_trailing_raw, 0, 0);
-        let zero_trailing_arc = ZipArchive::open(&zero_trailing_zip, ZipLimits::default()).unwrap();
-        let zero_trailing_entry = zero_trailing_arc.find_entry("zero_trail.bin").unwrap();
-        assert_eq!(
-            zero_trailing_arc.read_entry(zero_trailing_entry),
-            Err(ZipError::Invalid("trailing bytes after DEFLATE stream"))
-        );
-        assert_eq!(
-            zero_trailing_arc.cumulative_inflated.get(),
-            zero_trailing_raw.len()
-        );
-        assert_eq!(
-            zero_trailing_arc.read_entry(zero_trailing_entry),
-            Err(ZipError::Invalid("trailing bytes after DEFLATE stream"))
-        );
-        assert_eq!(
-            zero_trailing_arc.cumulative_inflated.get(),
-            zero_trailing_raw.len() * 2
-        );
-
-        // 6. Multi-chunk `0 < total < raw.len()` corrupt error: charges full `raw.len()` across
-        //    prior delivered chunks plus the failing chunk (`prod.max(raw.len() - total)`).
-        //    With `max_carry = 64`, chunks 1..=3 deliver 192 bytes (`total = 192`); chunk 4
-        //    produces the remaining 64 bytes, drains the empty stored blocks, and hits `0x06`
-        //    inside the same `inf.decompress` call (`total + prod = 256 < mc_raw.len()`).
+        // 3. Multi-chunk `0 < total < raw.len()` carry error charges full `raw.len()`.
         let mc_total = 256usize;
         let mc_raw = make_stored_block_prefix_corrupt(mc_total as u16, 1024);
         assert!(mc_raw.len() > mc_total);
         let mc_zip = make_custom_deflate_zip("mc.bin", &mc_raw, 512, 0);
-        let mc_limits = ZipLimits {
-            max_uncompressed_bytes: mc_raw.len() * 2,
-            max_entries: 16,
-        };
-        let mc_arc = ZipArchive::open(&mc_zip, mc_limits).unwrap();
+        let mc_arc = ZipArchive::open(
+            &mc_zip,
+            ZipLimits {
+                max_uncompressed_bytes: mc_raw.len() * 2,
+                max_entries: 16,
+            },
+        )
+        .unwrap();
         let mc_entry = mc_arc.find_entry("mc.bin").unwrap();
         for expected_total in [mc_raw.len(), mc_raw.len() * 2] {
             let mut delivered = 0usize;
@@ -2800,186 +2560,47 @@ mod tests {
             assert_eq!(delivered, mc_total - 64);
             assert_eq!(mc_arc.cumulative_inflated.get(), expected_total);
         }
-        assert_eq!(
-            mc_arc.read_entry(mc_entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
+        assert_eq!(mc_arc.read_entry(mc_entry), Err(BUDGET_ERR));
 
-        // 7. Declared-size overshoot (`uncomp_size = 0`, `0 < uncomp_size < raw.len()`, and
-        //    `uncomp_size >= raw.len()`) charges `(uncomp_size + 1).max(raw.len())`, matching
-        //    `inflate_entry_miniz` byte-for-byte.
-        let mut over0_raw = make_empty_stored_blocks(3200, false);
-        over0_raw.extend_from_slice(&[0x01, 0x01, 0x00, 0xFE, 0xFF, b'X']);
-        let over0_zip = make_custom_deflate_zip("over0.bin", &over0_raw, 0, 0);
-        let over0_arc = ZipArchive::open(&over0_zip, ZipLimits::default()).unwrap();
-        let over0_entry = over0_arc.find_entry("over0.bin").unwrap();
-        assert_eq!(
-            over0_arc.read_entry(over0_entry),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(over0_arc.cumulative_inflated.get(), over0_raw.len());
-        let miniz_over0_arc = ZipArchive::open(&over0_zip, ZipLimits::default()).unwrap();
-        let miniz_over0_entry = miniz_over0_arc.find_entry("over0.bin").unwrap();
-        assert_eq!(
-            miniz_over0_arc.inflate_entry_miniz(miniz_over0_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(
-            miniz_over0_arc.cumulative_inflated.get(),
-            over0_arc.cumulative_inflated.get()
-        );
-
+        // 4. Declared-size overshoot (`0 < uncomp < raw` and `uncomp >= raw`) matches miniz.
         let mut over_mid_raw = make_empty_stored_blocks(3200, false);
         over_mid_raw.extend_from_slice(&[0x01, 0x20, 0x00, 0xDF, 0xFF]);
         over_mid_raw.resize(over_mid_raw.len() + 32, b'Y');
-        let over_mid_zip = make_custom_deflate_zip("over_mid.bin", &over_mid_raw, 16, 0);
-        let over_mid_arc = ZipArchive::open(&over_mid_zip, ZipLimits::default()).unwrap();
-        let over_mid_entry = over_mid_arc.find_entry("over_mid.bin").unwrap();
-        assert_eq!(
-            over_mid_arc.read_entry(over_mid_entry),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(over_mid_arc.cumulative_inflated.get(), over_mid_raw.len());
-        let miniz_mid_arc = ZipArchive::open(&over_mid_zip, ZipLimits::default()).unwrap();
-        let miniz_mid_entry = miniz_mid_arc.find_entry("over_mid.bin").unwrap();
-        assert_eq!(
-            miniz_mid_arc.inflate_entry_miniz(miniz_mid_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(
-            miniz_mid_arc.cumulative_inflated.get(),
-            over_mid_arc.cumulative_inflated.get()
-        );
-
         let mut over_hi_raw = Vec::new();
         compress_deflate_raw(&[b'Z'; 128], 6, &mut over_hi_raw).unwrap();
-        let declared_hi = 64usize;
-        assert!(declared_hi > over_hi_raw.len());
-        let over_hi_zip = make_custom_deflate_zip("over.bin", &over_hi_raw, declared_hi as u32, 0);
-        let over_hi_arc = ZipArchive::open(&over_hi_zip, ZipLimits::default()).unwrap();
-        let over_hi_entry = over_hi_arc.find_entry("over.bin").unwrap();
-        assert_eq!(
-            over_hi_arc.read_entry(over_hi_entry),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(over_hi_arc.cumulative_inflated.get(), declared_hi + 1);
-        let miniz_hi_arc = ZipArchive::open(&over_hi_zip, ZipLimits::default()).unwrap();
-        let miniz_hi_entry = miniz_hi_arc.find_entry("over.bin").unwrap();
-        assert_eq!(
-            miniz_hi_arc.inflate_entry_miniz(miniz_hi_entry, usize::MAX),
-            Err(ZipError::Invalid("DEFLATE exceeded declared size"))
-        );
-        assert_eq!(
-            miniz_hi_arc.cumulative_inflated.get(),
-            over_hi_arc.cumulative_inflated.get()
-        );
+        assert!(64 > over_hi_raw.len());
+        for (name, raw, declared, expected_charge) in [
+            (
+                "over_mid.bin",
+                over_mid_raw.as_slice(),
+                16u32,
+                over_mid_raw.len(),
+            ),
+            ("over.bin", over_hi_raw.as_slice(), 64u32, 65usize),
+        ] {
+            let zip = make_custom_deflate_zip(name, raw, declared, 0);
+            let na = ZipArchive::open(&zip, ZipLimits::default()).unwrap();
+            let ma = ZipArchive::open(&zip, ZipLimits::default()).unwrap();
+            assert_eq!(
+                na.read_entry(na.find_entry(name).unwrap()),
+                Err(ZipError::Invalid("DEFLATE exceeded declared size"))
+            );
+            assert_eq!(
+                ma.inflate_entry_miniz(ma.find_entry(name).unwrap(), usize::MAX),
+                Err(ZipError::Invalid("DEFLATE exceeded declared size"))
+            );
+            assert_eq!(na.cumulative_inflated.get(), expected_charge);
+            assert_eq!(ma.cumulative_inflated.get(), expected_charge);
+        }
 
-        // 8. Post-inflate size mismatch and CRC-32 mismatch on 0-output large-`raw` valid
-        //    DEFLATE streams charge full `raw.len()` monotonically.
-        let zero_valid_raw = make_empty_stored_blocks(3200, true);
-        let size_mismatch_zip = make_custom_deflate_zip("zero_size_bad.bin", &zero_valid_raw, 1, 0);
-        let sm_limits = ZipLimits {
-            max_uncompressed_bytes: zero_valid_raw.len() * 2,
-            max_entries: 16,
-        };
-        let sm_arc = ZipArchive::open(&size_mismatch_zip, sm_limits).unwrap();
-        let sm_entry = sm_arc.find_entry("zero_size_bad.bin").unwrap();
-        assert_eq!(
-            sm_arc.read_entry(sm_entry),
-            Err(ZipError::Invalid("ZIP entry size mismatches header"))
+        // 5. Shared 0-output / empty / mismatch / zero-budget scenarios on `read_entry_bounded`.
+        run_shared_deflate_budget_scenarios(
+            |arc, e, cap| arc.read_entry_bounded(e, cap),
+            "raw DEFLATE failed",
+            "truncated DEFLATE",
+            "trailing bytes after DEFLATE stream",
+            3200,
+            4096,
         );
-        assert_eq!(sm_arc.cumulative_inflated.get(), zero_valid_raw.len());
-        assert_eq!(
-            sm_arc.read_entry(sm_entry),
-            Err(ZipError::Invalid("ZIP entry size mismatches header"))
-        );
-        assert_eq!(sm_arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
-        assert_eq!(
-            sm_arc.read_entry(sm_entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-
-        let crc_mismatch_zip = make_custom_deflate_zip("zero_crc_bad.bin", &zero_valid_raw, 0, 1);
-        let cm_limits = ZipLimits {
-            max_uncompressed_bytes: zero_valid_raw.len() * 2 - 1,
-            max_entries: 16,
-        };
-        let cm_arc = ZipArchive::open(&crc_mismatch_zip, cm_limits).unwrap();
-        let cm_entry = cm_arc.find_entry("zero_crc_bad.bin").unwrap();
-        assert_eq!(
-            cm_arc.read_entry(cm_entry),
-            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len());
-        // Tight per-call cap below `cumulative_inflated` rejects `uncomp_size == 0` immediately.
-        assert_eq!(
-            cm_arc.read_entry_bounded(cm_entry, zero_valid_raw.len() - 1),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len());
-        assert_eq!(
-            cm_arc.read_entry(cm_entry),
-            Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
-        // Once `cumulative_inflated > max_uncompressed_bytes`, `uncomp_size == 0` is rejected.
-        assert_eq!(
-            cm_arc.read_entry(cm_entry),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(
-            cm_arc.read_entry_bounded(cm_entry, usize::MAX),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(cm_arc.cumulative_inflated.get(), zero_valid_raw.len() * 2);
-
-        // 9. Valid `uncomp_size == 0` entries succeed at `used == cap` (including
-        //    `max_uncompressed_bytes == 0`) and fail when `cumulative_inflated > budget_cap`.
-        let zero_ok_zip = make_custom_deflate_zip("zero_ok.bin", &[0x03, 0x00], 0, 0);
-        let zero_ok_arc = ZipArchive::open(
-            &zero_ok_zip,
-            ZipLimits {
-                max_uncompressed_bytes: 0,
-                max_entries: 16,
-            },
-        )
-        .unwrap();
-        let zero_ok_entry = zero_ok_arc.find_entry("zero_ok.bin").unwrap();
-        assert_eq!(zero_ok_arc.read_entry(zero_ok_entry), Ok(Vec::new()));
-        assert_eq!(
-            zero_ok_arc.read_entry_bounded(zero_ok_entry, 0),
-            Ok(Vec::new())
-        );
-        assert_eq!(zero_ok_arc.cumulative_inflated.get(), 0);
-
-        let multi_zip = make_multi_entry_empty_zip();
-        let multi_arc = ZipArchive::open(
-            &multi_zip,
-            ZipLimits {
-                max_uncompressed_bytes: 4,
-                max_entries: 16,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            multi_arc
-                .read_entry(multi_arc.find_entry("fill.bin").unwrap())
-                .unwrap(),
-            b"abcd"
-        );
-        let empty_store = multi_arc.find_entry("empty_store.bin").unwrap();
-        let empty_def = multi_arc.find_entry("empty_def.bin").unwrap();
-        assert_eq!(multi_arc.read_entry(empty_store), Ok(Vec::new()));
-        assert_eq!(multi_arc.read_entry(empty_def), Ok(Vec::new()));
-        assert_eq!(multi_arc.read_entry_bounded(empty_def, 4), Ok(Vec::new()));
-        assert_eq!(
-            multi_arc.read_entry_bounded(empty_store, 3),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(
-            multi_arc.read_entry_bounded(empty_def, 3),
-            Err(ZipError::LimitExceeded("ZIP exceeds decompression budget"))
-        );
-        assert_eq!(multi_arc.cumulative_inflated.get(), 4);
     }
 }

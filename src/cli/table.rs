@@ -132,26 +132,6 @@ struct Cell {
     kind: CellKind,
 }
 
-fn format_decimal128(value: i128, scale: i8) -> String {
-    if scale == 0 || value == 0 {
-        return value.to_string();
-    }
-    if scale < 0 {
-        return format!("{value}{}", "0".repeat(scale.unsigned_abs() as usize));
-    }
-    let (s, sign, digits) = (
-        scale as usize,
-        if value < 0 { "-" } else { "" },
-        value.unsigned_abs().to_string(),
-    );
-    if digits.len() <= s {
-        format!("{sign}0.{}{digits}", "0".repeat(s - digits.len()))
-    } else {
-        let (hi, lo) = digits.split_at(digits.len() - s);
-        format!("{sign}{hi}.{lo}")
-    }
-}
-
 fn format_cell(v: &ScalarValue) -> Cell {
     let cell = |text: String, kind| Cell { text, kind };
     match v {
@@ -163,7 +143,9 @@ fn format_cell(v: &ScalarValue) -> Cell {
         ScalarValue::Float64(f) if f.is_finite() => cell(format!("{f}"), CellKind::Number),
         ScalarValue::Float64(_) => cell("null".into(), CellKind::Null),
         ScalarValue::Decimal128 { value, scale, .. } => {
-            cell(format_decimal128(*value, *scale), CellKind::Number)
+            let mut s = String::new();
+            stury::model::write::format_decimal128(*value, *scale, &mut s);
+            cell(s, CellKind::Number)
         }
         ScalarValue::Utf8(s) => cell(s.replace('\n', "\\n").replace('\r', "\\r"), CellKind::Text),
         other => cell(compact_json_scalar(other), CellKind::Text),

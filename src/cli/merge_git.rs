@@ -90,12 +90,11 @@ fn normalize_bin_path(raw: &str) -> String {
 
 /// Strips Windows verbatim prefixes, checking `\\?\UNC\` before `\\?\`.
 pub(crate) fn strip_verbatim_for_shell(raw: &str) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!("//{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
+    let s = super::io::strip_win_verbatim(raw.to_owned());
+    if raw.starts_with(r"\\?\UNC\") {
+        format!("//{}", &s[2..])
     } else {
-        raw.to_owned()
+        s
     }
 }
 

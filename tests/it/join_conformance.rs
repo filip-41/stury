@@ -51,8 +51,8 @@ fn make_i64_pair_batch(rows: &[(Option<i64>, i64)]) -> OwnedBatch {
         }
         vals.push(v);
     }
-    VectorBatch {
-        columns: vec![
+    VectorBatch::dense(
+        vec![
             ColumnVector::with_validity(
                 LogicalType::Int64,
                 ColumnData::FlatI64(keys),
@@ -60,13 +60,9 @@ fn make_i64_pair_batch(rows: &[(Option<i64>, i64)]) -> OwnedBatch {
             ),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
         ],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+        n,
+        0,
+    )
 }
 
 fn make_two_key_batch(rows: &[(Option<i64>, Option<i64>, i64)]) -> OwnedBatch {
@@ -97,8 +93,8 @@ fn make_two_key_batch(rows: &[(Option<i64>, Option<i64>, i64)]) -> OwnedBatch {
         }
         vals.push(v);
     }
-    VectorBatch {
-        columns: vec![
+    VectorBatch::dense(
+        vec![
             ColumnVector::with_validity(
                 LogicalType::Int64,
                 ColumnData::FlatI64(k0),
@@ -111,13 +107,9 @@ fn make_two_key_batch(rows: &[(Option<i64>, Option<i64>, i64)]) -> OwnedBatch {
             ),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
         ],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+        n,
+        0,
+    )
 }
 
 fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
@@ -584,261 +576,15 @@ fn grace_probe_and_spill_95pct_skew_matches_in_memory_without_oom_or_leak() {
 // 3. 4-Tier DynamicFilter Pushdown Parity on Parquet & CSV + PipelineGraph DAG
 // ============================================================================
 
-struct ThriftWriter(Vec<u8>);
-impl ThriftWriter {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-    fn uleb(&mut self, mut v: u64) {
-        loop {
-            let mut b = (v & 0x7F) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            self.0.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
-    fn zigzag_i32(&mut self, v: i32) {
-        self.uleb(((v << 1) ^ (v >> 31)) as u32 as u64);
-    }
-    fn zigzag_i64(&mut self, v: i64) {
-        self.uleb(((v << 1) ^ (v >> 63)) as u64);
-    }
-    fn field(&mut self, last: &mut i16, fid: i16, ty: u8) {
-        let d = fid - *last;
-        self.0.push(((d as u8) << 4) | ty);
-        *last = fid;
-    }
-    fn field_i32(&mut self, last: &mut i16, fid: i16, v: i32) {
-        self.field(last, fid, 5);
-        self.zigzag_i32(v);
-    }
-    fn field_i64(&mut self, last: &mut i16, fid: i16, v: i64) {
-        self.field(last, fid, 6);
-        self.zigzag_i64(v);
-    }
-    fn field_bytes(&mut self, last: &mut i16, fid: i16, b: &[u8]) {
-        self.field(last, fid, 8);
-        self.uleb(b.len() as u64);
-        self.0.extend_from_slice(b);
-    }
-    fn list_hdr(&mut self, elem_ty: u8, len: usize) {
-        if len < 15 {
-            self.0.push(((len as u8) << 4) | elem_ty);
-        } else {
-            self.0.push(0xF0 | elem_ty);
-            self.uleb(len as u64);
-        }
-    }
-    fn stop(&mut self) {
-        self.0.push(0);
-    }
-}
-
 /// Builds a multi-RowGroup, PageIndex-annotated pure-Rust Parquet file `(k: INT64, v: INT64)`.
 fn build_multi_rg_parquet(n_rgs: usize, pages_per_rg: usize, rows_per_page: usize) -> Vec<u8> {
-    let mut file = Vec::new();
-    file.extend_from_slice(b"PAR1");
-    let rows_per_rg = (pages_per_rg * rows_per_page) as i64;
-    let total_rows = (n_rgs as i64) * rows_per_rg;
-
-    struct ColMeta {
-        data_offset: i64,
-        total_bytes: i64,
-        ci_offset: i64,
-        ci_len: i32,
-        oi_offset: i64,
-        oi_len: i32,
-        rg_min: Vec<u8>,
-        rg_max: Vec<u8>,
-    }
-
-    let mut rg_cols_all: Vec<Vec<ColMeta>> = Vec::new();
-    for rg_i in 0..n_rgs {
-        let rg_base = (rg_i as i64) * rows_per_rg;
-        let mut cols = Vec::new();
-        for col_id in 0..2 {
-            let data_offset = file.len() as i64;
-            let (mut locs, mut mins, mut maxs) = (Vec::new(), Vec::new(), Vec::new());
-            let (mut rg_min, mut rg_max) = (i64::MAX, i64::MIN);
-            for p in 0..pages_per_rg {
-                let first_row = (p * rows_per_page) as i64;
-                let mut payload = Vec::with_capacity(rows_per_page * 8);
-                let (mut pmin, mut pmax) = (i64::MAX, i64::MIN);
-                for r in 0..rows_per_page {
-                    let g = rg_base + first_row + r as i64;
-                    let v = if col_id == 0 { g * 2 } else { g * 5 + 1 };
-                    pmin = pmin.min(v);
-                    pmax = pmax.max(v);
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-                rg_min = rg_min.min(pmin);
-                rg_max = rg_max.max(pmax);
-
-                let page_offset = file.len() as i64;
-                let mut ph = ThriftWriter::new();
-                let mut last = 0i16;
-                ph.field_i32(&mut last, 1, 0);
-                ph.field_i32(&mut last, 2, payload.len() as i32);
-                ph.field_i32(&mut last, 3, payload.len() as i32);
-                ph.field(&mut last, 5, 12);
-                {
-                    let mut dl = 0i16;
-                    ph.field_i32(&mut dl, 1, rows_per_page as i32);
-                    ph.field_i32(&mut dl, 2, 0);
-                    ph.field_i32(&mut dl, 3, 3);
-                    ph.field_i32(&mut dl, 4, 3);
-                    ph.stop();
-                }
-                ph.stop();
-                let sz = (ph.0.len() + payload.len()) as i32;
-                file.extend_from_slice(&ph.0);
-                file.extend_from_slice(&payload);
-                locs.push((page_offset, sz, first_row));
-                mins.push(pmin.to_le_bytes().to_vec());
-                maxs.push(pmax.to_le_bytes().to_vec());
-            }
-            let total_bytes = file.len() as i64 - data_offset;
-
-            let mut ci = ThriftWriter::new();
-            let mut last = 0i16;
-            ci.field(&mut last, 1, 9);
-            ci.list_hdr(2, locs.len());
-            for _ in 0..locs.len() {
-                ci.0.push(2);
-            }
-            ci.field(&mut last, 2, 9);
-            ci.list_hdr(8, mins.len());
-            for m in &mins {
-                ci.uleb(m.len() as u64);
-                ci.0.extend_from_slice(m);
-            }
-            ci.field(&mut last, 3, 9);
-            ci.list_hdr(8, maxs.len());
-            for m in &maxs {
-                ci.uleb(m.len() as u64);
-                ci.0.extend_from_slice(m);
-            }
-            ci.field_i32(&mut last, 4, 1);
-            ci.field(&mut last, 5, 9);
-            ci.list_hdr(6, locs.len());
-            for _ in 0..locs.len() {
-                ci.zigzag_i64(0);
-            }
-            ci.stop();
-            let ci_offset = file.len() as i64;
-            let ci_len = ci.0.len() as i32;
-            file.extend_from_slice(&ci.0);
-
-            let mut oi = ThriftWriter::new();
-            let mut ol = 0i16;
-            oi.field(&mut ol, 1, 9);
-            oi.list_hdr(12, locs.len());
-            for &(off, sz, first_row) in &locs {
-                let mut pl = 0i16;
-                oi.field_i64(&mut pl, 1, off);
-                oi.field_i32(&mut pl, 2, sz);
-                oi.field_i64(&mut pl, 3, first_row);
-                oi.stop();
-            }
-            oi.stop();
-            let oi_offset = file.len() as i64;
-            let oi_len = oi.0.len() as i32;
-            file.extend_from_slice(&oi.0);
-
-            cols.push(ColMeta {
-                data_offset,
-                total_bytes,
-                ci_offset,
-                ci_len,
-                oi_offset,
-                oi_len,
-                rg_min: rg_min.to_le_bytes().to_vec(),
-                rg_max: rg_max.to_le_bytes().to_vec(),
-            });
-        }
-        rg_cols_all.push(cols);
-    }
-
-    let mut fm = ThriftWriter::new();
-    let mut flast = 0i16;
-    fm.field_i32(&mut flast, 1, 2);
-    fm.field(&mut flast, 2, 9);
-    fm.list_hdr(12, 3);
-    {
-        let mut sl = 0i16;
-        fm.field_bytes(&mut sl, 4, b"schema");
-        fm.field_i32(&mut sl, 5, 2);
-        fm.stop();
-    }
-    for name in [b"k".as_slice(), b"v".as_slice()] {
-        let mut sl = 0i16;
-        fm.field_i32(&mut sl, 1, 2);
-        fm.field_i32(&mut sl, 3, 0);
-        fm.field_bytes(&mut sl, 4, name);
-        fm.stop();
-    }
-    fm.field_i64(&mut flast, 3, total_rows);
-    fm.field(&mut flast, 4, 9);
-    fm.list_hdr(12, n_rgs);
-    for cols in &rg_cols_all {
-        let mut rgl = 0i16;
-        fm.field(&mut rgl, 1, 9);
-        fm.list_hdr(12, 2);
-        for (idx, col) in cols.iter().enumerate() {
-            let cname = if idx == 0 {
-                b"k".as_slice()
-            } else {
-                b"v".as_slice()
-            };
-            let mut ccl = 0i16;
-            fm.field_i64(&mut ccl, 2, col.data_offset);
-            fm.field(&mut ccl, 3, 12);
-            {
-                let mut ml = 0i16;
-                fm.field_i32(&mut ml, 1, 2);
-                fm.field(&mut ml, 2, 9);
-                fm.list_hdr(5, 1);
-                fm.zigzag_i32(0);
-                fm.field(&mut ml, 3, 9);
-                fm.list_hdr(8, 1);
-                fm.uleb(cname.len() as u64);
-                fm.0.extend_from_slice(cname);
-                fm.field_i32(&mut ml, 4, 0);
-                fm.field_i64(&mut ml, 5, rows_per_rg);
-                fm.field_i64(&mut ml, 6, col.total_bytes);
-                fm.field_i64(&mut ml, 7, col.total_bytes);
-                fm.field_i64(&mut ml, 9, col.data_offset);
-                fm.field(&mut ml, 12, 12);
-                {
-                    let mut stl = 0i16;
-                    fm.field_i64(&mut stl, 3, 0);
-                    fm.field_bytes(&mut stl, 5, &col.rg_max);
-                    fm.field_bytes(&mut stl, 6, &col.rg_min);
-                    fm.stop();
-                }
-                fm.stop();
-            }
-            fm.field_i64(&mut ccl, 4, col.oi_offset);
-            fm.field_i32(&mut ccl, 5, col.oi_len);
-            fm.field_i64(&mut ccl, 6, col.ci_offset);
-            fm.field_i32(&mut ccl, 7, col.ci_len);
-            fm.stop();
-        }
-        fm.field_i64(&mut rgl, 2, cols.iter().map(|c| c.total_bytes).sum());
-        fm.field_i64(&mut rgl, 3, rows_per_rg);
-        fm.stop();
-    }
-    fm.stop();
-    let footer_len = fm.0.len() as u32;
-    file.extend_from_slice(&fm.0);
-    file.extend_from_slice(&footer_len.to_le_bytes());
-    file.extend_from_slice(b"PAR1");
-    file
+    crate::common::parquet_fixture::build_indexed_i64_parquet(
+        ["k", "v"],
+        n_rgs,
+        pages_per_rg,
+        rows_per_page,
+        |col_id, g| if col_id == 0 { g * 2 } else { g * 5 + 1 },
+    )
 }
 
 #[test]
@@ -1047,8 +793,8 @@ fn sketches_ungrouped_grouped_parallel_and_external_spill_parity() {
         LogicalType::Float64,
         LogicalType::Utf8,
     ];
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(grp_vals)),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(int_vals)),
             ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(flt_vals)),
@@ -1060,13 +806,9 @@ fn sketches_ungrouped_grouped_parallel_and_external_spill_parity() {
                 },
             ),
         ],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        n,
+        0,
+    );
 
     let aggs = vec![
         AggOp::ApproxCountDistinct(1),
@@ -1285,8 +1027,8 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
     // row 4: k=5, v=40
     let mut v_bm = ValidityBitmap::all_valid(5);
     v_bm.set_null(1);
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 1, 2, 2, 5])),
             ColumnVector::with_validity(
                 LogicalType::Int64,
@@ -1294,13 +1036,9 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
                 Some(v_bm),
             ),
         ],
-        sel: None,
-        raw_len: 5,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        5,
+        0,
+    );
 
     // 1. GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW + EXCLUDE TIES / GROUP / CURRENT ROW.
     let groups_spec = WindowSpec::new(
@@ -1406,21 +1144,17 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
     // 2023-01-31 = 19388
     // 2023-02-28 = 19416 (exactly +1 calendar month from 2023-01-31!)
     // 2023-03-01 = 19417 (> +1 calendar month from 2023-01-31!)
-    let date_batch = VectorBatch {
-        columns: vec![
+    let date_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Date32,
                 ColumnData::FlatI32(vec![19_388, 19_416, 19_417]),
             ),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 10, 100])),
         ],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     let date_spec = WindowSpec::new(
         vec![],
         vec![SortKey::asc(0)],
@@ -1450,18 +1184,14 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
         unit: TimeUnit::Second,
         tz_id: 0,
     };
-    let ts_batch = VectorBatch {
-        columns: vec![
+    let ts_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(ts_ty, ColumnData::FlatI64(vec![100, 105, 111, 120])),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 4, 8])),
         ],
-        sel: None,
-        raw_len: 4,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        4,
+        0,
+    );
     let ts_spec = WindowSpec::new(
         vec![],
         vec![SortKey::asc(0)],
@@ -1499,15 +1229,7 @@ fn cross_type_numeric_and_temporal_hash_join_equality() {
             ColumnData::FlatF64(v) => v.len(),
             _ => unreachable!(),
         };
-        VectorBatch {
-            columns: vec![ColumnVector::new(ty, data)],
-            sel: None,
-            raw_len: len,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+        VectorBatch::dense(vec![ColumnVector::new(ty, data)], len, 0)
     };
 
     // Dense Int64 build (PerfectArrayTable) and sparse Int64 build (UnchainedTable inline_i64).
@@ -1720,30 +1442,22 @@ fn cross_type_numeric_and_temporal_hash_join_equality() {
 #[test]
 fn semi_join_exact_dynamic_filter_cross_type_and_nan_bounds() {
     let pool = BudgetPool::new(usize::MAX, None);
-    let rb_i64 = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let rb_i64 = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![1, 2, 3]),
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let lb_f64 = VectorBatch {
-        columns: vec![ColumnVector::new(
+        3,
+        0,
+    );
+    let lb_f64 = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Float64,
             ColumnData::FlatF64(vec![1.0, 999.0]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let spec_semi = JoinSpec::new(JoinKind::Semi, vec![0], vec![0]).with_dynamic_filter(
         DynamicFilterPushdown {
             enabled: true,
@@ -1764,18 +1478,14 @@ fn semi_join_exact_dynamic_filter_cross_type_and_nan_bounds() {
     .unwrap();
     assert_eq!(collect_rows(&out), vec![vec![ScalarValue::Float64(1.0)]]);
 
-    let lb_date = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let lb_date = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Date32,
             ColumnData::FlatI32(vec![1, 2]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let (out_d, _) = hash_join_batches(
         &[lb_date],
         &[LogicalType::Date32],
@@ -1791,18 +1501,14 @@ fn semi_join_exact_dynamic_filter_cross_type_and_nan_bounds() {
     assert!(collect_rows(&out_d).is_empty());
 
     // Build column containing NaN must not emit NaN bounds in DynamicFilter.
-    let rb_nan = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let rb_nan = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Float64,
             ColumnData::FlatF64(vec![1.0, f64::NAN, 10.0]),
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     let spec_in = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
         DynamicFilterPushdown {
             enabled: true,
@@ -1913,15 +1619,7 @@ fn mark_join_3vl_null_eq_wide_keys_residual_grace_and_sort_merge() {
                 any.then_some(bm),
             ));
         }
-        VectorBatch {
-            columns: cols,
-            sel: None,
-            raw_len: n,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+        VectorBatch::dense(cols, n, 0)
     };
     let n_wide = 18usize;
     let wide_schema = vec![LogicalType::Int64; n_wide];
@@ -2151,21 +1849,17 @@ fn window_calendar_month_timestamp_range_clamping_and_saturation() {
         unit: TimeUnit::Second,
         tz_id: 0,
     };
-    let batch = VectorBatch {
-        columns: vec![
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 ts_ty.clone(),
                 ColumnData::FlatI64(vec![1_709_208_000, 1_711_843_199, 1_711_843_200]),
             ),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 10, 100])),
         ],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     let spec = WindowSpec::new(
         vec![],
         vec![SortKey::asc(0)],
@@ -2195,18 +1889,14 @@ fn window_calendar_month_timestamp_range_clamping_and_saturation() {
     assert_eq!(rows[2][2], dec(111)); // Feb 29 12:00 >= Feb 29 00:00:00 -> included!
 
     // Extreme month offset saturates cleanly without overflow panic.
-    let extreme_batch = VectorBatch {
-        columns: vec![
+    let extreme_batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(ts_ty, ColumnData::FlatI64(vec![1_700_000_000])),
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7])),
         ],
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     let extreme_spec = WindowSpec::new(
         vec![],
         vec![SortKey::asc(0)],
@@ -2260,17 +1950,13 @@ fn grouping_sets_duplicate_columns_and_bitmask_limit() {
         vec![AggOp::Grouping(0)],
         vec![wide_gb, vec![]],
     );
-    let wide_batch = VectorBatch {
-        columns: (0..64)
+    let wide_batch = VectorBatch::dense(
+        (0..64)
             .map(|_| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])))
             .collect(),
-        sel: None,
-        raw_len: 1,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1,
+        0,
+    );
     let err = aggregate_batches(
         &[wide_batch],
         &wide_schema,
@@ -2499,15 +2185,7 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
     let pool = BudgetPool::new(16 * 1024 * 1024, None);
     let one_col = |col: ColumnVector<'static>| -> OwnedBatch {
         let raw_len = col.len();
-        VectorBatch {
-            columns: vec![col],
-            sel: None,
-            raw_len,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+        VectorBatch::dense(vec![col], raw_len, 0)
     };
 
     // 1. Decimal(0) with |scale| >= 39 must match Int64(0) in both PerfectArray & Unchained.
@@ -2650,15 +2328,7 @@ fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
     };
     let one_col = |col: ColumnVector<'static>| -> OwnedBatch {
         let raw_len = col.len();
-        VectorBatch {
-            columns: vec![col],
-            sel: None,
-            raw_len,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+        VectorBatch::dense(vec![col], raw_len, 0)
     };
     let pool = BudgetPool::new(16 * 1024 * 1024, None);
     let df_spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
@@ -2867,18 +2537,14 @@ fn inline_unchained_sparse_i64_f64_joins_and_pipeline_df_pushdown() {
             ks.push(k);
             vs.push(v);
         }
-        VectorBatch {
-            columns: vec![
+        VectorBatch::dense(
+            vec![
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ks)),
                 ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vs)),
             ],
-            sel: None,
-            raw_len: rows.len(),
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }
+            rows.len(),
+            0,
+        )
     };
 
     let build_rows: Vec<(i64, f64)> = (0..20_000i64)
@@ -3153,8 +2819,8 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
 
     // 1. Parallel RowBlockStore build with >= 8_192 rows and Decimal(10, 2) backed by FlatI128.
     let n = 8_200usize;
-    let build_dense = VectorBatch {
-        columns: vec![
+    let build_dense = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Int64,
                 ColumnData::FlatI64((0..n as i64).collect()),
@@ -3164,25 +2830,17 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
                 ColumnData::FlatI128((0..n as i128).map(|i| i * 100 + 25).collect()),
             ),
         ],
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let probe_dense = VectorBatch {
-        columns: vec![ColumnVector::new(
+        n,
+        0,
+    );
+    let probe_dense = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![0, 4096, 8199]),
         )],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        3,
+        0,
+    );
     let pool = BudgetPool::new(usize::MAX, None);
     let exec = ThreadPoolExecutor::new(2);
     let spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
@@ -3209,30 +2867,22 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
     assert_eq!(rows[2][0], ScalarValue::Int64(8199));
 
     // 2. Sparse Int64 keys with Decimal(10, 2) in FlatI128 must not hit inline-layout mismatch.
-    let build_sparse = VectorBatch {
-        columns: vec![
+    let build_sparse = VectorBatch::dense(
+        vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 2_000_000])),
             ColumnVector::new(dec10_2, ColumnData::FlatI128(vec![1234, 5678])),
         ],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-    let probe_sparse = VectorBatch {
-        columns: vec![ColumnVector::new(
+        2,
+        0,
+    );
+    let probe_sparse = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(vec![0, 2_000_000]),
         )],
-        sel: None,
-        raw_len: 2,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        2,
+        0,
+    );
     let (sparse_out, _) = hash_join_batches(
         &[probe_sparse],
         &probe_schema,
@@ -3260,36 +2910,28 @@ fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
     // Single-key non-residual Mark join under Grace spill must mark every unmatched
     // non-NULL probe row as NULL (UNKNOWN) whenever ANY build partition contains a NULL key.
     let probe_keys: Vec<i64> = (0..500).map(|i| i * 2).collect();
-    let probe_batch = VectorBatch {
-        columns: vec![ColumnVector::new(
+    let probe_batch = VectorBatch::dense(
+        vec![ColumnVector::new(
             LogicalType::Int64,
             ColumnData::FlatI64(probe_keys),
         )],
-        sel: None,
-        raw_len: 500,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        500,
+        0,
+    );
 
     let mut build_keys: Vec<i64> = (0..1200).map(|i| i * 2 + 1).collect();
     build_keys.push(0);
     let mut build_bm = ValidityBitmap::all_valid(1201);
     build_bm.set_null(1200);
-    let build_batch = VectorBatch {
-        columns: vec![ColumnVector::with_validity(
+    let build_batch = VectorBatch::dense(
+        vec![ColumnVector::with_validity(
             LogicalType::Int64,
             ColumnData::FlatI64(build_keys),
             Some(build_bm),
         )],
-        sel: None,
-        raw_len: 1201,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+        1201,
+        0,
+    );
 
     let schema = [LogicalType::Int64];
     let spec = JoinSpec::new(JoinKind::Mark, vec![0], vec![0]);

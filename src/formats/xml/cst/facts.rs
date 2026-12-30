@@ -146,41 +146,6 @@ pub(crate) fn propagate_xml_space_preserve(
     changed
 }
 
-fn push_ws_bytes_as_trivia(
-    ed: &mut BatchEditor<'_>,
-    bytes: &[u8],
-    out: &mut Vec<TriviaPiece>,
-) -> Result<(), EE> {
-    let mut i = 0;
-    while i < bytes.len() {
-        let s = i;
-        let kind = match bytes[i] {
-            b'\r' => {
-                i += 1 + usize::from(bytes.get(i + 1) == Some(&b'\n'));
-                TrK::Newline
-            }
-            b'\n' => {
-                i += 1;
-                TrK::Newline
-            }
-            b'\t' => {
-                while bytes.get(i) == Some(&b'\t') {
-                    i += 1;
-                }
-                TrK::Tab
-            }
-            _ => {
-                while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n' | b'\t') {
-                    i += 1;
-                }
-                TrK::Space
-            }
-        };
-        out.push(ed.make_synth_trivia(kind, &bytes[s..i])?);
-    }
-    Ok(())
-}
-
 fn flush_ws_text(
     ed: &mut BatchEditor<'_>,
     ws: &mut Vec<u8>,
@@ -304,7 +269,10 @@ fn sync_xml_space_elements(tree: &mut CstTree, elems: &[NodeId], preserve: bool)
                             ed.tree().trailing_trivia(tok).to_vec(),
                         );
                         carried.extend(l);
-                        push_ws_bytes_as_trivia(ed, &r, &mut carried)?;
+                        super::parse::split_xml_ws_runs(&r, &mut 0, |kind, s, len| {
+                            carried.push(ed.make_synth_trivia(kind, &r[s..s + len])?);
+                            Ok(())
+                        })?;
                         carried.extend(tr);
                         changed = true;
                         continue;

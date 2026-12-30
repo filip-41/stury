@@ -7,7 +7,6 @@
 //! On `wasm` targets (`target_family = "wasm"`), runs a single-threaded collect-then-yield fallback
 //! without spawning OS threads so `wasm32-unknown-emscripten` / Pyodide builds cleanly.
 
-#[cfg(target_family = "wasm")]
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
@@ -97,9 +96,6 @@ struct StreamState {
     tz_table: TimezoneTable,
     #[cfg(not(target_family = "wasm"))]
     rx: Option<Receiver<StreamMsg>>,
-    #[cfg(not(target_family = "wasm"))]
-    peeked: Option<OwnedBatch>,
-    #[cfg(target_family = "wasm")]
     pending: VecDeque<OwnedBatch>,
     #[cfg(target_family = "wasm")]
     pending_error: Option<String>,
@@ -128,14 +124,7 @@ impl StreamState {
         if self.names.len() != self.schema.len() {
             self.names = (0..self.schema.len()).map(|i| format!("col_{i}")).collect();
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.peeked = Some(b);
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            self.pending.push_front(b);
-        }
+        self.pending.push_front(b);
         Ok(())
     }
 
@@ -146,11 +135,16 @@ impl StreamState {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn ensure_pinned_schema(&mut self) -> Result<(), c_int> {
-        if !self.schema.is_empty() || self.peeked.is_some() || self.done {
+        if !self.schema.is_empty() || self.done {
             return Ok(());
         }
+        if let Some(b) = self.pending.pop_front() {
+            return self
+                .pin_from_first_batch(b)
+                .map_err(|msg| self.fail(&msg, ERRNO_EIO));
+        }
+        #[cfg(not(target_family = "wasm"))]
         match self.rx.as_ref().and_then(|rx| rx.recv().ok()) {
             Some(StreamMsg::Batch(b)) => self
                 .pin_from_first_batch(b)
@@ -161,12 +155,25 @@ impl StreamState {
                 Ok(())
             }
         }
+        #[cfg(target_family = "wasm")]
+        if let Some(msg) = self.pending_error.take() {
+            Err(self.fail(&msg, ERRNO_EIO))
+        } else {
+            self.finish_empty_schema();
+            Ok(())
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn ensure_pinned_schema_timeout(&mut self, timeout: Duration) -> Result<bool, ArrowFfiError> {
-        if !self.schema.is_empty() || self.peeked.is_some() || self.done {
+        if !self.schema.is_empty() || self.done {
             return Ok(true);
+        }
+        if let Some(b) = self.pending.pop_front() {
+            return self.pin_from_first_batch(b).map(|()| true).map_err(|msg| {
+                self.fail(&msg, ERRNO_EIO);
+                ArrowFfiError::Runtime(msg)
+            });
         }
         let Some(rx) = self.rx.as_ref() else {
             self.finish_empty_schema();
@@ -189,23 +196,6 @@ impl StreamState {
         }
     }
 
-    #[cfg(target_family = "wasm")]
-    fn ensure_pinned_schema(&mut self) -> Result<(), c_int> {
-        if !self.schema.is_empty() || self.done {
-            return Ok(());
-        }
-        if let Some(b) = self.pending.pop_front() {
-            return self
-                .pin_from_first_batch(b)
-                .map_err(|msg| self.fail(&msg, ERRNO_EIO));
-        }
-        if let Some(msg) = self.pending_error.take() {
-            return Err(self.fail(&msg, ERRNO_EIO));
-        }
-        self.finish_empty_schema();
-        Ok(())
-    }
-
     fn align_batch(&self, mut batch: OwnedBatch) -> Result<OwnedBatch, ArrowFfiError> {
         batch
             .ensure_no_outliers()
@@ -221,18 +211,14 @@ impl StreamState {
 impl Drop for StreamState {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.pending.clear();
         #[cfg(not(target_family = "wasm"))]
         {
             // Drop `rx` BEFORE joining so a producer blocked on `SyncSender::send` wakes immediately.
             self.rx = None;
-            self.peeked = None;
             if let Some(handle) = self.producer.take() {
                 let _ = handle.join();
             }
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            self.pending.clear();
         }
     }
 }
@@ -302,10 +288,10 @@ unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut Ar
         if let Err(code) = st.ensure_pinned_schema() {
             return code;
         }
-        #[cfg(not(target_family = "wasm"))]
-        let batch = if let Some(b) = st.peeked.take() {
+        let batch = if let Some(b) = st.pending.pop_front() {
             b
         } else {
+            #[cfg(not(target_family = "wasm"))]
             match st.rx.as_ref().and_then(|rx| rx.recv().ok()) {
                 Some(StreamMsg::Batch(b)) => b,
                 Some(StreamMsg::Err(msg)) => return st.fail(&msg, ERRNO_EIO),
@@ -314,15 +300,13 @@ unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut Ar
                     return 0;
                 }
             }
-        };
-        #[cfg(target_family = "wasm")]
-        let batch = if let Some(b) = st.pending.pop_front() {
-            b
-        } else if let Some(msg) = st.pending_error.take() {
-            return st.fail(&msg, ERRNO_EIO);
-        } else {
-            st.done = true;
-            return 0;
+            #[cfg(target_family = "wasm")]
+            if let Some(msg) = st.pending_error.take() {
+                return st.fail(&msg, ERRNO_EIO);
+            } else {
+                st.done = true;
+                return 0;
+            }
         };
         let aligned = match st.align_batch(batch) {
             Ok(b) => b,
@@ -365,26 +349,6 @@ unsafe extern "C" fn stream_release(stream: *mut ArrowArrayStream) {
             unsafe { drop(Box::from_raw(st_ptr)) };
         }
     })
-}
-
-/// Extracts top-level child column names from an Arrow C Data struct [`ArrowSchema`].
-pub fn extract_schema_names(schema: &ArrowSchema) -> Vec<String> {
-    if schema.n_children <= 0 || schema.children.is_null() {
-        return Vec::new();
-    }
-    (0..schema.n_children as usize)
-        .map(|i| {
-            // SAFETY: `i < n_children` and `schema.children` is non-NULL per Arrow C Data spec.
-            let child = unsafe { *schema.children.add(i) };
-            // SAFETY: Non-NULL child schema pointer is valid; non-NULL `name` is a C string.
-            let s = (!child.is_null())
-                .then(|| unsafe { (*child).name })
-                .filter(|p| !p.is_null())
-                .map(|p| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if s.is_empty() { format!("col_{i}") } else { s }
-        })
-        .collect()
 }
 
 impl ArrowArrayStream {
@@ -494,7 +458,7 @@ impl ArrowArrayStream {
             if !st.ensure_pinned_schema_timeout(timeout)? {
                 return Ok(StreamNext::Pending);
             }
-            let batch = if let Some(b) = st.peeked.take() {
+            let batch = if let Some(b) = st.pending.pop_front() {
                 b
             } else {
                 let Some(rx) = st.rx.as_ref() else {
@@ -574,7 +538,7 @@ where
             schema,
             tz_table,
             rx: Some(rx),
-            peeked: None,
+            pending: VecDeque::new(),
             cancel,
             producer: Some(producer),
             last_error: None,
@@ -608,13 +572,17 @@ where
         }
     };
 
-    Ok(ArrowArrayStream {
+    Ok(wrap_stream_state(state))
+}
+
+fn wrap_stream_state(state: StreamState) -> ArrowArrayStream {
+    ArrowArrayStream {
         get_schema: Some(stream_get_schema),
         get_next: Some(stream_get_next),
         get_last_error: Some(stream_get_last_error),
         release: Some(stream_release),
         private_data: Box::into_raw(Box::new(state)).cast::<c_void>(),
-    })
+    }
 }
 
 /// Bridges a compiled [`QueryPlan`] with an external [`AtomicCancelToken`] and [`TimezoneTable`]
@@ -720,28 +688,29 @@ where
 }
 
 /// Creates an [`ArrowArrayStream`] yielding a pre-materialized list of [`OwnedBatch`]es while
-/// preserving named timestamp timezones in `tz_table`.
+/// preserving named timestamp timezones in `tz_table`, without spawning an OS thread.
 pub fn stream_from_batches_with_tz(
     names: Vec<String>,
     schema: Vec<LogicalType>,
     batches: Vec<OwnedBatch>,
     tz_table: TimezoneTable,
 ) -> Result<ArrowArrayStream, ArrowFfiError> {
-    spawn_stream(
-        "stury-arrow-batches",
+    let pending: VecDeque<OwnedBatch> = batches.into_iter().filter(|b| !b.is_empty()).collect();
+    Ok(wrap_stream_state(StreamState {
         names,
         schema,
         tz_table,
-        Arc::new(AtomicCancelToken::new()),
-        move |sink, cancel| {
-            for batch in batches {
-                if cancel.is_cancelled() || sink.push_batch(batch).is_err() {
-                    break;
-                }
-            }
-            Ok(())
-        },
-    )
+        #[cfg(not(target_family = "wasm"))]
+        rx: None,
+        pending,
+        #[cfg(target_family = "wasm")]
+        pending_error: None,
+        cancel: Arc::new(AtomicCancelToken::new()),
+        #[cfg(not(target_family = "wasm"))]
+        producer: None,
+        last_error: None,
+        done: false,
+    }))
 }
 
 /// Creates an [`ArrowArrayStream`] yielding a pre-materialized list of [`OwnedBatch`]es.

@@ -327,6 +327,23 @@ impl QueryLang {
         }
     }
 
+    pub(crate) fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "sq" => Some(Self::Sq),
+            "jq" => Some(Self::Jq),
+            "sql" => Some(Self::Sql),
+            "jsonpath" | "jp" => Some(Self::JsonPath),
+            "xpath" | "xp" => Some(Self::XPath),
+            "css" => Some(Self::Css),
+            "peg" => Some(Self::Peg),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_query_name(s: &str) -> Option<Self> {
+        Self::from_name(s).filter(|&l| l != Self::Peg)
+    }
+
     pub(crate) const fn default_identity(self) -> Option<&'static str> {
         match self {
             Self::Sq => Some("input"),
@@ -706,10 +723,7 @@ mod tests {
     use super::help::parse_help_topic;
     use super::*;
     use crate::cli::diag::EXIT_USAGE;
-
-    fn parse(args: &[&str]) -> Result<CliOptions, CliError> {
-        parse_args_from(lexopt::Parser::from_args(args.iter().copied()))
-    }
+    use crate::cli::test_util::{parse_cli as parse_ok, parse_cli_res as parse};
 
     fn usage_err(args: &[&str]) -> String {
         let e = parse(args).expect_err("expected usage error");
@@ -717,239 +731,218 @@ mod tests {
         e.message
     }
 
+    fn assert_usage_errs(cases: &[(&[&str], &str)]) {
+        for &(args, needle) in cases {
+            let m = usage_err(args);
+            assert!(
+                m.contains(needle),
+                "args={args:?} expected={needle:?} got={m}"
+            );
+        }
+    }
+
     #[test]
     fn help_topics() {
-        assert_eq!(parse(&["help"]).unwrap().subcommand, Subcommand::Help(None));
-        assert_eq!(
-            parse(&["help", "check"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Validate))
-        );
-        assert_eq!(
-            parse(&["help", "db"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Db))
-        );
-        assert_eq!(
-            parse(&["help", "db", "index"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::DbIndex))
-        );
-        assert_eq!(
-            parse(&["db", "index", "--help"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::DbIndex))
-        );
-        assert_eq!(
-            parse(&["db", "index", "create", "--help"])
-                .unwrap()
-                .subcommand,
-            Subcommand::Help(Some(HelpTopic::DbIndex))
-        );
-        assert_eq!(
-            parse(&["help", "schema"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Schema))
-        );
-        assert_eq!(
-            parse(&["help", "schema", "infer"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::SchemaInfer))
-        );
-        assert_eq!(
-            parse(&["schema", "infer", "--help"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::SchemaInfer))
-        );
-        assert_eq!(
-            parse(&["help", "ci"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Ci))
-        );
-        assert_eq!(
-            parse(&["help", "streaming"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Streaming))
-        );
-        assert_eq!(
-            parse(&["help", "joins"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Joins))
-        );
+        for (args, expected) in [
+            (&["help"][..], None),
+            (&["help", "check"], Some(HelpTopic::Validate)),
+            (&["help", "db"], Some(HelpTopic::Db)),
+            (&["help", "db", "index"], Some(HelpTopic::DbIndex)),
+            (&["db", "index", "--help"], Some(HelpTopic::DbIndex)),
+            (
+                &["db", "index", "create", "--help"],
+                Some(HelpTopic::DbIndex),
+            ),
+            (&["help", "schema"], Some(HelpTopic::Schema)),
+            (&["help", "schema", "infer"], Some(HelpTopic::SchemaInfer)),
+            (&["schema", "infer", "--help"], Some(HelpTopic::SchemaInfer)),
+            (&["help", "ci"], Some(HelpTopic::Ci)),
+            (&["help", "streaming"], Some(HelpTopic::Streaming)),
+            (&["help", "joins"], Some(HelpTopic::Joins)),
+        ] {
+            assert_eq!(
+                parse_ok(args).subcommand,
+                Subcommand::Help(expected),
+                "{args:?}"
+            );
+        }
         for t in HELP_TOPICS {
             assert!(parse_help_topic(t).is_some(), "{t}");
         }
-        for sub in DB_SUBCMDS {
-            assert!(
-                parse(&["help", "db", sub]).unwrap().subcommand
-                    != Subcommand::Help(Some(HelpTopic::Db)),
-                "help db {sub}"
-            );
-            assert!(
-                parse(&["db", sub, "--help"]).unwrap().subcommand
-                    != Subcommand::Help(Some(HelpTopic::Db)),
-                "db {sub} --help"
-            );
-        }
-        for sub in SCHEMA_SUBCMDS {
-            assert!(
-                parse(&["help", "schema", sub]).unwrap().subcommand
-                    != Subcommand::Help(Some(HelpTopic::Schema)),
-                "help schema {sub}"
-            );
-            assert!(
-                parse(&["schema", sub, "--help"]).unwrap().subcommand
-                    != Subcommand::Help(Some(HelpTopic::Schema)),
-                "schema {sub} --help"
-            );
+        for (group, subs, parent) in [
+            ("db", DB_SUBCMDS, HelpTopic::Db),
+            ("schema", SCHEMA_SUBCMDS, HelpTopic::Schema),
+        ] {
+            for &sub in subs {
+                assert_ne!(
+                    parse_ok(&["help", group, sub]).subcommand,
+                    Subcommand::Help(Some(parent)),
+                    "help {group} {sub}"
+                );
+                assert_ne!(
+                    parse_ok(&[group, sub, "--help"]).subcommand,
+                    Subcommand::Help(Some(parent)),
+                    "{group} {sub} --help"
+                );
+            }
         }
     }
 
     #[test]
     fn help_unknown_sub_topic_is_usage_error() {
         let m = usage_err(&["help", "db", "stauts"]);
-        assert!(m.contains("unknown db subcommand 'stauts'"), "{m}");
-        assert!(m.contains("did you mean 'status'?"), "{m}");
+        assert!(
+            m.contains("unknown db subcommand 'stauts'") && m.contains("did you mean 'status'?"),
+            "{m}"
+        );
         let m = usage_err(&["help", "schema", "infr"]);
-        assert!(m.contains("unknown schema subcommand 'infr'"), "{m}");
-        assert!(m.contains("did you mean 'infer'?"), "{m}");
-        let m = usage_err(&["help", "db", "index", "bogus"]);
-        assert!(m.contains("unknown db index subcommand 'bogus'"), "{m}");
-        assert_eq!(
-            parse(&["help", "db", "index", "create"])
-                .unwrap()
-                .subcommand,
-            Subcommand::Help(Some(HelpTopic::DbIndex))
-        );
-        let m = usage_err(&["help", "db", "index", "create", "extra"]);
         assert!(
-            m.contains("unexpected argument 'extra' in help command"),
+            m.contains("unknown schema subcommand 'infr'") && m.contains("did you mean 'infer'?"),
             "{m}"
         );
-        let m = usage_err(&["help", "ci", "bogus"]);
-        assert!(
-            m.contains("unexpected argument 'bogus' in help command"),
-            "{m}"
-        );
-        let m = usage_err(&["help", "--bogus"]);
-        assert!(
-            m.contains("invalid option '--bogus' in help command"),
-            "{m}"
-        );
-        assert_eq!(
-            parse(&["help", "db", "--help"]).unwrap().subcommand,
-            Subcommand::Help(Some(HelpTopic::Db))
-        );
-        assert_eq!(
-            parse(&["help", "db", "index", "--help"])
-                .unwrap()
-                .subcommand,
-            Subcommand::Help(Some(HelpTopic::DbIndex))
-        );
+        assert_usage_errs(&[
+            (
+                &["help", "db", "index", "bogus"],
+                "unknown db index subcommand 'bogus'",
+            ),
+            (
+                &["help", "db", "index", "create", "extra"],
+                "unexpected argument 'extra' in help command",
+            ),
+            (
+                &["help", "ci", "bogus"],
+                "unexpected argument 'bogus' in help command",
+            ),
+            (
+                &["help", "--bogus"],
+                "invalid option '--bogus' in help command",
+            ),
+        ]);
+        for (args, topic) in [
+            (&["help", "db", "index", "create"][..], HelpTopic::DbIndex),
+            (&["help", "db", "--help"], HelpTopic::Db),
+            (&["help", "db", "index", "--help"], HelpTopic::DbIndex),
+        ] {
+            assert_eq!(parse_ok(args).subcommand, Subcommand::Help(Some(topic)));
+        }
     }
 
     #[test]
     fn help_unknown_topic_is_usage_error() {
         let m = usage_err(&["help", "mege"]);
-        assert!(m.contains("unknown help topic 'mege'"), "{m}");
-        assert!(m.contains("did you mean 'merge'?"), "{m}");
-        let m = usage_err(&["help", "zzzzzzzz"]);
-        assert!(!m.contains("did you mean"), "{m}");
+        assert!(
+            m.contains("unknown help topic 'mege'") && m.contains("did you mean 'merge'?"),
+            "{m}"
+        );
+        assert!(!usage_err(&["help", "zzzzzzzz"]).contains("did you mean"));
     }
 
     #[test]
     fn rejects_ignored_flag_combinations() {
-        let m = usage_err(&["merge", "--diff", "a", "b", "c"]);
-        assert!(m.contains("--diff is not supported with 'merge'"), "{m}");
-        let m = usage_err(&["inspect", "--sheet", "1", "a.xlsx"]);
-        assert!(m.contains("--sheet is not supported with 'inspect'"), "{m}");
-        let m = usage_err(&["inspect", "--explain", "a.csv"]);
-        assert!(
-            m.contains("--explain is not supported with 'inspect'"),
-            "{m}"
-        );
-        let m = usage_err(&["validate", "--max-steps", "5", "a.json"]);
-        assert!(
-            m.contains("--max-steps is only supported with 'check --sq'"),
-            "{m}"
-        );
+        assert_usage_errs(&[
+            (
+                &["merge", "--diff", "a", "b", "c"],
+                "--diff is not supported with 'merge'",
+            ),
+            (
+                &["inspect", "--sheet", "1", "a.xlsx"],
+                "--sheet is not supported with 'inspect'",
+            ),
+            (
+                &["inspect", "--explain", "a.csv"],
+                "--explain is not supported with 'inspect'",
+            ),
+            (
+                &["validate", "--max-steps", "5", "a.json"],
+                "--max-steps is only supported with 'check --sq'",
+            ),
+        ]);
     }
 
     #[test]
     fn check_with_report_allows_output_file() {
-        let o = parse(&[
-            "fmt",
-            "--check",
-            "--report",
-            "sarif",
-            "-o",
-            "out.sarif",
-            "a.json",
-        ])
-        .unwrap();
-        assert!(o.check);
-        assert_eq!(o.report, Some(ReportFormat::Sarif));
-        assert_eq!(o.output_file.as_deref(), Some("out.sarif"));
-
-        let o2 = parse(&[
-            "edit",
-            "--check",
-            "--report",
-            "sarif",
-            "-o",
-            "out.sarif",
-            ".a = 1",
-            "a.json",
-        ])
-        .unwrap();
-        assert!(o2.check);
-        assert_eq!(o2.report, Some(ReportFormat::Sarif));
-        assert_eq!(o2.output_file.as_deref(), Some("out.sarif"));
-
-        let m = usage_err(&["fmt", "--check", "-o", "out.json", "a.json"]);
-        assert!(m.contains("--check and --output cannot be combined"), "{m}");
+        for args in [
+            &[
+                "fmt",
+                "--check",
+                "--report",
+                "sarif",
+                "-o",
+                "out.sarif",
+                "a.json",
+            ][..],
+            &[
+                "edit",
+                "--check",
+                "--report",
+                "sarif",
+                "-o",
+                "out.sarif",
+                ".a = 1",
+                "a.json",
+            ],
+        ] {
+            let o = parse_ok(args);
+            assert!(o.check);
+            assert_eq!(o.report, Some(ReportFormat::Sarif));
+            assert_eq!(o.output_file.as_deref(), Some("out.sarif"));
+        }
+        assert_usage_errs(&[(
+            &["fmt", "--check", "-o", "out.json", "a.json"],
+            "--check and --output cannot be combined",
+        )]);
     }
 
     #[test]
     fn accepts_supported_flag_combinations() {
-        parse(&["check", "--sq", "--max-steps", "5", "true", "a.json"]).unwrap();
-        parse(&["check", "-f", "rules.sq", "--max-steps", "5", "a.json"]).unwrap();
-        parse(&["validate", "--sheet", "1", "a.xlsx"]).unwrap();
-        parse(&["fmt", "--diff", "a.json"]).unwrap();
-        parse(&["inspect", "--max-memory", "1024", "a.csv"]).unwrap();
-        parse(&[
-            "schema",
-            "infer",
-            "--dialect",
-            "sql-ddl",
-            "--two-pass",
-            "--table",
-            "events",
-            "--name",
-            "Event",
-            "--out",
-            "out.sql",
-            "a.ndjson",
-        ])
-        .unwrap();
-        parse(&[
-            "schema", "impact", "old.json", "new.json", "--mode", "full", "--format", "json",
-            "--out", "out.json",
-        ])
-        .unwrap();
-        parse(&[
-            "schema", "migrate", "old.json", "new.json", "--table", "users", "--format", "json",
-            "--out", "m.json",
-        ])
-        .unwrap();
-        parse(&[
-            "schema",
-            "codegen",
-            "s.json",
-            "--target",
-            "rust",
-            "--name",
-            "User",
-            "--table",
-            "users",
-            "--no-serde",
-            "--python-style",
-            "typeddict",
-            "--out",
-            "u.rs",
-        ])
-        .unwrap();
-        let cvt = parse(&[
+        for args in [
+            &["check", "--sq", "--max-steps", "5", "true", "a.json"][..],
+            &["check", "-f", "rules.sq", "--max-steps", "5", "a.json"],
+            &["validate", "--sheet", "1", "a.xlsx"],
+            &["fmt", "--diff", "a.json"],
+            &["inspect", "--max-memory", "1024", "a.csv"],
+            &[
+                "schema",
+                "infer",
+                "--dialect",
+                "sql-ddl",
+                "--two-pass",
+                "--table",
+                "events",
+                "--name",
+                "Event",
+                "--out",
+                "out.sql",
+                "a.ndjson",
+            ],
+            &[
+                "schema", "impact", "old.json", "new.json", "--mode", "full", "--format", "json",
+                "--out", "out.json",
+            ],
+            &[
+                "schema", "migrate", "old.json", "new.json", "--table", "users", "--format",
+                "json", "--out", "m.json",
+            ],
+            &[
+                "schema",
+                "codegen",
+                "s.json",
+                "--target",
+                "rust",
+                "--name",
+                "User",
+                "--table",
+                "users",
+                "--no-serde",
+                "--python-style",
+                "typeddict",
+                "--out",
+                "u.rs",
+            ],
+        ] {
+            parse_ok(args);
+        }
+        let cvt = parse_ok(&[
             "schema",
             "convert",
             "user.proto",
@@ -963,8 +956,7 @@ mod tests {
             "User",
             "--out",
             "user.avsc",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(
             cvt.subcommand,
             Subcommand::Schema(Some(SchemaSubcmd::Convert))
@@ -975,43 +967,43 @@ mod tests {
 
     #[test]
     fn rejects_invalid_schema_flag_combinations() {
-        assert!(
-            usage_err(&["check", "--schema", "s.json", "-n"])
-                .contains("-n/--null-input is not supported with 'check --schema'")
-        );
-        for (args, expected) in [
+        assert_usage_errs(&[
             (
-                &["schema", "migrate", "a.json", "b.json", "--mode", "forward"][..],
+                &["check", "--schema", "s.json", "-n"],
+                "-n/--null-input is not supported with 'check --schema'",
+            ),
+            (
+                &["schema", "migrate", "a.json", "b.json", "--mode", "forward"],
                 "--mode is not supported with 'schema migrate'",
             ),
             (
-                &["schema", "infer", "a.json", "--mode", "backward"][..],
+                &["schema", "infer", "a.json", "--mode", "backward"],
                 "--mode is not supported with 'schema infer'",
             ),
             (
-                &["schema", "infer", "a.json", "--target", "rust"][..],
+                &["schema", "infer", "a.json", "--target", "rust"],
                 "--target is not supported with 'schema infer'",
             ),
             (
-                &["schema", "infer", "a.json", "--serde"][..],
+                &["schema", "infer", "a.json", "--serde"],
                 "--serde/--no-serde is not supported with 'schema infer'",
             ),
             (
-                &["schema", "convert", "a.json", "--target", "proto"][..],
+                &["schema", "convert", "a.json", "--target", "proto"],
                 "--target is not supported with 'schema convert'",
             ),
             (
                 &[
                     "schema", "convert", "a.json", "--to", "avro", "--mode", "full",
-                ][..],
+                ],
                 "--mode is not supported with 'schema convert'",
             ),
             (
-                &["schema", "infer", "a.json", "--format", "json"][..],
+                &["schema", "infer", "a.json", "--format", "json"],
                 "--format is not supported with 'schema infer'",
             ),
             (
-                &["schema", "impact", "a.json", "b.json", "--two-pass"][..],
+                &["schema", "impact", "a.json", "b.json", "--two-pass"],
                 "--two-pass is not supported with 'schema impact'",
             ),
             (
@@ -1022,31 +1014,31 @@ mod tests {
                     "b.json",
                     "--dialect",
                     "sql-ddl",
-                ][..],
+                ],
                 "--dialect is not supported with 'schema impact'",
             ),
             (
-                &["schema", "impact", "a.json", "b.json", "--table", "t"][..],
+                &["schema", "impact", "a.json", "b.json", "--table", "t"],
                 "--table is not supported with 'schema impact'",
             ),
             (
-                &["schema", "impact", "a.json", "b.json", "--name", "N"][..],
+                &["schema", "impact", "a.json", "b.json", "--name", "N"],
                 "--name is not supported with 'schema impact'",
             ),
             (
-                &["schema", "impact", "a.json", "b.json", "--serde"][..],
+                &["schema", "impact", "a.json", "b.json", "--serde"],
                 "--serde/--no-serde is not supported with 'schema impact'",
             ),
             (
                 &[
                     "schema", "codegen", "a.json", "--target", "rust", "--format", "json",
-                ][..],
+                ],
                 "--format is not supported with 'schema codegen'",
             ),
             (
                 &[
                     "schema", "codegen", "a.json", "--target", "rust", "--mode", "backward",
-                ][..],
+                ],
                 "--mode is not supported with 'schema codegen'",
             ),
             (
@@ -1057,18 +1049,15 @@ mod tests {
                     "--target",
                     "rust",
                     "--two-pass",
-                ][..],
+                ],
                 "--two-pass is not supported with 'schema codegen'",
             ),
-        ] {
-            let m = usage_err(args);
-            assert!(m.contains(expected), "args={args:?} got={m}");
-        }
+        ]);
     }
 
     #[test]
     fn parses_format_parity_flags_and_rejects_bad_combos() {
-        let o = parse(&[
+        let o = parse_ok(&[
             "--jq",
             "--dups",
             "refuse",
@@ -1085,17 +1074,15 @@ mod tests {
             ".",
             "a.json",
             "b.json",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(o.dups, CliDupsPolicy::Refuse);
         assert_eq!(o.to, Some(OutputFormat::Markdown));
         assert_eq!(o.max_width, Some(60));
-        assert!(o.each);
-        assert!(o.no_filename);
+        assert!(o.each && o.no_filename);
         assert_eq!(o.redact, vec!["/secret", "/auth/token"]);
         assert_eq!(o.files, vec!["a.json", "b.json"]);
 
-        let o2 = parse(&[
+        let o2 = parse_ok(&[
             "fmt",
             "--to",
             "csv",
@@ -1104,47 +1091,47 @@ mod tests {
             "--out-no-header",
             "--crlf",
             "a.csv",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(o2.out_delimiter, Some(b';'));
-        assert!(o2.out_no_header);
-        assert!(o2.crlf);
+        assert!(o2.out_no_header && o2.crlf);
 
-        let o3 = parse(&[
+        let o3 = parse_ok(&[
             "check",
             "--schema",
             "s.json",
             "--allow-files",
             "--format-assert",
             "a.json",
-        ])
-        .unwrap();
-        assert_eq!(o3.schema_file_refs, Some(true));
-        assert_eq!(o3.schema_format_assert, Some(true));
-
-        let o4 = parse(&[
+        ]);
+        assert_eq!(
+            (o3.schema_file_refs, o3.schema_format_assert),
+            (Some(true), Some(true))
+        );
+        let o4 = parse_ok(&[
             "check",
             "--schema",
             "s.json",
             "--no-file-refs",
             "--no-format",
             "a.json",
-        ])
-        .unwrap();
-        assert_eq!(o4.schema_file_refs, Some(false));
-        assert_eq!(o4.schema_format_assert, Some(false));
+        ]);
+        assert_eq!(
+            (o4.schema_file_refs, o4.schema_format_assert),
+            (Some(false), Some(false))
+        );
 
-        let o5 = parse(&["diff", "--emit-merge-patch", "old.json", "new.json"]).unwrap();
-        assert!(o5.emit_merge_patch);
-
-        let o6 = parse(&["edit", "--merge-patch", "p.json", "target.json"]).unwrap();
+        assert!(parse_ok(&["diff", "--emit-merge-patch", "old.json", "new.json"]).emit_merge_patch);
+        let o6 = parse_ok(&["edit", "--merge-patch", "p.json", "target.json"]);
         assert_eq!(o6.merge_patch.as_deref(), Some("p.json"));
         assert_eq!(o6.files, vec!["target.json"]);
+        assert_eq!(
+            parse_ok(&["fmt", "--to", "xml", "--root", "items", "a.json"])
+                .xml_root
+                .as_deref(),
+            Some("items")
+        );
 
-        let o7 = parse(&["fmt", "--to", "xml", "--root", "items", "a.json"]).unwrap();
-        assert_eq!(o7.xml_root.as_deref(), Some("items"));
-
-        let o8 = parse(&[
+        let o8 = parse_ok(&[
             "fmt",
             "--from",
             "protobuf",
@@ -1155,47 +1142,56 @@ mod tests {
             "--proto-message",
             "User",
             "user.pb",
-        ])
-        .unwrap();
-        assert_eq!(o8.proto_file.as_deref(), Some("schema.proto"));
-        assert_eq!(o8.proto_message.as_deref(), Some("User"));
-        assert!(
-            usage_err(&["--proto-message", "User", "a.pb"])
-                .contains("--proto-message requires --proto")
+        ]);
+        assert_eq!(
+            (o8.proto_file.as_deref(), o8.proto_message.as_deref()),
+            (Some("schema.proto"), Some("User"))
         );
 
-        assert!(usage_err(&["--dups", "bogus", "."]).contains("--dups"));
-        assert!(usage_err(&["--redact", "noslash", "."]).contains("--redact"));
-        assert!(usage_err(&["--max-width", "0", "."]).contains("--max-width"));
-        assert!(
-            usage_err(&["--each", "--to", "markdown", ".", "a.json"])
-                .contains("requires --no-filename")
-        );
-        assert!(
-            usage_err(&["diff", "--emit-patch", "--emit-merge-patch", "a", "b"])
-                .contains("cannot be combined")
-        );
-        assert!(
-            usage_err(&["outline", "--to", "yaml", "a.json"]).contains("only supports '--to json'")
-        );
-        assert!(usage_err(&["outline", "--budget", "0", "a.json"]).contains("--budget"));
-        for flag in [
-            &["merge", "--uninstall-git", "--enable-xml"][..],
-            &["merge", "--uninstall-git", "--enable-lua"][..],
-            &["merge", "--uninstall-git", "--formats", "json"][..],
-            &["merge", "--uninstall-git", "--stury-bin", "/bin/stury"][..],
-        ] {
-            assert!(
-                usage_err(flag).contains("require --install-git"),
-                "args={flag:?}"
-            );
-        }
-        assert!(usage_err(&["--every", "1s", "--to", "protobuf", "."]).contains("protobuf"));
+        assert_usage_errs(&[
+            (
+                &["--proto-message", "User", "a.pb"],
+                "--proto-message requires --proto",
+            ),
+            (&["--dups", "bogus", "."], "--dups"),
+            (&["--redact", "noslash", "."], "--redact"),
+            (&["--max-width", "0", "."], "--max-width"),
+            (
+                &["--each", "--to", "markdown", ".", "a.json"],
+                "requires --no-filename",
+            ),
+            (
+                &["diff", "--emit-patch", "--emit-merge-patch", "a", "b"],
+                "cannot be combined",
+            ),
+            (
+                &["outline", "--to", "yaml", "a.json"],
+                "only supports '--to json'",
+            ),
+            (&["outline", "--budget", "0", "a.json"], "--budget"),
+            (
+                &["merge", "--uninstall-git", "--enable-xml"],
+                "require --install-git",
+            ),
+            (
+                &["merge", "--uninstall-git", "--enable-lua"],
+                "require --install-git",
+            ),
+            (
+                &["merge", "--uninstall-git", "--formats", "json"],
+                "require --install-git",
+            ),
+            (
+                &["merge", "--uninstall-git", "--stury-bin", "/bin/stury"],
+                "require --install-git",
+            ),
+            (&["--every", "1s", "--to", "protobuf", "."], "protobuf"),
+        ]);
     }
 
     #[test]
     fn partition_by_requires_sql_and_rejects_compress() {
-        let ok = parse(&[
+        let ok = parse_ok(&[
             "--sql",
             "SELECT a, b FROM _",
             "--partition-by",
@@ -1205,69 +1201,69 @@ mod tests {
             "-o",
             "out_dir",
             "in.csv",
-        ])
-        .unwrap();
+        ]);
         assert_eq!(ok.partition_by, vec!["a"]);
-
-        assert!(
-            usage_err(&[
-                "--jq",
-                ".",
-                "--partition-by",
-                "a",
-                "--to",
-                "parquet",
-                "-o",
-                "out_dir",
-                "in.json",
-            ])
-            .contains("--sql")
-        );
-        assert!(
-            usage_err(&[
-                "--sq",
-                "input",
-                "--partition-by",
-                "a",
-                "--to",
-                "parquet",
-                "-o",
-                "out_dir",
-                "in.csv",
-            ])
-            .contains("--sql")
-        );
-        assert!(
-            usage_err(&[
+        assert_usage_errs(&[
+            (
+                &[
+                    "--jq",
+                    ".",
+                    "--partition-by",
+                    "a",
+                    "--to",
+                    "parquet",
+                    "-o",
+                    "out_dir",
+                    "in.json",
+                ],
                 "--sql",
-                "SELECT a, b FROM _",
-                "--partition-by",
-                "a",
-                "--to",
-                "parquet",
-                "--compress",
-                "gzip",
-                "-o",
-                "out_dir",
-                "in.csv",
-            ])
-            .contains("--compress")
-        );
-        assert!(
-            usage_err(&[
+            ),
+            (
+                &[
+                    "--sq",
+                    "input",
+                    "--partition-by",
+                    "a",
+                    "--to",
+                    "parquet",
+                    "-o",
+                    "out_dir",
+                    "in.csv",
+                ],
                 "--sql",
-                "SELECT a, b FROM _",
-                "--partition-by",
-                "a",
-                "--to",
-                "arrow",
+            ),
+            (
+                &[
+                    "--sql",
+                    "SELECT a, b FROM _",
+                    "--partition-by",
+                    "a",
+                    "--to",
+                    "parquet",
+                    "--compress",
+                    "gzip",
+                    "-o",
+                    "out_dir",
+                    "in.csv",
+                ],
                 "--compress",
-                "none",
-                "-o",
-                "out_dir",
-                "in.csv",
-            ])
-            .contains("--compress")
-        );
+            ),
+            (
+                &[
+                    "--sql",
+                    "SELECT a, b FROM _",
+                    "--partition-by",
+                    "a",
+                    "--to",
+                    "arrow",
+                    "--compress",
+                    "none",
+                    "-o",
+                    "out_dir",
+                    "in.csv",
+                ],
+                "--compress",
+            ),
+        ]);
     }
 }

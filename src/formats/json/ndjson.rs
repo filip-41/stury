@@ -85,7 +85,7 @@ pub(crate) fn is_all_ws(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-pub(crate) fn next_delimited_record(
+fn next_delimited_record(
     buf: &[u8],
     pos: &mut usize,
     is_rs: bool,
@@ -164,11 +164,7 @@ fn slice_contains_needle(haystack: &[u8], needle: &[u8], tier: IsaTier) -> bool 
 }
 
 #[inline]
-pub(crate) fn prefilter_should_skip(
-    rec: &[u8],
-    prefilter: PrefilterMode<'_>,
-    tier: IsaTier,
-) -> bool {
+fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>, tier: IsaTier) -> bool {
     let PrefilterMode::RelaxedSkip { needles } = prefilter else {
         return false;
     };

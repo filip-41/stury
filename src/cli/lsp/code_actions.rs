@@ -217,6 +217,30 @@ fn text_edits_to_lsp(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn commit_session_action(
+    base_session: &EditSession,
+    doc_text: &str,
+    idx: &LineIndex,
+    enc: PosEncoding,
+    uri: &str,
+    title: &str,
+    kind: &str,
+    require_changed: bool,
+    actions: &mut Vec<SV>,
+    seen: &mut BTreeSet<String>,
+    mutate: impl FnOnce(&mut EditSession) -> bool,
+) {
+    let mut session = base_session.clone();
+    if mutate(&mut session)
+        && let Ok(commit) = session.commit(EditOptions::default())
+        && (!require_changed || commit.bytes != doc_text.as_bytes())
+        && let Some(lsp_edits) = text_edits_to_lsp(doc_text, idx, enc, &commit.edits)
+    {
+        push_action(actions, seen, title, kind, uri, lsp_edits);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_schema_quick_fixes(
     uri: &str,
     doc: &DocEntry,
@@ -290,31 +314,29 @@ fn add_schema_quick_fixes(
                         |s| s.placeholder_value_spec(),
                     );
 
-                    let mut session = base_session.clone();
-                    let inserted = session
-                        .insert(
-                            EditTarget::Path(&parent_steps),
-                            Position::Last,
-                            InsertSpec::Member {
-                                key: req_key.clone(),
-                                value: val_spec,
-                            },
-                        )
-                        .is_ok();
-                    if inserted
-                        && let Ok(commit) = session.commit(EditOptions::default())
-                        && let Some(lsp_edits) =
-                            text_edits_to_lsp(&doc.text, idx, enc, &commit.edits)
-                    {
-                        push_action(
-                            actions,
-                            seen_titles,
-                            &format!("Add missing required property '{req_key}' at '{path_label}'"),
-                            "quickfix",
-                            uri,
-                            lsp_edits,
-                        );
-                    }
+                    commit_session_action(
+                        base_session,
+                        &doc.text,
+                        idx,
+                        enc,
+                        uri,
+                        &format!("Add missing required property '{req_key}' at '{path_label}'"),
+                        "quickfix",
+                        false,
+                        actions,
+                        seen_titles,
+                        |s| {
+                            s.insert(
+                                EditTarget::Path(&parent_steps),
+                                Position::Last,
+                                InsertSpec::Member {
+                                    key: req_key.clone(),
+                                    value: val_spec,
+                                },
+                            )
+                            .is_ok()
+                        },
+                    );
                 }
             }
             "type" => {
@@ -331,20 +353,19 @@ fn add_schema_quick_fixes(
                     continue;
                 };
                 let steps = path_to_edit_steps(&path);
-                let mut session = base_session.clone();
-                if session.set(EditTarget::Path(&steps), coerced).is_ok()
-                    && let Ok(commit) = session.commit(EditOptions::default())
-                    && let Some(lsp_edits) = text_edits_to_lsp(&doc.text, idx, enc, &commit.edits)
-                {
-                    push_action(
-                        actions,
-                        seen_titles,
-                        &format!("Coerce '{}' to {target_ty}", format_path(&path)),
-                        "quickfix",
-                        uri,
-                        lsp_edits,
-                    );
-                }
+                commit_session_action(
+                    base_session,
+                    &doc.text,
+                    idx,
+                    enc,
+                    uri,
+                    &format!("Coerce '{}' to {target_ty}", format_path(&path)),
+                    "quickfix",
+                    false,
+                    actions,
+                    seen_titles,
+                    |s| s.set(EditTarget::Path(&steps), coerced).is_ok(),
+                );
             }
             "false" => {
                 // Disallowed unknown property (`additionalProperties: false` / `unevaluatedProperties: false`).
@@ -361,23 +382,22 @@ fn add_schema_quick_fixes(
                     continue;
                 }
                 let steps = path_to_edit_steps(&path);
-                let mut session = base_session.clone();
-                if session.delete(EditTarget::Path(&steps)).is_ok()
-                    && let Ok(commit) = session.commit(EditOptions::default())
-                    && let Some(lsp_edits) = text_edits_to_lsp(&doc.text, idx, enc, &commit.edits)
-                {
-                    push_action(
-                        actions,
-                        seen_titles,
-                        &format!(
-                            "Remove disallowed property '{key_name}' at '{}'",
-                            format_path(parent_path)
-                        ),
-                        "quickfix",
-                        uri,
-                        lsp_edits,
-                    );
-                }
+                commit_session_action(
+                    base_session,
+                    &doc.text,
+                    idx,
+                    enc,
+                    uri,
+                    &format!(
+                        "Remove disallowed property '{key_name}' at '{}'",
+                        format_path(parent_path)
+                    ),
+                    "quickfix",
+                    false,
+                    actions,
+                    seen_titles,
+                    |s| s.delete(EditTarget::Path(&steps)).is_ok(),
+                );
             }
             _ => {}
         }
@@ -585,46 +605,31 @@ fn add_reflow_actions(
         }
     }
 
-    // Try flow -> block.
-    {
-        let mut session = base_session.clone();
-        if let Ok(cid) = session.resolve_provenance(target_prov)
-            && session
-                .flow_to_block(EditTarget::Node(cid), 2, false)
-                .is_ok()
-            && let Ok(commit) = session.commit(EditOptions::default())
-            && commit.bytes != doc.text.as_bytes()
-            && let Some(lsp_edits) = text_edits_to_lsp(&doc.text, idx, enc, &commit.edits)
-        {
-            push_action(
-                actions,
-                seen_titles,
-                "Convert flow to block style",
-                "refactor.rewrite",
-                uri,
-                lsp_edits,
-            );
-        }
-    }
-
-    // Try block -> flow.
-    {
-        let mut session = base_session.clone();
-        if let Ok(cid) = session.resolve_provenance(target_prov)
-            && session.block_to_flow(EditTarget::Node(cid)).is_ok()
-            && let Ok(commit) = session.commit(EditOptions::default())
-            && commit.bytes != doc.text.as_bytes()
-            && let Some(lsp_edits) = text_edits_to_lsp(&doc.text, idx, enc, &commit.edits)
-        {
-            push_action(
-                actions,
-                seen_titles,
-                "Convert block to flow style",
-                "refactor.rewrite",
-                uri,
-                lsp_edits,
-            );
-        }
+    for (title, to_block) in [
+        ("Convert flow to block style", true),
+        ("Convert block to flow style", false),
+    ] {
+        commit_session_action(
+            base_session,
+            &doc.text,
+            idx,
+            enc,
+            uri,
+            title,
+            "refactor.rewrite",
+            true,
+            actions,
+            seen_titles,
+            |s| {
+                s.resolve_provenance(target_prov).is_ok_and(|cid| {
+                    if to_block {
+                        s.flow_to_block(EditTarget::Node(cid), 2, false).is_ok()
+                    } else {
+                        s.block_to_flow(EditTarget::Node(cid)).is_ok()
+                    }
+                })
+            },
+        );
     }
 }
 

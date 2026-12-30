@@ -284,15 +284,6 @@ pub fn export_field_schema_with_tz(
     }
 }
 
-/// Exports a single named [`LogicalType`] column using the default [`TimezoneTable`].
-pub fn export_field_schema(
-    name: &str,
-    ty: &LogicalType,
-    nullable: bool,
-) -> Result<ArrowSchema, ArrowFfiError> {
-    export_field_schema_with_tz(name, ty, nullable, &TimezoneTable::new())
-}
-
 /// Exports a top-level table schema (`names`, `types`) as an Arrow `"+s"` Struct [`ArrowSchema`],
 /// resolving named timezones through `tz_table`.
 pub fn export_batch_schema_with_tz(
@@ -321,14 +312,6 @@ pub fn export_batch_schema_with_tz(
         children.into_vec(),
         None,
     ))
-}
-
-/// Exports a top-level table schema (`names`, `types`) as an Arrow `"+s"` Struct [`ArrowSchema`].
-pub fn export_batch_schema(
-    names: &[String],
-    types: &[LogicalType],
-) -> Result<ArrowSchema, ArrowFfiError> {
-    export_batch_schema_with_tz(names, types, &TimezoneTable::new())
 }
 
 #[allow(dead_code)]

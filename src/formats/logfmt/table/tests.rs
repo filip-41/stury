@@ -221,6 +221,26 @@ fn flatten_col(r: &LogfmtTableResult, ci: usize) -> Vec<ScalarValue> {
     }
     out
 }
+fn tbl(src: &[u8]) -> Result<LogfmtTableResult, SourceError> {
+    read_logfmt_table_batches(src, LogfmtOptions::default(), &NeverCancel)
+}
+fn proj(data: &[u8], as_slice: bool, cols: &[(&str, LogicalType)]) -> LogfmtProjectedReader {
+    mk_proj(
+        vec_ra(data, as_slice),
+        LogfmtOptions::default(),
+        cols,
+        Vec::new(),
+        None,
+    )
+}
+fn proj_pred(
+    data: &[u8],
+    opts: LogfmtOptions,
+    cols: &[(&str, LogicalType)],
+    preds: Vec<ScanPredicate>,
+) -> LogfmtProjectedReader {
+    mk_proj(vec_ra(data, true), opts, cols, preds, None)
+}
 fn cell(b: &OwnedBatch, col: usize, row: usize) -> ScalarValue {
     b.columns[col].slice_row_typed_scalar(row)
 }
@@ -250,7 +270,7 @@ fn adaptive_table_reordered_drift_dups_and_large_ints() {
         "host=web-04 status=bad latency=3.25\n",
     )
     .as_bytes();
-    let res = read_logfmt_table_batches(input, LogfmtOptions::default(), &NeverCancel).unwrap();
+    let res = tbl(input).unwrap();
     assert_eq!(res.names, vec!["host", "status", "msg", "latency", "extra"]);
     assert_eq!(
         res.schema,
@@ -308,39 +328,29 @@ fn adaptive_table_cross_batch_gt_2p53_preserves_int64_in_next_batch() {
 
 #[test]
 fn adaptive_table_within_batch_i64_f64_variant_preserves_exact_types() {
-    let r1 = read_logfmt_table_batches(
-        b"n=1\nn=1.5\nn=bad\n",
-        LogfmtOptions::default(),
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(r1.schema, vec![LogicalType::Variant]);
-    assert_eq!(flatten_col(&r1, 0), vec![sv_i(1), sv_f(1.5), sv_u("bad")]);
-
-    let r2 = read_logfmt_table_batches(
-        b"n=1.5\nn=2\nn=bad\n",
-        LogfmtOptions::default(),
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(r2.schema, vec![LogicalType::Variant]);
-    assert_eq!(flatten_col(&r2, 0), vec![sv_f(1.5), sv_i(2), sv_u("bad")]);
-
-    let r3 = read_logfmt_table_batches(
-        b"n=1 n=1.5\nn=1.5 n=2\nn=bad\n",
-        LogfmtOptions::default(),
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(cell(&r3.batches[0], 0, 0), sv_f(1.5));
-    assert_eq!(cell(&r3.batches[0], 0, 1), sv_i(2));
+    for (input, want) in [
+        (
+            b"n=1\nn=1.5\nn=bad\n".as_slice(),
+            vec![sv_i(1), sv_f(1.5), sv_u("bad")],
+        ),
+        (
+            b"n=1.5\nn=2\nn=bad\n",
+            vec![sv_f(1.5), sv_i(2), sv_u("bad")],
+        ),
+        (
+            b"n=1 n=1.5\nn=1.5 n=2\nn=bad\n",
+            vec![sv_f(1.5), sv_i(2), sv_u("bad")],
+        ),
+    ] {
+        let r = tbl(input).unwrap();
+        assert_eq!(r.schema, vec![LogicalType::Variant]);
+        assert_eq!(flatten_col(&r, 0), want);
+    }
 }
 
 #[test]
 fn adaptive_table_row0_null_then_value_omits_validity_bitmap() {
-    let res =
-        read_logfmt_table_batches(b"a=null a=1\na=2\n", LogfmtOptions::default(), &NeverCancel)
-            .unwrap();
+    let res = tbl(b"a=null a=1\na=2\n").unwrap();
     assert_eq!(res.schema, vec![LogicalType::Int64]);
     assert!(res.batches[0].columns[0].validity().is_none());
     assert_eq!(flatten_col(&res, 0), vec![sv_i(1), sv_i(2)]);
@@ -348,25 +358,26 @@ fn adaptive_table_row0_null_then_value_omits_validity_bitmap() {
 
 #[test]
 fn hoisted_auto_sniff_w3c_clf_and_logfmt() {
-    let w3c_clf = concat!(
-        "#Version: 1.0\n#Date: 2026-12-28\n",
-        "192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] \"GET /index.html HTTP/1.1\" 200 123\n",
-    )
-    .as_bytes();
-    assert_eq!(
-        sniff_log_format(w3c_clf, LogfmtMode::Auto, true),
-        DetectedLogFormat::ApacheClf
-    );
-    let clf = br#"192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] "GET /search?q=a=b&status=500 HTTP/1.1" 200 4120 "https://example.com/?hl=en" "Mozilla/5.0 (bot=1)""#;
-    assert_eq!(
-        sniff_log_format(clf, LogfmtMode::Auto, true),
-        DetectedLogFormat::ApacheClf
-    );
-    let lf = br#"ts="[28/Dec/2026:21:18:05 +0100]" req="GET / HTTP/1.1" status=200"#;
-    assert_eq!(
-        sniff_log_format(lf, LogfmtMode::Auto, true),
-        DetectedLogFormat::Logfmt
-    );
+    for (sample, want) in [
+        (
+            concat!(
+                "#Version: 1.0\n#Date: 2026-12-28\n",
+                "192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] \"GET /index.html HTTP/1.1\" 200 123\n",
+            )
+            .as_bytes(),
+            DetectedLogFormat::ApacheClf,
+        ),
+        (
+            br#"192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] "GET /search?q=a=b&status=500 HTTP/1.1" 200 4120 "https://example.com/?hl=en" "Mozilla/5.0 (bot=1)""#,
+            DetectedLogFormat::ApacheClf,
+        ),
+        (
+            br#"ts="[28/Dec/2026:21:18:05 +0100]" req="GET / HTTP/1.1" status=200"#,
+            DetectedLogFormat::Logfmt,
+        ),
+    ] {
+        assert_eq!(sniff_log_format(sample, LogfmtMode::Auto, true), want);
+    }
 }
 
 #[cfg(feature = "std")]
@@ -506,17 +517,13 @@ fn raw_byte_projection_pushdown_dups_and_escaped_fallback() {
 
 #[test]
 fn dup_key_last_wins_type_and_clf_avoids_phantom_cols() {
-    let r1 = read_logfmt_table_batches(b"a=bad a=1\na=2\n", LogfmtOptions::default(), &NeverCancel)
-        .unwrap();
-    assert_eq!(r1.schema, vec![LogicalType::Int64]);
-    assert_eq!(cell(&r1.batches[0], 0, 0), sv_i(1));
+    let r1 = tbl(b"a=bad a=1\na=2\n").unwrap();
+    assert_eq!(
+        (&r1.schema, cell(&r1.batches[0], 0, 0)),
+        (&vec![LogicalType::Int64], sv_i(1))
+    );
 
-    let r2 = read_logfmt_table_batches(
-        b"a=9007199254740993 a=1\na=1.5\n",
-        LogfmtOptions::default(),
-        &NeverCancel,
-    )
-    .unwrap();
+    let r2 = tbl(b"a=9007199254740993 a=1\na=1.5\n").unwrap();
     assert_eq!(r2.schema, vec![LogicalType::Float64]);
 
     let mixed = concat!(
@@ -524,7 +531,7 @@ fn dup_key_last_wins_type_and_clf_avoids_phantom_cols() {
         "127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /a HTTP/1.1\" 200 100\n",
     )
     .as_bytes();
-    let rm = read_logfmt_table_batches(mixed, LogfmtOptions::default(), &NeverCancel).unwrap();
+    let rm = tbl(mixed).unwrap();
     assert!(!rm.names.iter().any(|n| n == "127.0.0.1" || n == "frank"));
     assert!(rm.names.iter().any(|n| n == "method"));
 }
@@ -536,18 +543,26 @@ fn cross_batch_i64_f64_variant_preserves_scalar_tags() {
         buf.extend_from_slice(b"n=2\n");
     }
     buf.extend_from_slice(b"n=bad\n");
-    let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
-    assert_eq!(res.batches.len(), 2);
-    assert_eq!(res.schema, vec![LogicalType::Variant]);
-    assert_eq!(cell(&res.batches[0], 0, 0), sv_i(1));
-    assert_eq!(cell(&res.batches[0], 0, 1), sv_f(1.5));
-    assert_eq!(cell(&res.batches[1], 0, 0), sv_u("bad"));
+    let res = tbl(&buf).unwrap();
+    assert_eq!(
+        (res.batches.len(), &res.schema),
+        (2, &vec![LogicalType::Variant])
+    );
+    assert_eq!(
+        (
+            cell(&res.batches[0], 0, 0),
+            cell(&res.batches[0], 0, 1),
+            cell(&res.batches[1], 0, 0)
+        ),
+        (sv_i(1), sv_f(1.5), sv_u("bad"))
+    );
 }
 
 #[test]
 fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
     let pred = vec![pred_ge(0, 500)];
     let first = opts_dup(Duplicates::First);
+    let mut tmp = OwnedBatch::dense(Vec::new(), 0, 0);
     for &input in &[
         b"status=200 =bad\n".as_slice(),
         b"status=200 k=\"unterm\n",
@@ -556,78 +571,63 @@ fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
         b"status=200 k=\xFF\n",
         b"status=200 k=\"a\tb\"\n",
     ] {
-        let r = mk_proj(
-            vec_ra(input, true),
+        let r = proj_pred(
+            input,
             first,
             &[("status", LogicalType::Int64)],
             pred.clone(),
-            None,
         );
-        let mut b = OwnedBatch::dense(Vec::new(), 0, 0);
         assert!(
-            r.new_cursor().next_batch(&mut b, &NeverCancel).is_err(),
+            r.new_cursor().next_batch(&mut tmp, &NeverCancel).is_err(),
             "{input:?}"
         );
     }
 
-    let r = mk_proj(
-        vec_ra(b"status=200 count=oops\n", true),
-        first,
-        &[
-            ("status", LogicalType::Int64),
-            ("count", LogicalType::Int64),
-        ],
-        pred.clone(),
-        None,
-    );
-    assert_eq!(drain_err(&r).kind, SourceErrorKind::TypeMismatch);
+    for (input, cols) in [
+        (
+            b"status=200 count=oops\n".as_slice(),
+            vec![
+                ("status", LogicalType::Int64),
+                ("count", LogicalType::Int64),
+            ],
+        ),
+        (
+            b"status=200 msg=ignored count=oops\n",
+            vec![
+                ("status", LogicalType::Int64),
+                ("msg", LogicalType::Utf8),
+                ("count", LogicalType::Int64),
+            ],
+        ),
+    ] {
+        assert_eq!(
+            drain_err(&proj_pred(input, first, &cols, pred.clone())).kind,
+            SourceErrorKind::TypeMismatch
+        );
+    }
 
     let utf8_pred = vec![ScanPredicate {
         col: 0,
         op: PredicateOp::Cmp(CmpOp::Eq, sv_u("error")),
     }];
     let utf8_cols = [("level", LogicalType::Utf8), ("msg", LogicalType::Utf8)];
-    let b = drain_one(&mk_proj(
-        vec_ra(b"level=info msg=drop\nlevel=error msg=keep\n", true),
+    let b = drain_one(&proj_pred(
+        b"level=info msg=drop\nlevel=error msg=keep\n",
         first,
         &utf8_cols,
         utf8_pred.clone(),
-        None,
     ));
-    assert_eq!(b.raw_len, 1);
-    assert_eq!(cell(&b, 1, 0), sv_u("keep"));
+    assert_eq!((b.raw_len, cell(&b, 1, 0)), (1, sv_u("keep")));
 
-    let mut tmp = OwnedBatch::dense(Vec::new(), 0, 0);
     assert!(
-        mk_proj(
-            vec_ra(br#"level=info msg="bad\q""#, true),
-            first,
-            &utf8_cols,
-            utf8_pred,
-            None
-        )
-        .new_cursor()
-        .next_batch(&mut tmp, &NeverCancel)
-        .is_err()
-    );
-    assert_eq!(
-        drain_err(&mk_proj(
-            vec_ra(b"status=200 msg=ignored count=oops\n", true),
-            first,
-            &[
-                ("status", LogicalType::Int64),
-                ("msg", LogicalType::Utf8),
-                ("count", LogicalType::Int64)
-            ],
-            pred.clone(),
-            None,
-        ))
-        .kind,
-        SourceErrorKind::TypeMismatch
+        proj_pred(br#"level=info msg="bad\q""#, first, &utf8_cols, utf8_pred)
+            .new_cursor()
+            .next_batch(&mut tmp, &NeverCancel)
+            .is_err()
     );
     assert!(
-        mk_proj(
-            vec_ra(br#"status=200 count=1 msg="bad\q""#, true),
+        proj_pred(
+            br#"status=200 count=1 msg="bad\q""#,
             first,
             &[
                 ("status", LogicalType::Int64),
@@ -635,15 +635,12 @@ fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
                 ("msg", LogicalType::Utf8)
             ],
             pred,
-            None,
         )
         .new_cursor()
         .next_batch(&mut tmp, &NeverCancel)
         .is_err()
     );
-    assert!(
-        read_logfmt_table_batches(b"k=\"a\tb\"\n", LogfmtOptions::default(), &NeverCancel).is_err()
-    );
+    assert!(tbl(b"k=\"a\tb\"\n").is_err());
 }
 
 #[test]
@@ -671,12 +668,11 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
         b"status=\"bad\"\n",
         b"status\n",
     ] {
-        let r = mk_proj(
-            vec_ra(bad_int, true),
+        let r = proj_pred(
+            bad_int,
             LogfmtOptions::default(),
             &[("status", LogicalType::Int64)],
             i_pred.clone(),
-            None,
         );
         assert_eq!(
             drain_err(&r).kind,
@@ -690,20 +686,17 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
         br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100"#,
     );
     clf_commented.push(b'\n');
-    let r_ns = mk_proj(
-        vec_ra(&clf_commented, false),
-        LogfmtOptions::default(),
+    let r_ns = proj(
+        &clf_commented,
+        false,
         &[
             ("method", LogicalType::Utf8),
             ("status", LogicalType::Int64),
         ],
-        Vec::new(),
-        None,
     );
     assert_eq!(r_ns.detected, DetectedLogFormat::ApacheClf);
     let b = drain_one(&r_ns);
-    assert_eq!(b.raw_len, 1);
-    assert_eq!(cell(&b, 0, 0), sv_u("GET"));
+    assert_eq!((b.raw_len, cell(&b, 0, 0)), (1, sv_u("GET")));
 
     let r_m = mk_proj(
         vec_ra(b"status=200\nstatus=200\nstatus=500\nstatus=503\n", true),
@@ -723,28 +716,19 @@ fn crlf_lines_succeed_and_standalone_cr_errors_through_funnel() {
     for i in 0..100 {
         crlf.extend_from_slice(alloc::format!("a={i} b=ok\r\n").as_bytes());
     }
-    assert_eq!(
-        read_logfmt_table_batches(&crlf, LogfmtOptions::default(), &NeverCancel)
-            .unwrap()
-            .batches[0]
-            .raw_len,
-        100
-    );
+    assert_eq!(tbl(&crlf).unwrap().batches[0].raw_len, 100);
     for bad in [
         b"a=1\rb=2\n".as_slice(),
         b"\r \n",
         b"\r\r\n",
         b"\r# comment\n",
     ] {
-        assert!(
-            read_logfmt_table_batches(bad, LogfmtOptions::default(), &NeverCancel).is_err(),
-            "{bad:?}"
-        );
+        assert!(tbl(bad).is_err(), "{bad:?}");
     }
     let mut cross = b"   \r".to_vec();
     cross.extend_from_slice(&[b' '; 61]);
     cross.extend_from_slice(b"a=1\n");
-    assert!(read_logfmt_table_batches(&cross, LogfmtOptions::default(), &NeverCancel).is_err());
+    assert!(tbl(&cross).is_err());
 }
 
 #[test]
@@ -752,11 +736,16 @@ fn comment_odd_quote_ending_block_preserves_following_eof_record() {
     let mut buf = b"# \"".to_vec();
     buf.resize(63, b'x');
     buf.extend_from_slice(b"\na=1 b=2");
-    let res = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
+    let res = tbl(&buf).unwrap();
     assert_eq!(res.names, vec!["a", "b"]);
-    assert_eq!(res.batches[0].raw_len, 1);
-    assert_eq!(cell(&res.batches[0], 0, 0), sv_i(1));
-    assert_eq!(cell(&res.batches[0], 1, 0), sv_i(2));
+    assert_eq!(
+        (
+            res.batches[0].raw_len,
+            cell(&res.batches[0], 0, 0),
+            cell(&res.batches[0], 1, 0)
+        ),
+        (1, sv_i(1), sv_i(2))
+    );
 }
 
 #[test]
@@ -766,29 +755,25 @@ fn read_at_sniff_waits_for_complete_line_past_4kib() {
         br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100"#,
     );
     buf.push(b'\n');
-    let r = mk_proj(
-        vec_ra(&buf, false),
-        LogfmtOptions::default(),
+    let r = proj(
+        &buf,
+        false,
         &[
             ("method", LogicalType::Utf8),
             ("status", LogicalType::Int64),
         ],
-        Vec::new(),
-        None,
     );
     assert_eq!(r.detected, DetectedLogFormat::ApacheClf);
 }
 
 #[test]
 fn duplicates_null_overwrites_earlier_non_null_in_projected_reader() {
-    let ra = vec_ra(b"a=42 a=null\n", true);
     for dup in [Duplicates::All, Duplicates::Last] {
-        let b = drain_one(&mk_proj(
-            Arc::clone(&ra),
+        let b = drain_one(&proj_pred(
+            b"a=42 a=null\n",
             opts_dup(dup),
             &[("a", LogicalType::Int64)],
             Vec::new(),
-            None,
         ));
         assert_eq!(cell(&b, 0, 0), ScalarValue::Null);
     }
@@ -808,25 +793,16 @@ fn budget_denial_returns_out_of_memory() {
     .unwrap_err();
     assert_eq!(err.kind, SourceErrorKind::OutOfMemory);
 
-    let r = mk_proj(
-        vec_ra(input, true),
-        LogfmtOptions::default(),
-        &[("msg", LogicalType::Utf8)],
-        Vec::new(),
-        None,
-    )
-    .with_budget(Some(budget));
+    let r = proj(input, true, &[("msg", LogicalType::Utf8)]).with_budget(Some(budget));
     assert_eq!(drain_err(&r).kind, SourceErrorKind::OutOfMemory);
 }
 
 #[test]
 fn projected_reader_parses_gt_u64_max_integer_as_f64() {
-    let b = drain_one(&mk_proj(
-        vec_ra(b"x=100000000000000000000\n", true),
-        LogfmtOptions::default(),
+    let b = drain_one(&proj(
+        b"x=100000000000000000000\n",
+        true,
         &[("x", LogicalType::Float64)],
-        Vec::new(),
-        None,
     ));
     assert_eq!(cell(&b, 0, 0), sv_f(1e20));
 }
@@ -1771,45 +1747,6 @@ fn non_slice_read_at_bom_error_offsets_and_io_error_recovery() {
     let id_msg = [("id", LogicalType::Int64), ("msg", LogicalType::Utf8)];
     let id_only = [("id", LogicalType::Int64)];
 
-    let syn = b"\xEF\xBB\xBFid=1 msg=\"unterminated\n";
-    let es = drain_err(&mk_proj(
-        vec_ra(syn, true),
-        LogfmtOptions::default(),
-        &id_msg,
-        Vec::new(),
-        None,
-    ));
-    let er = drain_err(&mk_proj(
-        vec_ra(syn, false),
-        LogfmtOptions::default(),
-        &id_msg,
-        Vec::new(),
-        None,
-    ));
-    assert_eq!((er.kind, er.offset), (es.kind, es.offset));
-    assert_eq!(er.offset, Some(12));
-
-    let drift = b"\xEF\xBB\xBFid=bad\n";
-    let es = drain_err(&mk_proj(
-        vec_ra(drift, true),
-        LogfmtOptions::default(),
-        &id_only,
-        Vec::new(),
-        None,
-    ));
-    let er = drain_err(&mk_proj(
-        vec_ra(drift, false),
-        LogfmtOptions::default(),
-        &id_only,
-        Vec::new(),
-        None,
-    ));
-    assert_eq!(
-        (er.kind, er.offset),
-        (SourceErrorKind::TypeMismatch, es.offset)
-    );
-    assert_eq!(er.offset, Some(3));
-
     let mut big = Vec::with_capacity(72 * 1024);
     big.extend_from_slice(b"\xEF\xBB\xBF");
     while big.len() < 68 * 1024 {
@@ -1817,25 +1754,35 @@ fn non_slice_read_at_bom_error_offsets_and_io_error_recovery() {
     }
     let err_off = big.len() as u64;
     big.extend_from_slice(b"id=oops msg=drift\n");
-    let es = drain_err(&mk_proj(
-        vec_ra(&big, true),
-        LogfmtOptions::default(),
-        &id_msg,
-        Vec::new(),
-        None,
-    ));
-    let er = drain_err(&mk_proj(
-        vec_ra(&big, false),
-        LogfmtOptions::default(),
-        &id_msg,
-        Vec::new(),
-        None,
-    ));
-    assert_eq!(
-        (er.kind, er.offset),
-        (SourceErrorKind::TypeMismatch, es.offset)
-    );
-    assert_eq!(er.offset, Some(err_off));
+
+    for (input, cols, want_kind, want_off) in [
+        (
+            b"\xEF\xBB\xBFid=1 msg=\"unterminated\n".as_slice(),
+            id_msg.as_slice(),
+            None,
+            12u64,
+        ),
+        (
+            b"\xEF\xBB\xBFid=bad\n",
+            id_only.as_slice(),
+            Some(SourceErrorKind::TypeMismatch),
+            3,
+        ),
+        (
+            big.as_slice(),
+            id_msg.as_slice(),
+            Some(SourceErrorKind::TypeMismatch),
+            err_off,
+        ),
+    ] {
+        let es = drain_err(&proj(input, true, cols));
+        let er = drain_err(&proj(input, false, cols));
+        assert_eq!((er.kind, er.offset), (es.kind, es.offset));
+        assert_eq!(er.offset, Some(want_off));
+        if let Some(k) = want_kind {
+            assert_eq!(er.kind, k);
+        }
+    }
 
     struct FlakyRa(Arc<[u8]>, AtomicBool);
     impl ReadAt for FlakyRa {
@@ -1994,25 +1941,42 @@ fn utf8_pushed_predicates_null_vs_quoted_null_and_escaped_dups() {
         assert!(r.pushes_raw_predicates());
         drain_col0_i64(&r).unwrap()
     };
-    let ne_null = PredicateOp::Cmp(CmpOp::Ne, sv_u("null"));
-    let lt_mid = PredicateOp::Cmp(CmpOp::Lt, sv_u("middle"));
-    assert_eq!(
-        run(Duplicates::Last, ne_null.clone()),
-        vec![4, 5, 6, 7, 10, 11]
-    );
-    assert_eq!(run(Duplicates::First, ne_null), vec![4, 5, 6, 7, 9, 10, 11]);
-    assert_eq!(run(Duplicates::Last, lt_mid.clone()), vec![4, 5, 10]);
-    assert_eq!(run(Duplicates::First, lt_mid), vec![4, 5, 9, 11]);
-    assert_eq!(run(Duplicates::Last, PredicateOp::IsNull), vec![1, 3, 9]);
-    assert_eq!(run(Duplicates::First, PredicateOp::IsNull), vec![1, 3, 8]);
-    assert_eq!(
-        run(Duplicates::Last, PredicateOp::IsNotNull),
-        vec![2, 4, 5, 6, 7, 8, 10, 11]
-    );
-    assert_eq!(
-        run(Duplicates::First, PredicateOp::IsNotNull),
-        vec![2, 4, 5, 6, 7, 9, 10, 11]
-    );
+    for (dup, op, want) in [
+        (
+            Duplicates::Last,
+            PredicateOp::Cmp(CmpOp::Ne, sv_u("null")),
+            vec![4, 5, 6, 7, 10, 11],
+        ),
+        (
+            Duplicates::First,
+            PredicateOp::Cmp(CmpOp::Ne, sv_u("null")),
+            vec![4, 5, 6, 7, 9, 10, 11],
+        ),
+        (
+            Duplicates::Last,
+            PredicateOp::Cmp(CmpOp::Lt, sv_u("middle")),
+            vec![4, 5, 10],
+        ),
+        (
+            Duplicates::First,
+            PredicateOp::Cmp(CmpOp::Lt, sv_u("middle")),
+            vec![4, 5, 9, 11],
+        ),
+        (Duplicates::Last, PredicateOp::IsNull, vec![1, 3, 9]),
+        (Duplicates::First, PredicateOp::IsNull, vec![1, 3, 8]),
+        (
+            Duplicates::Last,
+            PredicateOp::IsNotNull,
+            vec![2, 4, 5, 6, 7, 8, 10, 11],
+        ),
+        (
+            Duplicates::First,
+            PredicateOp::IsNotNull,
+            vec![2, 4, 5, 6, 7, 9, 10, 11],
+        ),
+    ] {
+        assert_eq!(run(dup, op), want);
+    }
 }
 
 #[cfg(feature = "std")]

@@ -6,6 +6,7 @@ use std::path::Path;
 use stury::formats::html::edit::HtmlEditor;
 use stury::{DiffOptions, EditOptions, EditStep, EditTarget, FormatId, ValueSpec};
 
+use super::push_case;
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -80,15 +81,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(res.bytes.len() as u64)
             }
         })];
-        cases.push(CaseRecord {
-            suite: "edit_diff".into(),
-            case_id: case_id.into(),
-            description: desc.into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
-            entries,
-        });
+        push_case(&mut cases, "edit_diff", case_id, desc, len, entries);
     }
 
     // 2. Semantic Diff (500-item JSON pair) & RFC 6902 Patch apply
@@ -110,15 +103,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             let res = stury::diff(&a, &b, FormatId::Json, &DiffOptions::default()).expect("diff");
             ProbeOutcome::count(res.len() as u64)
         })];
-        cases.push(CaseRecord {
-            suite: "edit_diff".into(),
-            case_id: "semantic_diff_json_500".into(),
-            description: "Semantic diff of 500-item JSON documents".into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "edit_diff",
+            "semantic_diff_json_500",
+            "Semantic diff of 500-item JSON documents",
+            len,
             entries,
-        });
+        );
 
         let entries = vec![measure_lib(
             "stury",
@@ -132,15 +124,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ProbeOutcome::count(patched.bytes.len() as u64)
             },
         )];
-        cases.push(CaseRecord {
-            suite: "edit_diff".into(),
-            case_id: "rfc6902_patch_json_500".into(),
-            description: "Lossless RFC 6902 JSON Patch application on 500-item document".into(),
-            input_bytes: a.len() as u64,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "edit_diff",
+            "rfc6902_patch_json_500",
+            "Lossless RFC 6902 JSON Patch application on 500-item document",
+            a.len() as u64,
             entries,
-        });
+        );
     }
 
     // 3. Lossless HTML5 Edit over 500-section page with unclosed <li>, comments, and <script>
@@ -170,15 +161,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             debug_assert!(out.windows(12).any(|w| w == b"<li>item A-1"));
             ProbeOutcome::count(out.len() as u64)
         })];
-        cases.push(CaseRecord {
-            suite: "edit_diff".into(),
-            case_id: "edit_html_500".into(),
-            description: "Lossless HTML5 edit (100 sections attr+text) on 500-section page with unclosed <li>, comments, and <script>".into(),
-            input_bytes: len,
-            parity: "ok".into(),
-            extra_note: None,
+        push_case(
+            &mut cases,
+            "edit_diff",
+            "edit_html_500",
+            "Lossless HTML5 edit (100 sections attr+text) on 500-section page with unclosed <li>, comments, and <script>",
+            len,
             entries,
-        });
+        );
     }
 
     Ok(cases)

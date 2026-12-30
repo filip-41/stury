@@ -13,11 +13,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, Executor, ReadAt};
+use crate::model::columnar::builders::{
+    F64_EXACT_INT_LIMIT, PackGrowth, StringViewPacker, mark_null, mark_valid,
+};
 use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
 use crate::model::columnar::{
-    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DynMorselSource,
-    LogicalType, MorselSource, OwnedBatch, ScalarValue, StringView, ValidityBitmap, VectorBatch,
-    coerce_scalar_to_type, widen_logical_type,
+    BATCH_SIZE, ColumnData, ColumnVector, DynMorselSource, LogicalType, MorselSource, OwnedBatch,
+    ScalarValue, ValidityBitmap, VectorBatch, coerce_scalar_to_type, widen_logical_type,
 };
 use crate::model::{SourceError, SourceErrorKind};
 
@@ -39,7 +41,6 @@ use super::scan::{
 
 const MAX_FRONTMATTER_COL_BYTES: usize = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const STRING_PACK_LIMIT: usize = 1 << 20;
 
 /// Relational view projected from a Markdown document by [`MarkdownMorselSource`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -257,60 +258,23 @@ const LINKS_COLS: &[(&str, LogicalType)] = &[
 // ---------------------------------------------------------------------------
 
 struct Utf8ColBuilder {
-    views: Vec<StringView>,
-    buffers: BufferBackingList<'static>,
-    pack: Vec<u8>,
+    packer: StringViewPacker,
     valid: Option<ValidityBitmap>,
 }
 
 impl Utf8ColBuilder {
     fn with_capacity(cap: usize) -> Self {
         Self {
-            views: Vec::with_capacity(cap),
-            buffers: BufferBackingList::Empty,
-            pack: Vec::new(),
+            packer: StringViewPacker::with_capacity(cap, PackGrowth::DEFAULT_FIXED_1M),
             valid: None,
         }
     }
 
     fn push_str(&mut self, s: &str) -> Result<(), SourceError> {
-        let bytes = s.as_bytes();
-        let view = if let Some(sv) = StringView::try_new_inline(bytes) {
-            sv
-        } else if bytes.len() > STRING_PACK_LIMIT {
-            let next_idx =
-                u32::try_from(self.buffers.as_slice().len() + usize::from(!self.pack.is_empty()))
-                    .map_err(|_| md_oom())?;
-            let sv = StringView::try_new_outline(bytes, next_idx, 0).ok_or_else(md_oom)?;
-            if !self.pack.is_empty() {
-                let data = core::mem::take(&mut self.pack);
-                self.buffers.push(BufferBacking::from_vec(data));
-            }
-            let mut owned = Vec::new();
-            owned.try_reserve_exact(bytes.len()).map_err(|_| md_oom())?;
-            owned.extend_from_slice(bytes);
-            self.buffers.push(BufferBacking::from_vec(owned));
-            sv
-        } else {
-            let will_flush = !self.pack.is_empty()
-                && self.pack.len().saturating_add(bytes.len()) > STRING_PACK_LIMIT;
-            let next_off = if will_flush { 0 } else { self.pack.len() };
-            let off = u32::try_from(next_off).map_err(|_| md_oom())?;
-            let buf_idx = u32::try_from(self.buffers.as_slice().len() + usize::from(will_flush))
-                .map_err(|_| md_oom())?;
-            let sv = StringView::try_new_outline(bytes, buf_idx, off).ok_or_else(md_oom)?;
-            if will_flush {
-                let data = core::mem::take(&mut self.pack);
-                self.buffers.push(BufferBacking::from_vec(data));
-            }
-            self.pack.try_reserve(bytes.len()).map_err(|_| md_oom())?;
-            self.pack.extend_from_slice(bytes);
-            sv
-        };
-        self.views.push(view);
-        if let Some(bm) = &mut self.valid {
-            bm.push(true);
-        }
+        self.packer
+            .push_bytes(s.as_bytes(), None)
+            .map_err(|_| md_oom())?;
+        mark_valid(&mut self.valid);
         Ok(())
     }
 
@@ -318,29 +282,17 @@ impl Utf8ColBuilder {
         match opt {
             Some(s) => self.push_str(s),
             None => {
-                let cur = self.views.len();
-                let bm = self
-                    .valid
-                    .get_or_insert_with(|| ValidityBitmap::all_valid(cur));
-                bm.push(false);
-                self.views.push(StringView::new_inline(&[]));
+                mark_null(&mut self.valid, self.packer.views.len());
+                self.packer.push_empty();
                 Ok(())
             }
         }
     }
 
-    fn finish(mut self) -> ColumnVector<'static> {
-        if !self.pack.is_empty() {
-            self.buffers.push(BufferBacking::from_vec(self.pack));
-        }
-        ColumnVector::with_validity(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: self.views,
-                buffers: self.buffers,
-            },
-            self.valid,
-        )
+    fn finish(self) -> ColumnVector<'static> {
+        self.packer
+            .into_column_vector(LogicalType::Utf8, self.valid, None)
+            .expect("unbounded StringViewPacker flush is infallible")
     }
 }
 
@@ -361,16 +313,10 @@ impl<T: Default> OptFlatBuilder<T> {
         match opt {
             Some(v) => {
                 self.vals.push(v);
-                if let Some(bm) = &mut self.valid {
-                    bm.push(true);
-                }
+                mark_valid(&mut self.valid);
             }
             None => {
-                let cur = self.vals.len();
-                let bm = self
-                    .valid
-                    .get_or_insert_with(|| ValidityBitmap::all_valid(cur));
-                bm.push(false);
+                mark_null(&mut self.valid, self.vals.len());
                 self.vals.push(T::default());
             }
         }
@@ -2158,6 +2104,15 @@ fn is_ascii_decimal_int(b: &[u8]) -> bool {
     !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
+#[inline]
+fn parse_bool_cell(s: &str) -> Option<bool> {
+    match s {
+        "true" | "TRUE" => Some(true),
+        "false" | "FALSE" => Some(false),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tables view builder (O(table) I/O per selected table + type inference)
 // ---------------------------------------------------------------------------
@@ -2191,33 +2146,25 @@ impl ColInfer {
         }
         self.seen_non_null = true;
         let tb = t.as_bytes();
-        if self.all_bool && !matches!(t, "true" | "false" | "TRUE" | "FALSE") {
-            self.all_bool = false;
-        }
+        self.all_bool &= parse_bool_cell(t).is_some();
         if self.all_i64 || self.all_f64 {
             if let Some(v) = parse_i64_fast(tb) {
-                self.has_gt_2p53 |= v.unsigned_abs() > (1u64 << 53);
+                self.has_gt_2p53 |= v.unsigned_abs() > F64_EXACT_INT_LIMIT;
             } else {
                 self.all_i64 = false;
-                if is_ascii_decimal_int(tb) {
-                    // Pure ASCII decimal integer that overflowed i64 is strictly > 2^53.
-                    self.has_gt_2p53 = true;
-                }
+                // Pure ASCII decimal integer that overflowed i64 is strictly > 2^53.
+                self.has_gt_2p53 |= is_ascii_decimal_int(tb);
             }
         }
-        if self.all_f64 && parse_f64_fast(tb).is_none_or(|f| !f.is_finite()) {
-            self.all_f64 = false;
-        }
+        self.all_f64 &= parse_f64_fast(tb).is_some_and(f64::is_finite);
     }
 
     fn finish(self, all_strings: bool) -> (LogicalType, bool) {
         if all_strings {
-            return (LogicalType::Utf8, false);
-        }
-        if !self.seen_non_null {
-            return (LogicalType::Null, false);
-        }
-        if self.all_bool {
+            (LogicalType::Utf8, false)
+        } else if !self.seen_non_null {
+            (LogicalType::Null, false)
+        } else if self.all_bool {
             (LogicalType::Bool, false)
         } else if self.all_i64 {
             (LogicalType::Int64, self.has_gt_2p53)
@@ -2406,13 +2353,7 @@ fn build_tables_plan(
             let gi = local_col_map[ci];
             let (lty, gt) = infer.finish(opts.all_strings);
             col_gt_2p53[gi] |= gt;
-            let widened = if col_types[gi] == LogicalType::Null {
-                lty
-            } else if lty == LogicalType::Null {
-                col_types[gi].clone()
-            } else {
-                widen_logical_type(&col_types[gi], &lty)
-            };
+            let widened = widen_logical_type(&col_types[gi], &lty);
             col_types[gi] = if widened == LogicalType::Float64 && col_gt_2p53[gi] {
                 LogicalType::Variant
             } else {
@@ -2479,93 +2420,86 @@ fn build_tables_plan(
     ))
 }
 
+fn build_opt_flat_col<T: Default>(
+    rows: &[ParsedTableRow],
+    data_ci: usize,
+    ty: LogicalType,
+    wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> ColumnVector<'static> {
+    let mut b = OptFlatBuilder::with_capacity(rows.len());
+    for r in rows {
+        b.push(
+            r.cells
+                .get(data_ci)
+                .and_then(|c| c.as_deref())
+                .and_then(&parse),
+        );
+    }
+    b.finish_with(ty, wrap)
+}
+
 fn build_table_data_column(
     rows: &[ParsedTableRow],
     data_ci: usize,
     ty: &LogicalType,
 ) -> Result<ColumnVector<'static>, SourceError> {
-    let nrows = rows.len();
     match ty {
         LogicalType::Utf8 => {
-            let mut b = Utf8ColBuilder::with_capacity(nrows);
+            let mut b = Utf8ColBuilder::with_capacity(rows.len());
             for r in rows {
                 b.push_opt_str(r.cells.get(data_ci).and_then(|c| c.as_deref()))?;
             }
             Ok(b.finish())
         }
-        LogicalType::Int64 => {
-            let mut b = OptFlatBuilder::with_capacity(nrows);
-            for r in rows {
-                b.push(
-                    r.cells
-                        .get(data_ci)
-                        .and_then(|c| c.as_deref())
-                        .and_then(|s| parse_i64_fast(s.as_bytes())),
-                );
-            }
-            Ok(b.finish_with(LogicalType::Int64, ColumnData::FlatI64))
-        }
-        LogicalType::Float64 => {
-            let mut b = OptFlatBuilder::with_capacity(nrows);
-            for r in rows {
-                b.push(
-                    r.cells
-                        .get(data_ci)
-                        .and_then(|c| c.as_deref())
-                        .and_then(|s| parse_f64_fast(s.as_bytes()))
-                        .filter(|f| f.is_finite()),
-                );
-            }
-            Ok(b.finish_with(LogicalType::Float64, ColumnData::FlatF64))
-        }
-        LogicalType::Bool => {
-            let mut b = OptFlatBuilder::with_capacity(nrows);
-            for r in rows {
-                b.push(
-                    r.cells
-                        .get(data_ci)
-                        .and_then(|c| c.as_deref())
-                        .and_then(|s| match s {
-                            "true" | "TRUE" => Some(1u8),
-                            "false" | "FALSE" => Some(0u8),
-                            _ => None,
-                        }),
-                );
-            }
-            Ok(b.finish_with(LogicalType::Bool, ColumnData::FlatBool))
-        }
+        LogicalType::Int64 => Ok(build_opt_flat_col(
+            rows,
+            data_ci,
+            LogicalType::Int64,
+            ColumnData::FlatI64,
+            |s| parse_i64_fast(s.as_bytes()),
+        )),
+        LogicalType::Float64 => Ok(build_opt_flat_col(
+            rows,
+            data_ci,
+            LogicalType::Float64,
+            ColumnData::FlatF64,
+            |s| parse_f64_fast(s.as_bytes()).filter(|f| f.is_finite()),
+        )),
+        LogicalType::Bool => Ok(build_opt_flat_col(
+            rows,
+            data_ci,
+            LogicalType::Bool,
+            ColumnData::FlatBool,
+            |s| parse_bool_cell(s).map(u8::from),
+        )),
         other => {
-            let mut scalars = Vec::with_capacity(nrows);
-            for r in rows {
-                let sv = match r.cells.get(data_ci).and_then(|c| c.as_deref()) {
+            let scalars: Vec<ScalarValue> = rows
+                .iter()
+                .map(|r| match r.cells.get(data_ci).and_then(|c| c.as_deref()) {
                     None => ScalarValue::Null,
                     Some(s) => {
-                        let parsed = match s {
-                            "true" | "TRUE" => ScalarValue::Bool(true),
-                            "false" | "FALSE" => ScalarValue::Bool(false),
-                            _ => {
-                                if let Some(v) = parse_i64_fast(s.as_bytes()) {
-                                    ScalarValue::Int64(v)
-                                } else if is_ascii_decimal_int(s.as_bytes()) {
-                                    if let Ok(v128) = s.parse::<i128>() {
-                                        ScalarValue::Int128(v128)
-                                    } else {
-                                        ScalarValue::Utf8(String::from(s))
-                                    }
-                                } else if let Some(f) =
-                                    parse_f64_fast(s.as_bytes()).filter(|f| f.is_finite())
-                                {
-                                    ScalarValue::Float64(f)
-                                } else {
-                                    ScalarValue::Utf8(String::from(s))
-                                }
-                            }
+                        let parsed = if let Some(b) = parse_bool_cell(s) {
+                            ScalarValue::Bool(b)
+                        } else if let Some(v) = parse_i64_fast(s.as_bytes()) {
+                            ScalarValue::Int64(v)
+                        } else if is_ascii_decimal_int(s.as_bytes()) {
+                            s.parse::<i128>().map_or_else(
+                                |_| ScalarValue::Utf8(String::from(s)),
+                                ScalarValue::Int128,
+                            )
+                        } else {
+                            parse_f64_fast(s.as_bytes())
+                                .filter(|f| f.is_finite())
+                                .map_or_else(
+                                    || ScalarValue::Utf8(String::from(s)),
+                                    ScalarValue::Float64,
+                                )
                         };
                         coerce_scalar_to_type(other, parsed)
                     }
-                };
-                scalars.push(sv);
-            }
+                })
+                .collect();
             ColumnVector::try_from_scalars(other.clone(), &scalars).ok_or_else(md_oom)
         }
     }

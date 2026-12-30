@@ -412,6 +412,51 @@ impl ProjColBuilder {
         Err("overflow")
     }
 
+    #[inline(always)]
+    fn parse_i64_strict(kind: NK, raw: &[u8], flags: u16) -> Result<i64, &'static str> {
+        if kind != NK::Number {
+            return Err("non-int64");
+        }
+        if (flags & node_flags::HAS_FRAC_OR_EXP) == 0
+            && let Some(v) = parse_i64_fast(raw)
+        {
+            return Ok(v);
+        }
+        Err("number")
+    }
+
+    #[inline(always)]
+    fn parse_u64_strict(kind: NK, raw: &[u8], flags: u16) -> Result<u64, &'static str> {
+        if kind != NK::Number {
+            return Err("non-uint64");
+        }
+        if (flags & node_flags::HAS_FRAC_OR_EXP) == 0
+            && let Ok(s) = core::str::from_utf8(raw)
+            && let Ok(v) = s.parse::<u64>()
+        {
+            return Ok(v);
+        }
+        Err("number")
+    }
+
+    #[inline(always)]
+    fn parse_f64_strict(kind: NK, raw: &[u8], flags: u16) -> Result<f64, &'static str> {
+        if kind == NK::Number {
+            Self::parse_f64_checked(raw, flags)
+        } else {
+            Err("non-float64")
+        }
+    }
+
+    #[inline(always)]
+    fn parse_bool_strict(kind: NK) -> Result<u8, &'static str> {
+        match kind {
+            NK::True => Ok(1),
+            NK::False => Ok(0),
+            _ => Err("non-bool"),
+        }
+    }
+
     /// Validates that `(kind, raw, flags)` conforms to this column's schema without appending a
     /// row (used to catch schema drift on unvisited projected keys in rejected rows).
     #[inline(never)]
@@ -420,53 +465,16 @@ impl ProjColBuilder {
             return Ok(());
         }
         match self {
-            Self::I64 { .. } => {
-                if kind == NK::Number
-                    && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
-                    && parse_i64_fast(raw).is_some()
-                {
-                    Ok(())
-                } else {
-                    Err(if kind == NK::Number {
-                        "number"
-                    } else {
-                        "non-int64"
-                    })
-                }
-            }
-            Self::U64 { .. } => {
-                if kind == NK::Number
-                    && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
-                    && core::str::from_utf8(raw).is_ok_and(|s| s.parse::<u64>().is_ok())
-                {
-                    Ok(())
-                } else {
-                    Err(if kind == NK::Number {
-                        "number"
-                    } else {
-                        "non-uint64"
-                    })
-                }
-            }
-            Self::F64 { .. } => {
-                if kind == NK::Number {
-                    Self::parse_f64_checked(raw, flags).map(|_| ())
-                } else {
-                    Err("non-float64")
-                }
-            }
-            Self::Bool { .. } => match kind {
-                NK::True | NK::False => Ok(()),
-                _ => Err("non-bool"),
-            },
+            Self::I64 { .. } => Self::parse_i64_strict(kind, raw, flags).map(|_| ()),
+            Self::U64 { .. } => Self::parse_u64_strict(kind, raw, flags).map(|_| ()),
+            Self::F64 { .. } => Self::parse_f64_strict(kind, raw, flags).map(|_| ()),
+            Self::Bool { .. } => Self::parse_bool_strict(kind).map(|_| ()),
             Self::Utf8 { .. } => Ok(()),
             Self::Other { ty, .. } => {
                 let (vty, _) = Self::classify_other_scalar(kind, raw, flags);
-                if is_compatible_for_schema(ty, &vty) {
-                    Ok(())
-                } else {
-                    Err("incompatible")
-                }
+                is_compatible_for_schema(ty, &vty)
+                    .then_some(())
+                    .ok_or("incompatible")
             }
         }
     }
@@ -537,58 +545,25 @@ impl ProjColBuilder {
         }
         match self {
             Self::I64 { vals, valid } => {
-                if kind == NK::Number
-                    && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
-                    && let Some(v) = parse_i64_fast(raw)
-                {
-                    vals[ri] = v;
-                    valid.set_valid(ri);
-                    return Ok(());
-                }
-                Err(if kind == NK::Number {
-                    "number"
-                } else {
-                    "non-int64"
-                })
+                vals[ri] = Self::parse_i64_strict(kind, raw, flags)?;
+                valid.set_valid(ri);
+                Ok(())
             }
             Self::U64 { vals, valid } => {
-                if kind == NK::Number
-                    && (flags & node_flags::HAS_FRAC_OR_EXP) == 0
-                    && let Ok(s) = core::str::from_utf8(raw)
-                    && let Ok(v) = s.parse::<u64>()
-                {
-                    vals[ri] = v;
-                    valid.set_valid(ri);
-                    return Ok(());
-                }
-                Err(if kind == NK::Number {
-                    "number"
-                } else {
-                    "non-uint64"
-                })
+                vals[ri] = Self::parse_u64_strict(kind, raw, flags)?;
+                valid.set_valid(ri);
+                Ok(())
             }
             Self::F64 { vals, valid } => {
-                if kind == NK::Number {
-                    let v = Self::parse_f64_checked(raw, flags)?;
-                    vals[ri] = v;
-                    valid.set_valid(ri);
-                    return Ok(());
-                }
-                Err("non-float64")
+                vals[ri] = Self::parse_f64_strict(kind, raw, flags)?;
+                valid.set_valid(ri);
+                Ok(())
             }
-            Self::Bool { vals, valid } => match kind {
-                NK::True => {
-                    vals[ri] = 1;
-                    valid.set_valid(ri);
-                    Ok(())
-                }
-                NK::False => {
-                    vals[ri] = 0;
-                    valid.set_valid(ri);
-                    Ok(())
-                }
-                _ => Err("non-bool"),
-            },
+            Self::Bool { vals, valid } => {
+                vals[ri] = Self::parse_bool_strict(kind)?;
+                valid.set_valid(ri);
+                Ok(())
+            }
             Self::Utf8 {
                 views,
                 valid,
@@ -601,9 +576,8 @@ impl ProjColBuilder {
                     NK::False => b"false",
                     _ => raw,
                 };
-                let sv = pack_string_view_into(bytes, buffers, pack, buf_idx, budget)
+                views[ri] = pack_string_view_into(bytes, buffers, pack, buf_idx, budget)
                     .ok_or("__oom__")?;
-                views[ri] = sv;
                 valid.set_valid(ri);
                 Ok(())
             }
@@ -618,54 +592,32 @@ impl ProjColBuilder {
         }
     }
 
+    #[inline(always)]
+    fn finish_flat(
+        ty: LogicalType,
+        data: ColumnData<'static>,
+        valid: ValidityBitmap,
+    ) -> Result<(ColumnVector<'static>, usize), SourceError> {
+        let validity = (!valid.all_are_valid()).then_some(valid);
+        Ok((ColumnVector::with_validity(ty, data, validity), 0))
+    }
+
     pub(super) fn finish(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(ColumnVector<'static>, usize), SourceError> {
         match self {
             Self::I64 { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok((
-                    ColumnVector::with_validity(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64(vals),
-                        validity,
-                    ),
-                    0,
-                ))
+                Self::finish_flat(LogicalType::Int64, ColumnData::FlatI64(vals), valid)
             }
             Self::U64 { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok((
-                    ColumnVector::with_validity(
-                        LogicalType::UInt64,
-                        ColumnData::FlatU64(vals),
-                        validity,
-                    ),
-                    0,
-                ))
+                Self::finish_flat(LogicalType::UInt64, ColumnData::FlatU64(vals), valid)
             }
             Self::F64 { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok((
-                    ColumnVector::with_validity(
-                        LogicalType::Float64,
-                        ColumnData::FlatF64(vals),
-                        validity,
-                    ),
-                    0,
-                ))
+                Self::finish_flat(LogicalType::Float64, ColumnData::FlatF64(vals), valid)
             }
             Self::Bool { vals, valid } => {
-                let validity = (!valid.all_are_valid()).then_some(valid);
-                Ok((
-                    ColumnVector::with_validity(
-                        LogicalType::Bool,
-                        ColumnData::FlatBool(vals),
-                        validity,
-                    ),
-                    0,
-                ))
+                Self::finish_flat(LogicalType::Bool, ColumnData::FlatBool(vals), valid)
             }
             Self::Utf8 {
                 views,

@@ -682,25 +682,43 @@ impl CstState {
 }
 
 #[cfg(feature = "cst")]
+#[inline]
+pub(super) fn split_xml_ws_runs(
+    bytes: &[u8],
+    pos: &mut usize,
+    mut emit: impl FnMut(TrK, usize, usize) -> Result<(), EE>,
+) -> Result<(), EE> {
+    let mut i = *pos;
+    while i < bytes.len() {
+        let s = i;
+        let kind = match bytes[i] {
+            b @ (b' ' | b'\t') => {
+                while bytes.get(i) == Some(&b) {
+                    i += 1;
+                }
+                if b == b'\t' { TrK::Tab } else { TrK::Space }
+            }
+            b'\r' | b'\n' => {
+                i += eol_len(bytes, i);
+                TrK::Newline
+            }
+            _ => break,
+        };
+        emit(kind, s, i - s)?;
+    }
+    *pos = i;
+    Ok(())
+}
+
+#[cfg(feature = "cst")]
 fn scan_ws_trivia_into(
     bytes: &[u8],
     pos: &mut usize,
     out: &mut Vec<TriviaPiece>,
 ) -> Result<(), EE> {
-    let mut i = *pos;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' => scan_hws_trivia(bytes, &mut i, out)?,
-            b'\r' | b'\n' => {
-                let len = eol_len(bytes, i);
-                out.push(TriviaPiece::new(TrK::Newline, false, i, len)?);
-                i += len;
-            }
-            _ => break,
-        }
-    }
-    *pos = i;
-    Ok(())
+    split_xml_ws_runs(bytes, pos, |kind, s, len| {
+        TriviaPiece::push_split(out, kind, false, s, len).map_err(EE::from)
+    })
 }
 
 #[cfg(feature = "cst")]

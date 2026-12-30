@@ -4,7 +4,7 @@
 //!
 //! Both the lossless CST projector (`project_yaml_document_tape_with_limits`) and the zero-CST
 //! fast path ([`parse_yaml_to_tape`], [`for_each_yaml_doc_tape`],
-//! [`super::validate_yaml_with_limits`]) share one monomorphized [`Projector`] state machine
+//! [`super::validate_yaml_with_opts`]) share one monomorphized [`Projector`] state machine
 //! parameterized by [`YamlBackend`].
 
 #![forbid(unsafe_code)]
@@ -12,6 +12,7 @@
 use alloc::borrow::Cow;
 #[cfg(feature = "cst")]
 use alloc::boxed::Box;
+use alloc::collections::btree_map::Entry as BTreeEntry;
 use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "cst")]
 use alloc::vec;
@@ -429,43 +430,142 @@ fn reset_hash_slots(slots: &mut Vec<u32>, len: usize) {
     }
 }
 
-#[cold]
-fn dedup_entries_btree<M>(
-    entries: &mut [MapEntry<'_, M>],
-    policy: DuplicateKeyPolicy,
-    start_idx: usize,
-) -> Result<(), u32> {
-    let mut seen: BTreeMap<RK<'_>, usize> = BTreeMap::new();
-    for (j, entry) in entries[..start_idx].iter().enumerate() {
-        if entry.keep
-            && let Some(rk) = entry.rk.as_ref()
-        {
-            seen.insert(rk.clone(), j);
-        }
-    }
-    for i in start_idx..entries.len() {
-        let Some(rk_i) = entries[i].rk.clone() else {
-            continue;
-        };
-        if let Some(&prev) = seen.get(&rk_i) {
-            match policy {
-                DuplicateKeyPolicy::Refuse => return Err(entries[i].entry),
-                DuplicateKeyPolicy::First => entries[i].keep = false,
-                DuplicateKeyPolicy::Last => {
-                    entries[prev].keep = false;
-                    seen.insert(rk_i, i);
-                }
-                DuplicateKeyPolicy::All => {}
-            }
-        } else {
-            seen.insert(rk_i, i);
-        }
-    }
-    Ok(())
+struct BoundedKeyMap<'a, V> {
+    items: Vec<(RK<'a>, V)>,
+    slots: Vec<u32>,
+    fallback: Option<BTreeMap<RK<'a>, V>>,
 }
 
-fn dedup_entries<M>(
-    entries: &mut [MapEntry<'_, M>],
+type KeySet<'a> = BoundedKeyMap<'a, ()>;
+
+impl<'a, V> BoundedKeyMap<'a, V> {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            slots: Vec::new(),
+            fallback: None,
+        }
+    }
+
+    fn with_capacity_and_slots(cap: usize, mut slots: Vec<u32>) -> Self {
+        reset_hash_slots(&mut slots, cap);
+        Self {
+            items: Vec::with_capacity(cap),
+            slots,
+            fallback: None,
+        }
+    }
+
+    fn restore_keys_and_into_slots(mut self, mut f: impl FnMut(RK<'a>, V)) -> Vec<u32> {
+        if let Some(map) = self.fallback {
+            for (k, v) in map {
+                f(k, v);
+            }
+        } else {
+            for (k, v) in self.items {
+                f(k, v);
+            }
+        }
+        self.slots.clear();
+        self.slots
+    }
+
+    #[cold]
+    fn promote_to_fallback(&mut self) {
+        let mut map = BTreeMap::new();
+        for (k, v) in self.items.drain(..) {
+            map.insert(k, v);
+        }
+        self.slots.clear();
+        self.fallback = Some(map);
+    }
+
+    fn rehash(&mut self, seed: u64) {
+        reset_hash_slots(&mut self.slots, self.items.len());
+        for (i, (k, _)) in self.items.iter().enumerate() {
+            let Ok(s) = probe_slot_bounded(&self.slots, k, seed, |j| &self.items[j].0 == k) else {
+                self.promote_to_fallback();
+                return;
+            };
+            self.slots[s] = i as u32;
+        }
+    }
+
+    fn contains(&mut self, rk: &RK<'_>, seed: u64) -> bool {
+        if let Some(map) = &self.fallback {
+            return map.contains_key(rk);
+        }
+        if self.slots.is_empty() {
+            self.items.iter().any(|(k, _)| k == rk)
+        } else {
+            match probe_slot_bounded(&self.slots, rk, seed, |j| &self.items[j].0 == rk) {
+                Ok(s) => self.slots[s] != u32::MAX,
+                Err(()) => {
+                    self.promote_to_fallback();
+                    self.fallback.as_ref().unwrap().contains_key(rk)
+                }
+            }
+        }
+    }
+
+    fn insert_or_get_mut(&mut self, rk: RK<'a>, val: V, seed: u64) -> Option<&mut V> {
+        #[allow(clippy::unnecessary_unwrap)]
+        if self.fallback.is_some() {
+            return match self.fallback.as_mut().unwrap().entry(rk) {
+                BTreeEntry::Occupied(e) => Some(e.into_mut()),
+                BTreeEntry::Vacant(e) => {
+                    e.insert(val);
+                    None
+                }
+            };
+        }
+        if self.slots.is_empty() {
+            if let Some(pos) = self.items.iter().position(|(k, _)| k == &rk) {
+                return Some(&mut self.items[pos].1);
+            }
+            self.items.push((rk, val));
+            if self.items.len() > SMALL_MAP_DEDUP_THRESHOLD {
+                self.rehash(seed);
+            }
+            return None;
+        }
+        match probe_slot_bounded(&self.slots, &rk, seed, |j| self.items[j].0 == rk) {
+            Ok(s) if self.slots[s] != u32::MAX => {
+                let pos = self.slots[s] as usize;
+                Some(&mut self.items[pos].1)
+            }
+            Ok(s) => {
+                let pos = self.items.len() as u32;
+                self.items.push((rk, val));
+                if self.slots.len() < self.items.len().saturating_mul(2) {
+                    self.rehash(seed);
+                } else {
+                    self.slots[s] = pos;
+                }
+                None
+            }
+            Err(()) => {
+                self.promote_to_fallback();
+                match self.fallback.as_mut().unwrap().entry(rk) {
+                    BTreeEntry::Occupied(e) => Some(e.into_mut()),
+                    BTreeEntry::Vacant(e) => {
+                        e.insert(val);
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'a> KeySet<'a> {
+    fn insert(&mut self, rk: RK<'a>, seed: u64) -> bool {
+        self.insert_or_get_mut(rk, (), seed).is_none()
+    }
+}
+
+fn dedup_entries<'a, M>(
+    entries: &mut [MapEntry<'a, M>],
     policy: DuplicateKeyPolicy,
     seed: u64,
     slots: &mut Vec<u32>,
@@ -473,120 +573,32 @@ fn dedup_entries<M>(
     if policy == DuplicateKeyPolicy::All {
         return Ok(());
     }
-    reset_hash_slots(slots, entries.len());
-    let use_hash = !slots.is_empty();
+    let mut seen: BoundedKeyMap<'a, usize> =
+        BoundedKeyMap::with_capacity_and_slots(entries.len(), core::mem::take(slots));
+    let mut err_entry = None;
     for i in 0..entries.len() {
-        let Some(rk_i) = entries[i].rk.as_ref() else {
+        let Some(rk_i) = entries[i].rk.take() else {
             continue;
         };
-        let (slot_idx, prev_opt) = if use_hash {
-            let Ok(idx) =
-                probe_slot_bounded(slots, rk_i, seed, |j| entries[j].rk.as_ref() == Some(rk_i))
-            else {
-                slots.clear();
-                return dedup_entries_btree(entries, policy, i);
-            };
-            (idx, (slots[idx] != u32::MAX).then_some(slots[idx] as usize))
-        } else {
-            (
-                0,
-                (0..i).find(|&j| entries[j].keep && entries[j].rk.as_ref() == Some(rk_i)),
-            )
-        };
-        match prev_opt {
-            Some(prev) => match policy {
-                DuplicateKeyPolicy::Refuse => return Err(entries[i].entry),
+        if let Some(prev) = seen.insert_or_get_mut(rk_i, i, seed) {
+            match policy {
+                DuplicateKeyPolicy::Refuse => {
+                    err_entry = Some(entries[i].entry);
+                    break;
+                }
                 DuplicateKeyPolicy::First => entries[i].keep = false,
                 DuplicateKeyPolicy::Last => {
-                    entries[prev].keep = false;
-                    if use_hash {
-                        slots[slot_idx] = i as u32;
-                    }
+                    entries[*prev].keep = false;
+                    *prev = i;
                 }
                 DuplicateKeyPolicy::All => {}
-            },
-            None if use_hash => slots[slot_idx] = i as u32,
-            None => {}
-        }
-    }
-    Ok(())
-}
-
-struct KeySet<'a> {
-    keys: Vec<RK<'a>>,
-    slots: Vec<u32>,
-    fallback: Option<BTreeSet<RK<'a>>>,
-}
-
-impl<'a> KeySet<'a> {
-    const fn new() -> Self {
-        Self {
-            keys: Vec::new(),
-            slots: Vec::new(),
-            fallback: None,
-        }
-    }
-
-    #[cold]
-    fn promote_to_fallback(&mut self) {
-        let mut set = BTreeSet::new();
-        for k in self.keys.drain(..) {
-            set.insert(k);
-        }
-        self.slots.clear();
-        self.fallback = Some(set);
-    }
-
-    fn contains(&mut self, rk: &RK<'_>, seed: u64) -> bool {
-        if let Some(set) = &self.fallback {
-            return set.contains(rk);
-        }
-        if self.slots.is_empty() {
-            self.keys.iter().any(|k| k == rk)
-        } else {
-            match probe_slot_bounded(&self.slots, rk, seed, |j| &self.keys[j] == rk) {
-                Ok(s) => self.slots[s] != u32::MAX,
-                Err(()) => {
-                    self.promote_to_fallback();
-                    self.fallback.as_ref().unwrap().contains(rk)
-                }
             }
         }
     }
-
-    fn insert(&mut self, rk: RK<'a>, seed: u64) -> bool {
-        if let Some(set) = &mut self.fallback {
-            return set.insert(rk);
-        }
-        if self.contains(&rk, seed) {
-            return false;
-        }
-        if let Some(set) = &mut self.fallback {
-            return set.insert(rk);
-        }
-        let pos = self.keys.len() as u32;
-        self.keys.push(rk);
-        if self.keys.len() > SMALL_MAP_DEDUP_THRESHOLD {
-            if self.slots.len() < self.keys.len().saturating_mul(2) {
-                reset_hash_slots(&mut self.slots, self.keys.len());
-                for (i, k) in self.keys.iter().enumerate() {
-                    let Ok(s) = probe_slot_bounded(&self.slots, k, seed, |j| &self.keys[j] == k)
-                    else {
-                        self.promote_to_fallback();
-                        return true;
-                    };
-                    self.slots[s] = i as u32;
-                }
-            } else {
-                let k = &self.keys[pos as usize];
-                let Ok(s) = probe_slot_bounded(&self.slots, k, seed, |j| &self.keys[j] == k) else {
-                    self.promote_to_fallback();
-                    return true;
-                };
-                self.slots[s] = pos;
-            }
-        }
-        true
+    *slots = seen.restore_keys_and_into_slots(|rk, idx| entries[idx].rk = Some(rk));
+    match err_entry {
+        Some(dup) => Err(dup),
+        None => Ok(()),
     }
 }
 
@@ -3666,15 +3678,6 @@ pub fn parse_yaml_to_tape(src: &[u8]) -> Result<TreeTape<'_>, EE> {
     parse_yaml_to_tape_with_opts(src, YamlReadOptions::for_source_len(src.len()))
 }
 
-#[cfg(test)]
-pub(crate) fn parse_yaml_to_tape_with_depth<'a>(
-    src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_schema(src, max_depth, dup_policy, YamlSchema::Core)
-}
-
 pub fn parse_yaml_to_tape_with_schema<'a>(
     src: &'a [u8],
     max_depth: usize,
@@ -3689,38 +3692,6 @@ pub fn parse_yaml_to_tape_with_schema<'a>(
         DEFAULT_YAML_SEED,
     )
     .map_err(|e| e.err)
-}
-
-pub fn parse_yaml_to_tape_with_limits<'a>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_limits_and_seed(
-        src,
-        dup_policy,
-        limits,
-        YamlSchema::Core,
-        DEFAULT_YAML_SEED,
-    )
-}
-
-pub fn parse_yaml_to_tape_with_limits_and_seed<'a>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
-    seed: u64,
-) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_opts(
-        src,
-        YamlReadOptions {
-            dup_policy,
-            limits,
-            schema,
-            seed,
-        },
-    )
 }
 
 pub(crate) fn parse_yaml_to_tape_with_schema_and_seed_offset<'a>(
@@ -3792,25 +3763,6 @@ pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
     let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
     opts.dup_policy = dup_policy;
     for_each_yaml_doc_tape_with_opts(src, opts, on_doc)
-}
-
-#[cfg(test)]
-pub(crate) fn for_each_yaml_doc_tape_with_limits<'a, E: From<EE>>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
-) -> Result<(), E> {
-    for_each_yaml_doc_tape_with_opts(
-        src,
-        YamlReadOptions {
-            dup_policy,
-            limits,
-            schema: YamlSchema::Core,
-            seed: DEFAULT_YAML_SEED,
-        },
-        on_doc,
-    )
 }
 
 pub fn for_each_yaml_doc_tape_with_opts<'a, E: From<EE>>(

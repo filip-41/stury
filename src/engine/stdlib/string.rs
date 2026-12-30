@@ -432,10 +432,11 @@ pub(super) fn eval_str_binary_pred(
     eval_view_bool_rows(a, c, p, |v| Ok(f(view_req_str(v[0])?, view_req_str(v[1])?)))
 }
 
-pub(super) fn eval_string_split(
+fn build_utf8_list_col(
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
+    mut emit_row: impl FnMut(usize, &mut dyn FnMut(&str) -> Result<(), ViewErr>) -> Result<(), ViewErr>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let len = ctx.row_count;
     let (mut offsets, mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
@@ -446,37 +447,36 @@ pub(super) fn eval_string_split(
         None,
         None,
     );
-    let (d0, d1) = (args[0].decode(), args[1].decode());
     offsets.push(0u32);
     for row in 0..len {
         if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            let (Some(s), Some(delim)) = (
-                d0.row_view(row).and_then(view_str),
-                d1.row_view(row).and_then(view_str),
-            ) else {
-                policy.record(row, EvalErrorCode::TypeMismatch)?;
-                mark_null(&mut val_bm, len, row);
-                offsets.push(views.len() as u32);
-                continue;
-            };
-            if delim.is_empty() {
-                for ch in s.chars() {
-                    let mut tmp = [0u8; 4];
-                    views.push(append_arena_view(
-                        ch.encode_utf8(&mut tmp).as_bytes(),
-                        &mut owned,
-                        &mut buffers,
-                        None,
-                    )?);
+            let mut push_err: Option<EngineError> = None;
+            let mut push = |part: &str| match append_arena_view(
+                part.as_bytes(),
+                &mut owned,
+                &mut buffers,
+                None,
+            ) {
+                Ok(sv) => {
+                    views.push(sv);
+                    Ok(())
                 }
-            } else {
-                for part in s.split(delim) {
-                    views.push(append_arena_view(
-                        part.as_bytes(),
-                        &mut owned,
-                        &mut buffers,
-                        None,
-                    )?);
+                Err(e) => {
+                    push_err = Some(e);
+                    Err(ViewErr::Oom)
+                }
+            };
+            let res = emit_row(row, &mut push);
+            if let Some(e) = push_err {
+                return Err(e);
+            }
+            if let Err(err) = res {
+                match err {
+                    ViewErr::Code(code) => {
+                        policy.record(row, code)?;
+                        mark_null(&mut val_bm, len, row);
+                    }
+                    ViewErr::Oom => return Err(EngineError::OutOfMemory),
                 }
             }
         }
@@ -498,6 +498,33 @@ pub(super) fn eval_string_split(
         val_bm,
         abs_bm,
     ))
+}
+
+pub(super) fn eval_string_split(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let (d0, d1) = (args[0].decode(), args[1].decode());
+    build_utf8_list_col(args, ctx, policy, |row, push| {
+        let (Some(s), Some(delim)) = (
+            d0.row_view(row).and_then(view_str),
+            d1.row_view(row).and_then(view_str),
+        ) else {
+            return Err(EvalErrorCode::TypeMismatch.into());
+        };
+        if delim.is_empty() {
+            for ch in s.chars() {
+                let mut tmp = [0u8; 4];
+                push(ch.encode_utf8(&mut tmp))?;
+            }
+        } else {
+            for part in s.split(delim) {
+                push(part)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 #[inline]
@@ -1142,68 +1169,103 @@ fn const_str_arg<'a>(
     }
 }
 
+#[inline]
+fn row_unboxed_str<'a>(dec: &DecodedSlice<'a>, row: usize) -> Result<&'a str, EvalErrorCode> {
+    dec.row_view(row)
+        .and_then(|v| view_str(unbox_view(v)))
+        .ok_or(EvalErrorCode::TypeMismatch)
+}
+
+enum RowRegex {
+    Fixed(PikeVM, regex_automata::nfa::thompson::pikevm::Cache, bool),
+    Dynamic(BatchRegexCache),
+}
+
+impl RowRegex {
+    fn prepare(
+        args: &[ColumnVector<'_>],
+        ctx: &EvalContext<'_>,
+        policy: &ErrorPolicy<'_>,
+        flags_idx: usize,
+        allow_g: bool,
+    ) -> Result<Self, EngineError> {
+        let const_flags = if args.len() <= flags_idx {
+            Some("")
+        } else {
+            const_str_arg(args, ctx, flags_idx)
+        };
+        if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
+            match compile_user_regex(pat, fl, allow_g) {
+                Ok((vm, global)) => {
+                    let cache = vm.create_cache();
+                    return Ok(Self::Fixed(vm, cache, global));
+                }
+                Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(Self::Dynamic(BatchRegexCache::new()))
+    }
+
+    #[inline]
+    fn resolve<R>(
+        &mut self,
+        pat: &str,
+        flags_dec: Option<&DecodedSlice<'_>>,
+        row: usize,
+        allow_g: bool,
+        f: impl FnOnce(&PikeVM, &mut regex_automata::nfa::thompson::pikevm::Cache, bool) -> R,
+    ) -> Result<R, EvalErrorCode> {
+        match self {
+            Self::Fixed(vm, cache, global) => Ok(f(vm, cache, *global)),
+            Self::Dynamic(bcache) => {
+                let fl = match flags_dec {
+                    None => "",
+                    Some(d) => row_unboxed_str(d, row)?,
+                };
+                let (vm, global, cache) = bcache
+                    .get_or_compile(pat, fl, allow_g)
+                    .map_err(|_| EvalErrorCode::InvalidCast)?;
+                Ok(f(&vm, cache, global))
+            }
+        }
+    }
+}
+
 pub(super) fn eval_regexp_matches(
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let const_flags = if args.len() <= 2 {
-        Some("")
-    } else {
-        const_str_arg(args, ctx, 2)
-    };
-    if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
-        match compile_user_regex(pat, fl, false) {
-            Ok((vm, _)) => {
-                let mut cache = vm.create_cache();
-                return eval_view_bool_rows(args, ctx, policy, |v| {
-                    let s = view_req_str(v[0])?;
-                    Ok(vm.is_match(&mut cache, Input::new(s.as_bytes())))
-                });
-            }
-            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
-            Err(_) => {}
+    let mut re = match RowRegex::prepare(args, ctx, policy, 2, false)? {
+        RowRegex::Fixed(vm, mut cache, _) => {
+            return eval_view_bool_rows(args, ctx, policy, |v| {
+                let s = view_req_str(v[0])?;
+                Ok(vm.is_match(&mut cache, Input::new(s.as_bytes())))
+            });
         }
-    }
-    let mut bcache = BatchRegexCache::new();
+        other => other,
+    };
     let (mut val_bm, mut abs_bm) = (None, None);
     let mut out = Vec::with_capacity(ctx.row_count);
     let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
-    let mut row_views = Vec::with_capacity(args.len());
     for row in 0..ctx.row_count {
         if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            row_views.clear();
-            for d in &decs {
-                row_views.push(d.row_view(row).unwrap_or(ValueView::Null));
+            let res = (|| -> Result<bool, EvalErrorCode> {
+                let s = row_unboxed_str(&decs[0], row)?;
+                let pat = row_unboxed_str(&decs[1], row)?;
+                re.resolve(pat, decs.get(2), row, false, |vm, cache, _| {
+                    vm.is_match(cache, Input::new(s.as_bytes()))
+                })
+            })();
+            match res {
+                Ok(b) => out.push(u8::from(b)),
+                Err(code) => {
+                    policy.record(row, code)?;
+                    mark_null(&mut val_bm, ctx.row_count, row);
+                    out.push(0);
+                }
             }
-            let (Some(s), Some(pat)) = (
-                view_str(unbox_view(row_views[0])),
-                view_str(unbox_view(row_views[1])),
-            ) else {
-                policy.record(row, EvalErrorCode::TypeMismatch)?;
-                mark_null(&mut val_bm, ctx.row_count, row);
-                out.push(0);
-                continue;
-            };
-            let fl = match row_views.get(2) {
-                None => "",
-                Some(&fv) => match view_str(unbox_view(fv)) {
-                    Some(x) => x,
-                    None => {
-                        policy.record(row, EvalErrorCode::TypeMismatch)?;
-                        mark_null(&mut val_bm, ctx.row_count, row);
-                        out.push(0);
-                        continue;
-                    }
-                },
-            };
-            let Ok((vm, _, cache)) = bcache.get_or_compile(pat, fl, false) else {
-                policy.record(row, EvalErrorCode::InvalidCast)?;
-                mark_null(&mut val_bm, ctx.row_count, row);
-                out.push(0);
-                continue;
-            };
-            out.push(u8::from(vm.is_match(cache, Input::new(s.as_bytes()))));
         } else {
             out.push(0);
         }
@@ -1216,29 +1278,12 @@ pub(super) fn eval_regexp_matches(
     ))
 }
 
-pub(super) fn eval_regexp_replace(
+fn eval_regexp_utf8_rows<'a>(
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
+    mut eval_row: impl FnMut(usize) -> Result<alloc::borrow::Cow<'a, str>, ViewErr>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let const_flags = if args.len() <= 3 {
-        Some("")
-    } else {
-        const_str_arg(args, ctx, 3)
-    };
-    let mut fixed = if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
-        match compile_user_regex(pat, fl, true) {
-            Ok((vm, global)) => {
-                let cache = vm.create_cache();
-                Some((vm, cache, global))
-            }
-            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let mut bcache = BatchRegexCache::new();
     let (mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
         Vec::with_capacity(ctx.row_count),
         Vec::new(),
@@ -1246,49 +1291,24 @@ pub(super) fn eval_regexp_replace(
         None,
         None,
     );
-    let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
     for row in 0..ctx.row_count {
         if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            let (Some(s), Some(pat), Some(repl)) = (
-                decs[0].row_view(row).and_then(|v| view_str(unbox_view(v))),
-                decs[1].row_view(row).and_then(|v| view_str(unbox_view(v))),
-                decs[2].row_view(row).and_then(|v| view_str(unbox_view(v))),
-            ) else {
-                policy.record(row, EvalErrorCode::TypeMismatch)?;
-                mark_null(&mut val_bm, ctx.row_count, row);
-                views.push(StringView::EMPTY);
-                continue;
-            };
-            let replaced = if let Some((vm, cache, global)) = fixed.as_mut() {
-                regexp_replace_one(vm, cache, s, repl, *global)
-            } else {
-                let fl = match decs.get(3) {
-                    None => "",
-                    Some(d) => match d.row_view(row).and_then(|v| view_str(unbox_view(v))) {
-                        Some(x) => x,
-                        None => {
-                            policy.record(row, EvalErrorCode::TypeMismatch)?;
-                            mark_null(&mut val_bm, ctx.row_count, row);
-                            views.push(StringView::EMPTY);
-                            continue;
-                        }
-                    },
-                };
-                let Ok((vm, global, cache)) = bcache.get_or_compile(pat, fl, true) else {
-                    policy.record(row, EvalErrorCode::InvalidCast)?;
+            match eval_row(row) {
+                Ok(text) => {
+                    views.push(append_arena_view(
+                        text.as_bytes(),
+                        &mut owned,
+                        &mut buffers,
+                        None,
+                    )?);
+                }
+                Err(ViewErr::Code(code)) => {
+                    policy.record(row, code)?;
                     mark_null(&mut val_bm, ctx.row_count, row);
                     views.push(StringView::EMPTY);
-                    continue;
-                };
-                regexp_replace_one(&vm, cache, s, repl, global)
+                }
+                Err(ViewErr::Oom) => return Err(EngineError::OutOfMemory),
             }
-            .map_err(ViewErr::into_engine_error)?;
-            views.push(append_arena_view(
-                replaced.as_bytes(),
-                &mut owned,
-                &mut buffers,
-                None,
-            )?);
         } else {
             views.push(StringView::EMPTY);
         }
@@ -1303,6 +1323,26 @@ pub(super) fn eval_regexp_replace(
         val_bm,
         abs_bm,
     ))
+}
+
+pub(super) fn eval_regexp_replace(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let mut re = RowRegex::prepare(args, ctx, policy, 3, true)?;
+    let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
+    eval_regexp_utf8_rows(args, ctx, policy, |row| {
+        let (s, pat, repl) = (
+            row_unboxed_str(&decs[0], row)?,
+            row_unboxed_str(&decs[1], row)?,
+            row_unboxed_str(&decs[2], row)?,
+        );
+        let replaced = re.resolve(pat, decs.get(3), row, true, |vm, cache, global| {
+            regexp_replace_one(vm, cache, s, repl, global)
+        })??;
+        Ok(alloc::borrow::Cow::Owned(replaced))
+    })
 }
 
 pub(super) fn eval_regexp_extract(
@@ -1310,132 +1350,28 @@ pub(super) fn eval_regexp_extract(
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let const_flags = if args.len() <= 3 {
-        Some("")
-    } else {
-        const_str_arg(args, ctx, 3)
-    };
-    let mut fixed = if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
-        match compile_user_regex(pat, fl, false) {
-            Ok((vm, _)) => {
-                let cache = vm.create_cache();
-                Some((vm, cache))
-            }
-            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let mut bcache = BatchRegexCache::new();
-    let (mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
-        Vec::with_capacity(ctx.row_count),
-        Vec::new(),
-        BufferBackingList::Empty,
-        None,
-        None,
-    );
+    let mut re = RowRegex::prepare(args, ctx, policy, 3, false)?;
     let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
-    for row in 0..ctx.row_count {
-        if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            let (Some(s), Some(pat)) = (
-                decs[0].row_view(row).and_then(|v| view_str(unbox_view(v))),
-                decs[1].row_view(row).and_then(|v| view_str(unbox_view(v))),
-            ) else {
-                policy.record(row, EvalErrorCode::TypeMismatch)?;
-                mark_null(&mut val_bm, ctx.row_count, row);
-                views.push(StringView::EMPTY);
-                continue;
-            };
-            let group = match decs.get(2) {
-                None => 0usize,
-                Some(d) => match d
+    eval_regexp_utf8_rows(args, ctx, policy, |row| {
+        let (s, pat) = (
+            row_unboxed_str(&decs[0], row)?,
+            row_unboxed_str(&decs[1], row)?,
+        );
+        let group = match decs.get(2) {
+            None => 0usize,
+            Some(d) => {
+                let gi = d
                     .row_view(row)
                     .and_then(|v| view_req_i64(unbox_view(v)).ok())
-                {
-                    Some(gi) => match usize::try_from(gi) {
-                        Ok(g) => g,
-                        Err(_) => {
-                            policy.record(row, EvalErrorCode::InvalidCast)?;
-                            mark_null(&mut val_bm, ctx.row_count, row);
-                            views.push(StringView::EMPTY);
-                            continue;
-                        }
-                    },
-                    None => {
-                        policy.record(row, EvalErrorCode::TypeMismatch)?;
-                        mark_null(&mut val_bm, ctx.row_count, row);
-                        views.push(StringView::EMPTY);
-                        continue;
-                    }
-                },
-            };
-            let extracted = if let Some((vm, cache)) = fixed.as_mut() {
-                match regexp_extract_one(vm, cache, s, group) {
-                    Ok(slice) => slice,
-                    Err(code) => {
-                        policy.record(row, code)?;
-                        mark_null(&mut val_bm, ctx.row_count, row);
-                        views.push(StringView::EMPTY);
-                        continue;
-                    }
-                }
-            } else {
-                let fl = match decs.get(3) {
-                    None => "",
-                    Some(d) => match d.row_view(row).and_then(|v| view_str(unbox_view(v))) {
-                        Some(x) => x,
-                        None => {
-                            policy.record(row, EvalErrorCode::TypeMismatch)?;
-                            mark_null(&mut val_bm, ctx.row_count, row);
-                            views.push(StringView::EMPTY);
-                            continue;
-                        }
-                    },
-                };
-                let Ok((vm, _, cache)) = bcache.get_or_compile(pat, fl, false) else {
-                    policy.record(row, EvalErrorCode::InvalidCast)?;
-                    mark_null(&mut val_bm, ctx.row_count, row);
-                    views.push(StringView::EMPTY);
-                    continue;
-                };
-                match regexp_extract_one(&vm, cache, s, group) {
-                    Ok(slice) => {
-                        views.push(append_arena_view(
-                            slice.as_bytes(),
-                            &mut owned,
-                            &mut buffers,
-                            None,
-                        )?);
-                    }
-                    Err(code) => {
-                        policy.record(row, code)?;
-                        mark_null(&mut val_bm, ctx.row_count, row);
-                        views.push(StringView::EMPTY);
-                    }
-                }
-                continue;
-            };
-            views.push(append_arena_view(
-                extracted.as_bytes(),
-                &mut owned,
-                &mut buffers,
-                None,
-            )?);
-        } else {
-            views.push(StringView::EMPTY);
-        }
-    }
-    flush_arena_chunk(&mut owned, &mut buffers, None)?;
-    Ok(ColumnVector::with_validity_and_absent(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views,
-            buffers: buffers.into_owned(),
-        },
-        val_bm,
-        abs_bm,
-    ))
+                    .ok_or(EvalErrorCode::TypeMismatch)?;
+                usize::try_from(gi).map_err(|_| EvalErrorCode::InvalidCast)?
+            }
+        };
+        let extracted = re.resolve(pat, decs.get(3), row, false, |vm, cache, _| {
+            regexp_extract_one(vm, cache, s, group)
+        })??;
+        Ok(alloc::borrow::Cow::Borrowed(extracted))
+    })
 }
 
 pub(super) fn eval_regexp_split_to_array(
@@ -1443,114 +1379,15 @@ pub(super) fn eval_regexp_split_to_array(
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let const_flags = if args.len() <= 2 {
-        Some("")
-    } else {
-        const_str_arg(args, ctx, 2)
-    };
-    let mut fixed = if let (Some(pat), Some(fl)) = (const_str_arg(args, ctx, 1), const_flags) {
-        match compile_user_regex(pat, fl, false) {
-            Ok((vm, _)) => {
-                let cache = vm.create_cache();
-                Some((vm, cache))
-            }
-            Err(e) if matches!(policy, ErrorPolicy::FailFast) => return Err(e),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
-    let mut bcache = BatchRegexCache::new();
-    let len = ctx.row_count;
-    let (mut offsets, mut views, mut owned, mut buffers, mut val_bm, mut abs_bm) = (
-        Vec::with_capacity(len + 1),
-        Vec::new(),
-        Vec::new(),
-        BufferBackingList::Empty,
-        None,
-        None,
-    );
+    let mut re = RowRegex::prepare(args, ctx, policy, 2, false)?;
     let decs: Vec<_> = args.iter().map(ColumnVector::decode).collect();
-    offsets.push(0u32);
-    for row in 0..len {
-        if check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            let (Some(s), Some(pat)) = (
-                decs[0].row_view(row).and_then(|v| view_str(unbox_view(v))),
-                decs[1].row_view(row).and_then(|v| view_str(unbox_view(v))),
-            ) else {
-                policy.record(row, EvalErrorCode::TypeMismatch)?;
-                mark_null(&mut val_bm, len, row);
-                offsets.push(views.len() as u32);
-                continue;
-            };
-            let mut push_err: Option<EngineError> = None;
-            if let Some((vm, cache)) = fixed.as_mut() {
-                let _ = regexp_split_into(vm, cache, s, |part| {
-                    match append_arena_view(part.as_bytes(), &mut owned, &mut buffers, None) {
-                        Ok(sv) => {
-                            views.push(sv);
-                            Ok(())
-                        }
-                        Err(e) => {
-                            push_err = Some(e);
-                            Err(ViewErr::Oom)
-                        }
-                    }
-                });
-            } else {
-                let fl = match decs.get(2) {
-                    None => "",
-                    Some(d) => match d.row_view(row).and_then(|v| view_str(unbox_view(v))) {
-                        Some(x) => x,
-                        None => {
-                            policy.record(row, EvalErrorCode::TypeMismatch)?;
-                            mark_null(&mut val_bm, len, row);
-                            offsets.push(views.len() as u32);
-                            continue;
-                        }
-                    },
-                };
-                let Ok((vm, _, cache)) = bcache.get_or_compile(pat, fl, false) else {
-                    policy.record(row, EvalErrorCode::InvalidCast)?;
-                    mark_null(&mut val_bm, len, row);
-                    offsets.push(views.len() as u32);
-                    continue;
-                };
-                let _ = regexp_split_into(&vm, cache, s, |part| {
-                    match append_arena_view(part.as_bytes(), &mut owned, &mut buffers, None) {
-                        Ok(sv) => {
-                            views.push(sv);
-                            Ok(())
-                        }
-                        Err(e) => {
-                            push_err = Some(e);
-                            Err(ViewErr::Oom)
-                        }
-                    }
-                });
-            }
-            if let Some(e) = push_err {
-                return Err(e);
-            }
-        }
-        offsets.push(views.len() as u32);
-    }
-    flush_arena_chunk(&mut owned, &mut buffers, None)?;
-    Ok(ColumnVector::with_validity_and_absent(
-        LogicalType::List(Box::new(LogicalType::Utf8)),
-        ColumnData::List {
-            offsets,
-            values: Box::new(ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: buffers.into_owned(),
-                },
-            )),
-        },
-        val_bm,
-        abs_bm,
-    ))
+    build_utf8_list_col(args, ctx, policy, |row, mut push| {
+        let s = row_unboxed_str(&decs[0], row)?;
+        let pat = row_unboxed_str(&decs[1], row)?;
+        re.resolve(pat, decs.get(2), row, false, |vm, cache, _| {
+            regexp_split_into(vm, cache, s, &mut push)
+        })?
+    })
 }
 
 #[cfg(test)]

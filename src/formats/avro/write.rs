@@ -12,10 +12,11 @@ use alloc::vec::Vec;
 
 use crate::host::{ByteWrite, Rng, SplitMix64};
 use crate::model::columnar::{
-    BATCH_SIZE, ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue, TimeUnit,
-    ValidityBitmap, VariantColumn, VariantRef, VectorBatch,
+    BATCH_SIZE, ColumnData, ColumnVector, DecodedSlice, LogicalType, PhysData, ScalarValue,
+    TimeUnit, VariantRef, VectorBatch, decode_variant_framed,
 };
 use crate::model::format::FormatId;
+use crate::model::value_view::ValueView;
 use crate::model::write::{FormatBatchWriter, WriteError, WriteOptions, WriteReport};
 
 use super::codec::{
@@ -230,88 +231,91 @@ fn map_err(e: AvroError) -> WriteError {
 }
 
 #[inline]
-fn encode_variant_ref(
-    vr: crate::model::columnar::VariantRef<'_>,
-    out: &mut Vec<u8>,
-) -> Result<(), WriteError> {
-    use crate::model::columnar::VariantRef;
-    match vr {
-        VariantRef::Null => write_zigzag_i32(0, out),
-        VariantRef::Bool(bv) => {
+fn encode_variant_view(val: ValueView<'_>, out: &mut Vec<u8>) -> Result<(), WriteError> {
+    // Variant union: [null, boolean, long, double, bytes, string]
+    match val {
+        ValueView::Null | ValueView::Absent => write_zigzag_i32(0, out),
+        ValueView::Bool(b) => {
             write_zigzag_i32(1, out);
-            out.push(u8::from(bv));
+            out.push(u8::from(b));
         }
-        VariantRef::Int8(iv) => {
+        ValueView::Int32(v) | ValueView::Date32(v) => {
             write_zigzag_i32(2, out);
-            write_zigzag_i64(i64::from(iv), out);
+            write_zigzag_i64(i64::from(v), out);
         }
-        VariantRef::Int16(iv) => {
+        ValueView::Int64(v) | ValueView::Timestamp64 { ticks: v, .. } => {
             write_zigzag_i32(2, out);
-            write_zigzag_i64(i64::from(iv), out);
+            write_zigzag_i64(v, out);
         }
-        VariantRef::Int32(iv) | VariantRef::Date32(iv) => {
-            write_zigzag_i32(2, out);
-            write_zigzag_i64(i64::from(iv), out);
-        }
-        VariantRef::Int64(iv) => {
-            write_zigzag_i32(2, out);
-            write_zigzag_i64(iv, out);
-        }
-        VariantRef::Float64(fv) => {
-            write_zigzag_i32(3, out);
-            out.extend_from_slice(&fv.to_le_bytes());
-        }
-        VariantRef::Decimal4 { value, scale } => {
-            if scale == 0 {
+        ValueView::UInt64(u) => {
+            if let Ok(iv) = i64::try_from(u) {
                 write_zigzag_i32(2, out);
-                write_zigzag_i64(i64::from(value), out);
+                write_zigzag_i64(iv, out);
             } else {
-                let mut s = String::new();
-                crate::model::write::format_decimal128(i128::from(value), scale, &mut s);
+                let s = format!("{u}");
                 write_zigzag_i32(5, out);
                 write_bytes(s.as_bytes(), out);
             }
         }
-        VariantRef::Decimal8 { value, scale } => {
-            if scale == 0 {
-                write_zigzag_i32(2, out);
-                write_zigzag_i64(value, out);
-            } else {
-                let mut s = String::new();
-                crate::model::write::format_decimal128(i128::from(value), scale, &mut s);
-                write_zigzag_i32(5, out);
-                write_bytes(s.as_bytes(), out);
-            }
-        }
-        VariantRef::Decimal16 { value, scale } => {
+        ValueView::Decimal128 { value, scale, .. } => {
             let mut s = String::new();
-            crate::model::write::format_decimal128(value, scale, &mut s);
+            crate::model::write::format_decimal128(value.get(), scale, &mut s);
             write_zigzag_i32(5, out);
             write_bytes(s.as_bytes(), out);
         }
-        VariantRef::Timestamp64 { ticks, .. } => {
-            write_zigzag_i32(2, out);
-            write_zigzag_i64(ticks, out);
+        ValueView::Float64(v) => {
+            write_zigzag_i32(3, out);
+            out.extend_from_slice(&v.to_le_bytes());
         }
-        VariantRef::Binary(raw) => {
+        ValueView::Binary(b) => {
             write_zigzag_i32(4, out);
-            write_bytes(raw, out);
+            write_bytes(b, out);
         }
-        VariantRef::Str(sv) => {
+        ValueView::Utf8(s) => {
             write_zigzag_i32(5, out);
-            write_bytes(sv, out);
+            write_bytes(s, out);
         }
-        VariantRef::Array(_) | VariantRef::Object(_) => {
+        ValueView::Variant(b) => {
+            let vr = decode_variant_framed(b)
+                .and_then(|(m, v)| VariantRef::decode(m, v))
+                .ok_or(WriteError::UnsupportedValue(
+                    "malformed framed variant payload",
+                ))?;
+            return encode_variant_ref(vr, out);
+        }
+        _ => {
             return Err(WriteError::UnsupportedValue(
-                "unsupported nested variant container for Avro union encoding",
+                "unsupported value type for Avro variant union encoding",
             ));
         }
     }
     Ok(())
 }
 
-pub(super) fn encode_scalar(
-    val: &ScalarValue,
+#[inline]
+fn encode_variant_ref(vr: VariantRef<'_>, out: &mut Vec<u8>) -> Result<(), WriteError> {
+    match vr {
+        VariantRef::Decimal4 { value, scale: 0 } => {
+            write_zigzag_i32(2, out);
+            write_zigzag_i64(i64::from(value), out);
+            Ok(())
+        }
+        VariantRef::Decimal8 { value, scale: 0 } => {
+            write_zigzag_i32(2, out);
+            write_zigzag_i64(value, out);
+            Ok(())
+        }
+        _ => {
+            let view = vr.as_value_view().ok_or(WriteError::UnsupportedValue(
+                "unsupported nested variant container for Avro union encoding",
+            ))?;
+            encode_variant_view(view, out)
+        }
+    }
+}
+
+fn encode_value_view(
+    val: ValueView<'_>,
     ty: &AvroType,
     out: &mut Vec<u8>,
 ) -> Result<(), WriteError> {
@@ -320,186 +324,107 @@ pub(super) fn encode_scalar(
             write_zigzag_i32(i32::from(null_idx), out);
             return Ok(());
         }
-        let val_idx = 1 - null_idx;
-        write_zigzag_i32(i32::from(val_idx), out);
-        return encode_scalar(val, inner, out);
+        write_zigzag_i32(i32::from(1 - null_idx), out);
+        return encode_value_view(val, inner, out);
     }
 
     match (val, ty) {
-        (ScalarValue::Null | ScalarValue::Absent, AvroType::Null) => Ok(()),
-        (ScalarValue::Bool(b), AvroType::Boolean) => {
-            out.push(u8::from(*b));
+        (ValueView::Null | ValueView::Absent, AvroType::Null) => Ok(()),
+        (ValueView::Bool(b), AvroType::Boolean) => {
+            out.push(u8::from(b));
             Ok(())
         }
-        (ScalarValue::Int32(v), AvroType::Int(_)) => {
-            write_zigzag_i32(*v, out);
+        (ValueView::Int32(v) | ValueView::Date32(v), AvroType::Int(_)) => {
+            write_zigzag_i32(v, out);
             Ok(())
         }
-        (ScalarValue::Date32(d), AvroType::Int(_)) => {
-            write_zigzag_i32(*d, out);
+        (ValueView::Int64(v), AvroType::Long(_)) => {
+            write_zigzag_i64(v, out);
             Ok(())
         }
-        (ScalarValue::Int64(v), AvroType::Long(_)) => {
-            write_zigzag_i64(*v, out);
+        (ValueView::Int32(v), AvroType::Long(_)) => {
+            write_zigzag_i64(i64::from(v), out);
             Ok(())
         }
-        (ScalarValue::Int32(v), AvroType::Long(_)) => {
-            write_zigzag_i64(i64::from(*v), out);
+        (ValueView::Timestamp64 { ticks, unit, .. }, AvroType::Long(Some(lt))) => {
+            write_zigzag_i64(scale_ts_ticks(ticks, unit, *lt)?, out);
             Ok(())
         }
-        (ScalarValue::UInt64(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
-            encode_decimal_be_minimal(i128::from(*v), out);
+        (ValueView::UInt64(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
+            encode_decimal_be_minimal(i128::from(v), out);
             Ok(())
         }
-        (ScalarValue::Int64(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
-            encode_decimal_be_minimal(i128::from(*v), out);
+        (ValueView::Int64(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
+            encode_decimal_be_minimal(i128::from(v), out);
             Ok(())
         }
-        (ScalarValue::Int32(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
-            encode_decimal_be_minimal(i128::from(*v), out);
+        (ValueView::Int32(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
+            encode_decimal_be_minimal(i128::from(v), out);
             Ok(())
         }
-        (ScalarValue::Timestamp64 { ticks, unit, .. }, AvroType::Long(Some(lt))) => {
-            let scaled = scale_ts_ticks(*ticks, *unit, *lt)?;
-            write_zigzag_i64(scaled, out);
-            Ok(())
-        }
-        (ScalarValue::Float64(v), AvroType::Double) => {
+        (ValueView::Float64(v), AvroType::Double) => {
             out.extend_from_slice(&v.to_le_bytes());
             Ok(())
         }
-        (ScalarValue::Float64(v), AvroType::Float) => {
-            out.extend_from_slice(&(*v as f32).to_le_bytes());
+        (ValueView::Float64(v), AvroType::Float) => {
+            out.extend_from_slice(&(v as f32).to_le_bytes());
             Ok(())
         }
         (
-            ScalarValue::Decimal128 { value, .. },
+            ValueView::Decimal128 { value, .. },
             AvroType::Bytes(Some(AvroLogicalType::Decimal { precision, .. })),
         ) => {
-            if !fits_decimal_precision(*value, *precision) {
+            let x = value.get();
+            if !fits_decimal_precision(x, *precision) {
                 return Err(WriteError::UnsupportedValue(
                     "decimal value exceeds declared Avro precision",
                 ));
             }
-            encode_decimal_be_minimal(*value, out);
+            encode_decimal_be_minimal(x, out);
             Ok(())
         }
-        (ScalarValue::Decimal128 { value, .. }, AvroType::Bytes(_)) => {
-            encode_decimal_be_minimal(*value, out);
+        (ValueView::Decimal128 { value, .. }, AvroType::Bytes(_)) => {
+            encode_decimal_be_minimal(value.get(), out);
             Ok(())
         }
-        (ScalarValue::Utf8(s), AvroType::String(_)) => {
-            write_bytes(s.as_bytes(), out);
-            Ok(())
-        }
-        (ScalarValue::Binary(b), AvroType::Bytes(_)) => {
+        (ValueView::Utf8(b), AvroType::String(_)) | (ValueView::Binary(b), AvroType::Bytes(_)) => {
             write_bytes(b, out);
             Ok(())
         }
-        (ScalarValue::List(items), AvroType::Array(elem_ty)) => {
+        (ValueView::List(items), AvroType::Array(elem_ty)) => {
             if !items.is_empty() {
                 write_zigzag_i64(items.len() as i64, out);
                 for it in items {
-                    encode_scalar(it, elem_ty, out)?;
+                    encode_value_view(it.as_view(), elem_ty, out)?;
                 }
             }
             out.push(0);
             Ok(())
         }
-        (ScalarValue::Struct(fields), AvroType::Record(rec)) => {
+        (ValueView::Struct(fields), AvroType::Record(rec)) => {
             if fields.len() != rec.fields.len() {
                 return Err(WriteError::UnsupportedValue(
                     "avro struct field count mismatch",
                 ));
             }
             for ((_, fv), af) in fields.iter().zip(rec.fields.iter()) {
-                encode_scalar(fv, &af.schema, out)?;
+                encode_value_view(fv.as_view(), &af.schema, out)?;
             }
             Ok(())
         }
-        (other, AvroType::Union(bs)) if bs.len() >= 6 => {
-            // Variant union: [null, boolean, long, double, bytes, string]
-            match other {
-                ScalarValue::Null | ScalarValue::Absent => {
-                    write_zigzag_i32(0, out);
-                    Ok(())
-                }
-                ScalarValue::Bool(b) => {
-                    write_zigzag_i32(1, out);
-                    out.push(u8::from(*b));
-                    Ok(())
-                }
-                ScalarValue::Int32(v) => {
-                    write_zigzag_i32(2, out);
-                    write_zigzag_i64(i64::from(*v), out);
-                    Ok(())
-                }
-                ScalarValue::Date32(d) => {
-                    write_zigzag_i32(2, out);
-                    write_zigzag_i64(i64::from(*d), out);
-                    Ok(())
-                }
-                ScalarValue::Int64(v) => {
-                    write_zigzag_i32(2, out);
-                    write_zigzag_i64(*v, out);
-                    Ok(())
-                }
-                ScalarValue::Timestamp64 { ticks, .. } => {
-                    write_zigzag_i32(2, out);
-                    write_zigzag_i64(*ticks, out);
-                    Ok(())
-                }
-                ScalarValue::UInt64(u) => {
-                    if let Ok(iv) = i64::try_from(*u) {
-                        write_zigzag_i32(2, out);
-                        write_zigzag_i64(iv, out);
-                    } else {
-                        let s = alloc::format!("{u}");
-                        write_zigzag_i32(5, out);
-                        write_bytes(s.as_bytes(), out);
-                    }
-                    Ok(())
-                }
-                ScalarValue::Decimal128 { value, scale, .. } => {
-                    let mut s = String::new();
-                    crate::model::write::format_decimal128(*value, *scale, &mut s);
-                    write_zigzag_i32(5, out);
-                    write_bytes(s.as_bytes(), out);
-                    Ok(())
-                }
-                ScalarValue::Float64(v) => {
-                    write_zigzag_i32(3, out);
-                    out.extend_from_slice(&v.to_le_bytes());
-                    Ok(())
-                }
-                ScalarValue::Binary(b) => {
-                    write_zigzag_i32(4, out);
-                    write_bytes(b, out);
-                    Ok(())
-                }
-                ScalarValue::Utf8(s) => {
-                    write_zigzag_i32(5, out);
-                    write_bytes(s.as_bytes(), out);
-                    Ok(())
-                }
-                ScalarValue::Variant(b) => {
-                    use crate::model::columnar::decode_variant_framed;
-                    let vr = decode_variant_framed(b)
-                        .and_then(|(m, v)| VariantRef::decode(m, v))
-                        .ok_or(WriteError::UnsupportedValue(
-                            "malformed framed variant payload",
-                        ))?;
-                    encode_variant_ref(vr, out)
-                }
-                _ => Err(WriteError::UnsupportedValue(
-                    "unsupported value type for Avro variant union encoding",
-                )),
-            }
-        }
+        (other, AvroType::Union(bs)) if bs.len() >= 6 => encode_variant_view(other, out),
         _ => Err(WriteError::UnsupportedValue(
             "value type does not match target Avro schema",
         )),
     }
+}
+
+pub(super) fn encode_scalar(
+    val: &ScalarValue,
+    ty: &AvroType,
+    out: &mut Vec<u8>,
+) -> Result<(), WriteError> {
+    encode_value_view(val.as_view(), ty, out)
 }
 
 #[inline]
@@ -516,264 +441,6 @@ fn scale_ts_ticks(ticks: i64, unit: TimeUnit, lt: AvroLogicalType) -> Result<i64
             AvroLogicalType::TimestampMicros | AvroLogicalType::LocalTimestampMicros,
         ) => Ok(ticks.div_euclid(1_000)),
         _ => Ok(ticks),
-    }
-}
-
-/// Direct borrowed column encoder avoiding per-cell `ScalarValue` materialization.
-enum ColEnc<'a> {
-    Null,
-    Bool(&'a [u8], Option<&'a ValidityBitmap>, Option<u8>),
-    I32(&'a [i32], Option<&'a ValidityBitmap>, Option<u8>),
-    I64(&'a [i64], Option<&'a ValidityBitmap>, Option<u8>),
-    U64Dec(&'a [u64], Option<&'a ValidityBitmap>, Option<u8>),
-    F64(&'a [f64], Option<&'a ValidityBitmap>, Option<u8>),
-    TsI64(
-        &'a [i64],
-        TimeUnit,
-        AvroLogicalType,
-        Option<&'a ValidityBitmap>,
-        Option<u8>,
-    ),
-    DecI32(&'a [i32], u8, Option<&'a ValidityBitmap>, Option<u8>),
-    DecI64(&'a [i64], u8, Option<&'a ValidityBitmap>, Option<u8>),
-    DecI128(&'a [i128], u8, Option<&'a ValidityBitmap>, Option<u8>),
-    Str(
-        &'a [crate::model::columnar::StringView],
-        &'a [crate::model::columnar::BufferBacking<'a>],
-        Option<&'a ValidityBitmap>,
-        Option<u8>,
-    ),
-    DictStr(
-        &'a DictKeys,
-        &'a [crate::model::columnar::StringView],
-        &'a [crate::model::columnar::BufferBacking<'a>],
-        Option<&'a ValidityBitmap>,
-        Option<&'a ValidityBitmap>,
-        Option<u8>,
-    ),
-    Variant(&'a VariantColumn<'a>, Option<&'a ValidityBitmap>),
-    Fallback(&'a ColumnVector<'a>, &'a AvroType),
-}
-
-impl<'a> ColEnc<'a> {
-    fn from_col(col: &'a ColumnVector<'a>, field: &'a AvroField) -> Self {
-        let null_idx = field.schema.as_nullable_union().map(|(ni, _)| ni);
-        let inner = field
-            .schema
-            .as_nullable_union()
-            .map_or(&field.schema, |(_, t)| t);
-        let bm = col.validity();
-        match (&col.data, inner) {
-            (_, AvroType::Null) => Self::Null,
-            (ColumnData::FlatBool(v), AvroType::Boolean) => Self::Bool(v, bm, null_idx),
-            (ColumnData::FlatI32(v), AvroType::Int(_)) => Self::I32(v, bm, null_idx),
-            (ColumnData::FlatI64(v), AvroType::Long(None)) => Self::I64(v, bm, null_idx),
-            (ColumnData::FlatI64(v), AvroType::Long(Some(lt))) => {
-                let unit = match col.logical_type.unwrap_dict() {
-                    LogicalType::Timestamp64 { unit, .. } => *unit,
-                    _ => TimeUnit::Nanosecond,
-                };
-                Self::TsI64(v, unit, *lt, bm, null_idx)
-            }
-            (ColumnData::FlatU64(v), AvroType::Bytes(Some(AvroLogicalType::Decimal { .. }))) => {
-                Self::U64Dec(v, bm, null_idx)
-            }
-            (ColumnData::FlatF64(v), AvroType::Double) => Self::F64(v, bm, null_idx),
-            (
-                ColumnData::FlatI32(v),
-                AvroType::Bytes(Some(AvroLogicalType::Decimal { precision, .. })),
-            ) => Self::DecI32(v, *precision, bm, null_idx),
-            (
-                ColumnData::FlatI64(v),
-                AvroType::Bytes(Some(AvroLogicalType::Decimal { precision, .. })),
-            ) => Self::DecI64(v, *precision, bm, null_idx),
-            (
-                ColumnData::FlatI128(v),
-                AvroType::Bytes(Some(AvroLogicalType::Decimal { precision, .. })),
-            ) => Self::DecI128(v, *precision, bm, null_idx),
-            (
-                ColumnData::StringView { views, buffers },
-                AvroType::String(_) | AvroType::Bytes(_),
-            ) => Self::Str(views, buffers.as_slice(), bm, null_idx),
-            (ColumnData::Dictionary { keys, values }, AvroType::String(_) | AvroType::Bytes(_)) => {
-                if let ColumnData::StringView { views, buffers } = &values.data {
-                    Self::DictStr(
-                        keys,
-                        views,
-                        buffers.as_slice(),
-                        bm,
-                        values.validity(),
-                        null_idx,
-                    )
-                } else {
-                    Self::Fallback(col, &field.schema)
-                }
-            }
-            (ColumnData::Variant(vc), AvroType::Union(bs)) if bs.len() >= 6 => {
-                Self::Variant(vc, bm)
-            }
-            _ => Self::Fallback(col, &field.schema),
-        }
-    }
-
-    #[inline]
-    fn write_row(&self, phys: usize, out: &mut Vec<u8>) -> Result<(), WriteError> {
-        #[inline]
-        fn tag_valid(null_idx: Option<u8>, out: &mut Vec<u8>) {
-            if let Some(ni) = null_idx {
-                out.push((1 - ni) << 1);
-            }
-        }
-        #[inline]
-        fn tag_null(null_idx: Option<u8>, out: &mut Vec<u8>) {
-            if let Some(ni) = null_idx {
-                out.push(ni << 1);
-            }
-        }
-        match *self {
-            Self::Null => Ok(()),
-            Self::Bool(v, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    tag_valid(ni, out);
-                    out.push(u8::from(v[phys] != 0));
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::I32(v, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    tag_valid(ni, out);
-                    write_zigzag_i32(v[phys], out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::I64(v, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    tag_valid(ni, out);
-                    write_zigzag_i64(v[phys], out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::U64Dec(v, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    tag_valid(ni, out);
-                    encode_decimal_be_minimal(i128::from(v[phys]), out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::F64(v, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    tag_valid(ni, out);
-                    out.extend_from_slice(&v[phys].to_le_bytes());
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::TsI64(v, unit, lt, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    let scaled = scale_ts_ticks(v[phys], unit, lt)?;
-                    tag_valid(ni, out);
-                    write_zigzag_i64(scaled, out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::DecI32(v, prec, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    let x = i128::from(v[phys]);
-                    if !fits_decimal_precision(x, prec) {
-                        return Err(WriteError::UnsupportedValue(
-                            "decimal value exceeds declared Avro precision",
-                        ));
-                    }
-                    tag_valid(ni, out);
-                    encode_decimal_be_minimal(x, out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::DecI64(v, prec, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    let x = i128::from(v[phys]);
-                    if !fits_decimal_precision(x, prec) {
-                        return Err(WriteError::UnsupportedValue(
-                            "decimal value exceeds declared Avro precision",
-                        ));
-                    }
-                    tag_valid(ni, out);
-                    encode_decimal_be_minimal(x, out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::DecI128(v, prec, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    let x = v[phys];
-                    if !fits_decimal_precision(x, prec) {
-                        return Err(WriteError::UnsupportedValue(
-                            "decimal value exceeds declared Avro precision",
-                        ));
-                    }
-                    tag_valid(ni, out);
-                    encode_decimal_be_minimal(x, out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::Str(views, bufs, bm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    tag_valid(ni, out);
-                    write_bytes(views[phys].as_bytes(bufs), out);
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::DictStr(keys, views, bufs, bm, dvm, ni) => {
-                if bm.is_none_or(|m| m.is_valid(phys)) {
-                    let k = match keys {
-                        DictKeys::U16(kv) => kv[phys] as usize,
-                        DictKeys::U32(kv) => kv[phys] as usize,
-                    };
-                    if dvm.is_none_or(|m| m.is_valid(k)) {
-                        tag_valid(ni, out);
-                        write_bytes(views[k].as_bytes(bufs), out);
-                    } else {
-                        tag_null(ni, out);
-                    }
-                } else {
-                    tag_null(ni, out);
-                }
-                Ok(())
-            }
-            Self::Variant(vc, bm) => {
-                if bm.is_some_and(|m| !m.is_valid(phys)) {
-                    write_zigzag_i32(0, out);
-                    Ok(())
-                } else {
-                    let vr = vc.value_ref(phys).ok_or(WriteError::UnsupportedValue(
-                        "malformed VariantColumn entry for Avro encoding",
-                    ))?;
-                    encode_variant_ref(vr, out)
-                }
-            }
-            Self::Fallback(col, ty) => {
-                let scalar = col.slice_row_typed_scalar(phys);
-                encode_scalar(&scalar, ty, out)
-            }
-        }
     }
 }
 
@@ -879,32 +546,47 @@ impl FormatBatchWriter for AvroBatchWriter {
             return Err(WriteError::BadOption("batch column count mismatch"));
         }
         let block_cap = self.opts.rows_per_block.max(1);
-        let encs: Vec<ColEnc<'_>> = batch
-            .columns
-            .iter()
-            .zip(self.root_fields.iter())
-            .map(|(c, f)| ColEnc::from_col(c, f))
-            .collect();
+        let decoded: Vec<DecodedSlice<'_>> =
+            batch.columns.iter().map(ColumnVector::decode).collect();
         let sel = batch.sel.as_deref();
         for row_idx in 0..batch.len() {
             let phys = sel.map_or(row_idx, |s| s[row_idx] as usize);
-            for enc in &encs {
-                enc.write_row(phys, &mut self.raw_block)?;
+            for ((col, &dec), field) in batch
+                .columns
+                .iter()
+                .zip(decoded.iter())
+                .zip(self.root_fields.iter())
+            {
+                if let PhysData::Variant(vc) = dec.data
+                    && matches!(&field.schema, AvroType::Union(bs) if bs.len() >= 6)
+                {
+                    if !dec.is_valid(phys) {
+                        write_zigzag_i32(0, &mut self.raw_block);
+                    } else {
+                        let vr = vc.value_ref(dec.encoding.map_row(phys)).ok_or(
+                            WriteError::UnsupportedValue(
+                                "malformed VariantColumn entry for Avro encoding",
+                            ),
+                        )?;
+                        encode_variant_ref(vr, &mut self.raw_block)?;
+                    }
+                } else if let ColumnData::Dictionary { values, .. } = &col.data
+                    && dec.is_valid(phys)
+                    && values
+                        .validity()
+                        .is_some_and(|m| !m.is_valid(dec.encoding.map_row(phys)))
+                {
+                    encode_value_view(ValueView::Null, &field.schema, &mut self.raw_block)?;
+                } else if let Some(view) = dec.row_view(phys) {
+                    encode_value_view(view, &field.schema, &mut self.raw_block)?;
+                } else {
+                    let scalar = col.slice_row_typed_scalar(phys);
+                    encode_scalar(&scalar, &field.schema, &mut self.raw_block)?;
+                }
             }
             self.buffered_rows += 1;
             if self.buffered_rows >= block_cap {
-                let n = write_avro_block(
-                    self.opts.codec,
-                    self.buffered_rows,
-                    &self.raw_block,
-                    &self.sync_marker,
-                    &mut self.comp_buf,
-                    out,
-                )
-                .map_err(map_err)?;
-                self.bytes_written = self.bytes_written.saturating_add(n);
-                self.raw_block.clear();
-                self.buffered_rows = 0;
+                self.flush_block(out)?;
             }
         }
         Ok(())

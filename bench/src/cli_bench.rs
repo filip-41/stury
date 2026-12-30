@@ -37,20 +37,12 @@ pub const ALL_CLI_SUITES: &[&str] = &[
 /// How stdout is canonicalized into a parity digest for apples-to-apples comparison.
 #[derive(Debug, Clone, Copy)]
 enum ParityMode {
-    /// Trimmed stdout string (strips surrounding quotes if any).
     TrimmedScalar,
-    /// Exact integer parsed from the first/last numeric token on stdout.
     FirstInt,
-    /// Number of non-empty lines emitted on stdout.
     LineCount,
-    /// Sort non-empty lines, normalize whitespace/CSV commas, and hash (for GROUP BY tables).
     SortedTableHash,
-    /// Sort non-empty lines, normalize numeric CSV cells to 2 decimal places, and hash
-    /// (for floating-point GROUP BY SUM tables where peers differ only in trailing zeros / last ULP).
     SortedTableRoundedHash,
-    /// Verify stdout contains a required edited substring and is non-empty.
     Contains(&'static str),
-    /// Exit code 0 check (e.g. validation).
     ExitOk,
 }
 
@@ -60,6 +52,129 @@ struct CmdSpec {
     args: Vec<String>,
     stdin_file: Option<PathBuf>,
     parity_mode: ParityMode,
+}
+
+struct Cmds<'a> {
+    stury: &'a str,
+    parity: ParityMode,
+    list: Vec<CmdSpec>,
+}
+
+impl<'a> Cmds<'a> {
+    fn new(stury: &'a str, parity: ParityMode) -> Self {
+        Self {
+            stury,
+            parity,
+            list: Vec::new(),
+        }
+    }
+
+    fn push(
+        mut self,
+        tool: &'static str,
+        program: String,
+        args: Vec<String>,
+        stdin: Option<PathBuf>,
+    ) -> Self {
+        self.list.push(CmdSpec {
+            tool,
+            program,
+            args,
+            stdin_file: stdin,
+            parity_mode: self.parity,
+        });
+        self
+    }
+
+    fn stury(self, tool: &'static str, args: &[&str]) -> Self {
+        let prog = self.stury.to_owned();
+        self.push(tool, prog, strs(args), None)
+    }
+
+    fn sql(self, sql: &str, file: &str) -> Self {
+        self.stury("stury", &["--sql", sql, "--to", "csv", file])
+    }
+
+    fn sql_both(self, sql: &str, file: &str) -> Self {
+        self.sql(sql, file).stury(
+            "stury-1t",
+            &["--threads", "1", "--sql", sql, "--to", "csv", file],
+        )
+    }
+
+    fn sql_with(self, with_arg: &str, sql: &str, file: &str) -> Self {
+        self.stury(
+            "stury",
+            &["--sql", "--with", with_arg, sql, "--to", "csv", file],
+        )
+    }
+
+    fn peer(self, bin: &'static str, args: &[&str]) -> Self {
+        if has_bin(bin) {
+            self.push(bin, bin.to_owned(), strs(args), None)
+        } else {
+            self
+        }
+    }
+
+    fn peer_in(self, bin: &'static str, args: &[&str], stdin_file: &Path) -> Self {
+        if has_bin(bin) {
+            self.push(
+                bin,
+                bin.to_owned(),
+                strs(args),
+                Some(stdin_file.to_path_buf()),
+            )
+        } else {
+            self
+        }
+    }
+
+    fn duckdb(self, noheader: bool, sql: String) -> Self {
+        if noheader {
+            self.peer("duckdb", &["-csv", "-noheader", "-c", &sql])
+        } else {
+            self.peer("duckdb", &["-csv", "-c", &sql])
+        }
+    }
+
+    fn mlr(self, flags: &str, middle: &[&str], file: &str) -> Self {
+        if !has_bin("mlr") {
+            return self;
+        }
+        let mut args: Vec<String> = flags.split_ascii_whitespace().map(str::to_owned).collect();
+        args.extend(middle.iter().map(|s| (*s).to_owned()));
+        args.push(file.to_owned());
+        self.push("mlr", "mlr".to_owned(), args, None)
+    }
+}
+
+fn strs(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| (*s).to_owned()).collect()
+}
+
+struct Suite<'a> {
+    name: &'static str,
+    stury: &'a str,
+    cfg: &'a CliBenchConfig,
+    cases: &'a mut Vec<CaseRecord>,
+}
+
+impl<'a> Suite<'a> {
+    fn run(
+        &mut self,
+        id: &str,
+        desc: &str,
+        bytes: u64,
+        parity: ParityMode,
+        build: impl FnOnce(Cmds<'a>) -> Cmds<'a>,
+    ) -> Result<(), String> {
+        let cmds = build(Cmds::new(self.stury, parity));
+        self.cases.push(run_cli_case(
+            self.name, id, desc, bytes, &cmds.list, self.cfg,
+        )?);
+        Ok(())
+    }
 }
 
 /// Run all selected CLI benchmark suites.
@@ -73,7 +188,7 @@ pub fn run_cli_suites(
             cfg.stury_bin.display()
         ));
     }
-    let stury_path = cfg.stury_bin.to_string_lossy().into_owned();
+    let stury = cfg.stury_bin.to_string_lossy().into_owned();
     let want = |name: &str| {
         cfg.suites.is_empty()
             || cfg
@@ -83,1500 +198,546 @@ pub fn run_cli_suites(
     };
 
     let mut cases = Vec::new();
+    let mut run_suite = |name: &'static str,
+                         f: fn(&mut Suite<'_>, &Path) -> Result<(), String>|
+     -> Result<(), String> {
+        if want(name) {
+            eprintln!("[cli] running suite: {name}");
+            let mut suite = Suite {
+                name,
+                stury: &stury,
+                cfg,
+                cases: &mut cases,
+            };
+            f(&mut suite, fixtures_dir)?;
+        }
+        Ok(())
+    };
 
-    // =========================================================================
-    // 1. CLI JSON / NDJSON / Streaming Queries: stury vs jq, jaq, duckdb, dasel, mlr, yq
-    // =========================================================================
-    if want("cli_json") {
-        eprintln!("[cli] running suite: cli_json");
-        let logs_json = fixtures_dir.join("logs.json");
-        let logs_ndjson = fixtures_dir.join("logs.ndjson");
-        let json_len = file_len(&logs_json)?;
-        let ndjson_len = file_len(&logs_ndjson)?;
+    run_suite("cli_json", suite_json)?;
+    run_suite("cli_tabular", suite_tabular)?;
+    run_suite("cli_markup_config", suite_markup_config)?;
+    run_suite("cli_binary", suite_binary)?;
+    run_suite("cli_regex_log", suite_regex_log)?;
+    run_suite("cli_edit_diff", suite_edit_diff)?;
+    run_suite("cli_db", suite_db)?;
 
-        // 1a. Count 5xx records in logs.json
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--jq".into(),
-                    "[.records[] | select(.status >= 500)] | length".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            },
-            CmdSpec {
-                tool: "stury-sq",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sq".into(),
-                    "count(for r in input.records where r.status >= 500 { yield r })".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            },
-        ];
-        if has_bin("jq") {
-            cmds.push(CmdSpec {
-                tool: "jq",
-                program: "jq".into(),
-                args: vec![
-                    "[.records[] | select(.status >= 500)] | length".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("jaq") {
-            cmds.push(CmdSpec {
-                tool: "jaq",
-                program: "jaq".into(),
-                args: vec![
-                    "[.records[] | select(.status >= 500)] | length".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("yq") {
-            cmds.push(CmdSpec {
-                tool: "yq",
-                program: "yq".into(),
-                args: vec![
-                    "-p".into(),
-                    "json".into(),
-                    "[.records[] | select(.status >= 500)] | length".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_json",
-            "json_filter_count",
-            "Count status>=500 records in logs.json (8k objects)",
-            json_len,
-            &cmds,
-            cfg,
-        )?);
+    Ok(cases)
+}
 
-        // 1b. Extract single nested field `.records[5000].service`
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--jq".into(),
-                    "-r".into(),
-                    ".records[5000].service".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::TrimmedScalar,
-            },
-            CmdSpec {
-                tool: "stury-sq",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sq".into(),
-                    "-r".into(),
-                    "input.records[5000].service".into(),
-                    p(&logs_json),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::TrimmedScalar,
-            },
-        ];
-        if has_bin("jq") {
-            cmds.push(CmdSpec {
-                tool: "jq",
-                program: "jq".into(),
-                args: vec!["-r".into(), ".records[5000].service".into(), p(&logs_json)],
-                stdin_file: None,
-                parity_mode: ParityMode::TrimmedScalar,
-            });
-        }
-        if has_bin("jaq") {
-            cmds.push(CmdSpec {
-                tool: "jaq",
-                program: "jaq".into(),
-                args: vec!["-r".into(), ".records[5000].service".into(), p(&logs_json)],
-                stdin_file: None,
-                parity_mode: ParityMode::TrimmedScalar,
-            });
-        }
-        if has_bin("dasel") {
-            cmds.push(CmdSpec {
-                tool: "dasel",
-                program: "dasel".into(),
-                args: vec![
-                    "-i".into(),
-                    "json".into(),
-                    "-o".into(),
-                    "json".into(),
-                    "records[5000].service".into(),
-                ],
-                stdin_file: Some(logs_json.clone()),
-                parity_mode: ParityMode::TrimmedScalar,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_json",
-            "json_extract_field",
-            "Extract .records[5000].service from logs.json",
-            json_len,
-            &cmds,
-            cfg,
-        )?);
+fn suite_json(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    use ParityMode::*;
+    let (logs_json, logs_ndjson) = (dir.join("logs.json"), dir.join("logs.ndjson"));
+    let (json_s, ndjson_s) = (p(&logs_json), p(&logs_ndjson));
+    let (json_len, ndjson_len) = (file_len(&logs_json)?, file_len(&logs_ndjson)?);
 
-        // 1c. NDJSON filtered sum: SUM(bytes) WHERE status == 503 over 20k lines
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT SUM(bytes) FROM input WHERE status = 503".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&logs_ndjson),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            },
-            CmdSpec {
-                tool: "stury-jq",
-                program: stury_path.clone(),
-                args: vec![
-                    "--jq".into(),
-                    "-n".into(),
-                    "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)"
-                        .into(),
-                    p(&logs_ndjson),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            },
-        ];
-        if has_bin("jq") {
-            cmds.push(CmdSpec {
-                tool: "jq",
-                program: "jq".into(),
-                args: vec![
-                    "-n".into(),
-                    "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)"
-                        .into(),
-                    p(&logs_ndjson),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("jaq") {
-            cmds.push(CmdSpec {
-                tool: "jaq",
-                program: "jaq".into(),
-                args: vec![
-                    "-n".into(),
-                    "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)"
-                        .into(),
-                    p(&logs_ndjson),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-noheader".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT CAST(SUM(bytes) AS BIGINT) FROM read_ndjson_auto('{}') WHERE status = 503",
-                        sql_esc(&logs_ndjson)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("mlr") {
-            cmds.push(CmdSpec {
-                tool: "mlr",
-                program: "mlr".into(),
-                args: vec![
-                    "--ijsonl".into(),
-                    "--ocsv".into(),
-                    "--headerless-csv-output".into(),
-                    "filter".into(),
-                    "$status == 503".into(),
-                    "then".into(),
-                    "stats1".into(),
-                    "-a".into(),
-                    "sum".into(),
-                    "-f".into(),
-                    "bytes".into(),
-                    p(&logs_ndjson),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_json",
-            "ndjson_filter_sum",
-            "NDJSON filtered SUM(bytes) WHERE status=503 over 20k records",
-            ndjson_len,
-            &cmds,
-            cfg,
-        )?);
-    }
+    let jq_5xx = "[.records[] | select(.status >= 500)] | length";
+    s.run(
+        "json_filter_count",
+        "Count status>=500 records in logs.json (8k objects)",
+        json_len,
+        FirstInt,
+        |c| {
+            c.stury("stury", &["--jq", jq_5xx, &json_s])
+                .stury(
+                    "stury-sq",
+                    &[
+                        "--sq",
+                        "count(for r in input.records where r.status >= 500 { yield r })",
+                        &json_s,
+                    ],
+                )
+                .peer("jq", &[jq_5xx, &json_s])
+                .peer("jaq", &[jq_5xx, &json_s])
+                .peer("yq", &["-p", "json", jq_5xx, &json_s])
+        },
+    )?;
 
-    // =========================================================================
-    // 2. CLI Tabular / Analytical: CSV, TSV, Parquet, Join, Group-By, Windows
-    // =========================================================================
-    if want("cli_tabular") {
-        eprintln!("[cli] running suite: cli_tabular");
-        let csv_p = fixtures_dir.join("table.csv");
-        let tsv_p = fixtures_dir.join("table.tsv");
-        let pq_p = fixtures_dir.join("table.parquet");
-        let dim_p = fixtures_dir.join("dim_dept.csv");
-        let csv_len = file_len(&csv_p)?;
-        let tsv_len = file_len(&tsv_p)?;
-        let pq_len = file_len(&pq_p)?;
+    let jq_svc = ".records[5000].service";
+    s.run(
+        "json_extract_field",
+        "Extract .records[5000].service from logs.json",
+        json_len,
+        TrimmedScalar,
+        |c| {
+            c.stury("stury", &["--jq", "-r", jq_svc, &json_s])
+                .stury(
+                    "stury-sq",
+                    &["--sq", "-r", "input.records[5000].service", &json_s],
+                )
+                .peer("jq", &["-r", jq_svc, &json_s])
+                .peer("jaq", &["-r", jq_svc, &json_s])
+                .peer_in(
+                    "dasel",
+                    &["-i", "json", "-o", "json", "records[5000].service"],
+                    &logs_json,
+                )
+        },
+    )?;
 
-        // 2a. CSV row count
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT COUNT(*) FROM input".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&csv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            },
-            CmdSpec {
-                tool: "stury-1t",
-                program: stury_path.clone(),
-                args: vec![
-                    "--threads".into(),
-                    "1".into(),
-                    "--sql".into(),
-                    "SELECT COUNT(*) FROM input".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&csv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            },
-        ];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-noheader".into(),
-                    "-c".into(),
+    let jq_sum = "reduce inputs as $r (0; if $r.status == 503 then . + $r.bytes else . end)";
+    s.run("ndjson_filter_sum", "NDJSON filtered SUM(bytes) WHERE status=503 over 20k records", ndjson_len, FirstInt, |c| {
+        c.sql("SELECT SUM(bytes) FROM input WHERE status = 503", &ndjson_s)
+            .stury("stury-jq", &["--jq", "-n", jq_sum, &ndjson_s])
+            .peer("jq", &["-n", jq_sum, &ndjson_s])
+            .peer("jaq", &["-n", jq_sum, &ndjson_s])
+            .duckdb(true, format!("SELECT CAST(SUM(bytes) AS BIGINT) FROM read_ndjson_auto('{}') WHERE status = 503", sql_esc(&logs_ndjson)))
+            .mlr("--ijsonl --ocsv --headerless-csv-output filter", &["$status == 503", "then", "stats1", "-a", "sum", "-f", "bytes"], &ndjson_s)
+    })
+}
+
+fn suite_tabular(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    use ParityMode::*;
+    let csv_p = dir.join("table.csv");
+    let tsv_p = dir.join("table.tsv");
+    let pq_p = dir.join("table.parquet");
+    let dim_p = dir.join("dim_dept.csv");
+    let (csv_s, tsv_s, pq_s, dim_s) = (p(&csv_p), p(&tsv_p), p(&pq_p), p(&dim_p));
+    let (csv_len, tsv_len, pq_len) = (file_len(&csv_p)?, file_len(&tsv_p)?, file_len(&pq_p)?);
+
+    s.run(
+        "csv_count_50k",
+        "CSV row count over 50,000 rows",
+        csv_len,
+        FirstInt,
+        |c| {
+            c.sql_both("SELECT COUNT(*) FROM input", &csv_s)
+                .duckdb(
+                    true,
                     format!("SELECT COUNT(*) FROM read_csv_auto('{}')", sql_esc(&csv_p)),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("qsv") {
-            cmds.push(CmdSpec {
-                tool: "qsv",
-                program: "qsv".into(),
-                args: vec!["count".into(), p(&csv_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("mlr") {
-            cmds.push(CmdSpec {
-                tool: "mlr",
-                program: "mlr".into(),
-                args: vec![
-                    "--csv".into(),
-                    "--headerless-csv-output".into(),
-                    "count".into(),
-                    p(&csv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "csv_count_50k",
-            "CSV row count over 50,000 rows",
-            csv_len,
-            &cmds,
-            cfg,
-        )?);
+                )
+                .peer("qsv", &["count", &csv_s])
+                .mlr("--csv --headerless-csv-output count", &[], &csv_s)
+        },
+    )?;
 
-        // 2b. CSV GROUP BY dept SUM(score)
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&csv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            },
-            CmdSpec {
-                tool: "stury-1t",
-                program: stury_path.clone(),
-                args: vec![
-                    "--threads".into(),
-                    "1".into(),
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&csv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            },
-        ];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT dept, CAST(SUM(score) AS BIGINT) AS s FROM read_csv_auto('{}') GROUP BY dept ORDER BY dept",
-                        sql_esc(&csv_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            });
-        }
-        if has_bin("mlr") {
-            cmds.push(CmdSpec {
-                tool: "mlr",
-                program: "mlr".into(),
-                args: vec![
-                    "--csv".into(),
-                    "stats1".into(),
-                    "-a".into(),
-                    "sum".into(),
-                    "-f".into(),
-                    "score".into(),
-                    "-g".into(),
-                    "dept".into(),
-                    "then".into(),
-                    "rename".into(),
-                    "score_sum,s".into(),
-                    "then".into(),
-                    "sort".into(),
-                    "-f".into(),
-                    "dept".into(),
-                    p(&csv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "csv_groupby_sum_50k",
-            "CSV GROUP BY dept SUM(score) over 50,000 rows",
-            csv_len,
-            &cmds,
-            cfg,
-        )?);
+    let q_score = "SELECT dept, SUM(score) AS s FROM input GROUP BY dept ORDER BY dept";
+    s.run("csv_groupby_sum_50k", "CSV GROUP BY dept SUM(score) over 50,000 rows", csv_len, SortedTableHash, |c| {
+        c.sql_both(q_score, &csv_s)
+            .duckdb(false, format!("SELECT dept, CAST(SUM(score) AS BIGINT) AS s FROM read_csv_auto('{}') GROUP BY dept ORDER BY dept", sql_esc(&csv_p)))
+            .mlr("--csv stats1 -a sum -f score -g dept then rename score_sum,s then sort -f dept", &[], &csv_s)
+    })?;
 
-        // 2c. Parquet GROUP BY dept SUM(score)
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&pq_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            },
-            CmdSpec {
-                tool: "stury-1t",
-                program: stury_path.clone(),
-                args: vec![
-                    "--threads".into(),
-                    "1".into(),
-                    "--sql".into(),
-                    "SELECT dept, SUM(score) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&pq_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            },
-        ];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT dept, CAST(SUM(score) AS BIGINT) AS s FROM read_parquet('{}') GROUP BY dept ORDER BY dept",
-                        sql_esc(&pq_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "parquet_groupby_sum_50k",
-            "Parquet GROUP BY dept SUM(score) over 50,000 rows",
-            pq_len,
-            &cmds,
-            cfg,
-        )?);
+    s.run("parquet_groupby_sum_50k", "Parquet GROUP BY dept SUM(score) over 50,000 rows", pq_len, SortedTableHash, |c| {
+        c.sql_both(q_score, &pq_s)
+            .duckdb(false, format!("SELECT dept, CAST(SUM(score) AS BIGINT) AS s FROM read_parquet('{}') GROUP BY dept ORDER BY dept", sql_esc(&pq_p)))
+    })?;
 
-        // 2d. Parquet x CSV Hash Join + GROUP BY
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "--with".into(),
-                format!("dim={}", p(&dim_p)),
-                "SELECT i.dept, SUM(i.score) AS s, MAX(d.budget) AS b FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&pq_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::SortedTableHash,
-        }];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT i.dept, CAST(SUM(i.score) AS BIGINT) AS s, MAX(d.budget) AS b FROM read_parquet('{}') i JOIN read_csv_auto('{}') d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept",
-                        sql_esc(&pq_p),
-                        sql_esc(&dim_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "parquet_join_dim",
-            "Parquet x CSV Hash Join + GROUP BY (50k x 8)",
-            pq_len,
-            &cmds,
-            cfg,
-        )?);
+    let dim_arg = format!("dim={dim_s}");
+    s.run("parquet_join_dim", "Parquet x CSV Hash Join + GROUP BY (50k x 8)", pq_len, SortedTableHash, |c| {
+        c.sql_with(&dim_arg, "SELECT i.dept, SUM(i.score) AS s, MAX(d.budget) AS b FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", &pq_s)
+            .duckdb(false, format!("SELECT i.dept, CAST(SUM(i.score) AS BIGINT) AS s, MAX(d.budget) AS b FROM read_parquet('{}') i JOIN read_csv_auto('{}') d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", sql_esc(&pq_p), sql_esc(&dim_p)))
+    })?;
 
-        // 2e. Parquet Window Function
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM input WHERE score > 900) t WHERE rn <= 10".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&pq_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-noheader".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM read_parquet('{}') WHERE score > 900) t WHERE rn <= 10",
-                        sql_esc(&pq_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "parquet_window_top10",
-            "Parquet Window ROW_NUMBER() top-10 per dept",
-            pq_len,
-            &cmds,
-            cfg,
-        )?);
+    s.run("parquet_window_top10", "Parquet Window ROW_NUMBER() top-10 per dept", pq_len, FirstInt, |c| {
+        c.sql("SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM input WHERE score > 900) t WHERE rn <= 10", &pq_s)
+            .duckdb(true, format!("SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score DESC, id ASC) AS rn FROM read_parquet('{}') WHERE score > 900) t WHERE rn <= 10", sql_esc(&pq_p)))
+    })?;
 
-        // 2f. TSV filtered count
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT COUNT(*) FROM input WHERE score > 900".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&tsv_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-noheader".into(),
-                    "-c".into(),
+    s.run(
+        "tsv_filter_count_50k",
+        "TSV filtered row count WHERE score > 900 over 50k rows",
+        tsv_len,
+        FirstInt,
+        |c| {
+            c.sql("SELECT COUNT(*) FROM input WHERE score > 900", &tsv_s)
+                .duckdb(
+                    true,
                     format!(
                         "SELECT COUNT(*) FROM read_csv_auto('{}', delim='\t') WHERE score > 900",
                         sql_esc(&tsv_p)
                     ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("mlr") {
-            cmds.push(CmdSpec {
-                tool: "mlr",
-                program: "mlr".into(),
-                args: vec![
-                    "--tsv".into(),
-                    "--headerless-csv-output".into(),
-                    "filter".into(),
-                    "$score > 900".into(),
-                    "then".into(),
-                    "count".into(),
-                    p(&tsv_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "tsv_filter_count_50k",
-            "TSV filtered row count WHERE score > 900 over 50k rows",
-            tsv_len,
-            &cmds,
-            cfg,
-        )?);
+                )
+                .mlr(
+                    "--tsv --headerless-csv-output filter",
+                    &["$score > 900", "then", "count"],
+                    &tsv_s,
+                )
+        },
+    )?;
 
-        // 2g–2i. Steady-state large-scale analytical cases (500,000 rows) where DuckDB's
-        // ~20 ms CLI startup is amortized over real scan/aggregate/join work.
-        let csv_500k_p = fixtures_dir.join("table_500k.csv");
-        let pq_500k_p = fixtures_dir.join("table_500k.parquet");
-        let dim_pq_p = fixtures_dir.join("dim_dept.parquet");
-        let csv_500k_len = file_len(&csv_500k_p)?;
-        let pq_500k_len = file_len(&pq_500k_p)?;
+    // Steady-state 500,000-row analytical cases.
+    let csv_500k_p = dir.join("table_500k.csv");
+    let pq_500k_p = dir.join("table_500k.parquet");
+    let dim_pq_p = dir.join("dim_dept.parquet");
+    let (csv_500k_s, pq_500k_s, dim_pq_s) = (p(&csv_500k_p), p(&pq_500k_p), p(&dim_pq_p));
+    let (csv_500k_len, pq_500k_len) = (file_len(&csv_500k_p)?, file_len(&pq_500k_p)?);
+    let q_amt = "SELECT dept, SUM(amount) AS s FROM input GROUP BY dept ORDER BY dept";
 
-        // 2g. CSV GROUP BY dept SUM(amount) over 500,000 rows (~36 MiB)
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(amount) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&csv_500k_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            },
-            CmdSpec {
-                tool: "stury-1t",
-                program: stury_path.clone(),
-                args: vec![
-                    "--threads".into(),
-                    "1".into(),
-                    "--sql".into(),
-                    "SELECT dept, SUM(amount) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&csv_500k_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            },
-        ];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT dept, SUM(amount) AS s FROM read_csv_auto('{}') GROUP BY dept ORDER BY dept",
-                        sql_esc(&csv_500k_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            });
-        }
-        if has_bin("mlr") {
-            cmds.push(CmdSpec {
-                tool: "mlr",
-                program: "mlr".into(),
-                args: vec![
-                    "--csv".into(),
-                    "stats1".into(),
-                    "-a".into(),
-                    "sum".into(),
-                    "-f".into(),
-                    "amount".into(),
-                    "-g".into(),
-                    "dept".into(),
-                    "then".into(),
-                    "sort".into(),
-                    "-f".into(),
-                    "dept".into(),
-                    p(&csv_500k_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "csv_groupby_sum_500k",
-            "CSV GROUP BY dept SUM(amount) over 500,000 rows (~36 MiB)",
-            csv_500k_len,
-            &cmds,
-            cfg,
-        )?);
+    s.run("csv_groupby_sum_500k", "CSV GROUP BY dept SUM(amount) over 500,000 rows (~36 MiB)", csv_500k_len, SortedTableRoundedHash, |c| {
+        c.sql_both(q_amt, &csv_500k_s)
+            .duckdb(false, format!("SELECT dept, SUM(amount) AS s FROM read_csv_auto('{}') GROUP BY dept ORDER BY dept", sql_esc(&csv_500k_p)))
+            .mlr("--csv stats1 -a sum -f amount -g dept then sort -f dept", &[], &csv_500k_s)
+    })?;
 
-        // 2h. Parquet GROUP BY dept SUM(amount) over 500,000 rows (~16 MiB)
-        let mut cmds = vec![
-            CmdSpec {
-                tool: "stury",
-                program: stury_path.clone(),
-                args: vec![
-                    "--sql".into(),
-                    "SELECT dept, SUM(amount) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&pq_500k_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            },
-            CmdSpec {
-                tool: "stury-1t",
-                program: stury_path.clone(),
-                args: vec![
-                    "--threads".into(),
-                    "1".into(),
-                    "--sql".into(),
-                    "SELECT dept, SUM(amount) AS s FROM input GROUP BY dept ORDER BY dept".into(),
-                    "--to".into(),
-                    "csv".into(),
-                    p(&pq_500k_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            },
-        ];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT dept, SUM(amount) AS s FROM read_parquet('{}') GROUP BY dept ORDER BY dept",
-                        sql_esc(&pq_500k_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "parquet_groupby_sum_500k",
-            "Parquet GROUP BY dept SUM(amount) over 500,000 rows (~16 MiB)",
-            pq_500k_len,
-            &cmds,
-            cfg,
-        )?);
+    s.run("parquet_groupby_sum_500k", "Parquet GROUP BY dept SUM(amount) over 500,000 rows (~16 MiB)", pq_500k_len, SortedTableRoundedHash, |c| {
+        c.sql_both(q_amt, &pq_500k_s)
+            .duckdb(false, format!("SELECT dept, SUM(amount) AS s FROM read_parquet('{}') GROUP BY dept ORDER BY dept", sql_esc(&pq_500k_p)))
+    })?;
 
-        // 2i. Parquet x Parquet Hash Join + GROUP BY over 500,000 rows
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "--with".into(),
-                format!("dim={}", p(&dim_pq_p)),
-                "SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&pq_500k_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::SortedTableRoundedHash,
-        }];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM read_parquet('{}') i JOIN read_parquet('{}') d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept",
-                        sql_esc(&pq_500k_p),
-                        sql_esc(&dim_pq_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableRoundedHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "parquet_join_500k",
-            "Parquet x Parquet Hash Join + GROUP BY SUM(amount) (500k x 8)",
-            pq_500k_len,
-            &cmds,
-            cfg,
-        )?);
+    let dim_pq_arg = format!("dim={dim_pq_s}");
+    s.run("parquet_join_500k", "Parquet x Parquet Hash Join + GROUP BY SUM(amount) (500k x 8)", pq_500k_len, SortedTableRoundedHash, |c| {
+        c.sql_with(&dim_pq_arg, "SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM input i JOIN dim d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", &pq_500k_s)
+            .duckdb(false, format!("SELECT i.dept, SUM(i.amount) AS s, MAX(d.budget) AS b FROM read_parquet('{}') i JOIN read_parquet('{}') d ON i.dept = d.dept GROUP BY i.dept ORDER BY i.dept", sql_esc(&pq_500k_p), sql_esc(&dim_pq_p)))
+    })?;
 
-        // 2j. Nested Parquet struct field predicate query (`meta.score >= 500`)
-        let nested_pq_p = fixtures_dir.join("nested_10k.parquet");
-        let nested_pq_len = file_len(&nested_pq_p)?;
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT COUNT(*) FROM input WHERE meta.score >= 500".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&nested_pq_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        if has_bin("duckdb") {
-            cmds.push(CmdSpec {
-                tool: "duckdb",
-                program: "duckdb".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-noheader".into(),
-                    "-c".into(),
-                    format!(
-                        "SELECT COUNT(*) FROM read_parquet('{}') WHERE meta.score >= 500",
-                        sql_esc(&nested_pq_p)
-                    ),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "parquet_nested_query",
-            "Nested Parquet struct field filter COUNT(*) WHERE meta.score >= 500 (10k rows)",
-            nested_pq_len,
-            &cmds,
-            cfg,
-        )?);
-
-        // 2k–2n. ORC, Avro, SQLite, and logfmt SQL CLI queries
-        let orc_p = fixtures_dir.join("table.orc");
-        let orc_len = file_len(&orc_p)?;
-        let orc_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT dept, SUM(score) FROM input GROUP BY dept ORDER BY dept".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&orc_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::SortedTableHash,
-        }];
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "orc_groupby_50k",
-            "ORC v0.12 SQL GROUP BY dept SUM(score) over 50k rows",
-            orc_len,
-            &orc_cmds,
-            cfg,
-        )?);
-
-        let avro_p = fixtures_dir.join("table.avro");
-        let avro_len = file_len(&avro_p)?;
-        let avro_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT dept, SUM(score) FROM input GROUP BY dept ORDER BY dept".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&avro_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::SortedTableHash,
-        }];
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "avro_groupby_50k",
-            "Avro OCF SQL GROUP BY dept SUM(score) over 50k rows",
-            avro_len,
-            &avro_cmds,
-            cfg,
-        )?);
-
-        let sq_tbl = fixtures_dir.join("table.sqlite");
-        let sq_len = file_len(&sq_tbl)?;
-        let mut sq_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&sq_tbl),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::SortedTableHash,
-        }];
-        if has_bin("sqlite3") {
-            sq_cmds.push(CmdSpec {
-                tool: "sqlite3",
-                program: "sqlite3".into(),
-                args: vec![
-                    "-csv".into(),
-                    "-header".into(),
-                    p(&sq_tbl),
-                    "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept;".into(),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::SortedTableHash,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "sqlite_groupby_50k",
-            "SQLite 3 SQL GROUP BY dept SUM(score) over 50k rows (stury vs sqlite3)",
-            sq_len,
-            &sq_cmds,
-            cfg,
-        )?);
-
-        let lf_p = fixtures_dir.join("app.logfmt");
-        let lf_len = file_len(&lf_p)?;
-        let lf_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--from".into(),
-                "logfmt".into(),
-                "--sql".into(),
-                "SELECT COUNT(*) FROM input WHERE status >= 500".into(),
-                p(&lf_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        cases.push(run_cli_case(
-            "cli_tabular",
-            "logfmt_5xx_20k",
-            "Native logfmt SQL COUNT(*) WHERE status >= 500 across 20k lines",
-            lf_len,
-            &lf_cmds,
-            cfg,
-        )?);
-    }
-
-    // =========================================================================
-    // 3. CLI Markup & Config: YAML, TOML, XML, HTML, Markdown, Textproto
-    // =========================================================================
-    if want("cli_markup_config") {
-        eprintln!("[cli] running suite: cli_markup_config");
-        let yaml_p = fixtures_dir.join("config.yaml");
-        let toml_p = fixtures_dir.join("config.toml");
-        let xml_p = fixtures_dir.join("catalog.xml");
-        let html_p = fixtures_dir.join("page.html");
-
-        // 3a. YAML query count
-        let yaml_len = file_len(&yaml_p)?;
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--jq".into(),
-                "[.services[] | select(.replicas >= 5)] | length".into(),
-                p(&yaml_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        if has_bin("yq") {
-            cmds.push(CmdSpec {
-                tool: "yq",
-                program: "yq".into(),
-                args: vec![
-                    "[.services[] | select(.replicas >= 5)] | length".into(),
-                    p(&yaml_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "yaml_query_count",
-            "YAML query: count services with replicas >= 5 (1,500 entries)",
-            yaml_len,
-            &cmds,
-            cfg,
-        )?);
-
-        // 3b. TOML validate: stury validate vs taplo check
-        let toml_len = file_len(&toml_p)?;
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["validate".into(), p(&toml_p)],
-            stdin_file: None,
-            parity_mode: ParityMode::ExitOk,
-        }];
-        if has_bin("taplo") {
-            cmds.push(CmdSpec {
-                tool: "taplo",
-                program: "taplo".into(),
-                args: vec!["check".into(), p(&toml_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::ExitOk,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "toml_validate_1500",
-            "TOML validation over 1,500 package tables",
-            toml_len,
-            &cmds,
-            cfg,
-        )?);
-
-        // 3c. TOML extract scalar: stury vs yq vs dasel
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["--jq".into(), "-r".into(), ".cluster".into(), p(&toml_p)],
-            stdin_file: None,
-            parity_mode: ParityMode::TrimmedScalar,
-        }];
-        if has_bin("yq") {
-            cmds.push(CmdSpec {
-                tool: "yq",
-                program: "yq".into(),
-                args: vec!["-p".into(), "toml".into(), ".cluster".into(), p(&toml_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::TrimmedScalar,
-            });
-        }
-        if has_bin("dasel") {
-            cmds.push(CmdSpec {
-                tool: "dasel",
-                program: "dasel".into(),
-                args: vec![
-                    "-i".into(),
-                    "toml".into(),
-                    "-o".into(),
-                    "json".into(),
-                    "cluster".into(),
-                ],
-                stdin_file: Some(toml_p.clone()),
-                parity_mode: ParityMode::TrimmedScalar,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "toml_extract_scalar",
-            "TOML scalar extraction (.cluster) on 1,500-table file",
-            toml_len,
-            &cmds,
-            cfg,
-        )?);
-
-        // 3d. XML XPath count: stury --xpath vs xmlstarlet vs xmllint
-        let xml_len = file_len(&xml_p)?;
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["--xpath".into(), "count(//record)".into(), p(&xml_p)],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        if has_bin("xmlstarlet") {
-            cmds.push(CmdSpec {
-                tool: "xmlstarlet",
-                program: "xmlstarlet".into(),
-                args: vec![
-                    "sel".into(),
-                    "-t".into(),
-                    "-v".into(),
-                    "count(//record)".into(),
-                    p(&xml_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        if has_bin("xmllint") {
-            cmds.push(CmdSpec {
-                tool: "xmllint",
-                program: "xmllint".into(),
-                args: vec!["--xpath".into(), "count(//record)".into(), p(&xml_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "xml_xpath_count_6000",
-            "XML XPath count(//record) over 6,000 records",
-            xml_len,
-            &cmds,
-            cfg,
-        )?);
-
-        // 3e. HTML CSS selector extraction: stury --css vs htmlq
-        let html_len = file_len(&html_p)?;
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--css".into(),
-                "-r".into(),
-                "article.card h2.title text{}".into(),
-                p(&html_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::LineCount,
-        }];
-        if has_bin("htmlq") {
-            cmds.push(CmdSpec {
-                tool: "htmlq",
-                program: "htmlq".into(),
-                args: vec!["--text".into(), "article.card h2.title".into()],
-                stdin_file: Some(html_p.clone()),
-                parity_mode: ParityMode::LineCount,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "html_css_titles_3000",
-            "HTML5 CSS selector `article.card h2.title` text extraction (3,000 cards)",
-            html_len,
-            &cmds,
-            cfg,
-        )?);
-
-        let md_p = fixtures_dir.join("config.md");
-        let md_len = file_len(&md_p)?;
-        let md_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["--css".into(), "h2 text{}".into(), p(&md_p)],
-            stdin_file: None,
-            parity_mode: ParityMode::LineCount,
-        }];
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "markdown_headings_500",
-            "Markdown CSS selector `h2 text{}` extraction (500 sections)",
-            md_len,
-            &md_cmds,
-            cfg,
-        )?);
-
-        let mut md_html_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["fmt".into(), "--to".into(), "html".into(), p(&md_p)],
-            stdin_file: None,
-            parity_mode: ParityMode::Contains("<h2"),
-        }];
-        if has_bin("pandoc") {
-            md_html_cmds.push(CmdSpec {
-                tool: "pandoc",
-                program: "pandoc".into(),
-                args: vec![
-                    "-f".into(),
-                    "gfm".into(),
-                    "-t".into(),
-                    "html".into(),
-                    p(&md_p),
-                ],
-                stdin_file: None,
-                parity_mode: ParityMode::Contains("<h2"),
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "markdown_to_html_500",
-            "Markdown GFM to HTML conversion over 500 sections (stury fmt vs pandoc)",
-            md_len,
-            &md_html_cmds,
-            cfg,
-        )?);
-
-        let tp_p = fixtures_dir.join("config.textproto");
-        let tp_len = file_len(&tp_p)?;
-        let tp_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["--jq".into(), ".services | length".into(), p(&tp_p)],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        cases.push(run_cli_case(
-            "cli_markup_config",
-            "textproto_extract_1500",
-            "Textproto query `.services | length` (1,500 messages)",
-            tp_len,
-            &tp_cmds,
-            cfg,
-        )?);
-    }
-
-    // =========================================================================
-    // 4. CLI Binary Wire Formats: Protobuf typed wire decode (stury vs protoc)
-    // =========================================================================
-    if want("cli_binary") {
-        eprintln!("[cli] running suite: cli_binary");
-        let pb_p = fixtures_dir.join("logs.pb");
-        let proto_p = fixtures_dir.join("service.proto");
-        let pb_len = file_len(&pb_p)?;
-        let mut pb_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "fmt".into(),
-                "--from".into(),
-                "protobuf".into(),
-                "--proto".into(),
-                p(&proto_p),
-                "--proto-message".into(),
-                "bench.LogBatch".into(),
-                "--to".into(),
-                "textproto".into(),
-                p(&pb_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::LineCount,
-        }];
-        if has_bin("protoc") {
-            pb_cmds.push(CmdSpec {
-                tool: "protoc",
-                program: "protoc".into(),
-                args: vec![
-                    "--decode=bench.LogBatch".into(),
-                    "-I".into(),
-                    p(fixtures_dir),
-                    "service.proto".into(),
-                ],
-                stdin_file: Some(pb_p.clone()),
-                parity_mode: ParityMode::LineCount,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_binary",
-            "protobuf_decode_4000",
-            "Typed Protobuf wire decode to TextFormat over 4,000 records (stury vs protoc)",
-            pb_len,
-            &pb_cmds,
-            cfg,
-        )?);
-    }
-
-    // =========================================================================
-    // 5. CLI Regex / Log Extraction: stury vs rg (ripgrep)
-    // =========================================================================
-    if want("cli_regex_log") {
-        eprintln!("[cli] running suite: cli_regex_log");
-        let log_p = fixtures_dir.join("access.log");
-        let log_len = file_len(&log_p)?;
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "-R".into(),
-                "-r".into(),
-                "--jq".into(),
-                "select(test(\"status=5[0-9]{2}\"))".into(),
-                p(&log_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::LineCount,
-        }];
-        if has_bin("rg") {
-            cmds.push(CmdSpec {
-                tool: "rg",
-                program: "rg".into(),
-                args: vec!["status=5[0-9]{2}".into(), p(&log_p)],
-                stdin_file: None,
-                parity_mode: ParityMode::LineCount,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_regex_log",
-            "log_5xx_regex_count",
-            "Filter status=5xx lines in 35k-line access.log (streaming stury -R -r --jq vs rg)",
-            log_len,
-            &cmds,
-            cfg,
-        )?);
-
-        // 5b. Structured PEG log extraction across all 35k lines (`stury -R --peg`)
-        let peg_cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "-R".into(),
-                "--peg".into(),
-                "line <- { [0-9T:\\-Z]+ ' ' [0-9.]+ ' ' [A-Z]+ ' ' [^ ]+ ' status=' status: num ' latency_ms=' lat: num }; num := [0-9]+ :int".into(),
-                "-c".into(),
-                p(&log_p),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::LineCount,
-        }];
-        cases.push(run_cli_case(
-            "cli_regex_log",
-            "log_peg_extract_35k",
-            "Structured --peg extraction of status & latency_ms across 35k access.log lines",
-            log_len,
-            &peg_cmds,
-            cfg,
-        )?);
-    }
-
-    // =========================================================================
-    // 6. CLI Lossless Edit: stury edit vs yq / jq
-    // =========================================================================
-    if want("cli_edit_diff") {
-        eprintln!("[cli] running suite: cli_edit_diff");
-        let edit_yaml = fixtures_dir.join("edit_a.yaml");
-        let edit_json = fixtures_dir.join("edit_a.json");
-        let yaml_len = file_len(&edit_yaml)?;
-        let json_len = file_len(&edit_json)?;
-
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["edit".into(), ".replicas = 99".into(), p(&edit_yaml)],
-            stdin_file: None,
-            parity_mode: ParityMode::Contains("replicas: 99"),
-        }];
-        if has_bin("yq") {
-            cmds.push(CmdSpec {
-                tool: "yq",
-                program: "yq".into(),
-                args: vec![".replicas = 99".into(), p(&edit_yaml)],
-                stdin_file: None,
-                parity_mode: ParityMode::Contains("replicas: 99"),
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_edit_diff",
-            "edit_yaml_scalar",
-            "YAML scalar edit `.replicas = 99` (stury lossless CST edit vs yq)",
-            yaml_len,
-            &cmds,
-            cfg,
-        )?);
-
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec!["edit".into(), ".version = 99".into(), p(&edit_json)],
-            stdin_file: None,
-            parity_mode: ParityMode::Contains("99"),
-        }];
-        if has_bin("jq") {
-            cmds.push(CmdSpec {
-                tool: "jq",
-                program: "jq".into(),
-                args: vec![".version = 99".into(), p(&edit_json)],
-                stdin_file: None,
-                parity_mode: ParityMode::Contains("99"),
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_edit_diff",
-            "edit_json_scalar",
-            "JSON scalar edit `.version = 99` (stury lossless edit vs jq)",
-            json_len,
-            &cmds,
-            cfg,
-        )?);
-    }
-
-    // =========================================================================
-    // 7. CLI Embedded DB: stury db + SQL vs sqlite3 CLI
-    // =========================================================================
-    if want("cli_db") {
-        eprintln!("[cli] running suite: cli_db");
-        let seed_p = fixtures_dir.join("dbsty_seed.ndjson");
-        let seed_len = file_len(&seed_p)?;
-        let tmp = std::env::temp_dir().join(format!("stury_cli_db_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).map_err(|e| format!("mkdir tmp db: {e}"))?;
-        let db_dir = tmp.join("bench.dbsty");
-        let sq_file = tmp.join("bench.sqlite");
-
-        // Setup .dbsty/ via `stury db init` + `stury db import`
-        let st = Command::new(&stury_path)
-            .args(["db", "init", &p(&db_dir)])
-            .status()
-            .map_err(|e| format!("stury db init: {e}"))?;
-        if !st.success() {
-            return Err("stury db init failed".into());
-        }
-        let st = Command::new(&stury_path)
-            .args([
-                "db",
-                "import",
-                &p(&db_dir),
-                "docs",
-                &p(&seed_p),
-                "--key",
-                "id",
-            ])
-            .status()
-            .map_err(|e| format!("stury db import: {e}"))?;
-        if !st.success() {
-            return Err("stury db import failed".into());
-        }
-
-        // Setup sqlite3 database using rusqlite so both have identical 5k rows
-        {
-            let conn = rusqlite::Connection::open(&sq_file)
-                .map_err(|e| format!("sqlite setup open: {e}"))?;
-            conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, score INTEGER, title TEXT, body TEXT);",
+    let nested_pq_p = dir.join("nested_10k.parquet");
+    let nested_pq_s = p(&nested_pq_p);
+    s.run(
+        "parquet_nested_query",
+        "Nested Parquet struct field filter COUNT(*) WHERE meta.score >= 500 (10k rows)",
+        file_len(&nested_pq_p)?,
+        FirstInt,
+        |c| {
+            c.sql(
+                "SELECT COUNT(*) FROM input WHERE meta.score >= 500",
+                &nested_pq_s,
             )
-            .map_err(|e| format!("sqlite ddl: {e}"))?;
-            let raw = fs::read(&seed_p).map_err(|e| format!("read seed: {e}"))?;
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| format!("tx: {e}"))?;
-            let mut stmt = tx
-                .prepare("INSERT INTO docs VALUES (?1, ?2, ?3, ?4, ?5)")
-                .map_err(|e| format!("prep: {e}"))?;
-            for line in raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let v: serde_json::Value = serde_json::from_slice(line).expect("json");
-                stmt.execute(rusqlite::params![
-                    v["id"].as_i64().unwrap(),
-                    v["category"].as_str().unwrap(),
-                    v["score"].as_i64().unwrap(),
-                    v["title"].as_str().unwrap(),
-                    v["body"].as_str().unwrap(),
-                ])
-                .map_err(|e| format!("ins: {e}"))?;
-            }
-            drop(stmt);
-            tx.commit().map_err(|e| format!("commit: {e}"))?;
-        }
+            .duckdb(
+                true,
+                format!(
+                    "SELECT COUNT(*) FROM read_parquet('{}') WHERE meta.score >= 500",
+                    sql_esc(&nested_pq_p)
+                ),
+            )
+        },
+    )?;
 
-        let mut cmds = vec![CmdSpec {
-            tool: "stury",
-            program: stury_path.clone(),
-            args: vec![
-                "--sql".into(),
-                "SELECT SUM(score) FROM docs".into(),
-                "--to".into(),
-                "csv".into(),
-                p(&db_dir),
-            ],
-            stdin_file: None,
-            parity_mode: ParityMode::FirstInt,
-        }];
-        if has_bin("sqlite3") {
-            cmds.push(CmdSpec {
-                tool: "sqlite3",
-                program: "sqlite3".into(),
-                args: vec![p(&sq_file), "SELECT SUM(score) FROM docs;".into()],
-                stdin_file: None,
-                parity_mode: ParityMode::FirstInt,
-            });
-        }
-        cases.push(run_cli_case(
-            "cli_db",
-            "db_cli_sql_sum_5k",
-            "CLI embedded DB SQL SUM(score) over 5,000 rows (.dbsty/ vs sqlite3)",
-            seed_len,
-            &cmds,
-            cfg,
-        )?);
-
-        let _ = fs::remove_dir_all(&tmp);
+    let q_plain = "SELECT dept, SUM(score) FROM input GROUP BY dept ORDER BY dept";
+    for (id, file, desc) in [
+        (
+            "orc_groupby_50k",
+            "table.orc",
+            "ORC v0.12 SQL GROUP BY dept SUM(score) over 50k rows",
+        ),
+        (
+            "avro_groupby_50k",
+            "table.avro",
+            "Avro OCF SQL GROUP BY dept SUM(score) over 50k rows",
+        ),
+    ] {
+        let fp = dir.join(file);
+        let fs = p(&fp);
+        s.run(id, desc, file_len(&fp)?, SortedTableHash, |c| {
+            c.sql(q_plain, &fs)
+        })?;
     }
 
-    Ok(cases)
+    let sq_tbl = dir.join("table.sqlite");
+    let sq_s = p(&sq_tbl);
+    s.run(
+        "sqlite_groupby_50k",
+        "SQLite 3 SQL GROUP BY dept SUM(score) over 50k rows (stury vs sqlite3)",
+        file_len(&sq_tbl)?,
+        SortedTableHash,
+        |c| {
+            c.sql(
+                "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept",
+                &sq_s,
+            )
+            .peer(
+                "sqlite3",
+                &[
+                    "-csv",
+                    "-header",
+                    &sq_s,
+                    "SELECT dept, SUM(score) FROM t GROUP BY dept ORDER BY dept;",
+                ],
+            )
+        },
+    )?;
+
+    let lf_p = dir.join("app.logfmt");
+    let lf_s = p(&lf_p);
+    s.run(
+        "logfmt_5xx_20k",
+        "Native logfmt SQL COUNT(*) WHERE status >= 500 across 20k lines",
+        file_len(&lf_p)?,
+        FirstInt,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "--from",
+                    "logfmt",
+                    "--sql",
+                    "SELECT COUNT(*) FROM input WHERE status >= 500",
+                    &lf_s,
+                ],
+            )
+        },
+    )
+}
+
+fn suite_markup_config(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    use ParityMode::*;
+    let (yaml_p, toml_p, xml_p) = (
+        dir.join("config.yaml"),
+        dir.join("config.toml"),
+        dir.join("catalog.xml"),
+    );
+    let (html_p, md_p, tp_p) = (
+        dir.join("page.html"),
+        dir.join("config.md"),
+        dir.join("config.textproto"),
+    );
+    let (yaml_s, toml_s, xml_s) = (p(&yaml_p), p(&toml_p), p(&xml_p));
+    let (html_s, md_s, tp_s) = (p(&html_p), p(&md_p), p(&tp_p));
+    let (toml_len, md_len) = (file_len(&toml_p)?, file_len(&md_p)?);
+
+    let yaml_q = "[.services[] | select(.replicas >= 5)] | length";
+    s.run(
+        "yaml_query_count",
+        "YAML query: count services with replicas >= 5 (1,500 entries)",
+        file_len(&yaml_p)?,
+        FirstInt,
+        |c| {
+            c.stury("stury", &["--jq", yaml_q, &yaml_s])
+                .peer("yq", &[yaml_q, &yaml_s])
+        },
+    )?;
+    s.run(
+        "toml_validate_1500",
+        "TOML validation over 1,500 package tables",
+        toml_len,
+        ExitOk,
+        |c| {
+            c.stury("stury", &["validate", &toml_s])
+                .peer("taplo", &["check", &toml_s])
+        },
+    )?;
+    s.run(
+        "toml_extract_scalar",
+        "TOML scalar extraction (.cluster) on 1,500-table file",
+        toml_len,
+        TrimmedScalar,
+        |c| {
+            c.stury("stury", &["--jq", "-r", ".cluster", &toml_s])
+                .peer("yq", &["-p", "toml", ".cluster", &toml_s])
+                .peer_in("dasel", &["-i", "toml", "-o", "json", "cluster"], &toml_p)
+        },
+    )?;
+    s.run(
+        "xml_xpath_count_6000",
+        "XML XPath count(//record) over 6,000 records",
+        file_len(&xml_p)?,
+        FirstInt,
+        |c| {
+            c.stury("stury", &["--xpath", "count(//record)", &xml_s])
+                .peer(
+                    "xmlstarlet",
+                    &["sel", "-t", "-v", "count(//record)", &xml_s],
+                )
+                .peer("xmllint", &["--xpath", "count(//record)", &xml_s])
+        },
+    )?;
+    s.run(
+        "html_css_titles_3000",
+        "HTML5 CSS selector `article.card h2.title` text extraction (3,000 cards)",
+        file_len(&html_p)?,
+        LineCount,
+        |c| {
+            c.stury(
+                "stury",
+                &["--css", "-r", "article.card h2.title text{}", &html_s],
+            )
+            .peer_in("htmlq", &["--text", "article.card h2.title"], &html_p)
+        },
+    )?;
+    s.run(
+        "markdown_headings_500",
+        "Markdown CSS selector `h2 text{}` extraction (500 sections)",
+        md_len,
+        LineCount,
+        |c| c.stury("stury", &["--css", "h2 text{}", &md_s]),
+    )?;
+    s.run(
+        "markdown_to_html_500",
+        "Markdown GFM to HTML conversion over 500 sections (stury fmt vs pandoc)",
+        md_len,
+        Contains("<h2"),
+        |c| {
+            c.stury("stury", &["fmt", "--to", "html", &md_s])
+                .peer("pandoc", &["-f", "gfm", "-t", "html", &md_s])
+        },
+    )?;
+    s.run(
+        "textproto_extract_1500",
+        "Textproto query `.services | length` (1,500 messages)",
+        file_len(&tp_p)?,
+        FirstInt,
+        |c| c.stury("stury", &["--jq", ".services | length", &tp_s]),
+    )
+}
+
+fn suite_binary(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    let pb_p = dir.join("logs.pb");
+    let (proto_s, pb_s, dir_s) = (p(&dir.join("service.proto")), p(&pb_p), p(dir));
+    s.run(
+        "protobuf_decode_4000",
+        "Typed Protobuf wire decode to TextFormat over 4,000 records (stury vs protoc)",
+        file_len(&pb_p)?,
+        ParityMode::LineCount,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "fmt",
+                    "--from",
+                    "protobuf",
+                    "--proto",
+                    &proto_s,
+                    "--proto-message",
+                    "bench.LogBatch",
+                    "--to",
+                    "textproto",
+                    &pb_s,
+                ],
+            )
+            .peer_in(
+                "protoc",
+                &["--decode=bench.LogBatch", "-I", &dir_s, "service.proto"],
+                &pb_p,
+            )
+        },
+    )
+}
+
+fn suite_regex_log(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    let log_p = dir.join("access.log");
+    let (log_s, log_len) = (p(&log_p), file_len(&log_p)?);
+    s.run(
+        "log_5xx_regex_count",
+        "Filter status=5xx lines in 35k-line access.log (streaming stury -R -r --jq vs rg)",
+        log_len,
+        ParityMode::LineCount,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "-R",
+                    "-r",
+                    "--jq",
+                    "select(test(\"status=5[0-9]{2}\"))",
+                    &log_s,
+                ],
+            )
+            .peer("rg", &["status=5[0-9]{2}", &log_s])
+        },
+    )?;
+    s.run(
+        "log_peg_extract_35k",
+        "Structured --peg extraction of status & latency_ms across 35k access.log lines",
+        log_len,
+        ParityMode::LineCount,
+        |c| {
+            c.stury(
+                "stury",
+                &[
+                    "-R",
+                    "--peg",
+                    "line <- { [0-9T:\\-Z]+ ' ' [0-9.]+ ' ' [A-Z]+ ' ' [^ ]+ ' status=' status: num ' latency_ms=' lat: num }; num := [0-9]+ :int",
+                    "-c",
+                    &log_s,
+                ],
+            )
+        },
+    )
+}
+
+fn suite_edit_diff(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    let (edit_yaml, edit_json) = (dir.join("edit_a.yaml"), dir.join("edit_a.json"));
+    let (yaml_s, json_s) = (p(&edit_yaml), p(&edit_json));
+    s.run(
+        "edit_yaml_scalar",
+        "YAML scalar edit `.replicas = 99` (stury lossless CST edit vs yq)",
+        file_len(&edit_yaml)?,
+        ParityMode::Contains("replicas: 99"),
+        |c| {
+            c.stury("stury", &["edit", ".replicas = 99", &yaml_s])
+                .peer("yq", &[".replicas = 99", &yaml_s])
+        },
+    )?;
+    s.run(
+        "edit_json_scalar",
+        "JSON scalar edit `.version = 99` (stury lossless edit vs jq)",
+        file_len(&edit_json)?,
+        ParityMode::Contains("99"),
+        |c| {
+            c.stury("stury", &["edit", ".version = 99", &json_s])
+                .peer("jq", &[".version = 99", &json_s])
+        },
+    )
+}
+
+fn suite_db(s: &mut Suite<'_>, dir: &Path) -> Result<(), String> {
+    let seed_p = dir.join("dbsty_seed.ndjson");
+    let seed_len = file_len(&seed_p)?;
+    let tmp = std::env::temp_dir().join(format!("stury_cli_db_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("mkdir tmp db: {e}"))?;
+    let (db_dir, sq_file) = (tmp.join("bench.dbsty"), tmp.join("bench.sqlite"));
+    let (db_s, sq_s, seed_s) = (p(&db_dir), p(&sq_file), p(&seed_p));
+
+    for (label, args) in [
+        ("stury db init", &["db", "init", &db_s][..]),
+        (
+            "stury db import",
+            &["db", "import", &db_s, "docs", &seed_s, "--key", "id"][..],
+        ),
+    ] {
+        let st = Command::new(s.stury)
+            .args(args)
+            .status()
+            .map_err(|e| format!("{label}: {e}"))?;
+        if !st.success() {
+            return Err(format!("{label} failed"));
+        }
+    }
+
+    {
+        let conn =
+            rusqlite::Connection::open(&sq_file).map_err(|e| format!("sqlite setup open: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT, score INTEGER, title TEXT, body TEXT);",
+        )
+        .map_err(|e| format!("sqlite ddl: {e}"))?;
+        let raw = fs::read(&seed_p).map_err(|e| format!("read seed: {e}"))?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("tx: {e}"))?;
+        let mut stmt = tx
+            .prepare("INSERT INTO docs VALUES (?1, ?2, ?3, ?4, ?5)")
+            .map_err(|e| format!("prep: {e}"))?;
+        for line in raw.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let v: serde_json::Value = serde_json::from_slice(line).expect("json");
+            stmt.execute(rusqlite::params![
+                v["id"].as_i64().unwrap(),
+                v["category"].as_str().unwrap(),
+                v["score"].as_i64().unwrap(),
+                v["title"].as_str().unwrap(),
+                v["body"].as_str().unwrap(),
+            ])
+            .map_err(|e| format!("ins: {e}"))?;
+        }
+        drop(stmt);
+        tx.commit().map_err(|e| format!("commit: {e}"))?;
+    }
+
+    s.run(
+        "db_cli_sql_sum_5k",
+        "CLI embedded DB SQL SUM(score) over 5,000 rows (.dbsty/ vs sqlite3)",
+        seed_len,
+        ParityMode::FirstInt,
+        |c| {
+            c.sql("SELECT SUM(score) FROM docs", &db_s)
+                .peer("sqlite3", &[&sq_s, "SELECT SUM(score) FROM docs;"])
+        },
+    )?;
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
 }
 
 fn run_cli_case(
@@ -1587,7 +748,6 @@ fn run_cli_case(
     cmds: &[CmdSpec],
     cfg: &CliBenchConfig,
 ) -> Result<CaseRecord, String> {
-    // 1. Warm up every tool and capture canonical parity output once (with concurrent pipe drain).
     let mut parity_digests = Vec::with_capacity(cmds.len());
     let mut versions = Vec::with_capacity(cmds.len());
     for spec in cmds {
@@ -1600,16 +760,13 @@ fn run_cli_case(
         versions.push(detect_tool_version(&spec.program));
     }
 
-    // 2. Interleave timed rounds across tools so thermal/load drift affects all peers equally,
-    //    using Stdio::null() so stdout pipe copying does not distort process timing.
     let mut all_round_ns: Vec<Vec<f64>> = vec![Vec::with_capacity(cfg.rounds); cmds.len()];
     let mut all_max_rss: Vec<u64> = vec![0; cmds.len()];
     for _ in 0..cfg.rounds {
         for (i, spec) in cmds.iter().enumerate() {
             let t0 = Instant::now();
             let (_, rss) = run_once(spec, false)?;
-            let dt_ns = t0.elapsed().as_nanos().max(1) as f64;
-            all_round_ns[i].push(dt_ns);
+            all_round_ns[i].push(t0.elapsed().as_nanos().max(1) as f64);
             if let Some(r) = rss {
                 all_max_rss[i] = all_max_rss[i].max(r);
             }
@@ -1621,15 +778,13 @@ fn run_cli_case(
         let round_ns = std::mem::take(&mut all_round_ns[i]);
         let (median_ns, min_ns, p95_ns) = summarize_ns(&round_ns);
         let sec = median_ns * 1e-9;
-        let throughput_mib_s = if sec > 0.0 && input_bytes > 0 {
-            (input_bytes as f64) / (1024.0 * 1024.0) / sec
+        let (throughput_mib_s, throughput_mb_s) = if sec > 0.0 && input_bytes > 0 {
+            (
+                (input_bytes as f64) / (1024.0 * 1024.0) / sec,
+                (input_bytes as f64) / 1_000_000.0 / sec,
+            )
         } else {
-            0.0
-        };
-        let throughput_mb_s = if sec > 0.0 && input_bytes > 0 {
-            (input_bytes as f64) / 1_000_000.0 / sec
-        } else {
-            0.0
+            (0.0, 0.0)
         };
         entries.push(ToolMeasurement {
             tool: spec.tool.to_owned(),
@@ -1665,13 +820,12 @@ fn run_cli_case(
 fn run_once(spec: &CmdSpec, capture_stdout: bool) -> Result<(Vec<u8>, Option<u64>), String> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
-    if capture_stdout {
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+    cmd.stdout(if capture_stdout {
+        Stdio::piped()
     } else {
-        cmd.stdout(Stdio::null());
-        cmd.stderr(Stdio::piped());
-    }
+        Stdio::null()
+    });
+    cmd.stderr(Stdio::piped());
     if let Some(ref f) = spec.stdin_file {
         let file = fs::File::open(f).map_err(|e| format!("open stdin {}: {e}", f.display()))?;
         cmd.stdin(Stdio::from(file));
@@ -1682,10 +836,7 @@ fn run_once(spec: &CmdSpec, capture_stdout: bool) -> Result<(Vec<u8>, Option<u64
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {} {:?}: {e}", spec.program, spec.args))?;
-
-    // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let (stdout_pipe, stderr_pipe) = (child.stdout.take(), child.stderr.take());
     let (stdout_buf, stderr_buf) = std::thread::scope(|s| {
         let err_handle = s.spawn(move || {
             let mut buf = Vec::new();
@@ -1698,17 +849,15 @@ fn run_once(spec: &CmdSpec, capture_stdout: bool) -> Result<(Vec<u8>, Option<u64
         if let Some(mut out) = stdout_pipe {
             let _ = out.read_to_end(&mut out_buf);
         }
-        let err_buf = err_handle.join().unwrap_or_default();
-        (out_buf, err_buf)
+        (out_buf, err_handle.join().unwrap_or_default())
     });
 
     #[cfg(unix)]
     let (success, rss) = {
         let pid = child.id() as libc::pid_t;
         let mut status: libc::c_int = 0;
-        let mut ru: libc::rusage =
-            // SAFETY: `libc::rusage` is a plain C struct where all-zeroes is valid.
-            unsafe { std::mem::zeroed() };
+        // SAFETY: `libc::rusage` is a plain C struct where all-zeroes is valid.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
         let rc = loop {
             // SAFETY: Valid pid and pointers for `wait4`.
             let r = unsafe { libc::wait4(pid, &mut status, 0, &mut ru) };
@@ -1753,11 +902,21 @@ fn detect_tool_version(program: &str) -> Option<String> {
         String::from_utf8_lossy(&out.stdout)
     };
     let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
-    if line.is_empty() {
-        None
-    } else {
-        Some(line.chars().take(64).collect())
+    (!line.is_empty()).then(|| line.chars().take(64).collect())
+}
+
+fn hash_sorted_rows(mut rows: Vec<String>) -> String {
+    rows.sort();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for r in &rows {
+        for b in r.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= u64::from(b'\n');
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
+    format!("rows={} chk={h:016x}", rows.len())
 }
 
 fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
@@ -1772,15 +931,13 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
             }
         }
         ParityMode::TrimmedScalar => {
-            let t = s.trim().trim_matches('"').trim_matches('\'');
-            format!("val={t}")
+            format!("val={}", s.trim().trim_matches('"').trim_matches('\''))
         }
-        ParityMode::LineCount => {
-            let n = s.lines().filter(|l| !l.trim().is_empty()).count();
-            format!("lines={n}")
-        }
+        ParityMode::LineCount => format!(
+            "lines={}",
+            s.lines().filter(|l| !l.trim().is_empty()).count()
+        ),
         ParityMode::FirstInt => {
-            // Find the last numeric token on stdout (skips optional CSV header line).
             let mut found = None;
             for line in s.lines() {
                 let t = line.trim().trim_matches('"');
@@ -1792,35 +949,19 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
                     found = Some(f.round() as i64);
                 }
             }
-            match found {
-                Some(v) => format!("int={v}"),
-                None => format!("raw={}", s.trim()),
-            }
+            found.map_or_else(|| format!("raw={}", s.trim()), |v| format!("int={v}"))
         }
         ParityMode::SortedTableHash => {
-            // Skip header row (line 0), canonicalize each row's CSV cells, sort, and FNV-1a hash.
-            let mut rows: Vec<String> = s
+            let rows = s
                 .lines()
                 .skip(1)
                 .map(|l| l.trim().replace('"', ""))
                 .filter(|l| !l.is_empty())
                 .collect();
-            rows.sort();
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for r in &rows {
-                for b in r.as_bytes() {
-                    h ^= u64::from(*b);
-                    h = h.wrapping_mul(0x0100_0000_01b3);
-                }
-                h ^= u64::from(b'\n');
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            format!("rows={} chk={h:016x}", rows.len())
+            hash_sorted_rows(rows)
         }
         ParityMode::SortedTableRoundedHash => {
-            // Skip header row (line 0), normalize numeric CSV cells to 2 decimal places so
-            // floating-point sums match across tools regardless of trailing zeros or 1-ULP noise.
-            let mut rows: Vec<String> = s
+            let rows = s
                 .lines()
                 .skip(1)
                 .map(|l| l.trim().replace('"', ""))
@@ -1841,17 +982,7 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
                         .join(",")
                 })
                 .collect();
-            rows.sort();
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for r in &rows {
-                for b in r.as_bytes() {
-                    h ^= u64::from(*b);
-                    h = h.wrapping_mul(0x0100_0000_01b3);
-                }
-                h ^= u64::from(b'\n');
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            format!("rows={} chk={h:016x}", rows.len())
+            hash_sorted_rows(rows)
         }
     }
 }
@@ -1860,7 +991,7 @@ fn canonical_parity(stdout: &[u8], mode: ParityMode) -> String {
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     fs::metadata(path)
-        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
         .unwrap_or(false)
 }
 
@@ -1881,14 +1012,12 @@ fn has_bin(name: &str) -> bool {
         .map(str::to_owned)
         .collect();
     for dir in std::env::split_paths(&path_var) {
-        let cand = dir.join(name);
-        if is_executable_file(&cand) {
+        if is_executable_file(&dir.join(name)) {
             return true;
         }
         #[cfg(windows)]
         for ext in &exts {
-            let cand_ext = dir.join(format!("{name}{ext}"));
-            if is_executable_file(&cand_ext) {
+            if is_executable_file(&dir.join(format!("{name}{ext}"))) {
                 return true;
             }
         }

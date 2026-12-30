@@ -413,6 +413,118 @@ pub(crate) struct Expr {
     pub(crate) span: Span,
 }
 
+impl FactEntry {
+    #[inline]
+    fn value_ref(&self) -> &Expr {
+        &self.value
+    }
+    #[inline]
+    fn value_mut(&mut self) -> &mut Expr {
+        &mut self.value
+    }
+}
+
+impl OrderKey {
+    #[inline]
+    fn expr_ref(&self) -> &Expr {
+        &self.expr
+    }
+    #[inline]
+    fn expr_mut(&mut self) -> &mut Expr {
+        &mut self.expr
+    }
+}
+
+macro_rules! walk_sq_expr_children {
+    ($kind:expr, $iter:ident, $opt:ident, $b:ident, $fe:ident, $oe:ident, $f:expr) => {
+        match $kind {
+            ExprKind::Unary { expr, .. }
+            | ExprKind::ProjectAll(expr)
+            | ExprKind::Field { base: expr, .. }
+            | ExprKind::FactStep { base: expr, .. } => $f(expr.$b()),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+                ..
+            } => {
+                $f(lhs.$b());
+                $f(rhs.$b());
+            }
+            ExprKind::Slice { base, lo, hi, .. } => {
+                $f(base.$b());
+                if let Some(e) = lo.$opt() {
+                    $f(e.$b());
+                }
+                if let Some(e) = hi.$opt() {
+                    $f(e.$b());
+                }
+            }
+            ExprKind::If { branches, else_br } => {
+                for (c, b) in branches.$iter() {
+                    $f(c);
+                    $f(b);
+                }
+                if let Some(eb) = else_br.$opt() {
+                    $f(eb.$b());
+                }
+            }
+            ExprKind::Array(xs) => {
+                for ArrayItem::Elem(x) | ArrayItem::Spread(x) in xs.$iter() {
+                    $f(x);
+                }
+            }
+            ExprKind::Object(xs) => {
+                for it in xs.$iter() {
+                    match it {
+                        ObjectItem::KeyVal { value, .. } | ObjectItem::Spread(value) => $f(value),
+                        ObjectItem::Computed { key, value } => {
+                            $f(key);
+                            $f(value);
+                        }
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                $f(callee.$b());
+                for a in args.$iter() {
+                    $f(a);
+                }
+            }
+            ExprKind::FStr(parts) => {
+                for p in parts.$iter() {
+                    if let FStrPart::Expr(x) = p {
+                        $f(x);
+                    }
+                }
+            }
+            ExprKind::WithFacts { base, entries } => {
+                $f(base.$b());
+                for fe in entries.$iter() {
+                    $f(fe.$fe());
+                }
+            }
+            ExprKind::Embed(em) => {
+                if let Some(t) = em.target.$opt() {
+                    $f(t.$b());
+                }
+            }
+            ExprKind::Window(w) => {
+                for a in w.args.$iter() {
+                    $f(a);
+                }
+                for p in w.partition_by.$iter() {
+                    $f(p);
+                }
+                for ok in w.order_by.$iter() {
+                    $f(ok.$oe());
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
 impl Expr {
     #[inline]
     #[must_use]
@@ -421,80 +533,23 @@ impl Expr {
     }
 
     /// Visits every direct sub-expression child of this expression node (shallow — does not cross
-    /// into nested `For`/`Group`/`Match`/`Lambda`/`DocUpdate`/`Window` scopes).
+    /// into nested `For`/`Group`/`Match`/`Lambda`/`DocUpdate` scopes).
     pub(crate) fn for_each_child<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
-        match &self.kind {
-            ExprKind::Unary { expr, .. }
-            | ExprKind::ProjectAll(expr)
-            | ExprKind::Field { base: expr, .. }
-            | ExprKind::FactStep { base: expr, .. } => f(expr),
-            ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Index {
-                base: lhs,
-                index: rhs,
-                ..
-            } => {
-                f(lhs);
-                f(rhs);
-            }
-            ExprKind::Slice { base, lo, hi, .. } => {
-                f(base);
-                if let Some(e) = lo {
-                    f(e);
-                }
-                if let Some(e) = hi {
-                    f(e);
-                }
-            }
-            ExprKind::If { branches, else_br } => {
-                for (c, b) in branches {
-                    f(c);
-                    f(b);
-                }
-                if let Some(eb) = else_br {
-                    f(eb);
-                }
-            }
-            ExprKind::Array(xs) => {
-                for ArrayItem::Elem(x) | ArrayItem::Spread(x) in xs {
-                    f(x);
-                }
-            }
-            ExprKind::Object(xs) => {
-                for it in xs {
-                    if let ObjectItem::Computed { key, .. } = it {
-                        f(key);
-                    }
-                    let (ObjectItem::KeyVal { value, .. }
-                    | ObjectItem::Spread(value)
-                    | ObjectItem::Computed { value, .. }) = it;
-                    f(value);
-                }
-            }
-            ExprKind::Call { callee, args } => {
-                f(callee);
-                args.iter().for_each(&mut *f);
-            }
-            ExprKind::FStr(parts) => {
-                for p in parts {
-                    if let FStrPart::Expr(x) = p {
-                        f(x);
-                    }
-                }
-            }
-            ExprKind::WithFacts { base, entries } => {
-                f(base);
-                for fe in entries {
-                    f(&fe.value);
-                }
-            }
-            ExprKind::Embed(em) => {
-                if let Some(t) = &em.target {
-                    f(t);
-                }
-            }
-            _ => {}
-        }
+        walk_sq_expr_children!(&self.kind, iter, as_ref, as_ref, value_ref, expr_ref, f);
+    }
+
+    /// Mutably visits every direct sub-expression child of this expression node (shallow — does
+    /// not cross into nested `For`/`Group`/`Match`/`Lambda`/`DocUpdate` scopes).
+    pub(crate) fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        walk_sq_expr_children!(
+            &mut self.kind,
+            iter_mut,
+            as_mut,
+            as_mut,
+            value_mut,
+            expr_mut,
+            f
+        );
     }
 }
 
@@ -957,7 +1012,7 @@ pub(crate) fn extract_pat_lit_binds(pl: &PatternLit) -> Vec<String> {
     }
 }
 
-pub(crate) fn extract_regex_named_groups(pat: &str) -> Vec<String> {
+fn extract_regex_named_groups(pat: &str) -> Vec<String> {
     let (b, mut out, mut i) = (pat.as_bytes(), Vec::new(), 0usize);
     while i + 3 < b.len() {
         if b[i] == b'\\' {

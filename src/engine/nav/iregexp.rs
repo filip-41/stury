@@ -138,13 +138,6 @@ impl IRegexp {
     pub fn is_full_match(&self, input: &str) -> bool {
         self.is_match_with(input, true, &mut IRegexpScratch::new())
     }
-
-    /// Evaluates unanchored substring matching (RFC 9535 `search()`).
-    #[inline]
-    #[must_use]
-    pub fn is_search_match(&self, input: &str) -> bool {
-        self.is_match_with(input, false, &mut IRegexpScratch::new())
-    }
 }
 
 /// Returns `true` if `pattern` conforms strictly to RFC 9485 I-Regexp.

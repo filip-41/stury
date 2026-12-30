@@ -49,12 +49,10 @@ mod validate;
 #[cfg(feature = "schema-tools")]
 pub use codegen::{CodegenOptions, CodegenTarget, PythonStyle, emit as codegen_emit};
 #[cfg(feature = "fmt-xml")]
+pub use dtd::validate_xml_internal_dtd_with_options_and_cancel;
+#[cfg(feature = "fmt-xml")]
 #[doc(hidden)]
 pub use dtd::{extract_internal_dtd_subset, parse_dtd};
-#[cfg(feature = "fmt-xml")]
-pub use dtd::{
-    validate_xml_internal_dtd_with_options, validate_xml_internal_dtd_with_options_and_cancel,
-};
 #[cfg(all(feature = "schema-tools", feature = "cst"))]
 pub use impact::{
     CompatMode, CompatVerdict, ImpactFinding, ImpactReport, MigrationPhase, MigrationPlan,
@@ -103,7 +101,7 @@ pub use validate::{
     validate_json_bytes, validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
 };
 #[cfg(feature = "__columnar")]
-pub use validate::{validate_batch, validate_batch_named, validate_batch_named_with_cancel};
+pub use validate::{validate_batch_named, validate_batch_named_with_cancel};
 #[cfg(feature = "fmt-xml")]
 pub use validate::{validate_xml_bytes, validate_xml_bytes_with_cancel};
 /// Source schema language / specification dialect.
@@ -420,7 +418,7 @@ pub fn load_json_schema(
 }
 /// Parses and compiles a SQL DDL schema (`CREATE TABLE` with folded `ALTER TABLE` statements).
 pub fn load_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
-    parse_ddl::parse_ddl_schema(sql)
+    parse_ddl::parse_ddl_schema_with_options(sql, &SchemaLoadOptions::default())
 }
 /// Parses and compiles a W3C XSD 1.0 schema document.
 #[cfg(feature = "fmt-xml")]
@@ -640,4 +638,240 @@ pub fn sniff_schema_dialect(bytes: &[u8], path_hint: Option<&str>) -> SchemaDial
         return SchemaDialect::SqlDdl;
     }
     SchemaDialect::JsonDraft202012
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) mod test_util {
+    use super::*;
+    use crate::host::CancelToken;
+    use crate::model::TreeTape;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) struct AlwaysCancel;
+    impl CancelToken for AlwaysCancel {
+        fn is_cancelled(&self) -> bool {
+            true
+        }
+    }
+
+    pub(crate) struct CancelAfter {
+        pub(crate) left: AtomicUsize,
+        pub(crate) calls: AtomicUsize,
+    }
+    impl CancelAfter {
+        pub(crate) const fn new(left: usize) -> Self {
+            Self {
+                left: AtomicUsize::new(left),
+                calls: AtomicUsize::new(0),
+            }
+        }
+        pub(crate) fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+    impl CancelToken for CancelAfter {
+        fn is_cancelled(&self) -> bool {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            #[allow(deprecated)]
+            self.left
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_err()
+        }
+    }
+
+    pub(crate) fn json_doc(src: &[u8]) -> SchemaDoc {
+        load_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap()
+    }
+    pub(crate) fn json_doc_opts(src: &[u8], opts: &SchemaLoadOptions) -> SchemaDoc {
+        load_json_schema(src, opts, &EmptyResolver).unwrap()
+    }
+    pub(crate) fn json_doc_res(src: &[u8], res: &dyn SchemaResolver) -> SchemaDoc {
+        load_json_schema(src, &SchemaLoadOptions::default(), res).unwrap()
+    }
+    pub(crate) fn ddl_doc(sql: &str) -> SchemaDoc {
+        load_ddl_schema(sql).unwrap()
+    }
+    #[cfg(feature = "fmt-xml")]
+    pub(crate) fn xsd_doc(src: &[u8]) -> SchemaDoc {
+        load_xsd_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap()
+    }
+    #[cfg(feature = "fmt-xml")]
+    pub(crate) fn xsd_doc_res(src: &[u8], res: &dyn SchemaResolver) -> SchemaDoc {
+        load_xsd_schema(src, &SchemaLoadOptions::default(), res).unwrap()
+    }
+    #[cfg(feature = "fmt-xml")]
+    pub(crate) fn dtd_doc(src: &[u8]) -> SchemaDoc {
+        load_dtd_schema(src, &SchemaLoadOptions::default()).unwrap()
+    }
+    #[cfg(feature = "fmt-protobuf")]
+    pub(crate) fn proto_doc(src: &str) -> SchemaDoc {
+        load_proto_schema(
+            src.as_bytes(),
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap()
+    }
+    #[cfg(feature = "fmt-avro")]
+    pub(crate) fn avro_doc(src: &[u8]) -> SchemaDoc {
+        load_avro_schema(src, &SchemaLoadOptions::default()).unwrap()
+    }
+
+    pub(crate) fn check_json(doc: &SchemaDoc, src: &[u8]) -> ValidationReport {
+        validate_json_bytes(
+            doc,
+            src,
+            &ValidateOptions::default(),
+            &mut ValidateScratch::new(),
+        )
+    }
+    pub(crate) fn check_json_opts(
+        doc: &SchemaDoc,
+        src: &[u8],
+        opts: &ValidateOptions,
+    ) -> ValidationReport {
+        validate_json_bytes(doc, src, opts, &mut ValidateScratch::new())
+    }
+    pub(crate) fn check_json_cancel(
+        doc: &SchemaDoc,
+        src: &[u8],
+        opts: &ValidateOptions,
+        cancel: &dyn CancelToken,
+    ) -> ValidationReport {
+        validate_json_bytes_with_cancel(doc, src, opts, &mut ValidateScratch::new(), Some(cancel))
+    }
+    #[cfg(feature = "fmt-xml")]
+    pub(crate) fn check_xml(doc: &SchemaDoc, src: &[u8]) -> ValidationReport {
+        validate_xml_bytes(
+            doc,
+            src,
+            &ValidateOptions::default(),
+            &mut ValidateScratch::new(),
+        )
+    }
+    #[cfg(feature = "fmt-xml")]
+    pub(crate) fn check_xml_opts(
+        doc: &SchemaDoc,
+        src: &[u8],
+        opts: &ValidateOptions,
+    ) -> ValidationReport {
+        validate_xml_bytes(doc, src, opts, &mut ValidateScratch::new())
+    }
+    #[cfg(feature = "fmt-xml")]
+    pub(crate) fn check_xml_cancel(
+        doc: &SchemaDoc,
+        src: &[u8],
+        opts: &ValidateOptions,
+        cancel: &dyn CancelToken,
+    ) -> ValidationReport {
+        validate_xml_bytes_with_cancel(doc, src, opts, &mut ValidateScratch::new(), Some(cancel))
+    }
+    pub(crate) fn check_tape(doc: &SchemaDoc, tape: &TreeTape<'_>) -> ValidationReport {
+        validate_tape(
+            doc,
+            tape,
+            &ValidateOptions::default(),
+            &mut ValidateScratch::new(),
+        )
+    }
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn check_batch(
+        doc: &SchemaDoc,
+        batch: &crate::model::columnar::VectorBatch<'_>,
+        names: &[&str],
+        opts: &ValidateOptions,
+    ) -> ValidationReport {
+        validate_batch_named(doc, batch, names, opts, &mut ValidateScratch::new())
+    }
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn check_batch_def(
+        doc: &SchemaDoc,
+        batch: &crate::model::columnar::VectorBatch<'_>,
+        names: &[&str],
+    ) -> ValidationReport {
+        check_batch(doc, batch, names, &ValidateOptions::default())
+    }
+
+    pub(crate) fn rules(rep: &ValidationReport) -> Vec<&'static str> {
+        rep.details.iter().map(|d| d.rule_id).collect()
+    }
+    pub(crate) fn path_rules(rep: &ValidationReport) -> Vec<(&str, &'static str)> {
+        rep.details
+            .iter()
+            .map(|d| (d.instance_path.as_str(), d.rule_id))
+            .collect()
+    }
+    pub(crate) fn opts_steps(max_steps: usize) -> ValidateOptions {
+        ValidateOptions {
+            max_steps,
+            ..ValidateOptions::default()
+        }
+    }
+    pub(crate) fn opts_depth(max_depth: usize) -> ValidateOptions {
+        ValidateOptions {
+            max_depth,
+            ..ValidateOptions::default()
+        }
+    }
+    pub(crate) fn opts_nodes(max_nodes: usize) -> ValidateOptions {
+        ValidateOptions::default().with_max_nodes(Some(max_nodes))
+    }
+
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn col_i64(vals: Vec<i64>) -> crate::model::columnar::ColumnVector<'static> {
+        crate::model::columnar::ColumnVector::new(
+            crate::model::columnar::LogicalType::Int64,
+            crate::model::columnar::ColumnData::FlatI64(vals),
+        )
+    }
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn col_f64(vals: Vec<f64>) -> crate::model::columnar::ColumnVector<'static> {
+        crate::model::columnar::ColumnVector::new(
+            crate::model::columnar::LogicalType::Float64,
+            crate::model::columnar::ColumnData::FlatF64(vals),
+        )
+    }
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn col_sv(vals: &[&str]) -> crate::model::columnar::ColumnVector<'static> {
+        use crate::model::columnar::{
+            BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView,
+        };
+        let mut heap = Vec::new();
+        let mut views = Vec::with_capacity(vals.len());
+        for s in vals {
+            let b = s.as_bytes();
+            if let Some(sv) = StringView::try_new_inline(b) {
+                views.push(sv);
+            } else {
+                let off = heap.len() as u32;
+                heap.extend_from_slice(b);
+                views.push(StringView::new_outline(b, 0, off));
+            }
+        }
+        let buffers = if heap.is_empty() {
+            BufferBackingList::Empty
+        } else {
+            BufferBackingList::One(BufferBacking::from_vec(heap))
+        };
+        ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
+    }
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn col_const(
+        ty: crate::model::columnar::LogicalType,
+        value: crate::model::columnar::ScalarValue,
+        len: usize,
+    ) -> crate::model::columnar::ColumnVector<'static> {
+        crate::model::columnar::ColumnVector::new(
+            ty,
+            crate::model::columnar::ColumnData::Constant { value, len },
+        )
+    }
+    #[cfg(feature = "__columnar")]
+    pub(crate) fn batch_one<'a>(
+        col: crate::model::columnar::ColumnVector<'a>,
+        len: usize,
+    ) -> crate::model::columnar::VectorBatch<'a> {
+        crate::model::columnar::VectorBatch::dense(alloc::vec![col], len, 0)
+    }
 }

@@ -1231,15 +1231,70 @@ fn scalar_from_tape(tape: &TreeTape<'_>, n: Node, buf: &mut Vec<u8>) -> Option<D
     })
 }
 
+pub(super) trait TapeVisitHook {
+    type Err;
+    type ObjState;
+    type ArrState;
+
+    fn depth_err() -> Self::Err;
+    fn build_val(&self) -> bool;
+    fn on_enter_node(&mut self, _idx: usize) -> Result<(), Self::Err> {
+        Ok(())
+    }
+    fn on_open_object(&mut self, _cap_hint: usize) -> Self::ObjState;
+    fn on_object_key(
+        &mut self,
+        _state: &mut Self::ObjState,
+        _key_idx: usize,
+        _key_val: &DiffValue,
+        _key_str: &str,
+    ) -> Result<(), Self::Err> {
+        Ok(())
+    }
+    fn on_object_val_done(&mut self, _state: &mut Self::ObjState) {}
+    fn on_open_array(&mut self) -> Self::ArrState;
+    fn on_array_elem_enter(&mut self, _state: &mut Self::ArrState) {}
+    fn on_array_elem_done(&mut self, _state: &mut Self::ArrState) {}
+}
+
+struct NoopTapeHook;
+
+impl TapeVisitHook for NoopTapeHook {
+    type Err = ();
+    type ObjState = ();
+    type ArrState = ();
+
+    #[inline(always)]
+    fn depth_err() {}
+    #[inline(always)]
+    fn build_val(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn on_open_object(&mut self, _cap_hint: usize) {}
+    #[inline(always)]
+    fn on_open_array(&mut self) {}
+}
+
 pub(crate) fn from_tape_depth(
     tape: &TreeTape<'_>,
     idx: usize,
     depth: usize,
     max_depth: usize,
 ) -> Result<DiffValue, ()> {
-    enum Frame {
-        Arr(usize, usize, Vec<DiffValue>),
-        Obj(usize, usize, Vec<(String, DiffValue)>, Option<String>),
+    from_tape_depth_with_hook(tape, idx, depth, max_depth, &mut NoopTapeHook)
+}
+
+pub(super) fn from_tape_depth_with_hook<H: TapeVisitHook>(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    depth: usize,
+    max_depth: usize,
+    hook: &mut H,
+) -> Result<DiffValue, H::Err> {
+    enum Frame<O, A> {
+        Arr(usize, usize, Vec<DiffValue>, A),
+        Obj(usize, usize, Vec<(String, DiffValue)>, Option<String>, O),
         Doc(String),
         Elem(
             Vec<(String, DiffValue)>,
@@ -1251,27 +1306,40 @@ pub(crate) fn from_tape_depth(
     }
 
     let nodes = tape.nodes();
-    let (mut buf, mut stack, mut next, mut done) =
-        (Vec::new(), Vec::<Frame>::new(), Some(idx), None);
+    let (mut buf, mut stack, mut next, mut done) = (
+        Vec::new(),
+        Vec::<Frame<H::ObjState, H::ArrState>>::new(),
+        Some(idx),
+        None,
+    );
 
     loop {
         if let Some(cur_idx) = next.take() {
             if depth + stack.len() > max_depth {
-                return Err(());
+                return Err(H::depth_err());
             }
             let Some(&n) = nodes.get(cur_idx) else {
                 done = Some(DiffValue::Null);
                 continue;
             };
+            hook.on_enter_node(cur_idx)?;
+            if !hook.build_val() && !matches!(n.kind(), Some(NodeKind::Array | NodeKind::Object)) {
+                done = Some(DiffValue::Null);
+                continue;
+            }
             if let Some(v) = scalar_from_tape(tape, n, &mut buf) {
                 done = Some(v);
                 continue;
             }
             let end = cur_idx.saturating_add(n.n() as usize).min(nodes.len());
             match n.kind() {
-                Some(NodeKind::Array) => stack.push(Frame::Arr(end, cur_idx + 1, Vec::new())),
+                Some(NodeKind::Array) => {
+                    let st = hook.on_open_array();
+                    stack.push(Frame::Arr(end, cur_idx + 1, Vec::new(), st));
+                }
                 Some(NodeKind::Object) => {
-                    stack.push(Frame::Obj(end, cur_idx + 1, Vec::new(), None))
+                    let st = hook.on_open_object(((end - cur_idx) / 2).max(8));
+                    stack.push(Frame::Obj(end, cur_idx + 1, Vec::new(), None, st));
                 }
                 Some(NodeKind::Document) => match tape.doc_element_roots(cur_idx) {
                     DocElemRoots::Empty => done = Some(DiffValue::Null),
@@ -1368,70 +1436,115 @@ pub(crate) fn from_tape_depth(
         let child_depth = depth + stack.len();
         match stack.last_mut() {
             None => return Ok(done.unwrap_or(DiffValue::Null)),
-            Some(Frame::Arr(end, cur, items)) => {
+            Some(Frame::Arr(end, cur, items, arr_st)) => {
                 if let Some(v) = done.take() {
-                    items.push(v);
+                    hook.on_array_elem_done(arr_st);
+                    if hook.build_val() {
+                        items.push(v);
+                    }
                     *cur = tape.next_sibling(*cur);
                 }
                 while *cur < *end {
-                    let Some(v) = scalar_from_tape(tape, nodes[*cur], &mut buf) else {
+                    let cn = nodes[*cur];
+                    if !hook.build_val()
+                        && !matches!(cn.kind(), Some(NodeKind::Array | NodeKind::Object))
+                    {
+                        if child_depth > max_depth {
+                            return Err(H::depth_err());
+                        }
+                        hook.on_array_elem_enter(arr_st);
+                        hook.on_enter_node(*cur)?;
+                        hook.on_array_elem_done(arr_st);
+                        *cur = tape.next_sibling(*cur);
+                        continue;
+                    }
+                    let Some(v) = scalar_from_tape(tape, cn, &mut buf) else {
+                        hook.on_array_elem_enter(arr_st);
                         next = Some(*cur);
                         break;
                     };
                     if child_depth > max_depth {
-                        return Err(());
+                        return Err(H::depth_err());
                     }
+                    hook.on_array_elem_enter(arr_st);
+                    hook.on_enter_node(*cur)?;
+                    hook.on_array_elem_done(arr_st);
                     items.push(v);
                     *cur = tape.next_sibling(*cur);
                 }
                 if next.is_none()
-                    && let Some(Frame::Arr(_, _, items)) = stack.pop()
+                    && let Some(Frame::Arr(_, _, items, _)) = stack.pop()
                 {
-                    done = Some(DiffValue::Array(items));
+                    done = Some(if hook.build_val() {
+                        DiffValue::Array(items)
+                    } else {
+                        DiffValue::Null
+                    });
                 }
             }
-            Some(Frame::Obj(end, ki, entries, pending_key)) => {
+            Some(Frame::Obj(end, ki, entries, pending_key, obj_st)) => {
                 if let Some(v) = done.take() {
-                    if let Some(k) = pending_key.take() {
+                    hook.on_object_val_done(obj_st);
+                    if hook.build_val()
+                        && let Some(k) = pending_key.take()
+                    {
                         entries.push((k, v));
                     } else {
-                        let vi = tape.next_sibling(*ki);
-                        if vi >= *end {
-                            *ki = *end;
-                        } else {
-                            (*ki, *pending_key, next) =
-                                (tape.next_sibling(vi), Some(v.to_key_string()), Some(vi));
-                            continue;
-                        }
+                        *pending_key = None;
                     }
                 }
                 while *ki < *end {
                     let cur_ki = *ki;
-                    let Some(kv) = scalar_from_tape(tape, nodes[cur_ki], &mut buf) else {
-                        next = Some(cur_ki);
-                        break;
+                    let kv = if let Some(v) = scalar_from_tape(tape, nodes[cur_ki], &mut buf) {
+                        if child_depth > max_depth {
+                            return Err(H::depth_err());
+                        }
+                        v
+                    } else {
+                        from_tape_depth(tape, cur_ki, child_depth, max_depth)
+                            .map_err(|()| H::depth_err())?
                     };
-                    if child_depth > max_depth {
-                        return Err(());
-                    }
+                    let k = kv.to_key_string();
+                    hook.on_object_key(obj_st, cur_ki, &kv, &k)?;
                     let vi = tape.next_sibling(cur_ki);
                     if vi >= *end {
+                        hook.on_object_val_done(obj_st);
                         *ki = *end;
                         break;
                     }
                     *ki = tape.next_sibling(vi);
-                    let k = kv.to_key_string();
-                    if let Some(vv) = scalar_from_tape(tape, nodes[vi], &mut buf) {
+                    let vn = nodes[vi];
+                    if !hook.build_val()
+                        && !matches!(vn.kind(), Some(NodeKind::Array | NodeKind::Object))
+                    {
+                        if child_depth > max_depth {
+                            return Err(H::depth_err());
+                        }
+                        hook.on_enter_node(vi)?;
+                        hook.on_object_val_done(obj_st);
+                    } else if hook.build_val()
+                        && let Some(vv) = scalar_from_tape(tape, vn, &mut buf)
+                    {
+                        if child_depth > max_depth {
+                            return Err(H::depth_err());
+                        }
+                        hook.on_enter_node(vi)?;
+                        hook.on_object_val_done(obj_st);
                         entries.push((k, vv));
                     } else {
-                        (*pending_key, next) = (Some(k), Some(vi));
+                        *pending_key = hook.build_val().then_some(k);
+                        next = Some(vi);
                         break;
                     }
                 }
                 if next.is_none()
-                    && let Some(Frame::Obj(_, _, entries, _)) = stack.pop()
+                    && let Some(Frame::Obj(_, _, entries, _, _)) = stack.pop()
                 {
-                    done = Some(DiffValue::Object(entries));
+                    done = Some(if hook.build_val() {
+                        DiffValue::Object(entries)
+                    } else {
+                        DiffValue::Null
+                    });
                 }
             }
             Some(Frame::Doc(_)) => {

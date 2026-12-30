@@ -412,6 +412,10 @@ mod tests {
         }
     }
 
+    fn supported_tiers() -> impl Iterator<Item = IsaTier> {
+        IsaTier::ALL.into_iter().filter(|t| t.is_supported())
+    }
+
     fn test_find_first_key(
         src: &[u8],
         key: &[u8],
@@ -448,15 +452,14 @@ mod tests {
         let def = ParseOptions::default();
         for &src in cases {
             let t_port = build_with_tier(src, IsaTier::Portable, def).expect("portable build");
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+            for tier in supported_tiers() {
                 assert!(validate_with_tier(src, tier, def).is_ok(), "{tier:?}");
                 let t1 = build_with_tier(src, tier, def).expect("tier build");
                 assert_eq!(
-                    t1.nodes(),
-                    t_port.nodes(),
-                    "{tier:?} nodes differ on {src:?}"
+                    (t1.nodes(), t1.root_close()),
+                    (t_port.nodes(), t_port.root_close()),
+                    "{tier:?} on {src:?}"
                 );
-                assert_eq!(t1.root_close(), t_port.root_close(), "{tier:?}");
             }
         }
     }
@@ -534,20 +537,17 @@ mod tests {
     #[test]
     fn trailing_comma_and_exact_error_classification() {
         let def = ParseOptions::default();
-        // Reproducers for trailing-comma OOB edge cases (must return UnexpectedEof without reading past end).
-        for src in [
-            br#"{"a":0,"b":1234567890123456,"#.as_slice(),
-            br#"{"a":0,"key_123456789":1,"#.as_slice(),
-        ] {
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+        let assert_all_tiers = |src: &[u8], kind: ParseErrorKind, off: u64| {
+            for tier in supported_tiers() {
                 let err = validate_with_tier(src, tier, def).unwrap_err();
-                assert_eq!(err.kind, ParseErrorKind::UnexpectedEof, "{tier:?}");
-                assert_eq!(err.offset as usize, src.len(), "{tier:?}");
+                assert_eq!((err.kind, err.offset), (kind, off), "{tier:?} on {src:?}");
             }
-        }
+        };
 
-        // Truncated escapes, UTF-8 prefixes, numbers, and literals -> `UnexpectedEof` at `src.len()`.
-        let eof_cases: &[&[u8]] = &[
+        // Reproducers for trailing-comma OOB edge cases + truncated escapes/UTF-8/numbers/literals.
+        for &src in &[
+            br#"{"a":0,"b":1234567890123456,"#.as_slice(),
+            br#"{"a":0,"key_123456789":1,"#,
             br#""\"#,
             br#""\u"#,
             br#""\u00"#,
@@ -574,55 +574,25 @@ mod tests {
             b"n",
             b"nu",
             b"nul",
-        ];
-        for &src in eof_cases {
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                let err = validate_with_tier(src, tier, def).unwrap_err();
-                assert_eq!(
-                    err.kind,
-                    ParseErrorKind::UnexpectedEof,
-                    "{tier:?} on {src:?}"
-                );
-                assert_eq!(err.offset as usize, src.len(), "{tier:?} on {src:?}");
-            }
-        }
-
-        // Already-ill-formed UTF-8 prefixes at EOF must still classify as `InvalidUtf8` at lead byte.
-        for bad_utf8 in [
-            b"\"\xE0\x80".as_slice(),
-            b"\"\xED\xA0",
-            b"\"\xF0\x80",
-            b"\"\xF4\x90",
         ] {
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                let err = validate_with_tier(bad_utf8, tier, def).unwrap_err();
-                assert_eq!(err.kind, ParseErrorKind::InvalidUtf8, "{tier:?}");
-                assert_eq!(err.offset, 1, "{tier:?}");
-            }
+            assert_all_tiers(src, ParseErrorKind::UnexpectedEof, src.len() as u64);
         }
 
-        // Already-ill-formed low-surrogate prefixes at EOF & malformed low-surrogate hex digits ->
-        // `InvalidUnicodeEscape` consistently at high surrogate's `\` (offset 1).
-        for bad_surr in [
-            br#""\uD800\u0"#.as_slice(),
-            br#""\uD800\u00"#,
-            br#""\uD800\uD8"#,
-            br#""\uD800\uDB0"#,
-            br#""\uD800\uDCG0""#,
-            br#""\uD800\uDC0""#,
-        ] {
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                let err = validate_with_tier(bad_surr, tier, def).unwrap_err();
-                assert_eq!(
-                    (err.kind, err.offset),
-                    (ParseErrorKind::InvalidUnicodeEscape, 1),
-                    "{tier:?} on {bad_surr:?}"
-                );
-            }
-        }
-
-        // Structural follow-byte & exact offending-byte offset parity across literals, numbers, escapes.
-        let exact_cases: &[(&[u8], ParseErrorKind, u64)] = &[
+        for &(src, kind, off) in &[
+            (b"\"\xE0\x80".as_slice(), ParseErrorKind::InvalidUtf8, 1u64),
+            (b"\"\xED\xA0", ParseErrorKind::InvalidUtf8, 1),
+            (b"\"\xF0\x80", ParseErrorKind::InvalidUtf8, 1),
+            (b"\"\xF4\x90", ParseErrorKind::InvalidUtf8, 1),
+            (br#""\uD800\u0"#, ParseErrorKind::InvalidUnicodeEscape, 1),
+            (br#""\uD800\u00"#, ParseErrorKind::InvalidUnicodeEscape, 1),
+            (br#""\uD800\uD8"#, ParseErrorKind::InvalidUnicodeEscape, 1),
+            (br#""\uD800\uDB0"#, ParseErrorKind::InvalidUnicodeEscape, 1),
+            (
+                br#""\uD800\uDCG0""#,
+                ParseErrorKind::InvalidUnicodeEscape,
+                1,
+            ),
+            (br#""\uD800\uDC0""#, ParseErrorKind::InvalidUnicodeEscape, 1),
             (b"123,", ParseErrorKind::TrailingBytes, 3),
             (b"true,", ParseErrorKind::TrailingBytes, 4),
             (b"true123", ParseErrorKind::TrailingBytes, 4),
@@ -644,19 +614,11 @@ mod tests {
             (br#""\uD800a""#, ParseErrorKind::InvalidUnicodeEscape, 1),
             (br#""\u00G0""#, ParseErrorKind::InvalidUnicodeEscape, 5),
             (br#""\q""#, ParseErrorKind::InvalidEscape, 2),
-        ];
-        for &(src, want_kind, want_off) in exact_cases {
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                let err = validate_with_tier(src, tier, def).unwrap_err();
-                assert_eq!(
-                    (err.kind, err.offset),
-                    (want_kind, want_off),
-                    "{tier:?} on {src:?}"
-                );
-            }
+        ] {
+            assert_all_tiers(src, kind, off);
         }
 
-        // Exact offending byte offset on invalid UTF-8 inside long strings (matching across all tiers).
+        // Exact offending byte offset on invalid UTF-8 inside long strings.
         let mut utf8_long = alloc::vec::Vec::new();
         utf8_long.push(b'"');
         utf8_long.extend_from_slice(&[b'a'; 20]);
@@ -666,44 +628,27 @@ mod tests {
         utf8_long.push(0xFF);
         utf8_long.extend_from_slice(&[b'c'; 20]);
         utf8_long.push(b'"');
-        for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-            let err = validate_with_tier(&utf8_long, tier, def).unwrap_err();
-            assert_eq!(err.kind, ParseErrorKind::InvalidUtf8, "{tier:?}");
-            assert_eq!(err.offset, bad_off, "{tier:?}");
-        }
+        assert_all_tiers(&utf8_long, ParseErrorKind::InvalidUtf8, bad_off);
     }
 
     #[test]
     fn boundary_truncated_unicode_escapes_rejected_across_tiers() {
         let def = ParseOptions::default();
-        // A truncated `\u...` immediately before a 64-byte boundary-straddling `\uXXXX` or
-        // surrogate pair `\uD83D\uDE00` must fail across every SIMD tier and agree with `Portable`.
-        let prefixes: &[&[u8]] = &[b"\\u", b"\\u0", b"\\u00", b"\\u000"];
-        let suffixes: &[&[u8]] = &[b"\\u0041", b"\\uD83D\\uDE00"];
-        for &pref in prefixes {
-            for &suff in suffixes {
+        for &pref in &[b"\\u".as_slice(), b"\\u0", b"\\u00", b"\\u000"] {
+            for &suff in &[b"\\u0041".as_slice(), b"\\uD83D\\uDE00"] {
                 for cut in 50usize..=63 {
                     let pad = cut.saturating_sub(2 + pref.len());
                     let mut src = alloc::vec::Vec::with_capacity(80);
-                    src.push(b'"');
-                    src.extend_from_slice(b"\\n");
-                    src.resize(1 + 2 + pad, b'a');
+                    src.extend_from_slice(b"\"\\n");
+                    src.resize(3 + pad, b'a');
                     src.extend_from_slice(pref);
                     src.extend_from_slice(suff);
                     src.extend_from_slice(b"tail\"");
                     let want = validate_with_tier(&src, IsaTier::Portable, def).unwrap_err();
                     assert_eq!(want.kind, ParseErrorKind::InvalidUnicodeEscape);
-                    for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-                        let v_err = validate_with_tier(&src, tier, def).unwrap_err();
-                        let b_err = build_with_tier(&src, tier, def).unwrap_err();
-                        assert_eq!(
-                            v_err, want,
-                            "{tier:?} validate mismatch on cut={cut} pref={pref:?} suff={suff:?}"
-                        );
-                        assert_eq!(
-                            b_err, want,
-                            "{tier:?} build mismatch on cut={cut} pref={pref:?} suff={suff:?}"
-                        );
+                    for tier in supported_tiers() {
+                        assert_eq!(validate_with_tier(&src, tier, def).unwrap_err(), want);
+                        assert_eq!(build_with_tier(&src, tier, def).unwrap_err(), want);
                     }
                 }
             }
@@ -751,80 +696,27 @@ mod tests {
 
     #[test]
     fn miri_covers_number_blocks_skip_and_stop() {
-        use crate::model::{DemandSink, NodeRole, SinkAction};
-
         let def = ParseOptions::default();
-        // Long coordinate array-of-arrays (> 128 B) exercises `run_number_blocks` under Miri.
         let coords = br#"{"coords":[[1.25,-2.5],[3.75,-4.5],[5.125,-6.25],[7.5,-8.75],[9.0,-10.0],[11.5,-12.5],[13.25,-14.75]]}"#;
         let t_port = build_with_tier(coords, IsaTier::Portable, def).unwrap();
-        for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-            let t_simd = build_with_tier(coords, tier, def).unwrap();
-            assert_eq!(t_simd.nodes(), t_port.nodes(), "{tier:?}");
+        for tier in supported_tiers() {
+            assert_eq!(
+                build_with_tier(coords, tier, def).unwrap().nodes(),
+                t_port.nodes(),
+                "{tier:?}"
+            );
         }
 
-        // Stop on `on_close` inside `run_number_blocks` when outer root is `{` (must NOT reject `]`).
-        struct StopOnInnerClose {
-            closes: usize,
-            stop_on_open: bool,
-        }
-        impl DemandSink for StopOnInnerClose {
-            type Regs = ();
-            fn init_regs(&mut self) {}
-            fn finish_regs(&mut self, _: ()) {}
-            fn on_scalar(
-                &mut self,
-                _: (),
-                _: u64,
-                _: u32,
-                _: NodeKind,
-                _: NodeRole,
-                _: u16,
-            ) -> ((), SinkAction) {
-                ((), SinkAction::Continue)
-            }
-            fn on_open(&mut self, _: (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-                if self.stop_on_open {
-                    self.closes += 1;
-                    if self.closes == 5 {
-                        return ((), SinkAction::Stop);
-                    }
-                }
-                ((), SinkAction::Continue)
-            }
-            fn on_close(&mut self, _: (), _: u64, _: NodeKind) -> ((), SinkAction) {
-                if !self.stop_on_open {
-                    self.closes += 1;
-                    if self.closes == 7 {
-                        return ((), SinkAction::Stop);
-                    }
-                }
-                ((), SinkAction::Continue)
-            }
-        }
-
-        for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-            let mut s_close = StopOnInnerClose {
-                closes: 0,
-                stop_on_open: false,
-            };
-            parse_with_tier(coords, &mut s_close, tier, def).unwrap();
-
-            let mut s_open = StopOnInnerClose {
-                closes: 0,
-                stop_on_open: true,
-            };
-            parse_with_tier(coords, &mut s_open, tier, def).unwrap();
-        }
-
-        // Canonical `SinkAction` state-machine test across all supported tiers (including Miri/`no_std`).
-        struct SkipStateSink {
+        // Unified probe sink covering Stop (open/close), SkipSubtree, SkipRestOfContainer, Abort.
+        #[derive(Default)]
+        struct ProbeSink {
             opens: usize,
             closes: usize,
             scalars: usize,
             finished: bool,
-            mode: u8,
+            mode: u8, // 0=skip2ndOpen, 1=skipRestOnVal, 2=abortOnScalar, 3=stop5thOpen, 4=stop7thClose
         }
-        impl DemandSink for SkipStateSink {
+        impl DemandSink for ProbeSink {
             const CAN_SKIP: bool = true;
             type Regs = ();
             fn init_regs(&mut self) {}
@@ -841,60 +733,73 @@ mod tests {
                 _: u16,
             ) -> ((), SinkAction) {
                 self.scalars += 1;
-                if self.mode == 1 && role == NodeRole::Value {
-                    return ((), SinkAction::SkipRestOfContainer);
-                }
-                if self.mode == 2 {
-                    return ((), SinkAction::Abort);
-                }
-                ((), SinkAction::Continue)
+                let act = match self.mode {
+                    1 if role == NodeRole::Value => SinkAction::SkipRestOfContainer,
+                    2 => SinkAction::Abort,
+                    _ => SinkAction::Continue,
+                };
+                ((), act)
             }
             fn on_open(&mut self, _: (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
                 self.opens += 1;
-                if self.mode == 0 && self.opens == 2 {
-                    return ((), SinkAction::SkipSubtree);
-                }
-                ((), SinkAction::Continue)
+                let act = match self.mode {
+                    0 if self.opens == 2 => SinkAction::SkipSubtree,
+                    3 if self.opens == 5 => SinkAction::Stop,
+                    _ => SinkAction::Continue,
+                };
+                ((), act)
             }
             fn on_close(&mut self, _: (), _: u64, _: NodeKind) -> ((), SinkAction) {
                 self.closes += 1;
-                ((), SinkAction::Continue)
+                let act = if self.mode == 4 && self.closes == 7 {
+                    SinkAction::Stop
+                } else {
+                    SinkAction::Continue
+                };
+                ((), act)
             }
         }
 
-        for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
-            let mut sm0 = SkipStateSink {
-                opens: 0,
-                closes: 0,
-                scalars: 0,
-                finished: false,
+        for tier in supported_tiers() {
+            for mode in [3u8, 4] {
+                let mut s = ProbeSink {
+                    mode,
+                    ..Default::default()
+                };
+                parse_with_tier(coords, &mut s, tier, def).unwrap();
+            }
+            let mut sm0 = ProbeSink {
                 mode: 0,
+                ..Default::default()
             };
             parse_with_tier(br#"[[1, 2, {"a": 3}], 4]"#, &mut sm0, tier, def).unwrap();
-            assert_eq!((sm0.opens, sm0.closes, sm0.scalars), (2, 1, 1), "{tier:?}");
-            assert!(sm0.finished);
+            assert_eq!(
+                (sm0.opens, sm0.closes, sm0.scalars, sm0.finished),
+                (2, 1, 1, true),
+                "{tier:?}"
+            );
 
-            let mut sm1 = SkipStateSink {
-                opens: 0,
-                closes: 0,
-                scalars: 0,
-                finished: false,
+            let mut sm1 = ProbeSink {
                 mode: 1,
+                ..Default::default()
             };
             parse_with_tier(br#"{"a": 1, "b": [2, 3], "c": 4}"#, &mut sm1, tier, def).unwrap();
-            assert_eq!((sm1.opens, sm1.closes, sm1.scalars), (1, 1, 2), "{tier:?}");
-            assert!(sm1.finished);
+            assert_eq!(
+                (sm1.opens, sm1.closes, sm1.scalars, sm1.finished),
+                (1, 1, 2, true),
+                "{tier:?}"
+            );
 
-            let mut sm2 = SkipStateSink {
-                opens: 0,
-                closes: 0,
-                scalars: 0,
-                finished: false,
+            let mut sm2 = ProbeSink {
                 mode: 2,
+                ..Default::default()
             };
             let err = parse_with_tier(br#"{"a": 123BAD}"#, &mut sm2, tier, def).unwrap_err();
-            assert_eq!(err.kind, ParseErrorKind::SinkAborted, "{tier:?}");
-            assert!(sm2.finished);
+            assert_eq!(
+                (err.kind, sm2.finished),
+                (ParseErrorKind::SinkAborted, true),
+                "{tier:?}"
+            );
         }
     }
 
@@ -903,141 +808,108 @@ mod tests {
         use crate::host::{AtomicCancelToken, InlineExecutor, NeverCancel};
 
         let exec = InlineExecutor;
+        let run = |src: &[u8], framing: Framing, opts: StreamOptions<'_>| {
+            validate_stream_with_tier(src, framing, opts, IsaTier::Portable, &exec, &NeverCancel)
+        };
 
-        // NDJSON: CRLF, blank lines, missing trailing newline, BOM at offset 0.
         let mut nd = alloc::vec![0xEF, 0xBB, 0xBF];
         nd.extend_from_slice(b"{\"a\":1}\r\n  \n{\"b\":\"ok\"}\n[1,2,3]");
-        for cs in [1usize, 3, 7, 16, 64] {
-            let opts = StreamOptions {
-                chunk_size: cs,
-                ..StreamOptions::default()
-            };
-            let st = validate_stream_with_tier(
+        for chunk_size in [1usize, 3, 7, 16, 64] {
+            let st = run(
                 &nd,
                 Framing::Ndjson,
-                opts,
-                IsaTier::Portable,
-                &exec,
-                &NeverCancel,
+                StreamOptions {
+                    chunk_size,
+                    ..Default::default()
+                },
             )
             .unwrap();
             assert_eq!(st.emitted, 3);
         }
 
-        // Mid-file BOM must fail.
-        let mid_bom = b"{\"a\":1}\n\xEF\xBB\xBF{\"b\":2}\n";
-        let err = validate_stream_with_tier(
-            mid_bom,
+        let err = run(
+            b"{\"a\":1}\n\xEF\xBB\xBF{\"b\":2}\n",
             Framing::Ndjson,
             StreamOptions {
                 chunk_size: 4,
-                ..StreamOptions::default()
+                ..Default::default()
             },
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
         )
         .unwrap_err();
         assert_eq!(err.offset, 8);
 
-        // RFC 7464: leading ws, ws-only stream, multi-line records, empty RS spans, cut-number & unframed rejection.
-        let st_ws = validate_stream_with_tier(
-            b"  \r\n\t ",
-            Framing::Rfc7464,
-            StreamOptions::default(),
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(st_ws.emitted, 0);
+        for &(src, framing, chunk_size, emitted) in &[
+            (b"  \r\n\t ".as_slice(), Framing::Rfc7464, 0usize, 0u64),
+            (
+                b" \n\x1E{\n  \"k\": 1\n}\n\x1E\x1E123\n\x1E\"hi\"",
+                Framing::Rfc7464,
+                5,
+                3,
+            ),
+            (
+                b"{\"a\":1}{\"b\":2} 123 true\"x\"[1]",
+                Framing::Concatenated,
+                0,
+                6,
+            ),
+        ] {
+            let mut opts = StreamOptions::default();
+            if chunk_size > 0 {
+                opts.chunk_size = chunk_size;
+            }
+            assert_eq!(run(src, framing, opts).unwrap().emitted, emitted);
+        }
 
-        let seq = b" \n\x1E{\n  \"k\": 1\n}\n\x1E\x1E123\n\x1E\"hi\"";
-        let st = validate_stream_with_tier(
-            seq,
-            Framing::Rfc7464,
-            StreamOptions {
-                chunk_size: 5,
-                ..StreamOptions::default()
-            },
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(st.emitted, 3);
+        for &(src, framing, limit, kind, off) in &[
+            (
+                b"\x1E123\x1E456\n".as_slice(),
+                Framing::Rfc7464,
+                None,
+                ParseErrorKind::InvalidNumber,
+                Some(4u64),
+            ),
+            (
+                b"  123\n\x1E456\n",
+                Framing::Rfc7464,
+                None,
+                ParseErrorKind::UnexpectedByte,
+                Some(2),
+            ),
+            (
+                b"1\x1E2",
+                Framing::Concatenated,
+                Some(1),
+                ParseErrorKind::InvalidNumber,
+                None,
+            ),
+        ] {
+            let err = run(
+                src,
+                framing,
+                StreamOptions {
+                    limit,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, kind);
+            if let Some(want_off) = off {
+                assert_eq!(err.offset, want_off);
+            }
+        }
 
-        let cut_num = b"\x1E123\x1E456\n";
-        let err = validate_stream_with_tier(
-            cut_num,
-            Framing::Rfc7464,
-            StreamOptions::default(),
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind, ParseErrorKind::InvalidNumber);
-        assert_eq!(err.offset, 4);
-
-        let unframed = b"  123\n\x1E456\n";
-        let err = validate_stream_with_tier(
-            unframed,
-            Framing::Rfc7464,
-            StreamOptions::default(),
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind, ParseErrorKind::UnexpectedByte);
-        assert_eq!(err.offset, 2);
-
-        // Concatenated JSON: accepts self-delimiting & ws-delimited, rejects 1\x1e2.
-        let cat = b"{\"a\":1}{\"b\":2} 123 true\"x\"[1]";
-        let st = validate_stream_with_tier(
-            cat,
-            Framing::Concatenated,
-            StreamOptions::default(),
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(st.emitted, 6);
-
-        let err = validate_stream_with_tier(
-            b"1\x1E2",
-            Framing::Concatenated,
-            StreamOptions {
-                limit: Some(1),
-                ..StreamOptions::default()
-            },
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind, ParseErrorKind::InvalidNumber);
-
-        // Opt-in RelaxedSkip prefilter enforces backslash-absence gate.
         let pre = b"{\"k\":\"miss\"}\n{\"k\":\"\\u0068it\"}\n{\"k\":\"hit\"}\n";
-        let st = validate_stream_with_tier(
+        let st = run(
             pre,
             Framing::Ndjson,
             StreamOptions {
                 prefilter: PrefilterMode::RelaxedSkip { needles: &[b"hit"] },
-                ..StreamOptions::default()
+                ..Default::default()
             },
-            IsaTier::Portable,
-            &exec,
-            &NeverCancel,
         )
         .unwrap();
-        assert_eq!(st.emitted, 2);
-        assert_eq!(st.skipped_prefilter, 1);
+        assert_eq!((st.emitted, st.skipped_prefilter), (2, 1));
 
-        // Cancellation returns `ParseErrorKind::Cancelled`.
         let cancel = AtomicCancelToken::new();
         cancel.cancel();
         let err = validate_stream_with_tier(
@@ -1217,7 +1089,7 @@ mod tests {
             }
             let serial_ok = validate(&doc).is_ok();
             assert_eq!(serial_ok, expect_ok, "serial check for tail={tail:?}");
-            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+            for tier in supported_tiers() {
                 let par_res = validate_parallel_with_tier_and_chunk(
                     &doc,
                     opts,
@@ -1226,11 +1098,7 @@ mod tests {
                     tier,
                     64,
                 );
-                assert_eq!(
-                    par_res.is_ok(),
-                    serial_ok,
-                    "parallel mismatch on tier={tier:?} tail={tail:?}"
-                );
+                assert_eq!(par_res.is_ok(), serial_ok, "tier={tier:?} tail={tail:?}");
                 if !expect_ok {
                     assert_eq!(par_res.unwrap_err().kind, ParseErrorKind::InvalidNumber);
                 }

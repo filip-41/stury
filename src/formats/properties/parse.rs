@@ -21,7 +21,7 @@ macro_rules! prop_p_helpers {
     ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
 prop_p_helpers!(
-    pub(crate) fn is_prop_ws(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\x0C');
+    fn is_prop_ws(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\x0C');
     fn push_prop_ws(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let mut i = i; loop { let s = b.source_bytes(); let Some(&ch) = s.get(i) else { return Ok(i) }; if !is_prop_ws(ch) { return Ok(i); } let (lo, k) = (i, match ch { b'\t' => TrK::Tab, b' ' => TrK::Space, _ => TrK::Other }); i += 1 + s[i + 1..].iter().take_while(|&&c| c == ch).count(); b.push_src_trivia(k, lo, i - lo)?; } };
     fn push_sep_ws_cont(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let mut i = i; loop { i = push_prop_ws(b, i)?; let s = b.source_bytes(); if i + 1 < s.len() && s[i] == b'\\' && matches!(s[i + 1], b'\n' | b'\r') { let l = 1 + eol_len(s, i + 1); b.push_src_trivia(TrK::Other, i, l)?; i += l; } else { return Ok(i); } } };
     fn scan_prop_span(b: &[u8], p: usize, is_key: bool) -> Result<usize, EE> = { let mut p = p; while p < b.len() { let ch = b[p]; if ch == b'\\' { p = step_prop_escape(b, p, None)?; } else if matches!(ch, b'\n' | b'\r') || (is_key && (matches!(ch, b'=' | b':') || is_prop_ws(ch))) { break; } else { p += 1; } } Ok(p) };

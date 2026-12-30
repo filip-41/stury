@@ -65,13 +65,13 @@ macro_rules! lua_p_helpers {
     ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
 lua_p_helpers!(
-    pub(crate) fn is_ident_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
-    pub(crate) fn is_ident_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_';
-    pub(crate) fn is_lua_ws(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
+    fn is_ident_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
+    fn is_ident_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_';
+    fn is_lua_ws(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
     fn hex_val(b: u8) -> Option<u8> = { let d = hex_nibble(b); (d < 16).then_some(d) };
-    pub(crate) fn is_lua_keyword(s: &[u8]) -> bool = LUA_KEYWORDS.binary_search(&s).is_ok();
+    fn is_lua_keyword(s: &[u8]) -> bool = LUA_KEYWORDS.binary_search(&s).is_ok();
     pub(crate) fn is_valid_ident(s: &str) -> bool = { let b = s.as_bytes(); !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_cont(c)) && !is_lua_keyword(b) };
-    pub(crate) fn match_long_open(b: &[u8], pos: usize) -> Option<(usize, usize)> = { if b.get(pos) != Some(&b'[') { return None; } let eq = b[pos + 1..].iter().take_while(|&&c| c == b'=').count(); (b.get(pos + 1 + eq) == Some(&b'[')).then_some((eq, eq + 2)) };
+    fn match_long_open(b: &[u8], pos: usize) -> Option<(usize, usize)> = { if b.get(pos) != Some(&b'[') { return None; } let eq = b[pos + 1..].iter().take_while(|&&c| c == b'=').count(); (b.get(pos + 1 + eq) == Some(&b'[')).then_some((eq, eq + 2)) };
     fn find_long_close(b: &[u8], p: usize, eq: usize) -> Option<usize> = { let mut p = p; while p.saturating_add(eq + 1) < b.len() { if b[p] == b']' && b[p + 1 + eq] == b']' && b[p + 1..p + 1 + eq].iter().all(|&c| c == b'=') { return Some(p); } p += 1; } None };
     fn push_ltok(b: &mut CstBuilder, t: &LTok, tk: TK) -> Result<TokenId, EE> = Ok(b.push_token(tk, t.flags, SpanRef::source(t.start, t.end - t.start)?, &t.lead, &t.trail)?);
     pub(crate) fn is_array_table(tree: &CstTree, nid: NodeId) -> bool = { let mut has = false; for &c in tree.children_of(nid) { match c.as_node().and_then(|cn| tree.kind_of(cn)) { Some(SK::MEMBER) => return false, Some(SK::ITEM) => has = true, _ => {} } } has };

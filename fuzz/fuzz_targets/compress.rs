@@ -6,26 +6,10 @@ use stury::io::compress::{
     Codec, Lz4FrameReader, append_lz4_frame, compress_block, compress_lz4_frame, compress_lz4_raw,
     decompress_lz4_block, decompress_lz4_frame, decompress_lz4_raw, decompress_snappy,
 };
+use stury_fuzz::ChunkedReader;
 
 const MAX_FUZZ_INPUT: usize = 16 * 1024;
 const MAX_DECOMP_BYTES: usize = 256 * 1024;
-
-struct ChunkedRead<'a> {
-    src: &'a [u8],
-    step: usize,
-}
-
-impl ByteRead for ChunkedRead<'_> {
-    fn read(&mut self, dst: &mut [u8]) -> Result<usize, IoError> {
-        if self.src.is_empty() || dst.is_empty() {
-            return Ok(0);
-        }
-        let n = dst.len().min(self.step).min(self.src.len());
-        dst[..n].copy_from_slice(&self.src[..n]);
-        self.src = &self.src[n..];
-        Ok(n)
-    }
-}
 
 fn read_lz4_frame_streaming(
     src: &[u8],
@@ -33,10 +17,7 @@ fn read_lz4_frame_streaming(
     buf_len: usize,
     max_out: usize,
 ) -> Result<Vec<u8>, IoError> {
-    let reader_src = ChunkedRead {
-        src,
-        step: read_step.max(1),
-    };
+    let reader_src = ChunkedReader::new(src, read_step);
     let mut reader = Lz4FrameReader::new(reader_src).with_max_output_bytes(max_out as u64);
     let mut scratch = vec![0u8; buf_len.max(1)];
     let mut out = Vec::new();

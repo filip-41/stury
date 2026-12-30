@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 use crate::lang::sql::lex::{LexBinOp, Tok, Token, tokenize_ddl};
 
 use super::ir::{
-    BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec, POW10_U128,
-    PropEntry, RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType,
-    StrSpec, StringFormat, WhiteSpaceMode, node_flags, normalize_pattern,
+    BinSpec, BinaryEncoding, Decimal128, NodeKind, NumSpec, ObjectSpec, PropEntry, RegexDialect,
+    SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
+    WhiteSpaceMode, node_flags, normalize_pattern,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions};
 
@@ -569,11 +569,6 @@ fn parse_numeric_type(
     Ok(SqlType::Numeric(Some(p as u8), b.map(|v| v as u8)))
 }
 
-/// Parses SQL DDL (`CREATE TABLE` + folded `ALTER TABLE` statements) and returns a compiled [`SchemaDoc`].
-pub fn parse_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
-    parse_ddl_schema_with_options(sql, &SchemaLoadOptions::default())
-}
-
 /// Parses SQL DDL with explicit [`SchemaLoadOptions`] (recursion depth, node caps, and optional `root_name`).
 pub fn parse_ddl_schema_with_options(
     sql: &str,
@@ -718,34 +713,11 @@ fn lower_table_to_schema(
         opaque.insert(0, obj_node);
         doc.push_list_node(NodeKind::AllOf, SchemaType::OBJECT, &opaque)?
     };
-    let t_sym = doc.intern(&table.name);
-    doc.meta.insert(
-        root,
-        NodeMeta {
-            name_hint: Some(t_sym),
-            ..NodeMeta::default()
-        },
-    );
+    doc.set_named_meta(root, &table.name, None, None, None);
     doc.ddl_keys = table.key_constraints();
     doc.root = root;
     doc.compile()?;
     Ok(doc)
-}
-
-fn push_fmt(
-    doc: &mut SchemaDoc,
-    ty: SchemaType,
-    f: StringFormat,
-) -> Result<SchemaNodeId, SchemaError> {
-    doc.push_str(
-        ty,
-        StrSpec {
-            format: Some(f as u16),
-            assert_format: true,
-            whitespace: WhiteSpaceMode::Preserve,
-            ..StrSpec::default()
-        },
-    )
 }
 
 fn lower_sql_type(doc: &mut SchemaDoc, ty: &SqlType) -> Result<SchemaNodeId, SchemaError> {
@@ -753,9 +725,7 @@ fn lower_sql_type(doc: &mut SchemaDoc, ty: &SqlType) -> Result<SchemaNodeId, Sch
         SqlType::Bool => doc.push_type(SchemaType::BOOL),
         SqlType::IntRange(lo, hi) => doc.push_int_range(SchemaType::SEMANTIC_INT, lo, hi),
         SqlType::Float | SqlType::Numeric(None, None) => doc.push_type(SchemaType::JSON_NUM),
-        SqlType::Numeric(p, sc) => {
-            doc.push_num(SchemaType::JSON_NUM, numeric_spec(p, sc.unwrap_or(0)))
-        }
+        SqlType::Numeric(p, sc) => doc.push_decimal_spec(p, sc.unwrap_or(0)),
         SqlType::Char(Some(n)) => doc.push_str(
             SchemaType::STRING,
             StrSpec {
@@ -772,25 +742,9 @@ fn lower_sql_type(doc: &mut SchemaDoc, ty: &SqlType) -> Result<SchemaNodeId, Sch
                 encoding: BinaryEncoding::Raw,
             },
         ),
-        SqlType::Fmt(f) => push_fmt(doc, SchemaType::STRING, f),
+        SqlType::Fmt(f) => doc.push_str_format(SchemaType::STRING, f, WhiteSpaceMode::Preserve),
         SqlType::Json => doc.push_true(),
     }
-}
-
-fn numeric_spec(precision: Option<u8>, s: u8) -> NumSpec {
-    let mut spec = NumSpec {
-        multiple_of: Decimal128::new(1, s),
-        max_total_digits: precision,
-        max_fraction_digits: Some(s),
-        ..NumSpec::default()
-    };
-    if let Some(p) = precision
-        && (1..=38).contains(&p)
-    {
-        let lim = (POW10_U128[usize::from(p)] - 1) as i128;
-        (spec.min, spec.max) = (Decimal128::new(-lim, s), Decimal128::new(lim, s));
-    }
-    spec
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1177,28 +1131,33 @@ fn try_lower_check(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_util as tu;
     use super::*;
-    use crate::ops::schema::{Constraint, ExecTier};
+    use crate::ops::schema::{Constraint, EmptyResolver, ExecTier, load_ddl_schema, load_schema};
+
+    fn prop_id(doc: &SchemaDoc, obj: &ObjectSpec, k: &str) -> SchemaNodeId {
+        obj.find_prop(doc.symbols.lookup(k).unwrap())
+            .unwrap()
+            .schema
+    }
 
     #[test]
     fn sql_ddl_create_alter_numeric_and_checks() {
-        let sql = r#"
+        let doc = tu::ddl_doc(
+            r#"
             CREATE TABLE orders (
                 id BIGINT PRIMARY KEY,
                 amount NUMERIC(10, 2) NOT NULL CHECK (amount >= 0 AND amount <= 999999.99),
                 status VARCHAR(16) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'void')),
                 code VARCHAR(32) CHECK (code LIKE 'ORD_%' AND LENGTH(code) >= 5),
                 score INT CHECK (score BETWEEN 1 AND 100),
-                obsolete TEXT,
-                start_day INT NOT NULL,
-                end_day INT NOT NULL,
-                CHECK (end_day >= start_day)
+                obsolete TEXT, start_day INT NOT NULL, end_day INT NOT NULL, CHECK (end_day >= start_day)
             );
             ALTER TABLE orders ADD COLUMN email VARCHAR(128) NOT NULL UNIQUE;
             ALTER TABLE orders ALTER COLUMN code SET NOT NULL;
             ALTER TABLE orders DROP COLUMN obsolete;
-        "#;
-        let doc = parse_ddl_schema(sql).unwrap();
+        "#,
+        );
         assert_eq!(doc.dialect, SchemaDialect::SqlDdl);
         let Constraint::AllOf(parts) = doc.constraint(doc.root) else {
             panic!("expected AllOf");
@@ -1217,130 +1176,119 @@ mod tests {
             !obj.required
                 .contains(&doc.symbols.lookup("status").unwrap())
         );
-        let amount_id = obj
-            .find_prop(doc.symbols.lookup("amount").unwrap())
-            .unwrap()
-            .schema;
+        let amount_id = prop_id(&doc, obj, "amount");
         assert_eq!(doc.node_tier(amount_id), ExecTier::Tier1Stream);
         let Constraint::Numeric(ns) = doc.constraint(amount_id) else {
             panic!("expected Numeric");
         };
-        assert_eq!(ns.min, Some(Decimal128::ZERO));
-        assert_eq!(ns.max_total_digits, Some(10));
-        assert_eq!(ns.max_fraction_digits, Some(2));
-        assert_eq!(ns.multiple_of, Decimal128::new(1, 2));
+        assert_eq!(
+            (
+                ns.min,
+                ns.max_total_digits,
+                ns.max_fraction_digits,
+                ns.multiple_of
+            ),
+            (
+                Some(Decimal128::ZERO),
+                Some(10),
+                Some(2),
+                Decimal128::new(1, 2)
+            )
+        );
     }
 
     #[test]
     fn deep_check_expression_hits_depth_limit_without_overflow() {
-        let deep_not = format!(
-            "CREATE TABLE t (x INT CHECK ({}x > 0));",
-            "NOT ".repeat(300)
-        );
-        assert!(matches!(
-            parse_ddl_schema(&deep_not),
-            Err(SchemaError::LimitExceeded { .. })
-        ));
-        let deep_paren = format!(
-            "CREATE TABLE t (x INT CHECK ({}x > 0{}));",
-            "(".repeat(300),
-            ")".repeat(300)
-        );
-        assert!(matches!(
-            parse_ddl_schema(&deep_paren),
-            Err(SchemaError::LimitExceeded { .. })
-        ));
+        for sql in [
+            format!(
+                "CREATE TABLE t (x INT CHECK ({}x > 0));",
+                "NOT ".repeat(300)
+            ),
+            format!(
+                "CREATE TABLE t (x INT CHECK ({}x > 0{}));",
+                "(".repeat(300),
+                ")".repeat(300)
+            ),
+        ] {
+            assert!(matches!(
+                load_ddl_schema(&sql),
+                Err(SchemaError::LimitExceeded { .. })
+            ));
+        }
     }
 
     #[test]
     fn check_is_not_null_bare_numeric_and_invalid_precision() {
-        let sql = r#"
-            CREATE TABLE t (
-                a INT CHECK (a IS NOT NULL),
-                b INT CHECK (NOT (b IS NULL)),
-                c INT CHECK (c > 0),
-                d NUMERIC NOT NULL,
-                e DECIMAL NOT NULL
-            );
-        "#;
-        let doc = parse_ddl_schema(sql).unwrap();
+        let doc = tu::ddl_doc(
+            "CREATE TABLE t (a INT CHECK (a IS NOT NULL), b INT CHECK (NOT (b IS NULL)), c INT CHECK (c > 0), d NUMERIC NOT NULL, e DECIMAL NOT NULL);",
+        );
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let node_for = |k: &str| {
-            let id = obj
-                .find_prop(doc.symbols.lookup(k).unwrap())
-                .unwrap()
-                .schema;
-            doc.node(id).unwrap()
-        };
-        assert!(!node_for("a").types.contains(SchemaType::NULL));
-        assert!(!node_for("b").types.contains(SchemaType::NULL));
+        let node_for = |k: &str| doc.node(prop_id(&doc, obj, k)).unwrap();
+        assert!(
+            !node_for("a").types.contains(SchemaType::NULL)
+                && !node_for("b").types.contains(SchemaType::NULL)
+        );
         assert!(node_for("c").types.contains(SchemaType::NULL));
-        assert_eq!(node_for("d").kind, NodeKind::TypeGuard);
-        assert_eq!(node_for("d").types, SchemaType::JSON_NUM);
-        assert_eq!(node_for("e").kind, NodeKind::TypeGuard);
-
+        assert_eq!(
+            (node_for("d").kind, node_for("d").types, node_for("e").kind),
+            (
+                NodeKind::TypeGuard,
+                SchemaType::JSON_NUM,
+                NodeKind::TypeGuard
+            )
+        );
         for bad in [
             "CREATE TABLE t (x NUMERIC(39, 2));",
             "CREATE TABLE t (x NUMERIC(5, 6));",
             "CREATE TABLE t (x NUMERIC(0));",
             "CREATE TABLE t (x INT",
         ] {
-            assert!(parse_ddl_schema(bad).is_err(), "expected error for `{bad}`");
+            assert!(load_ddl_schema(bad).is_err(), "expected error for `{bad}`");
         }
     }
 
     #[test]
     fn quoted_ident_escapes_and_alter_table_add_clauses() {
-        let sql = r#"
-            CREATE TABLE "my""tbl" (
-                "col""1" INT,
-                `col``2` TEXT,
-                [col]]3] BOOL
-            );
+        let doc = tu::ddl_doc(
+            r#"
+            CREATE TABLE "my""tbl" ("col""1" INT, `col``2` TEXT, [col]]3] BOOL);
             ALTER TABLE "my""tbl" ADD CONSTRAINT uq_1 UNIQUE ("col""1");
             ALTER TABLE "my""tbl" ADD FOREIGN KEY ("col""1") REFERENCES other(id);
             ALTER TABLE "my""tbl" ADD COLUMN IF NOT EXISTS extra TEXT;
             ALTER TABLE "my""tbl" ADD COLUMN IF NOT EXISTS extra TEXT;
-        "#;
-        let doc = parse_ddl_schema(sql).unwrap();
+        "#,
+        );
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
         assert_eq!(obj.props.len(), 4);
-        assert!(doc.symbols.lookup("col\"1").is_some());
-        assert!(doc.symbols.lookup("col`2").is_some());
-        assert!(doc.symbols.lookup("col]3").is_some());
-        assert!(doc.symbols.lookup("extra").is_some());
-        assert!(doc.symbols.lookup("UNIQUE").is_none());
-        assert!(doc.symbols.lookup("FOREIGN").is_none());
-        assert!(doc.symbols.lookup("IF").is_none());
-        let c1 = obj
-            .find_prop(doc.symbols.lookup("col\"1").unwrap())
-            .unwrap()
-            .schema;
-        assert_ne!(doc.node(c1).unwrap().flags & node_flags::UNIQUE_COLUMN, 0);
+        for present in ["col\"1", "col`2", "col]3", "extra"] {
+            assert!(doc.symbols.lookup(present).is_some());
+        }
+        for absent in ["UNIQUE", "FOREIGN", "IF"] {
+            assert!(doc.symbols.lookup(absent).is_none());
+        }
+        assert_ne!(
+            doc.node(prop_id(&doc, obj, "col\"1")).unwrap().flags & node_flags::UNIQUE_COLUMN,
+            0
+        );
     }
 
     #[test]
     fn ddl_key_constraints_single_composite_and_alter() {
-        let sql = r#"
+        let doc = tu::ddl_doc(
+            r#"
             CREATE TABLE memberships (
-                tenant_id INT NOT NULL,
-                user_id INT NOT NULL,
-                email TEXT UNIQUE,
-                code TEXT,
-                tag TEXT,
-                obsolete TEXT UNIQUE,
-                PRIMARY KEY (tenant_id ASC, user_id DESC),
-                UNIQUE (code, tag)
+                tenant_id INT NOT NULL, user_id INT NOT NULL, email TEXT UNIQUE, code TEXT, tag TEXT, obsolete TEXT UNIQUE,
+                PRIMARY KEY (tenant_id ASC, user_id DESC), UNIQUE (code, tag)
             );
             ALTER TABLE memberships ADD CONSTRAINT uq_email UNIQUE (email);
             ALTER TABLE memberships ADD COLUMN handle TEXT UNIQUE;
             ALTER TABLE memberships DROP COLUMN obsolete;
-        "#;
-        let doc = parse_ddl_schema(sql).unwrap();
+        "#,
+        );
         assert_eq!(
             doc.ddl_key_constraints(),
             &[
@@ -1350,9 +1298,8 @@ mod tests {
                 (false, vec!["code".into(), "tag".into()]),
             ]
         );
-
-        let single_sql = "CREATE TABLE t (id INT PRIMARY KEY UNIQUE, name TEXT UNIQUE);";
-        let single_doc = parse_ddl_schema(single_sql).unwrap();
+        let single_doc =
+            tu::ddl_doc("CREATE TABLE t (id INT PRIMARY KEY UNIQUE, name TEXT UNIQUE);");
         assert_eq!(
             single_doc.ddl_key_constraints(),
             &[(true, vec!["id".into()]), (false, vec!["name".into()])]
@@ -1361,42 +1308,26 @@ mod tests {
 
     #[test]
     fn alter_drop_column_on_composite_pk_clears_remaining_pk_flag() {
-        let sql = r#"
-            CREATE TABLE pairs (
-                a INT NOT NULL,
-                b INT NOT NULL,
-                v TEXT,
-                PRIMARY KEY (a, b)
-            );
-            ALTER TABLE pairs DROP COLUMN a;
-        "#;
-        let doc = parse_ddl_schema(sql).unwrap();
+        let doc = tu::ddl_doc(
+            "CREATE TABLE pairs (a INT NOT NULL, b INT NOT NULL, v TEXT, PRIMARY KEY (a, b)); ALTER TABLE pairs DROP COLUMN a;",
+        );
         assert!(
             doc.ddl_key_constraints().is_empty(),
-            "dropping a composite PK column must not promote surviving column to standalone PK: {:?}",
+            "{:?}",
             doc.ddl_key_constraints()
         );
         let Constraint::Object(obj) = doc.constraint(doc.root) else {
             panic!("expected Object");
         };
-        let b_id = obj
-            .find_prop(doc.symbols.lookup("b").unwrap())
-            .unwrap()
-            .schema;
         assert_eq!(
-            doc.node(b_id).unwrap().flags & node_flags::PRIMARY_KEY,
-            0,
-            "surviving column b must not retain PRIMARY_KEY node flag"
+            doc.node(prop_id(&doc, obj, "b")).unwrap().flags & node_flags::PRIMARY_KEY,
+            0
         );
     }
 
     #[test]
     fn load_schema_sql_ddl_honors_root_name_and_options() {
-        use crate::ops::schema::{EmptyResolver, load_schema};
-        let sql = b"
-            CREATE TABLE users (id INT NOT NULL);
-            CREATE TABLE orders (order_id INT NOT NULL, total NUMERIC(10, 2));
-        ";
+        let sql = b"CREATE TABLE users (id INT NOT NULL); CREATE TABLE orders (order_id INT NOT NULL, total NUMERIC(10, 2));";
         let mut opts = SchemaLoadOptions {
             root_name: Some(String::from("ORDERS")),
             ..SchemaLoadOptions::default()
@@ -1407,7 +1338,6 @@ mod tests {
         };
         let names: Vec<&str> = obj.props.iter().filter_map(|p| doc.sym(p.name)).collect();
         assert_eq!(names, vec!["order_id", "total"]);
-
         opts.root_name = Some(String::from("missing_table"));
         assert!(matches!(
             load_schema(sql, SchemaDialect::SqlDdl, &opts, &EmptyResolver),

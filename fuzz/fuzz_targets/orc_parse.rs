@@ -7,27 +7,12 @@ use stury::formats::orc::{
     OrcBatchWriter, OrcCodec, OrcSource, OrcWriteOptions, has_orc_magic_and_tail, read_orc_batches,
     read_orc_source_batches,
 };
-use stury::host::{InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
+use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ValidityBitmap, VectorBatch};
 use stury::model::write::FormatBatchWriter;
+use stury_fuzz::fuzz_read_at;
 
 const MAX_FUZZ_INPUT: usize = 65_536;
-
-struct NonSliceReadAt(Vec<u8>);
-
-impl ReadAt for NonSliceReadAt {
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
-        Ok(())
-    }
-}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 || data.len() > MAX_FUZZ_INPUT {
@@ -39,11 +24,7 @@ fuzz_target!(|data: &[u8]| {
 
     let _ = has_orc_magic_and_tail(bytes);
 
-    let reader: Arc<dyn ReadAt> = if (mode & 1) == 0 {
-        Arc::new(OwnedReadAt::from_vec(bytes.to_vec()))
-    } else {
-        Arc::new(NonSliceReadAt(bytes.to_vec()))
-    };
+    let reader = fuzz_read_at(bytes, (mode & 1) != 0);
 
     // 1. Raw untrusted ORC parsing.
     if let Ok(src) = OrcSource::new(Arc::clone(&reader), None, Vec::new(), None) {

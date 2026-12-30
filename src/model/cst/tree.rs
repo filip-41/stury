@@ -1328,6 +1328,135 @@ tree_crate_fns!(
 );
 
 #[cfg(test)]
+enum TestCstOp {
+    Start(SyntaxKind, u16, u32),
+    End,
+    Tok {
+        kind: TokenKind,
+        flags: u8,
+        span: (usize, usize),
+        lead: Vec<(TriviaKind, usize, usize)>,
+        trail: Vec<(TriviaKind, usize, usize)>,
+    },
+}
+
+/// Zero-offset-math test CST fixture builder shared across `src/model/cst/*` unit tests.
+#[cfg(test)]
+pub(crate) struct TestCst {
+    format: FormatId,
+    raw: Vec<u8>,
+    ops: Vec<TestCstOp>,
+    next_node: u32,
+    next_tok: u32,
+}
+
+#[cfg(test)]
+impl TestCst {
+    pub(crate) fn new(format: FormatId) -> Self {
+        Self {
+            format,
+            raw: Vec::new(),
+            ops: Vec::new(),
+            next_node: 0,
+            next_tok: 0,
+        }
+    }
+
+    pub(crate) fn start(&mut self, kind: SyntaxKind, flags: u16, meta: u32) -> NodeId {
+        let id = NodeId(self.next_node);
+        self.next_node += 1;
+        self.ops.push(TestCstOp::Start(kind, flags, meta));
+        id
+    }
+
+    pub(crate) fn end(&mut self) {
+        self.ops.push(TestCstOp::End);
+    }
+
+    pub(crate) fn tok(&mut self, kind: TokenKind, text: &[u8]) -> TokenId {
+        self.tok_ft(kind, 0, &[], text, &[])
+    }
+
+    pub(crate) fn tok_t(
+        &mut self,
+        kind: TokenKind,
+        lead: &[(TriviaKind, &[u8])],
+        text: &[u8],
+        trail: &[(TriviaKind, &[u8])],
+    ) -> TokenId {
+        self.tok_ft(kind, 0, lead, text, trail)
+    }
+
+    pub(crate) fn tok_ft(
+        &mut self,
+        kind: TokenKind,
+        flags: u8,
+        lead: &[(TriviaKind, &[u8])],
+        text: &[u8],
+        trail: &[(TriviaKind, &[u8])],
+    ) -> TokenId {
+        let push_tr = |raw: &mut Vec<u8>, items: &[(TriviaKind, &[u8])]| {
+            items
+                .iter()
+                .map(|&(k, b)| {
+                    let off = raw.len();
+                    raw.extend_from_slice(b);
+                    (k, off, b.len())
+                })
+                .collect()
+        };
+        let lead = push_tr(&mut self.raw, lead);
+        let off = self.raw.len();
+        self.raw.extend_from_slice(text);
+        let trail = push_tr(&mut self.raw, trail);
+        let id = TokenId(self.next_tok);
+        self.next_tok += 1;
+        self.ops.push(TestCstOp::Tok {
+            kind,
+            flags,
+            span: (off, text.len()),
+            lead,
+            trail,
+        });
+        id
+    }
+
+    pub(crate) fn finish(self) -> (CstTree, Vec<u8>) {
+        let src = SourceBuf::from_utf8(self.raw.clone()).unwrap();
+        let mut b = CstBuilder::new(self.format, src);
+        for op in self.ops {
+            match op {
+                TestCstOp::Start(k, f, m) => {
+                    b.start_node(k, f, m).unwrap();
+                }
+                TestCstOp::End => {
+                    b.finish_node().unwrap();
+                }
+                TestCstOp::Tok {
+                    kind,
+                    flags,
+                    span: (off, len),
+                    lead,
+                    trail,
+                } => {
+                    let to_p = |v: Vec<(TriviaKind, usize, usize)>| -> Vec<TriviaPiece> {
+                        v.into_iter()
+                            .map(|(k, o, l)| TriviaPiece::new(k, false, o, l).unwrap())
+                            .collect()
+                    };
+                    let (l, t) = (to_p(lead), to_p(trail));
+                    b.push_token(kind, flags, SpanRef::source(off, len).unwrap(), &l, &t)
+                        .unwrap();
+                }
+            }
+        }
+        let tree = b.finish().unwrap();
+        assert_eq!(tree.render(), self.raw);
+        (tree, self.raw)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::SplitMix64;
@@ -1393,83 +1522,23 @@ mod tests {
 
     #[test]
     fn wide_container_lazy_hash_side_index() {
-        let mut raw = vec![b'{'];
-        let mut key_spans = Vec::new();
+        let mut c = TestCst::new(FormatId::Json);
+        let root = c.start(SyntaxKind::OBJECT, node_flags::FLOW, 0);
+        c.tok(TokenKind::PUNCT, b"{");
         for i in 0..80usize {
-            if i > 0 {
-                raw.push(b',');
-            }
-            let start = raw.len();
             let k = alloc::format!("\"k{i}\"");
-            raw.extend_from_slice(k.as_bytes());
-            key_spans.push((start, k.len()));
-            raw.extend_from_slice(b":1");
-        }
-        raw.push(b'}');
-
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Json, src);
-        let root = b
-            .start_node(SyntaxKind::OBJECT, node_flags::FLOW, 0)
-            .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        for (i, &(k_off, k_len)) in key_spans.iter().enumerate() {
-            b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)
-                .unwrap();
-            b.push_token(
-                TokenKind::STRING,
-                0,
-                SpanRef::source(k_off, k_len).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-            b.push_token(
-                TokenKind::PUNCT,
-                0,
-                SpanRef::source(k_off + k_len, 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-            b.push_token(
-                TokenKind::NUMBER,
-                0,
-                SpanRef::source(k_off + k_len + 1, 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-            if i + 1 < key_spans.len() {
-                b.push_token(
-                    TokenKind::PUNCT,
-                    0,
-                    SpanRef::source(k_off + k_len + 2, 1).unwrap(),
-                    &[],
-                    &[],
-                )
-                .unwrap();
+            c.start(SyntaxKind::MEMBER, node_flags::FLOW, 0);
+            c.tok(TokenKind::STRING, k.as_bytes());
+            c.tok(TokenKind::PUNCT, b":");
+            c.tok(TokenKind::NUMBER, b"1");
+            if i + 1 < 80 {
+                c.tok(TokenKind::PUNCT, b",");
             }
-            b.finish_node().unwrap();
+            c.end();
         }
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(raw.len() - 1, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
+        c.tok(TokenKind::PUNCT, b"}");
+        c.end();
+        let (mut tree, _) = c.finish();
 
         let mut rng = SplitMix64::new(0x1234_5678);
         tree.seed_from_rng(&mut rng);

@@ -1874,7 +1874,7 @@ pub(crate) fn emit_comments_with(
     wrote
 }
 
-#[cfg(any(feature = "fmt-binary", feature = "fmt-yaml"))]
+#[cfg(feature = "fmt-yaml")]
 #[allow(clippy::type_complexity)]
 pub(crate) fn collect_markup_children<'a>(
     tape: &'a TreeTape<'a>,
@@ -1890,30 +1890,34 @@ pub(crate) fn collect_markup_children<'a>(
     bool,
 ) {
     let nodes = tape.nodes();
-    let m = tape.collect_markup_entries(idx, is_doc, fallback_tag);
-    let attrs = if collect_attrs && !is_doc {
-        m.attrs
-            .into_iter()
-            .map(|(ki, vi)| {
-                (
-                    alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch)),
-                    tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut text = Vec::new();
-    for ti in m.text_nodes {
-        let n = nodes[ti];
-        if !n.is_ws_only()
-            && let Some(raw) = tape.raw_bytes(n)
-        {
-            text.extend_from_slice(raw);
+    match tape.resolve_markup_object(idx, is_doc, fallback_tag, true) {
+        (super::MarkupObject::Text(text), has_comment) => {
+            (Vec::new(), Vec::new(), text, has_comment)
+        }
+        (
+            super::MarkupObject::Object {
+                attrs,
+                text,
+                children,
+            },
+            has_comment,
+        ) => {
+            let attrs = if collect_attrs && !is_doc {
+                attrs
+                    .into_iter()
+                    .map(|(ki, vi)| {
+                        (
+                            alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch)),
+                            tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (attrs, children, text.unwrap_or_default(), has_comment)
         }
     }
-    (attrs, m.children, text, m.has_comment)
 }
 
 fn emit_checked_str(
@@ -1986,42 +1990,6 @@ enum TapeAct<'a> {
 }
 
 #[inline]
-fn tape_key_bytes<'a>(tape: &'a TreeTape<'_>, kn: Node, buf: &'a mut Vec<u8>) -> &'a [u8] {
-    match kn.kind() {
-        Some(NodeKind::Null) => b"null",
-        Some(NodeKind::True) => b"true",
-        Some(NodeKind::False) => b"false",
-        Some(NodeKind::Float) => {
-            let f = f64::from_bits(kn.lo());
-            if f.is_nan() {
-                b"NaN"
-            } else if f.is_infinite() {
-                if f.is_sign_negative() {
-                    b"-Infinity"
-                } else {
-                    b"Infinity"
-                }
-            } else {
-                buf.clear();
-                write_f64_json_bytes(f, buf);
-                buf.as_slice()
-            }
-        }
-        Some(NodeKind::Int | NodeKind::Uint | NodeKind::Decimal64) => {
-            buf.clear();
-            write_tape_num_bool(kn, true, buf);
-            buf.as_slice()
-        }
-        Some(NodeKind::Date32 | NodeKind::Timestamp64) => {
-            buf.clear();
-            write_tape_temporal(kn, true, buf);
-            buf.as_slice()
-        }
-        _ => decode_tape_str_bytes(tape, kn, buf),
-    }
-}
-
-#[inline]
 fn tape_keys_eq(
     tape: &TreeTape<'_>,
     a: crate::model::Node,
@@ -2035,7 +2003,7 @@ fn tape_keys_eq(
     {
         tape.raw_bytes(a) == tape.raw_bytes(b)
     } else {
-        tape_key_bytes(tape, a, s1) == tape_key_bytes(tape, b, s2)
+        tape.decode_key_bytes(a, s1) == tape.decode_key_bytes(b, s2)
     }
 }
 
@@ -2099,7 +2067,7 @@ impl KeyDedupTable {
 
     #[inline]
     fn hash_key(&self, tape: &TreeTape<'_>, kn: crate::model::Node, s: &mut Vec<u8>) -> u64 {
-        crate::model::columnar::hash::hash_bytes(tape_key_bytes(tape, kn, s), self.seed)
+        crate::model::columnar::hash::hash_bytes(tape.decode_key_bytes(kn, s), self.seed)
     }
 
     #[inline]
@@ -2453,7 +2421,7 @@ fn write_tape_json_fast_rec(
                 }
                 first = false;
                 sink.push_indent(depth + 1)?;
-                sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
+                sink.push_json_str(tape.decode_key_bytes(nodes[ki], scratch), C_FIELD)?;
                 sink.push_colored(C_OBJ, sink.colon())?;
                 write_tape_json_fast_rec(tape, vi, depth + 1, sink, scratch, scratch2, dedup)?;
                 ki = tape.next_sibling(vi);
@@ -2652,7 +2620,7 @@ fn write_tape_json_iter(
                     }
                 }
                 sink.push_indent(depth)?;
-                sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
+                sink.push_json_str(tape.decode_key_bytes(nodes[ki], scratch), C_FIELD)?;
                 sink.push_colored(C_OBJ, sink.colon())?;
             }
             TapeAct::Obj(mut ki, end, depth, mut first) => loop {
@@ -2682,7 +2650,7 @@ fn write_tape_json_iter(
                 if strict {
                     emit_strict_key(tape, nodes[ki], sink, scratch)?;
                 } else {
-                    sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
+                    sink.push_json_str(tape.decode_key_bytes(nodes[ki], scratch), C_FIELD)?;
                 }
                 sink.push_colored(C_OBJ, sink.colon())?;
                 let next_ki = tape.next_sibling(vi);
@@ -2788,8 +2756,8 @@ fn write_tape_json_iter(
                             } else {
                                 if sink.sort_keys {
                                     pairs.sort_by(|&(ka, _), &(kb, _)| {
-                                        tape_key_bytes(tape, nodes[ka], scratch)
-                                            .cmp(tape_key_bytes(tape, nodes[kb], scratch2))
+                                        tape.decode_key_bytes(nodes[ka], scratch)
+                                            .cmp(tape.decode_key_bytes(nodes[kb], scratch2))
                                     });
                                 }
                                 sink.push_colored(C_OBJ, b"{")?;
@@ -2824,22 +2792,8 @@ fn write_tape_json_iter(
                 if nodes.get(idx).is_none() {
                     return Err(WriteError::BadOption("target"));
                 }
-                let m = tape.collect_markup_entries(idx, is_doc, None);
-                let attrs: Vec<(String, &[u8])> = if strict || is_doc {
-                    Vec::new()
-                } else {
-                    m.attrs
-                        .into_iter()
-                        .map(|(ki, vi)| {
-                            (
-                                alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch)),
-                                tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
-                            )
-                        })
-                        .collect()
-                };
-                let mut children = m.children;
-                let (mut text_runs, text_at) = if strict {
+                let (raw_attrs, mut children, mut text_runs, text_at) = if strict {
+                    let m = tape.collect_markup_entries(idx, is_doc, None);
                     let mut runs: Vec<Vec<u8>> = Vec::new();
                     let mut first_at = None;
                     let mut prev_ti: Option<usize> = None;
@@ -2850,14 +2804,14 @@ fn write_tape_json_iter(
                         }
                         let raw = tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?;
                         let separated = prev_ti.is_none_or(|p| {
-                            children
+                            m.children
                                 .iter()
                                 .any(|(_, ls)| ls.iter().any(|&e| e > p && e < ti))
                         });
                         if separated {
                             if runs.is_empty() {
                                 first_at = Some(
-                                    children
+                                    m.children
                                         .iter()
                                         .filter(|(_, ls)| ls.first().is_some_and(|&e| e < ti))
                                         .count(),
@@ -2868,42 +2822,37 @@ fn write_tape_json_iter(
                         runs.last_mut().unwrap().extend_from_slice(raw);
                         prev_ti = Some(ti);
                     }
-                    if attrs.is_empty() && children.is_empty() {
+                    if m.children.is_empty() {
                         match runs.first() {
                             Some(first) => emit_checked_str(first, C_STR, true, sink)?,
                             None => sink.push_colored(C_NULL, b"null")?,
                         }
                         continue;
                     }
-                    (runs, first_at)
+                    (Vec::new(), m.children, runs, first_at)
                 } else {
-                    let (mut all_text, mut non_ws_text) = (Vec::new(), Vec::new());
-                    for ti in m.text_nodes {
-                        let n = nodes[ti];
-                        let raw = tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?;
-                        if !is_doc {
-                            all_text.extend_from_slice(raw);
+                    match tape.resolve_markup_object(idx, is_doc, None, false).0 {
+                        super::MarkupObject::Text(t) => {
+                            sink.push_json_str(&t, C_STR)?;
+                            continue;
                         }
-                        if !n.is_ws_only() {
-                            non_ws_text.extend_from_slice(raw);
+                        super::MarkupObject::Object {
+                            attrs,
+                            text,
+                            mut children,
+                        } => {
+                            if sink.sort_keys {
+                                children.sort_by(|a, b| a.0.cmp(b.0));
+                            }
+                            let (runs, at) =
+                                text.map_or((Vec::new(), None), |t| (alloc::vec![t], Some(0)));
+                            (attrs, children, runs, at)
                         }
-                    }
-                    if attrs.is_empty() && children.is_empty() {
-                        sink.push_json_str(if is_doc { &non_ws_text } else { &all_text }, C_STR)?;
-                        continue;
-                    }
-                    if sink.sort_keys {
-                        children.sort_by(|a, b| a.0.cmp(b.0));
-                    }
-                    if non_ws_text.is_empty() {
-                        (Vec::new(), None)
-                    } else {
-                        (alloc::vec![non_ws_text], Some(0))
                     }
                 };
                 sink.push_colored(C_OBJ, b"{")?;
                 stack.push(TapeAct::Close(C_OBJ, b"}", depth));
-                let mut rem = attrs.len() + usize::from(text_at.is_some()) + children.len();
+                let mut rem = raw_attrs.len() + usize::from(text_at.is_some()) + children.len();
                 for ci in (0..=children.len()).rev() {
                     if text_at == Some(ci) {
                         rem -= 1;
@@ -2933,8 +2882,10 @@ fn write_tape_json_iter(
                         stack.push(TapeAct::Key(Cow::Borrowed(tag), depth + 1, rem == 0));
                     }
                 }
-                for (k, v) in attrs.into_iter().rev() {
+                for (ki, vi) in raw_attrs.into_iter().rev() {
                     rem -= 1;
+                    let k = alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch));
+                    let v = tape.raw_bytes(nodes[vi]).unwrap_or(&[]);
                     stack.push(TapeAct::Str(Cow::Borrowed(v)));
                     stack.push(TapeAct::Key(
                         Cow::Owned(k.into_bytes()),
@@ -2973,17 +2924,34 @@ impl<'a> VariantObjIter<'a> {
 }
 
 #[cfg(feature = "__columnar")]
-enum VariantFrame<'a> {
-    Array {
+enum JsonVal<'a> {
+    Variant(VariantRef<'a>),
+    Scalar(&'a ScalarValue),
+}
+
+#[cfg(feature = "__columnar")]
+enum JsonStackFrame<'a> {
+    VariantArray {
         arr: VariantArrayRef<'a>,
         idx: usize,
         depth: usize,
     },
-    Object {
+    VariantObject {
         iter: VariantObjIter<'a>,
         idx: usize,
         depth: usize,
         first: bool,
+    },
+    ScalarList {
+        items: &'a [ScalarValue],
+        idx: usize,
+        depth: usize,
+    },
+    ScalarStruct {
+        fields: &'a [(Box<str>, ScalarValue)],
+        order: Option<Vec<usize>>,
+        idx: usize,
+        depth: usize,
     },
 }
 
@@ -3022,33 +2990,77 @@ fn emit_value_view_scalar(
 
 #[cfg(feature = "__columnar")]
 #[inline]
-fn emit_variant_scalar(vref: VariantRef<'_>, sink: &mut JsonSink<'_>) -> Result<bool, WriteError> {
-    if let Some(view) = vref.as_value_view() {
-        return emit_value_view_scalar(view, sink);
-    }
-    match vref {
-        VariantRef::Array(arr) if arr.is_empty() => sink.push_colored(C_ARR, b"[]")?,
-        VariantRef::Object(obj) if obj.is_empty() => sink.push_colored(C_OBJ, b"{}")?,
-        VariantRef::Array(_) | VariantRef::Object(_) => return Ok(false),
-        _ => unreachable!(),
-    }
-    Ok(true)
-}
-
-#[cfg(feature = "__columnar")]
-fn open_variant_frame<'a>(
-    vref: VariantRef<'a>,
+fn emit_or_push_json_val<'a>(
+    val: JsonVal<'a>,
     depth: usize,
     sink: &mut JsonSink<'_>,
-    stack: &mut Vec<VariantFrame<'a>>,
+    stack: &mut Vec<JsonStackFrame<'a>>,
 ) -> Result<(), WriteError> {
+    if depth > MAX_JSON_WRITE_DEPTH {
+        return Err(WriteError::UnsupportedValue(
+            "JSON nesting depth limit exceeded",
+        ));
+    }
+    let vref = match val {
+        JsonVal::Variant(vref) => vref,
+        JsonVal::Scalar(sv) => {
+            if emit_value_view_scalar(sv.as_view(), sink)? {
+                return Ok(());
+            }
+            match sv {
+                ScalarValue::Variant(raw) => {
+                    match decode_variant_framed(raw).and_then(|(m, v)| VariantRef::decode(m, v)) {
+                        Some(vref) => vref,
+                        None => return sink.push_colored(C_NULL, b"null"),
+                    }
+                }
+                ScalarValue::List(items) if items.is_empty() => {
+                    return sink.push_colored(C_ARR, b"[]");
+                }
+                ScalarValue::List(items) => {
+                    sink.push_colored(C_ARR, b"[")?;
+                    stack.push(JsonStackFrame::ScalarList {
+                        items,
+                        idx: 0,
+                        depth,
+                    });
+                    return Ok(());
+                }
+                ScalarValue::Struct(fields) if fields.is_empty() => {
+                    return sink.push_colored(C_OBJ, b"{}");
+                }
+                ScalarValue::Struct(fields) => {
+                    let order = sink.sort_keys.then(|| {
+                        let mut ord: Vec<usize> = (0..fields.len()).collect();
+                        ord.sort_by(|&a, &b| fields[a].0.as_bytes().cmp(fields[b].0.as_bytes()));
+                        ord
+                    });
+                    sink.push_colored(C_OBJ, b"{")?;
+                    stack.push(JsonStackFrame::ScalarStruct {
+                        fields,
+                        order,
+                        idx: 0,
+                        depth,
+                    });
+                    return Ok(());
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    if let Some(view) = vref.as_value_view() {
+        let _ = emit_value_view_scalar(view, sink)?;
+        return Ok(());
+    }
     match vref {
+        VariantRef::Array(arr) if arr.is_empty() => sink.push_colored(C_ARR, b"[]"),
         VariantRef::Array(arr) => {
             sink.push_colored(C_ARR, b"[")?;
-            stack.push(VariantFrame::Array { arr, idx: 0, depth });
+            stack.push(JsonStackFrame::VariantArray { arr, idx: 0, depth });
+            Ok(())
         }
+        VariantRef::Object(obj) if obj.is_empty() => sink.push_colored(C_OBJ, b"{}"),
         VariantRef::Object(obj) => {
-            sink.push_colored(C_OBJ, b"{")?;
             let iter = if sink.sort_keys {
                 let mut pairs: Vec<(&'a [u8], VariantRef<'a>)> =
                     (0..obj.len()).filter_map(|i| obj.get_at(i)).collect();
@@ -3057,14 +3069,107 @@ fn open_variant_frame<'a>(
             } else {
                 VariantObjIter::Raw(obj)
             };
-            stack.push(VariantFrame::Object {
+            sink.push_colored(C_OBJ, b"{")?;
+            stack.push(JsonStackFrame::VariantObject {
                 iter,
                 idx: 0,
                 depth,
                 first: true,
             });
+            Ok(())
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn write_json_val<'a>(
+    root: JsonVal<'a>,
+    depth: usize,
+    sink: &mut JsonSink<'_>,
+) -> Result<(), WriteError> {
+    let mut stack: Vec<JsonStackFrame<'a>> = Vec::new();
+    emit_or_push_json_val(root, depth, sink, &mut stack)?;
+    let colon = sink.colon();
+    while let Some(frame) = stack.last_mut() {
+        #[allow(clippy::type_complexity)]
+        let next: Option<(Option<&'a [u8]>, Option<JsonVal<'a>>, usize, usize, bool)> = match frame
+        {
+            JsonStackFrame::VariantArray { arr, idx, depth } => (*idx < arr.len()).then(|| {
+                let i = *idx;
+                *idx += 1;
+                (None, arr.get(i).map(JsonVal::Variant), *depth, C_ARR, i > 0)
+            }),
+            JsonStackFrame::VariantObject {
+                iter,
+                idx,
+                depth,
+                first,
+            } => {
+                let mut found = None;
+                let len = iter.len();
+                while *idx < len {
+                    let i = *idx;
+                    *idx += 1;
+                    if let Some((k, v)) = iter.get_at(i) {
+                        let sep = !*first;
+                        *first = false;
+                        found = Some((Some(k), Some(JsonVal::Variant(v)), *depth, C_OBJ, sep));
+                        break;
+                    }
+                }
+                found
+            }
+            JsonStackFrame::ScalarList { items, idx, depth } => (*idx < items.len()).then(|| {
+                let i = *idx;
+                *idx += 1;
+                (None, Some(JsonVal::Scalar(&items[i])), *depth, C_ARR, i > 0)
+            }),
+            JsonStackFrame::ScalarStruct {
+                fields,
+                order,
+                idx,
+                depth,
+            } => (*idx < fields.len()).then(|| {
+                let i = *idx;
+                *idx += 1;
+                let fidx = order.as_ref().map_or(i, |o| o[i]);
+                (
+                    Some(fields[fidx].0.as_bytes()),
+                    Some(JsonVal::Scalar(&fields[fidx].1)),
+                    *depth,
+                    C_OBJ,
+                    i > 0,
+                )
+            }),
+        };
+        if let Some((key, val, d, slot, sep)) = next {
+            if sep {
+                sink.push_colored(slot, sink.comma())?;
+            }
+            sink.push_indent(d + 1)?;
+            if let Some(k) = key {
+                sink.push_json_str(k, C_FIELD)?;
+                sink.push_colored(C_OBJ, colon)?;
+            }
+            match val {
+                Some(v) => emit_or_push_json_val(v, d + 1, sink, &mut stack)?,
+                None => sink.push_colored(C_NULL, b"null")?,
+            }
+        } else {
+            let (slot, lit, indent) = match stack.pop().unwrap() {
+                JsonStackFrame::VariantArray { depth, .. }
+                | JsonStackFrame::ScalarList { depth, .. } => (C_ARR, b"]", Some(depth)),
+                JsonStackFrame::VariantObject { depth, first, .. } => {
+                    (C_OBJ, b"}", (!first).then_some(depth))
+                }
+                JsonStackFrame::ScalarStruct { depth, .. } => (C_OBJ, b"}", Some(depth)),
+            };
+            if let Some(d) = indent {
+                sink.push_indent(d)?;
+            }
+            sink.push_colored(slot, lit)?;
+        }
     }
     Ok(())
 }
@@ -3077,96 +3182,7 @@ pub(crate) fn write_variant_ref_json(
     depth: usize,
     sink: &mut JsonSink<'_>,
 ) -> Result<(), WriteError> {
-    if depth > MAX_JSON_WRITE_DEPTH {
-        return Err(WriteError::UnsupportedValue(
-            "JSON nesting depth limit exceeded",
-        ));
-    }
-    if emit_variant_scalar(vref, sink)? {
-        return Ok(());
-    }
-    let mut stack: Vec<VariantFrame<'_>> = Vec::with_capacity(16);
-    open_variant_frame(vref, depth, sink, &mut stack)?;
-    let colon = sink.colon();
-    while let Some(frame) = stack.last_mut() {
-        let mut child: Option<(VariantRef<'_>, usize)> = None;
-        let mut close: Option<(usize, &'static [u8], Option<usize>)> = None;
-        match frame {
-            VariantFrame::Array { arr, idx, depth } => {
-                while *idx < arr.len() {
-                    let i = *idx;
-                    *idx += 1;
-                    if i > 0 {
-                        sink.push_colored(C_ARR, sink.comma())?;
-                    }
-                    sink.push_indent(*depth + 1)?;
-                    match arr.get(i) {
-                        Some(elem) => {
-                            let cd = *depth + 1;
-                            if cd > MAX_JSON_WRITE_DEPTH {
-                                return Err(WriteError::UnsupportedValue(
-                                    "JSON nesting depth limit exceeded",
-                                ));
-                            }
-                            if !emit_variant_scalar(elem, sink)? {
-                                child = Some((elem, cd));
-                                break;
-                            }
-                        }
-                        None => sink.push_colored(C_NULL, b"null")?,
-                    }
-                }
-                if child.is_none() {
-                    close = Some((C_ARR, b"]", Some(*depth)));
-                }
-            }
-            VariantFrame::Object {
-                iter,
-                idx,
-                depth,
-                first,
-            } => {
-                let len = iter.len();
-                while *idx < len {
-                    let i = *idx;
-                    *idx += 1;
-                    let Some((k, v)) = iter.get_at(i) else {
-                        continue;
-                    };
-                    if !*first {
-                        sink.push_colored(C_OBJ, sink.comma())?;
-                    }
-                    *first = false;
-                    sink.push_indent(*depth + 1)?;
-                    sink.push_json_str(k, C_FIELD)?;
-                    sink.push_colored(C_OBJ, colon)?;
-                    let cd = *depth + 1;
-                    if cd > MAX_JSON_WRITE_DEPTH {
-                        return Err(WriteError::UnsupportedValue(
-                            "JSON nesting depth limit exceeded",
-                        ));
-                    }
-                    if !emit_variant_scalar(v, sink)? {
-                        child = Some((v, cd));
-                        break;
-                    }
-                }
-                if child.is_none() {
-                    close = Some((C_OBJ, b"}", (!*first).then_some(*depth)));
-                }
-            }
-        }
-        if let Some((cv, cd)) = child {
-            open_variant_frame(cv, cd, sink, &mut stack)?;
-        } else if let Some((slot, lit, indent_depth)) = close {
-            stack.pop();
-            if let Some(d) = indent_depth {
-                sink.push_indent(d)?;
-            }
-            sink.push_colored(slot, lit)?;
-        }
-    }
-    Ok(())
+    write_json_val(JsonVal::Variant(vref), depth, sink)
 }
 
 /// Writes physical row `row` of `col` directly as JSON into `sink` without allocating a
@@ -3185,29 +3201,16 @@ pub(crate) fn write_col_row_json(
             return Ok(());
         }
         if let ValueView::Variant(raw) = view {
-            return write_variant_framed_json(raw, depth, sink);
+            return match decode_variant_framed(raw).and_then(|(m, v)| VariantRef::decode(m, v)) {
+                Some(vref) => write_variant_ref_json(vref, depth, sink),
+                None => sink.push_colored(C_NULL, b"null"),
+            };
         }
     }
     if let Some(vref) = dec.row_variant_ref(row) {
         return write_variant_ref_json(vref, depth, sink);
     }
     write_scalar_json(&col.slice_row_typed_scalar(row), depth, sink)
-}
-
-#[cfg(feature = "__columnar")]
-#[inline]
-fn write_variant_framed_json(
-    raw: &[u8],
-    depth: usize,
-    sink: &mut JsonSink<'_>,
-) -> Result<(), WriteError> {
-    if let Some((meta, val_bytes)) = decode_variant_framed(raw)
-        && let Some(vref) = VariantRef::decode(meta, val_bytes)
-    {
-        write_variant_ref_json(vref, depth, sink)
-    } else {
-        sink.push_colored(C_NULL, b"null")
-    }
 }
 
 /// Writes a [`ScalarValue`] as JSON into `sink`, honoring indentation, color, and key sorting.
@@ -3220,126 +3223,7 @@ pub(crate) fn write_scalar_json(
     depth: usize,
     sink: &mut JsonSink<'_>,
 ) -> Result<(), WriteError> {
-    enum ScalarFrame<'a> {
-        List {
-            items: &'a [ScalarValue],
-            idx: usize,
-            depth: usize,
-        },
-        Struct {
-            fields: &'a [(Box<str>, ScalarValue)],
-            order: Option<Vec<usize>>,
-            idx: usize,
-            depth: usize,
-        },
-    }
-
-    fn emit_or_push<'a>(
-        v: &'a ScalarValue,
-        depth: usize,
-        sink: &mut JsonSink<'_>,
-        stack: &mut Vec<ScalarFrame<'a>>,
-    ) -> Result<(), WriteError> {
-        if depth > MAX_JSON_WRITE_DEPTH {
-            return Err(WriteError::UnsupportedValue(
-                "JSON nesting depth limit exceeded",
-            ));
-        }
-        if emit_value_view_scalar(v.as_view(), sink)? {
-            return Ok(());
-        }
-        match v {
-            ScalarValue::Variant(raw) => write_variant_framed_json(raw, depth, sink),
-            ScalarValue::List(items) => {
-                if items.is_empty() {
-                    sink.push_colored(C_ARR, b"[]")
-                } else {
-                    sink.push_colored(C_ARR, b"[")?;
-                    stack.push(ScalarFrame::List {
-                        items,
-                        idx: 0,
-                        depth,
-                    });
-                    Ok(())
-                }
-            }
-            ScalarValue::Struct(fields) => {
-                if fields.is_empty() {
-                    sink.push_colored(C_OBJ, b"{}")
-                } else {
-                    let order = if sink.sort_keys {
-                        let mut ord: Vec<usize> = (0..fields.len()).collect();
-                        ord.sort_by(|&a, &b| fields[a].0.as_bytes().cmp(fields[b].0.as_bytes()));
-                        Some(ord)
-                    } else {
-                        None
-                    };
-                    sink.push_colored(C_OBJ, b"{")?;
-                    stack.push(ScalarFrame::Struct {
-                        fields,
-                        order,
-                        idx: 0,
-                        depth,
-                    });
-                    Ok(())
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    let mut stack: Vec<ScalarFrame<'_>> = Vec::with_capacity(16);
-    emit_or_push(val, depth, sink, &mut stack)?;
-    let colon = sink.colon();
-    while let Some(frame) = stack.last_mut() {
-        match frame {
-            ScalarFrame::List { items, idx, depth } => {
-                if *idx < items.len() {
-                    let i = *idx;
-                    let d = *depth;
-                    *idx += 1;
-                    if i > 0 {
-                        sink.push_colored(C_ARR, sink.comma())?;
-                    }
-                    sink.push_indent(d + 1)?;
-                    let item = &items[i];
-                    emit_or_push(item, d + 1, sink, &mut stack)?;
-                } else {
-                    let d = *depth;
-                    stack.pop();
-                    sink.push_indent(d)?;
-                    sink.push_colored(C_ARR, b"]")?;
-                }
-            }
-            ScalarFrame::Struct {
-                fields,
-                order,
-                idx,
-                depth,
-            } => {
-                if *idx < fields.len() {
-                    let i = *idx;
-                    let d = *depth;
-                    *idx += 1;
-                    let fidx = order.as_ref().map_or(i, |o| o[i]);
-                    if i > 0 {
-                        sink.push_colored(C_OBJ, sink.comma())?;
-                    }
-                    sink.push_indent(d + 1)?;
-                    sink.push_json_str(fields[fidx].0.as_bytes(), C_FIELD)?;
-                    sink.push_colored(C_OBJ, colon)?;
-                    let fval = &fields[fidx].1;
-                    emit_or_push(fval, d + 1, sink, &mut stack)?;
-                } else {
-                    let d = *depth;
-                    stack.pop();
-                    sink.push_indent(d)?;
-                    sink.push_colored(C_OBJ, b"}")?;
-                }
-            }
-        }
-    }
-    Ok(())
+    write_json_val(JsonVal::Scalar(val), depth, sink)
 }
 
 /// Formats a [`ScalarValue`] as compact RFC 8259 JSON into `out`.

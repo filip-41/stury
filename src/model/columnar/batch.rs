@@ -26,13 +26,6 @@ impl BatchSeq {
     pub const fn new(source_seq: u64, sub_seq: u32) -> Self {
         Self(source_seq, sub_seq)
     }
-
-    /// Creates a [`BatchSeq`] with `sub_seq == 0`.
-    #[inline]
-    #[must_use]
-    pub const fn from_seq(source_seq: u64) -> Self {
-        Self(source_seq, 0)
-    }
 }
 
 /// Sparse captured raw outlier rows paired with their own backing buffers.

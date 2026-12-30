@@ -314,50 +314,23 @@ impl RecordEncoder {
         self.body.extend_from_slice(bytes);
     }
 
+    #[inline]
+    fn push_fmt(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
+        self.fmt_buf.clear();
+        f(&mut self.fmt_buf);
+        self.push_fmt_buf_as_text();
+    }
+
     fn push_variant_ref(&mut self, vref: VariantRef<'_>) -> Result<(), WriteError> {
-        match vref {
-            VariantRef::Null => self.push_null(),
-            VariantRef::Bool(b) => self.push_int(i64::from(b)),
-            VariantRef::Int8(v) => self.push_int(i64::from(v)),
-            VariantRef::Int16(v) => self.push_int(i64::from(v)),
-            VariantRef::Int32(v) => self.push_int(i64::from(v)),
-            VariantRef::Int64(v) => self.push_int(v),
-            VariantRef::Float64(f) => self.push_float(f),
-            VariantRef::Decimal4 { value, scale } => {
-                self.fmt_buf.clear();
-                write_decimal128_bytes(i128::from(value), scale, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
-            }
-            VariantRef::Decimal8 { value, scale } => {
-                self.fmt_buf.clear();
-                write_decimal128_bytes(i128::from(value), scale, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
-            }
-            VariantRef::Decimal16 { value, scale } => {
-                self.fmt_buf.clear();
-                write_decimal128_bytes(value, scale, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
-            }
-            VariantRef::Date32(d) => {
-                self.fmt_buf.clear();
-                write_date32_bytes(d, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
-            }
-            VariantRef::Timestamp64 { ticks, tz_id, unit } => {
-                self.fmt_buf.clear();
-                write_timestamp64_bytes(ticks, unit, tz_id, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
-            }
-            VariantRef::Str(b) => self.push_text(b),
-            VariantRef::Binary(b) => self.push_blob(b),
-            VariantRef::Array(_) | VariantRef::Object(_) => {
-                self.fmt_buf.clear();
-                let mut sink = JsonSink::compact_direct(&mut self.fmt_buf);
-                write_variant_ref_json(vref, 0, &mut sink)?;
-                sink.flush_buf()?;
-                self.push_fmt_buf_as_text();
-            }
+        if let Some(view) = vref.as_value_view() {
+            let _ = self.push_value_view(view)?;
+            return Ok(());
         }
+        self.fmt_buf.clear();
+        let mut sink = JsonSink::compact_direct(&mut self.fmt_buf);
+        write_variant_ref_json(vref, 0, &mut sink)?;
+        sink.flush_buf()?;
+        self.push_fmt_buf_as_text();
         Ok(())
     }
 
@@ -371,9 +344,7 @@ impl RecordEncoder {
                 if let Ok(signed) = i64::try_from(v) {
                     self.push_int(signed);
                 } else {
-                    self.fmt_buf.clear();
-                    write_u64_bytes(v, &mut self.fmt_buf);
-                    self.push_fmt_buf_as_text();
+                    self.push_fmt(|b| write_u64_bytes(v, b));
                 }
             }
             ValueView::Int128(v) => {
@@ -381,25 +352,15 @@ impl RecordEncoder {
                 if let Ok(signed) = i64::try_from(raw) {
                     self.push_int(signed);
                 } else {
-                    self.fmt_buf.clear();
-                    write_i128_bytes(raw, &mut self.fmt_buf);
-                    self.push_fmt_buf_as_text();
+                    self.push_fmt(|b| write_i128_bytes(raw, b));
                 }
             }
             ValueView::Decimal128 { value, scale, .. } => {
-                self.fmt_buf.clear();
-                write_decimal128_bytes(value.get(), scale, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
+                self.push_fmt(|b| write_decimal128_bytes(value.get(), scale, b));
             }
-            ValueView::Date32(d) => {
-                self.fmt_buf.clear();
-                write_date32_bytes(d, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
-            }
+            ValueView::Date32(d) => self.push_fmt(|b| write_date32_bytes(d, b)),
             ValueView::Timestamp64 { ticks, unit, tz_id } => {
-                self.fmt_buf.clear();
-                write_timestamp64_bytes(ticks, unit, tz_id, &mut self.fmt_buf);
-                self.push_fmt_buf_as_text();
+                self.push_fmt(|b| write_timestamp64_bytes(ticks, unit, tz_id, b));
             }
             ValueView::Float64(f) => self.push_float(f),
             ValueView::Utf8(b) => self.push_text(b),

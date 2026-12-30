@@ -178,38 +178,39 @@ impl SynthProfile {
     /// Decodes an untrusted `STSP` profile buffer, validating all lengths, `UltraLogLog`, and
     /// `DdSketch` headers (rejecting OOM bombs, bad `alpha`, and trailing bytes).
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let mut r = Reader { buf: bytes, pos: 0 };
-        let magic = r.take(4)?;
+        const TRUNC: &str = "truncated sketch profile";
+        let mut r = crate::model::wire::LeCursor::new(bytes, String::from);
+        let magic = r.slice(4, TRUNC)?;
         if magic != MAGIC {
             return Err(String::from("invalid sketch profile magic"));
         }
-        let version = r.u16()?;
+        let version = r.u16(TRUNC)?;
         if version != VERSION {
             return Err(format!("unsupported sketch profile version {version}"));
         }
-        let flags = r.u16()?;
+        let flags = r.u16(TRUNC)?;
         if (flags & !3) != 0 {
             return Err(format!("unknown sketch profile flags 0x{flags:x}"));
         }
         let includes_kll = (flags & 1) != 0;
         let includes_categories = (flags & 2) != 0;
-        let path_count = r.u32()? as usize;
+        let path_count = r.u32(TRUNC)? as usize;
         if path_count > MAX_PATHS {
             return Err(String::from("sketch profile path count exceeds cap"));
         }
         let mut paths = Vec::with_capacity(path_count.min(256));
         for _ in 0..path_count {
-            let path = r.str(MAX_PATH_BYTES)?;
-            let total_count = r.u64()?;
+            let path = read_str(&mut r, MAX_PATH_BYTES)?;
+            let total_count = r.u64(TRUNC)?;
             let mut type_counts = [0u64; 7];
             for slot in &mut type_counts {
-                *slot = r.u64()?;
+                *slot = r.u64(TRUNC)?;
             }
-            let int_bounds = match r.u8()? {
+            let int_bounds = match r.u8(TRUNC)? {
                 0 => None,
                 1 => {
-                    let lo = r.i128()?;
-                    let hi = r.i128()?;
+                    let lo = r.i128(TRUNC)?;
+                    let hi = r.i128(TRUNC)?;
                     if lo > hi {
                         return Err(String::from("invalid int_bounds ordering in sketch"));
                     }
@@ -217,11 +218,11 @@ impl SynthProfile {
                 }
                 _ => return Err(String::from("invalid int_bounds tag")),
             };
-            let num_bounds = match r.u8()? {
+            let num_bounds = match r.u8(TRUNC)? {
                 0 => None,
                 1 => {
-                    let lo = f64::from_bits(r.u64()?);
-                    let hi = f64::from_bits(r.u64()?);
+                    let lo = f64::from_bits(r.u64(TRUNC)?);
+                    let hi = f64::from_bits(r.u64(TRUNC)?);
                     if !lo.is_finite() || !hi.is_finite() || lo > hi {
                         return Err(String::from("invalid num_bounds in sketch"));
                     }
@@ -229,11 +230,11 @@ impl SynthProfile {
                 }
                 _ => return Err(String::from("invalid num_bounds tag")),
             };
-            let str_len_bounds = match r.u8()? {
+            let str_len_bounds = match r.u8(TRUNC)? {
                 0 => None,
                 1 => {
-                    let lo = r.u32()?;
-                    let hi = r.u32()?;
+                    let lo = r.u32(TRUNC)?;
+                    let hi = r.u32(TRUNC)?;
                     if lo > hi {
                         return Err(String::from("invalid str_len_bounds in sketch"));
                     }
@@ -241,14 +242,14 @@ impl SynthProfile {
                 }
                 _ => return Err(String::from("invalid str_len_bounds tag")),
             };
-            let str_ull_bytes = r.bytes(MAX_SKETCH_BYTES)?;
+            let str_ull_bytes = read_bytes(&mut r, MAX_SKETCH_BYTES)?;
             if !str_ull_bytes.is_empty() && UltraLogLog::decode(&str_ull_bytes).is_none() {
                 return Err(String::from("corrupt UltraLogLog bytes in sketch profile"));
             }
-            let dd_sketch_bytes = match r.u8()? {
+            let dd_sketch_bytes = match r.u8(TRUNC)? {
                 0 => None,
                 1 => {
-                    let b = r.bytes(MAX_SKETCH_BYTES)?;
+                    let b = read_bytes(&mut r, MAX_SKETCH_BYTES)?;
                     if DdSketch::decode(&b).is_none() {
                         return Err(String::from(
                             "corrupt or invalid DdSketch in sketch profile",
@@ -258,7 +259,7 @@ impl SynthProfile {
                 }
                 _ => return Err(String::from("invalid dd_sketch tag")),
             };
-            let kll_samples = match r.u8()? {
+            let kll_samples = match r.u8(TRUNC)? {
                 0 => None,
                 1 => {
                     if !includes_kll {
@@ -266,19 +267,19 @@ impl SynthProfile {
                             "sketch profile contains kll_samples without includes_kll flag",
                         ));
                     }
-                    let n_lvls = r.u32()? as usize;
+                    let n_lvls = r.u32(TRUNC)? as usize;
                     if n_lvls > MAX_KLL_LEVELS {
                         return Err(String::from("KLL level count exceeds cap"));
                     }
                     let mut levels = Vec::with_capacity(n_lvls);
                     for _ in 0..n_lvls {
-                        let n_items = r.u32()? as usize;
+                        let n_items = r.u32(TRUNC)? as usize;
                         if n_items > MAX_KLL_SAMPLES_PER_LEVEL {
                             return Err(String::from("KLL sample count exceeds cap"));
                         }
                         let mut lvl = Vec::with_capacity(n_items.min(256));
                         for _ in 0..n_items {
-                            let v = f64::from_bits(r.u64()?);
+                            let v = f64::from_bits(r.u64(TRUNC)?);
                             if !v.is_finite() {
                                 return Err(String::from("non-finite KLL sample in sketch"));
                             }
@@ -290,7 +291,7 @@ impl SynthProfile {
                 }
                 _ => return Err(String::from("invalid kll_samples tag")),
             };
-            let categories = match r.u8()? {
+            let categories = match r.u8(TRUNC)? {
                 0 => None,
                 1 => {
                     if !includes_categories {
@@ -298,39 +299,39 @@ impl SynthProfile {
                             "sketch profile contains categories without includes_categories flag",
                         ));
                     }
-                    let n_cats = r.u32()? as usize;
+                    let n_cats = r.u32(TRUNC)? as usize;
                     if n_cats > MAX_CATEGORIES {
                         return Err(String::from("category count exceeds cap"));
                     }
                     let mut map = BTreeMap::new();
                     for _ in 0..n_cats {
-                        let k = r.str(MAX_PATH_BYTES)?;
-                        let v = r.u64()?;
+                        let k = read_str(&mut r, MAX_PATH_BYTES)?;
+                        let v = r.u64(TRUNC)?;
                         map.insert(k, v);
                     }
                     Some(map)
                 }
                 _ => return Err(String::from("invalid categories tag")),
             };
-            let n_fmts = r.u16()? as usize;
+            let n_fmts = r.u16(TRUNC)? as usize;
             if n_fmts > 32 {
                 return Err(String::from("detected_formats count exceeds cap"));
             }
             let mut detected_formats = Vec::with_capacity(n_fmts);
             for _ in 0..n_fmts {
-                let raw = r.u16()?;
+                let raw = r.u16(TRUNC)?;
                 if let Some(fmt) = StringFormat::from_u16(raw) {
                     detected_formats.push(fmt);
                 }
             }
-            let n_props = r.u32()? as usize;
+            let n_props = r.u32(TRUNC)? as usize;
             if n_props > MAX_PROPS {
                 return Err(String::from("prop_presence count exceeds cap"));
             }
             let mut prop_presence = BTreeMap::new();
             for _ in 0..n_props {
-                let k = r.str(MAX_PATH_BYTES)?;
-                let v = r.u64()?;
+                let k = read_str(&mut r, MAX_PATH_BYTES)?;
+                let v = r.u64(TRUNC)?;
                 prop_presence.insert(k, v);
             }
             paths.push(PathProfile {
@@ -348,7 +349,7 @@ impl SynthProfile {
                 prop_presence,
             });
         }
-        if r.pos != r.buf.len() {
+        if !r.is_empty() {
             return Err(String::from("trailing bytes in sketch profile"));
         }
         Ok(Self {
@@ -385,63 +386,21 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     write_bytes(out, s.as_bytes());
 }
 
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+fn read_bytes(
+    r: &mut crate::model::wire::LeCursor<'_, String>,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let n = r.u32("truncated sketch profile")? as usize;
+    if n > cap {
+        return Err(String::from("sketch profile field exceeds size cap"));
+    }
+    Ok(r.slice(n, "truncated sketch profile")?.to_vec())
 }
 
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| String::from("truncated sketch profile"))?;
-        if end > self.buf.len() {
-            return Err(String::from("truncated sketch profile"));
-        }
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-
-    fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn u32(&mut self) -> Result<u32, String> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn u64(&mut self) -> Result<u64, String> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn i128(&mut self) -> Result<i128, String> {
-        let b = self.take(16)?;
-        let mut arr = [0u8; 16];
-        arr.copy_from_slice(b);
-        Ok(i128::from_le_bytes(arr))
-    }
-
-    fn bytes(&mut self, cap: usize) -> Result<Vec<u8>, String> {
-        let n = self.u32()? as usize;
-        if n > cap {
-            return Err(String::from("sketch profile field exceeds size cap"));
-        }
-        Ok(self.take(n)?.to_vec())
-    }
-
-    fn str(&mut self, cap: usize) -> Result<String, String> {
-        let b = self.bytes(cap)?;
-        String::from_utf8(b).map_err(|_| String::from("invalid UTF-8 in sketch profile"))
-    }
+fn read_str(
+    r: &mut crate::model::wire::LeCursor<'_, String>,
+    cap: usize,
+) -> Result<String, String> {
+    let b = read_bytes(r, cap)?;
+    String::from_utf8(b).map_err(|_| String::from("invalid UTF-8 in sketch profile"))
 }

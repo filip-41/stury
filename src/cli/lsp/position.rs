@@ -12,6 +12,8 @@ use stury::model::pointer::{decode_seg, lookup_tape, push_seg};
 use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::edit::EditStep;
 
+use crate::cli::xinclude::{XmlRawTok, scan_xml_tok};
+
 /// Single segment in a logical document path.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum PathSeg {
@@ -730,91 +732,59 @@ fn resolve_kv_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
 }
 
 fn resolve_markup_lexical(text: &str, off: usize) -> CursorContext {
-    let bytes = &text.as_bytes()[..off];
+    let slice = &text[..off];
     let mut stack: Vec<String> = Vec::new();
     let mut i = 0;
-    let mut in_open_tag = false;
-    let mut open_tag_start = 0;
+    let mut open_tag_start: Option<usize> = None;
 
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if bytes[i..].starts_with(b"<!--") {
-                if let Some(end) = text[i + 4..off].find("-->") {
-                    i += 4 + end + 3;
-                    continue;
-                }
-                break;
-            }
-            if bytes.get(i + 1) == Some(&b'/') {
-                let name_start = i + 2;
-                let mut j = name_start;
-                while j < bytes.len() && !matches!(bytes[j], b'>' | b' ' | b'\t' | b'\r' | b'\n') {
-                    j += 1;
-                }
-                if j < bytes.len() && text[j..off].contains('>') {
-                    let close_name = &text[name_start..j];
-                    if let Some(pos) = stack.iter().rposition(|n| n == close_name) {
-                        stack.truncate(pos);
-                    }
-                    i = j + text[j..off].find('>').map_or(0, |p| p + 1);
-                    continue;
-                }
-                break;
-            }
-            if bytes.get(i + 1).is_some_and(|&b| b == b'?' || b == b'!') {
-                if let Some(end) = text[i + 2..off].find('>') {
-                    i += 2 + end + 1;
-                    continue;
-                }
-                break;
-            }
-            let name_start = i + 1;
-            let mut j = name_start;
-            while j < bytes.len() && !matches!(bytes[j], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                j += 1;
-            }
-            let tag_name = text[name_start..j].to_owned();
-            let mut k = j;
-            let mut q: Option<u8> = None;
-            let mut closed = false;
-            let mut self_close = false;
-            while k < bytes.len() {
-                let b = bytes[k];
-                if let Some(qc) = q {
-                    if b == qc {
-                        q = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    q = Some(b);
-                } else if b == b'>' {
-                    self_close = k > j && bytes[k - 1] == b'/';
-                    closed = true;
-                    k += 1;
+    while let Some(tok) = scan_xml_tok(slice, &mut i) {
+        match tok {
+            XmlRawTok::Text(_) => {}
+            XmlRawTok::Comment { closed, .. }
+            | XmlRawTok::Cdata { closed, .. }
+            | XmlRawTok::Pi { closed, .. }
+            | XmlRawTok::Decl { closed, .. } => {
+                if !closed {
                     break;
                 }
-                k += 1;
             }
-            if closed {
-                if !self_close && !tag_name.is_empty() {
-                    stack.push(tag_name);
+            XmlRawTok::EndTag { name, closed, .. } => {
+                if !closed {
+                    break;
                 }
-                i = k;
-                continue;
+                let close_name = name.split_ascii_whitespace().next().unwrap_or("");
+                if let Some(pos) = stack.iter().rposition(|n| n == close_name) {
+                    stack.truncate(pos);
+                }
             }
-            in_open_tag = true;
-            open_tag_start = i;
-            if !tag_name.is_empty() {
-                stack.push(tag_name);
+            XmlRawTok::StartTag {
+                raw,
+                body,
+                self_closing,
+                closed,
+            } => {
+                let tag_name = body
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if closed {
+                    if !self_closing && !tag_name.is_empty() {
+                        stack.push(tag_name.to_owned());
+                    }
+                } else {
+                    open_tag_start = Some(i - raw.len());
+                    if !tag_name.is_empty() {
+                        stack.push(tag_name.to_owned());
+                    }
+                    break;
+                }
             }
-            break;
         }
-        i += 1;
     }
 
     let container_path: Vec<PathSeg> = stack.into_iter().map(PathSeg::Key).collect();
-    if in_open_tag {
-        let tag_tail = &text[open_tag_start..off];
+    if let Some(tag_start) = open_tag_start {
+        let tag_tail = &text[tag_start..off];
         let in_quotes = is_inside_quotes(tag_tail);
         if let Some(eq) = tag_tail.rfind('=') {
             let after_eq = tag_tail[eq + 1..].trim_start();
@@ -960,19 +930,7 @@ fn resolve_brace_lexical(text: &str, off: usize, fmt: F) -> CursorContext {
                 last_ident_or_str = None;
                 i += 1;
             }
-            b':' if !sep_is_eq => {
-                if let Some(top) = stack.last_mut()
-                    && !top.is_array
-                {
-                    if let Some(k) = last_ident_or_str.take() {
-                        top.seen_keys.insert(k.clone());
-                        top.pending_key = Some(k);
-                    }
-                    top.expecting_value = true;
-                }
-                i += 1;
-            }
-            b'=' if sep_is_eq => {
+            b if (b == b':' && !sep_is_eq) || (b == b'=' && sep_is_eq) => {
                 if let Some(top) = stack.last_mut()
                     && !top.is_array
                 {

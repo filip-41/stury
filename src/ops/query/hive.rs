@@ -246,16 +246,6 @@ fn match_glob_segment(pat_s: &str, text_s: &str) -> bool {
 // Percent decoding / encoding & Hive `key=value` segment parsing
 // ---------------------------------------------------------------------------
 
-#[inline]
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Decodes `%XX` hex escapes in `s`, leaving invalid `%` sequences untouched.
 #[must_use]
 pub fn percent_decode(s: &str) -> String {
@@ -266,13 +256,16 @@ pub fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
+        if b[i] == b'%' && i + 2 < b.len() {
+            let (hi, lo) = (
+                crate::model::hex_nibble(b[i + 1]),
+                crate::model::hex_nibble(b[i + 2]),
+            );
+            if (hi | lo) < 16 {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
         }
         out.push(b[i]);
         i += 1;
@@ -619,59 +612,22 @@ impl EvalVal {
     }
 }
 
-fn cmp_f64_3vl(a: f64, b: f64) -> Option<Ordering> {
-    if a.is_nan() && b.is_nan() {
-        Some(Ordering::Equal)
-    } else if a.is_nan() {
-        Some(Ordering::Less)
-    } else if b.is_nan() {
-        Some(Ordering::Greater)
-    } else {
-        a.partial_cmp(&b)
-    }
-}
-
-fn cmp_i64_f64_exact(i: i64, f: f64) -> Ordering {
-    crate::model::columnar::cmp_i64_f64(i, f).unwrap_or(Ordering::Greater)
-}
-
 fn cmp_scalars_strict(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
-    match (a, b) {
-        (ScalarValue::Bool(x), ScalarValue::Bool(y)) => Some(x.cmp(y)),
-        (ScalarValue::Int32(x), ScalarValue::Int32(y)) => Some(x.cmp(y)),
-        (ScalarValue::Int64(x), ScalarValue::Int64(y)) => Some(x.cmp(y)),
-        (ScalarValue::Int32(x), ScalarValue::Int64(y)) => Some(i64::from(*x).cmp(y)),
-        (ScalarValue::Int64(x), ScalarValue::Int32(y)) => Some(x.cmp(&i64::from(*y))),
-        (ScalarValue::UInt64(x), ScalarValue::UInt64(y)) => Some(x.cmp(y)),
-        (ScalarValue::Int64(x), ScalarValue::UInt64(y)) => {
-            if *x < 0 {
-                Some(Ordering::Less)
-            } else {
-                Some((*x as u64).cmp(y))
-            }
-        }
-        (ScalarValue::UInt64(x), ScalarValue::Int64(y)) => {
-            if *y < 0 {
-                Some(Ordering::Greater)
-            } else {
-                Some(x.cmp(&(*y as u64)))
-            }
-        }
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => cmp_f64_3vl(*x, *y),
-        (ScalarValue::Int64(x), ScalarValue::Float64(y)) => Some(cmp_i64_f64_exact(*x, *y)),
-        (ScalarValue::Float64(x), ScalarValue::Int64(y)) => {
-            Some(cmp_i64_f64_exact(*y, *x).reverse())
-        }
-        (ScalarValue::Int32(x), ScalarValue::Float64(y)) => {
-            Some(cmp_i64_f64_exact(i64::from(*x), *y))
-        }
-        (ScalarValue::Float64(x), ScalarValue::Int32(y)) => {
-            Some(cmp_i64_f64_exact(i64::from(*y), *x).reverse())
-        }
-        (ScalarValue::Date32(x), ScalarValue::Date32(y)) => Some(x.cmp(y)),
-        (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => Some(x.cmp(y)),
-        _ => None,
+    let compatible = matches!(
+        (a, b),
+        (ScalarValue::Bool(_), ScalarValue::Bool(_))
+            | (ScalarValue::Date32(_), ScalarValue::Date32(_))
+            | (ScalarValue::Utf8(_), ScalarValue::Utf8(_))
+    ) || (is_numeric_scalar(a) && is_numeric_scalar(b));
+    if !compatible {
+        return None;
     }
+    Some(crate::engine::eval_ops::cmp_scalars(
+        a,
+        b,
+        &crate::ir::SortKey::asc(0),
+        crate::ir::CmpMode::Sql3vl,
+    ))
 }
 
 fn is_numeric_scalar(v: &ScalarValue) -> bool {
@@ -744,23 +700,14 @@ fn eval_cast(v: ScalarValue, ty: &LogicalType) -> Option<ScalarValue> {
     if matches!(v, ScalarValue::Null) {
         return Some(ScalarValue::Null);
     }
-    match (v, ty) {
-        (ScalarValue::Date32(d), LogicalType::Date32) => Some(ScalarValue::Date32(d)),
-        (ScalarValue::Utf8(s), LogicalType::Date32) => {
-            parse_iso_date32(&s).map(ScalarValue::Date32)
-        }
-        (ScalarValue::Int64(n), LogicalType::Int64) => Some(ScalarValue::Int64(n)),
-        (ScalarValue::Int32(n), LogicalType::Int64) => Some(ScalarValue::Int64(i64::from(n))),
+    match (&v, ty) {
+        (ScalarValue::Utf8(s), LogicalType::Date32) => parse_iso_date32(s).map(ScalarValue::Date32),
         (ScalarValue::Utf8(s), LogicalType::Int64) => {
             s.trim().parse::<i64>().ok().map(ScalarValue::Int64)
         }
-        (ScalarValue::Float64(f), LogicalType::Float64) => Some(ScalarValue::Float64(f)),
-        (ScalarValue::Int64(n), LogicalType::Float64) => Some(ScalarValue::Float64(n as f64)),
-        (ScalarValue::Int32(n), LogicalType::Float64) => Some(ScalarValue::Float64(f64::from(n))),
         (ScalarValue::Utf8(s), LogicalType::Float64) => {
             s.trim().parse::<f64>().ok().map(ScalarValue::Float64)
         }
-        (ScalarValue::Bool(b), LogicalType::Bool) => Some(ScalarValue::Bool(b)),
         (ScalarValue::Utf8(s), LogicalType::Bool) => {
             if s.eq_ignore_ascii_case("true") {
                 Some(ScalarValue::Bool(true))
@@ -770,17 +717,21 @@ fn eval_cast(v: ScalarValue, ty: &LogicalType) -> Option<ScalarValue> {
                 None
             }
         }
-        (ScalarValue::Bool(b), LogicalType::Utf8) => Some(ScalarValue::Utf8(String::from(if b {
-            "true"
-        } else {
-            "false"
-        }))),
-        (ScalarValue::Int32(n), LogicalType::Utf8) => Some(ScalarValue::Utf8(format!("{n}"))),
-        (ScalarValue::Int64(n), LogicalType::Utf8) => Some(ScalarValue::Utf8(format!("{n}"))),
-        (ScalarValue::UInt64(n), LogicalType::Utf8) => Some(ScalarValue::Utf8(format!("{n}"))),
-        (ScalarValue::Date32(d), LogicalType::Utf8) => Some(ScalarValue::Utf8(format_date32(d))),
-        (ScalarValue::Utf8(s), LogicalType::Utf8) => Some(ScalarValue::Utf8(s)),
-        _ => None,
+        (
+            ScalarValue::Bool(_)
+            | ScalarValue::Int32(_)
+            | ScalarValue::Int64(_)
+            | ScalarValue::UInt64(_)
+            | ScalarValue::Date32(_)
+            | ScalarValue::Utf8(_),
+            LogicalType::Utf8,
+        ) => Some(ScalarValue::Utf8(crate::engine::stdlib::scalar_to_string(
+            &v,
+        ))),
+        _ => {
+            let coerced = crate::model::columnar::coerce_scalar_to_type(ty, v);
+            (coerced.logical_type() == *ty).then_some(coerced)
+        }
     }
 }
 
@@ -935,25 +886,6 @@ pub fn should_keep_partition(
 // Filesystem-safe Hive partition key/value encoding
 // ---------------------------------------------------------------------------
 
-fn format_date32(days: i32) -> String {
-    let mut out = String::with_capacity(11);
-    crate::model::write::format_date32(days, &mut out);
-    out
-}
-
-fn format_decimal_i128(val: i128, scale: i8) -> String {
-    let mut out = String::new();
-    crate::model::write::format_decimal128(val, scale, &mut out);
-    out
-}
-
-fn format_timestamp64(ticks: i64, unit: crate::model::columnar::TimeUnit) -> String {
-    let ns = crate::model::columnar::timestamp_to_nanos(ticks, unit);
-    let mut out = String::with_capacity(30);
-    crate::model::write::format_timestamp_ns_fixed(ns, &mut out);
-    out
-}
-
 fn encode_plain_encoded(plain: &str) -> String {
     let mut enc = percent_encode_component(plain);
     if enc.ends_with('.') {
@@ -998,12 +930,12 @@ pub fn encode_hive_value(value: &ScalarValue) -> Result<String, String> {
     let plain = match value {
         ScalarValue::Null | ScalarValue::Absent => return Ok(String::from(HIVE_DEFAULT_PARTITION)),
         ScalarValue::Utf8(s) if s.is_empty() => return Ok(String::from(HIVE_DEFAULT_PARTITION)),
-        ScalarValue::Bool(true) => return Ok(String::from("true")),
-        ScalarValue::Bool(false) => return Ok(String::from("false")),
-        ScalarValue::Int32(n) => return Ok(format!("{n}")),
-        ScalarValue::Int64(n) => return Ok(format!("{n}")),
-        ScalarValue::UInt64(n) => return Ok(format!("{n}")),
-        ScalarValue::Int128(n) => return Ok(format!("{n}")),
+        ScalarValue::Bool(_)
+        | ScalarValue::Int32(_)
+        | ScalarValue::Int64(_)
+        | ScalarValue::UInt64(_)
+        | ScalarValue::Int128(_)
+        | ScalarValue::Date32(_) => return Ok(crate::engine::stdlib::scalar_to_string(value)),
         ScalarValue::Float64(f) => {
             if f.is_nan() {
                 return Ok(String::from("NaN"));
@@ -1012,9 +944,13 @@ pub fn encode_hive_value(value: &ScalarValue) -> Result<String, String> {
             }
             format!("{f}")
         }
-        ScalarValue::Decimal128 { value, scale, .. } => format_decimal_i128(*value, *scale),
-        ScalarValue::Date32(d) => return Ok(format_date32(*d)),
-        ScalarValue::Timestamp64 { ticks, unit, .. } => format_timestamp64(*ticks, *unit),
+        ScalarValue::Decimal128 { .. } => crate::engine::stdlib::scalar_to_string(value),
+        ScalarValue::Timestamp64 { ticks, unit, .. } => {
+            let ns = crate::model::columnar::timestamp_to_nanos(*ticks, *unit);
+            let mut out = String::with_capacity(30);
+            crate::model::write::format_timestamp_ns_fixed(ns, &mut out);
+            out
+        }
         ScalarValue::Utf8(s) => return Ok(encode_plain_encoded(s)),
         ScalarValue::Variant(framed) => return encode_variant_value(framed),
         ScalarValue::Binary(_) => {

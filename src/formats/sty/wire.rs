@@ -319,7 +319,7 @@ pub(crate) fn ensure_zero(ok: bool, ctx: &'static str) -> Result<(), StyError> {
 
 #[inline]
 pub(crate) fn check_all_zero(slice: &[u8], ctx: &'static str) -> Result<(), StyError> {
-    ensure_zero(!slice.iter().any(|&b| b != 0), ctx)
+    ensure_zero(crate::model::wire::check_all_zero(slice), ctx)
 }
 
 #[inline]
@@ -397,6 +397,17 @@ pub(crate) fn check_disjoint(
 #[derive(Clone, Copy)]
 pub(crate) struct LeCursor<'a>(pub(crate) &'a [u8]);
 
+macro_rules! sty_le_prim {
+    ($($m:ident => $t:ty),+ $(,)?) => {
+        $(#[inline] pub(crate) fn $m(&mut self) -> Result<$t, StyError> {
+            let mut c = crate::model::wire::LeCursor::new(self.0, StyError::CorruptFormat);
+            let v = c.$m("truncated field")?;
+            self.0 = c.as_slice();
+            Ok(v)
+        })+
+    };
+}
+
 impl<'a> LeCursor<'a> {
     #[inline]
     pub(crate) const fn new(src: &'a [u8]) -> Self {
@@ -404,41 +415,19 @@ impl<'a> LeCursor<'a> {
     }
     #[inline]
     pub(crate) fn take(&mut self, n: usize, ctx: &'static str) -> Result<&'a [u8], StyError> {
-        let (h, t) = self
-            .0
-            .split_at_checked(n)
-            .ok_or(StyError::CorruptFormat(ctx))?;
-        self.0 = t;
+        let mut c = crate::model::wire::LeCursor::new(self.0, StyError::CorruptFormat);
+        let h = c.slice(n, ctx)?;
+        self.0 = c.as_slice();
         Ok(h)
     }
     #[inline]
     pub(crate) fn arr<const N: usize>(&mut self) -> Result<[u8; N], StyError> {
-        Ok(self.take(N, "truncated field")?.as_chunks::<N>().0[0])
+        let mut c = crate::model::wire::LeCursor::new(self.0, StyError::CorruptFormat);
+        let a = c.array::<N>("truncated field")?;
+        self.0 = c.as_slice();
+        Ok(a)
     }
-    #[inline]
-    pub(crate) fn u8(&mut self) -> Result<u8, StyError> {
-        Ok(self.arr::<1>()?[0])
-    }
-    #[inline]
-    pub(crate) fn u16(&mut self) -> Result<u16, StyError> {
-        Ok(u16::from_le_bytes(self.arr::<2>()?))
-    }
-    #[inline]
-    pub(crate) fn u32(&mut self) -> Result<u32, StyError> {
-        Ok(u32::from_le_bytes(self.arr::<4>()?))
-    }
-    #[inline]
-    pub(crate) fn u64(&mut self) -> Result<u64, StyError> {
-        Ok(u64::from_le_bytes(self.arr::<8>()?))
-    }
-    #[inline]
-    pub(crate) fn i64(&mut self) -> Result<i64, StyError> {
-        Ok(i64::from_le_bytes(self.arr::<8>()?))
-    }
-    #[inline]
-    pub(crate) fn i128(&mut self) -> Result<i128, StyError> {
-        Ok(i128::from_le_bytes(self.arr::<16>()?))
-    }
+    sty_le_prim!(u8 => u8, u16 => u16, u32 => u32, u64 => u64, i64 => i64, i128 => i128);
     #[inline]
     pub(crate) fn check_zeros(&mut self, n: usize, ctx: &'static str) -> Result<(), StyError> {
         check_all_zero(self.take(n, ctx)?, ctx)

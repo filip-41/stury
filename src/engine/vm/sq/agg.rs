@@ -332,13 +332,18 @@ pub(super) fn eval_agg_builtin(
             c.ao(out)
         }
         Op::SQ_BI_CHUNK | Op::SQ_BI_WINDOWS => {
-            let (items, sz) = (c.arr(0)?, c.i(1).unwrap_or(0));
+            let (items, sz, is_win) = (c.arr(0)?, c.i(1).unwrap_or(0), id == Op::SQ_BI_WINDOWS);
             if sz <= 0 {
                 return Err(alloc::format!("{} size must be > 0", c.name));
             }
             let w = sz as usize;
             let cancel = limits.cancel.or(hooks.cancel);
-            if id == Op::SQ_BI_WINDOWS {
+            let msg = if is_win {
+                "windows() exceeds memory limit"
+            } else {
+                "chunk() exceeds memory limit"
+            };
+            let n_out = if is_win {
                 if w > items.len() {
                     return c.ao(Vec::new());
                 }
@@ -350,30 +355,25 @@ pub(super) fn eval_agg_builtin(
                 if limits.max_mem_bytes > 0
                     && c.st.estimated_owned_bytes().saturating_add(est_bytes) > limits.max_mem_bytes
                 {
-                    return Err(String::from("windows() exceeds memory limit"));
+                    return Err(String::from(msg));
                 }
-                let mut out = Vec::with_capacity(n_win);
-                for (i, ch) in items.windows(w).enumerate() {
-                    if (i & 63) == 0 {
-                        if cancel.is_some_and(CancelToken::is_cancelled) {
-                            return Err(String::from("cancelled"));
-                        }
-                        check_sq_mem(c.st, limits, "windows() exceeds memory limit")?;
-                    }
-                    out.push(c.st.alloc_array(ch.to_vec()));
-                }
-                check_sq_mem(c.st, limits, "windows() exceeds memory limit")?;
-                return c.ao(out);
-            }
-            let mut out = Vec::with_capacity(items.len().div_ceil(w));
-            for (i, ch) in items.chunks(w).enumerate() {
+                n_win
+            } else {
+                items.len().div_ceil(w)
+            };
+            let mut out = Vec::with_capacity(n_out);
+            for i in 0..n_out {
                 if (i & 63) == 0 {
                     if cancel.is_some_and(CancelToken::is_cancelled) {
                         return Err(String::from("cancelled"));
                     }
-                    check_sq_mem(c.st, limits, "chunk() exceeds memory limit")?;
+                    check_sq_mem(c.st, limits, msg)?;
                 }
-                out.push(c.st.alloc_array(ch.to_vec()));
+                let start = if is_win { i } else { i * w };
+                out.push(c.st.alloc_array(items[start..(start + w).min(items.len())].to_vec()));
+            }
+            if is_win {
+                check_sq_mem(c.st, limits, msg)?;
             }
             c.ao(out)
         }
